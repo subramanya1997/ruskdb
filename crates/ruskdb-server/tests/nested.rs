@@ -534,10 +534,6 @@ async fn what_cannot_be_asked_is_refused() {
     let (status, answer) = api.call("POST", "/s/_search", body).await;
     assert_eq!(status, 400);
     assert!(answer.to_string().contains("already contains an entry for key [items]"), "{answer}");
-    let marked = json!({ "query": all(), "highlight": { "fields": { "items.t": {} } } });
-    let (status, answer) = api.call("POST", "/s/_search", marked).await;
-    assert_eq!(status, 400);
-    assert!(answer.to_string().contains("only supported in their [inner_hits]"), "{answer}");
     let unmapped = json!({ "nested": { "path": "none", "query": all(), "ignore_unmapped": true } });
     let answer = api.ok("POST", "/s/_search", json!({ "query": unmapped })).await;
     assert_eq!(answer["hits"]["total"]["value"], 0);
@@ -694,4 +690,102 @@ async fn only_fields_that_objects_have_are_filled() {
         |name: &str| usage["fields"].as_array().unwrap().iter().find(|row| row["field"] == name).cloned();
     let (of_text, of_number) = (sizes("items.t").unwrap(), sizes("items.parts.w").unwrap());
     assert!(of_text["postings"].as_u64() > Some(0) && of_number["columns"].as_u64() > Some(0), "{usage}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hits_show_words_of_their_objects() {
+    let api = shop().await;
+    let marked = async |query: Value, fields: Value| {
+        let body = json!({ "query": query, "sort": ["n"], "highlight": { "fields": fields } });
+        let answer = api.ok("POST", "/s/_search", body).await;
+        let hits = answer["hits"]["hits"].as_array().unwrap();
+        hits.iter().map(|hit| hit["highlight"].clone()).collect::<Vec<_>>()
+    };
+    let inside = |query: Value| json!({ "nested": { "path": "items", "query": query } });
+    let phrase = json!({ "match_phrase": { "items.t": "red fox" } });
+    let both = json!({ "bool": { "must": [phrase, { "term": { "items.kw": "a" } }] } });
+
+    // Nobody knows which object a word is in, so each counts by itself.
+    let found = marked(inside(both.clone()), json!({ "*": {} })).await;
+    let red_fox = json!(["<em>red</em> <em>fox</em>"]);
+    assert_eq!(found, [json!({ "items.kw": ["<em>a</em>"], "items.t": red_fox })]);
+    let deeper =
+        json!({ "nested": { "path": "items.parts", "query": { "term": { "items.parts.p": "x" } } } });
+    let found = marked(inside(deeper), json!({ "items.parts.p": {} })).await;
+    assert_eq!(found, [json!({ "items.parts.p": ["<em>x</em>", "<em>x</em>"] })]);
+    let everywhere = json!({ "items.t": { "require_field_match": false } });
+    let found = marked(inside(json!({ "term": { "items.kw": "red" } })), everywhere.clone()).await;
+    assert!(found.is_empty());
+    let any = json!({ "bool": { "should": [
+        inside(json!({ "term": { "items.kw": "blue" } })), { "match_all": {} },
+    ] } });
+    let found = marked(any, everywhere).await;
+    assert_eq!(found, [json!({ "items.t": ["<em>blue</em> fox"] }), Value::Null, Value::Null]);
+
+    // A query for the fragments alone need not say what objects it is about.
+    let own = |query: &Value| json!({ "items.t": { "highlight_query": query } });
+    let found = marked(json!({ "match_all": {} }), own(&phrase)).await;
+    assert_eq!(found, [json!({ "items.t": ["<em>red fox</em>"] }), Value::Null, Value::Null]);
+    let found = marked(json!({ "match_all": {} }), own(&both)).await;
+    assert_eq!(found, [Value::Null, Value::Null, Value::Null]);
+}
+
+/// What is the same for a document and for the only object in it has to count
+/// the same, and so have points that are spread over objects.
+#[tokio::test(flavor = "multi_thread")]
+async fn features_and_distances_count_as_in_documents() {
+    let api = Api::new();
+    let fields = json!({
+        "s": { "type": "sparse_vector" }, "f": { "type": "rank_feature" }, "g": { "type": "geo_point" },
+    });
+    let mut properties = fields.clone();
+    properties["o"] = json!({ "type": "nested", "properties": fields });
+    properties["n"] = json!({ "type": "long" });
+    api.ok("PUT", "/f", json!({ "mappings": { "properties": properties } })).await;
+    let mut random = Random(11);
+    for n in 0..24 {
+        let mut tokens = json!({ "common": 1.5 });
+        for _ in 0..random.below(4) {
+            tokens[format!("t{}", random.below(9))] = json!(random.below(16) as f64 / 4.0 + 0.25);
+        }
+        let points: Vec<Value> = (0..3)
+            .map(|_| json!([random.below(300) as f64 - 150.0, random.below(120) as f64 - 60.0]))
+            .collect();
+        let object = json!({ "s": tokens, "f": random.below(80) as f64 / 4.0 + 0.25, "g": points[..2] });
+        let mut document = object.clone();
+        document["n"] = n.into();
+        document["g"] = json!(points);
+        document["o"] = json!([object, { "g": points[2] }]);
+        api.ok("PUT", &format!("/f/_doc/{n}{}", if n % 8 == 7 { "?refresh" } else { "" }), document).await;
+    }
+    let found = async |body: Value| {
+        let answer = api.ok("POST", "/f/_search", body).await;
+        let hits = answer["hits"]["hits"].as_array().unwrap();
+        hits.iter().map(|hit| json!([hit["_id"], hit["sort"]])).collect::<Vec<_>>()
+    };
+    let sparse = |field: &str| {
+        json!({ "sparse_vector": {
+            "field": field, "query_vector": { "common": 0.1, "t1": 1.0, "t2": 2.0, "t3": 0.5 }, "prune": true,
+            "pruning_config": { "tokens_freq_ratio_threshold": 2, "tokens_weight_threshold": 0.3 },
+        } })
+    };
+    let feature = |field: &str| json!({ "rank_feature": { "field": field } });
+    for (own, of_object) in [(sparse("s"), sparse("o.s")), (feature("f"), feature("o.f"))] {
+        let ranked = |query: &Value| json!({ "size": 24, "query": query, "sort": ["_score", "n"] });
+        let expected = found(ranked(&own)).await;
+        assert!(!expected.is_empty());
+        let nested = json!({ "nested": { "path": "o", "query": of_object } });
+        assert_eq!(found(ranked(&nested)).await, expected, "{own}");
+    }
+    for (order, mode) in [("asc", "min"), ("desc", "max"), ("asc", "avg")] {
+        let by = |field: &str, nested: Value| {
+            let mut sort = json!({ field: [10, 10], "order": order, "mode": mode, "unit": "km" });
+            if !nested.is_null() {
+                sort["nested"] = nested;
+            }
+            json!({ "size": 24, "sort": [{ "_geo_distance": sort }, "n"] })
+        };
+        let (expected, answer) = (by("g", Value::Null), by("o.g", json!({ "path": "o" })));
+        assert_eq!(found(answer).await, found(expected).await, "{order} {mode}");
+    }
 }

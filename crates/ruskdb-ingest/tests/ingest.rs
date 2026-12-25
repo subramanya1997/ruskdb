@@ -35,6 +35,25 @@ fn prepared_batch_keeps_input_order_and_reports_bad_documents() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn hits_that_are_equally_good_come_in_the_order_they_were_sent() {
+    let cluster = TestCluster::with(Default::default(), |ingest| {
+        ingest.writer_threads = 8;
+        ingest.writer_memory_bytes = 128 << 20;
+    });
+    for round in 0..5 {
+        let name = format!("logs-{round}");
+        cluster.create_index(logs_config(&name)).await;
+        let sent: Vec<String> = (0..100).map(|n| format!("{n}")).collect();
+        let docs: Vec<_> = sent.iter().map(|id| json!({ "_id": id, "message": "all the same" })).collect();
+        cluster.ingest_docs(&name, &docs).await.unwrap();
+        for query in [json!({ "match_all": {} }), json!({ "match": { "message": "same" } })] {
+            let found = cluster.search_ids(&name, json!({ "query": query, "size": 100 })).await;
+            assert_eq!(found, sent, "{query}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn acknowledged_documents_are_in_the_manifest() {
     let cluster = TestCluster::new();
     cluster.create_index(logs_config("logs")).await;

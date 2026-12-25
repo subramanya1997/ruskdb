@@ -7,14 +7,16 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use ruskdb_common::{Error, IndexConfig, Problem, Result, java_text};
-use ruskdb_ingest::{Action, Condition, DocInput, Finish, Upsert};
+use ruskdb_ingest::{Action, Condition, DocInput, Finish, Finished, Upsert};
 use ruskdb_pipeline::{
-    CIRCULAR, Document, Flow, MAX_TIME, PipelineCounters, Pipelines as _, Run, Value, read, write_map,
+    CIRCULAR, Document, Flow, MAX_TIME, Pipeline, PipelineCounters, Pipelines as _, Run, Value, read,
+    write_map,
 };
 
 use super::{Book, Waiting, Workshop, timestamp};
 use crate::Node;
 use crate::api::{Operation, check_id, describe, validation_failed};
+use crate::templates::Templates;
 
 /// How old may be what is known of the settings of an index. Each write
 /// learns of changes that were made through another node, so this is about
@@ -25,7 +27,7 @@ const SETTINGS_KNOWN_FOR: Duration = Duration::from_secs(60);
 const NONE: &str = "_none";
 
 /// As a version, that it is of no concern.
-const ANY_VERSION: i64 = -3;
+pub(crate) const ANY_VERSION: i64 = -3;
 
 /// The pipelines that an index has for whatever is written to it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -34,6 +36,14 @@ pub(crate) struct Own {
     pub usual: Option<String>,
     /// After that.
     pub last: Option<String>,
+}
+
+/// What a trial has in place of what is stored.
+#[derive(Debug, Default)]
+pub(crate) struct Instead {
+    pub pipelines: Arc<HashMap<String, Arc<Pipeline>>>,
+    /// All templates there are then. Every index is taken for a new one.
+    pub templates: Option<Templates>,
 }
 
 /// The pipelines that are still to run over a document.
@@ -392,34 +402,56 @@ fn run_all(
 }
 
 impl Node {
-    /// The pipelines of the index that a name to write to stands for. It may
-    /// be that this index will be created by that.
+    /// The pipelines of the index that a name to write to stands for.
     pub(crate) async fn own_pipelines(&self, name: &str) -> Result<Own> {
+        self.destination(name, None, Own::of).await
+    }
+
+    /// Reads something of the index that a name to write to stands for. It
+    /// may be that this index will be created by that; with other `templates`
+    /// it always is.
+    pub(crate) async fn destination<T>(
+        &self,
+        name: &str,
+        templates: Option<&Templates>,
+        read: impl Fn(&IndexConfig) -> T,
+    ) -> Result<T> {
+        if let Some(templates) = templates {
+            return Ok(read(&templates.planned(name)?));
+        }
         let staleness = self.config.search.manifest_staleness;
         let mut to = self.metastore.index_to_write(name, false, staleness).await?.into_owned();
         let goes_on = |within: &ruskdb_metastore::names::Within| within.rollover_on_write && !within.direct;
         if !to.within.as_ref().is_some_and(goes_on) {
             match self.metastore.manifest(&to.index, SETTINGS_KNOWN_FOR).await {
-                Ok(manifest) => return Ok(Own::of(&manifest.config)),
+                Ok(manifest) => return Ok(read(&manifest.config)),
                 Err(Error::NotFound(_)) => {}
                 Err(error) => return Err(error),
             }
             // As when it is about to be created.
             to = self.metastore.index_to_write(name, false, Duration::ZERO).await?.into_owned();
             if let Some(manifest) = self.metastore.cached(&to.index).filter(|manifest| !manifest.deleted) {
-                return Ok(Own::of(&manifest.config));
+                return Ok(read(&manifest.config));
             }
         }
         let config = match &to.within {
             Some(within) => self.next_index_of(&within.stream).await?,
             None => self.templates().await?.planned(&to.index)?,
         };
-        Ok(Own::of(&config))
+        Ok(read(&config))
     }
 
     /// Takes documents through the pipelines planned for them. The answer has
     /// them in the same order. Those without a plan are not touched.
     pub(crate) async fn through_pipelines(&self, sent: Vec<Sent>) -> Result<Vec<Arrived>> {
+        self.through_pipelines_with(sent, &Instead::default()).await
+    }
+
+    pub(crate) async fn through_pipelines_with(
+        &self,
+        sent: Vec<Sent>,
+        instead: &Instead,
+    ) -> Result<Vec<Arrived>> {
         let mut arrived: Vec<Option<Arrived>> = Vec::with_capacity(sent.len());
         let mut moving = Vec::new();
         for (place, sent) in sent.into_iter().enumerate() {
@@ -434,7 +466,9 @@ impl Node {
         let until = Instant::now() + MAX_TIME;
         let waiting = Waiting::default();
         while !moving.is_empty() {
-            let book = self.book(moving.iter().flat_map(|document| document.plan.names())).await?;
+            let names = moving.iter().flat_map(|document| document.plan.names());
+            let stored = names.filter(|name| !instead.pipelines.contains_key(*name));
+            let book = Book { instead: instead.pipelines.clone(), ..self.book(stored).await? };
             let gone = waiting.gone();
             let running = tokio::task::spawn_blocking(move || run_all(moving, &book, until, gone));
             let (done, on) = running.await.map_err(Error::internal)?;
@@ -443,7 +477,8 @@ impl Node {
             let mut known: HashMap<String, Result<Own>> = HashMap::new();
             for mut document in on {
                 if !known.contains_key(&document.name) {
-                    known.insert(document.name.clone(), self.own_pipelines(&document.name).await);
+                    let own = self.destination(&document.name, instead.templates.as_ref(), Own::of).await;
+                    known.insert(document.name.clone(), own);
                 }
                 let own = match &known[&document.name] {
                     Ok(own) => own,
@@ -476,26 +511,24 @@ impl Node {
         let name = name.to_string();
         // An update may be worked out more than once, as when it brings new
         // fields. What has been done to the same document counts once.
-        let done: Mutex<Option<(String, Option<String>)>> = Mutex::default();
+        let done: Mutex<Option<(Finished, Option<Finished>)>> = Mutex::default();
         Ok(Some(Finish::new(move |id, routing, raw| {
-            if let Some((before, after)) = &*done.lock()
-                && *before == raw
+            let before = Finished { raw, routing: routing.map(str::to_string) };
+            if let Some((known, after)) = &*done.lock()
+                && *known == before
             {
                 return Ok(after.clone());
             }
-            let before = raw.clone();
-            let input = DocInput {
-                id: Some(id.to_string()),
-                routing: routing.map(str::to_string),
-                raw,
-                ..DocInput::default()
-            };
+            let Finished { raw, routing } = before.clone();
+            let input = DocInput { id: Some(id.to_string()), routing, raw, ..DocInput::default() };
             let moving = Moving::new(0, Sent { name: name.clone(), input, plan: plan.clone() });
             let (arrived, _) = run_all(vec![moving], &book, Instant::now() + MAX_TIME, Arc::default());
             let after = match arrived.into_iter().next().map(|(_, document)| document) {
                 Some(Arrived { end: End::Fail(error), .. }) => return Err(error),
                 Some(Arrived { end: End::Drop, .. }) => None,
-                Some(Arrived { input, .. }) if input.id.as_deref() == Some(id) => Some(input.raw),
+                Some(Arrived { input, .. }) if input.id.as_deref() == Some(id) => {
+                    Some(Finished { raw: input.raw, routing: input.routing })
+                }
                 // To another index, or under another id.
                 _ => {
                     let reason = format!(

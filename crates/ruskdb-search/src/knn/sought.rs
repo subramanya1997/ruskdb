@@ -6,7 +6,7 @@ use ruskdb_common::{DenseVector, Error, Problem};
 use ruskdb_vector::{Element, Numbers, Scorer, Similarity, Space};
 use serde_json::Value;
 
-use crate::query::on_shard;
+use crate::query::not_created;
 
 /// A vector that can be compared with those of a field.
 #[derive(Debug, Clone)]
@@ -21,12 +21,7 @@ pub(crate) struct Sought {
 
 /// The query cannot be made for this index, because of what it says.
 pub(crate) fn refused(why: impl Into<String>) -> Error {
-    let why = why.into();
-    let reason = format!("failed to create query: {why}");
-    on_shard(
-        Problem::bad("query_shard_exception", reason)
-            .because(Problem::bad("illegal_argument_exception", why)),
-    )
+    not_created(Problem::bad("illegal_argument_exception", why))
 }
 
 impl Sought {

@@ -31,6 +31,7 @@ impl Building<'_> {
             }
             return Err(unfit(format!("[nested] failed to find nested object under path [{path}]")));
         };
+        self.spent.by_words.set(self.spent.by_words.get() || self.spent.is_to_mark);
         let inside = Building::new(level, self.occasion, self.spent);
         let together = inside.splits().clone();
         let objects = inside.clause(clause)?;

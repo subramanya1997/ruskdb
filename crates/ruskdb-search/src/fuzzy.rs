@@ -15,6 +15,7 @@ use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 
+use smallvec::{SmallVec, smallvec};
 use tantivy::index::SegmentId;
 use tantivy::query::{
     Bm25StatisticsProvider, BooleanQuery, BooleanWeight, BoostQuery, DisjunctionMaxCombiner,
@@ -87,6 +88,30 @@ pub(crate) struct Near {
 }
 
 impl Near {
+    /// Words that start with `term`.
+    pub(crate) fn prefix(term: Term) -> Self {
+        Self { term, reach: Reach { prefix: true, ..Reach::edits(0) } }
+    }
+
+    pub(crate) fn is_prefix(&self) -> bool {
+        self.reach.prefix
+    }
+
+    /// Whether a word is within reach.
+    pub(crate) fn takes(&self, word: &str) -> bool {
+        let value = self.term.value();
+        let typed = value.as_str().unwrap_or_default();
+        if self.reach.prefix {
+            return word.starts_with(typed);
+        }
+        let edits = usize::from(self.reach.edits);
+        // No letter has more than four bytes.
+        typed == word
+            || (typed.len().abs_diff(word.len()) <= 4 * edits
+                && self.starts_alike(typed, word)
+                && is_near(typed, word, edits, self.reach.swaps))
+    }
+
     fn flat(&self) -> FuzzyTermQuery {
         match self.reach.prefix {
             true => FuzzyTermQuery::new_prefix(self.term.clone(), 0, true),
@@ -188,20 +213,24 @@ pub(crate) struct ScoredFuzzyQuery {
 
 impl ScoredFuzzyQuery {
     pub(crate) fn new(term: Term, reach: Reach, splits: &Arc<Together>) -> Self {
-        Self { near: Near { term, reach }, chosen: splits.choice() }
+        Self::of(Near { term, reach }, splits)
+    }
+
+    fn of(near: Near, splits: &Arc<Together>) -> Self {
+        Self { near, chosen: splits.choice() }
     }
 
     /// Words that start with `term`, scored like the words they are.
     pub(crate) fn prefix(term: Term, splits: &Arc<Together>) -> Self {
-        Self::new(term, Reach { prefix: true, ..Reach::edits(0) }, splits)
+        Self::of(Near::prefix(term), splits)
     }
 
     pub(crate) fn term(&self) -> &Term {
         &self.near.term
     }
 
-    pub(crate) fn is_prefix(&self) -> bool {
-        self.near.reach.prefix
+    pub(crate) fn near(&self) -> &Near {
+        &self.near
     }
 
     fn expansions(&self, searcher: &Searcher) -> tantivy::Result<Arc<Expansions>> {
@@ -320,6 +349,10 @@ impl Blended {
     pub(crate) fn boxed(field: Field, inner: Box<dyn Query>, doc_freq: u64) -> Box<dyn Query> {
         Box::new(Self { inner: inner.into(), field, doc_freq })
     }
+
+    pub(crate) fn inner(&self) -> &dyn Query {
+        &*self.inner
+    }
 }
 
 impl Query for Blended {
@@ -357,9 +390,83 @@ pub(crate) fn edit_distance(a: &str, b: &str) -> usize {
     previous[b.len()]
 }
 
+/// Whether `b` is at most so many edits from `a`, where such a swap counts
+/// as one only if `swaps` says so. Takes no longer than a comparison for
+/// each edit and letter, and gives up on most words after a few letters.
+fn is_near(a: &str, b: &str, edits: usize, swaps: bool) -> bool {
+    type Letters = SmallVec<[char; 32]>;
+    type Row = SmallVec<[usize; 34]>;
+    let (a, b): (Letters, Letters) = (a.chars().collect(), b.chars().collect());
+    if a.len().abs_diff(b.len()) > edits {
+        return false;
+    }
+    let far = edits + 1;
+    // Whatever is further from the diagonal is out of reach.
+    let around = |i: usize| i.saturating_sub(edits)..=(i + edits).min(b.len());
+    let mut before: Row = smallvec![far; b.len() + 2];
+    let mut previous = before.clone();
+    around(0).for_each(|j| previous[j] = j);
+    let mut current = before.clone();
+    let mut is_lost = false;
+    for i in 1..=a.len() {
+        let columns = around(i);
+        let first = *columns.start();
+        if first > 0 {
+            current[first - 1] = far;
+        }
+        let mut least = far;
+        for j in columns {
+            current[j] = if j == 0 {
+                i
+            } else {
+                let cost = usize::from(a[i - 1] != b[j - 1]);
+                let one = (previous[j] + 1).min(current[j - 1] + 1).min(previous[j - 1] + cost);
+                match swaps && i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                    true => one.min(before[j - 2] + 1),
+                    false => one,
+                }
+            };
+            least = least.min(current[j]);
+            // The next row looks one further.
+            current[j + 1] = far;
+        }
+        // A swap may still go on from the row before.
+        if least >= far && is_lost {
+            return false;
+        }
+        is_lost = least >= far;
+        std::mem::swap(&mut before, &mut previous);
+        std::mem::swap(&mut previous, &mut current);
+    }
+    previous[b.len()] <= edits
+}
+
 #[cfg(test)]
 mod tests {
-    use super::edit_distance;
+    use rand::Rng;
+
+    use super::{edit_distance, is_near};
+
+    #[test]
+    fn nearness_agrees_with_the_distance() {
+        let mut random = rand::rng();
+        for _ in 0..20_000 {
+            let mut word = || -> String {
+                let letters = random.random_range(0..9);
+                (0..letters).map(|_| ['a', 'b', '\u{e9}'][random.random_range(0..3)]).collect()
+            };
+            let (a, b) = (word(), word());
+            for edits in 0..3 {
+                assert_eq!(is_near(&a, &b, edits, true), edit_distance(&a, &b) <= edits, "{a} {b} {edits}");
+            }
+        }
+        assert!(is_near("ab", "ba", 1, true) && !is_near("ab", "ba", 1, false));
+        assert!(is_near("ab", "ba", 2, false));
+        let long = "x".repeat(1_000_000);
+        assert!(
+            is_near(&long, &format!("{long}y"), 2, true) && !is_near(&long, &long.replace('x', "y"), 2, true)
+        );
+    }
 
     #[test]
     fn a_swap_is_one_edit() {

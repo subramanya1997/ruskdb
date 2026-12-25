@@ -22,7 +22,7 @@ pub use order::{read, read_template};
 pub use params::Params;
 pub use parse::time_value;
 pub use ruskdb_common::SourceFilter;
-pub use sort::{Missing, Mode, NestedSort, NumericType, ScriptKind, SortKey, SortScript};
+pub use sort::{Missing, Mode, NestedSort, NumericType, ScriptKind, SortDistance, SortKey, SortScript};
 
 use crate::knn::Knn;
 use parse::{flag, float, int, parsing, token, unknown_key};

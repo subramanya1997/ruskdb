@@ -180,9 +180,10 @@ pub fn required_role(method: &Method, path: &str) -> Option<Role> {
         (Some("_scripts"), Some("painless")) if path == "/_scripts/painless/_execute" => {
             return Some(Role::Read);
         }
-        // Trying a pipeline out leaves nothing behind either. One could be
-        // called `_simulate`, but not be stored under that name.
-        (Some("_ingest"), Some("pipeline")) if path.ends_with("/_simulate") && *method == Method::POST => {
+        // Trying a pipeline out leaves nothing behind either, nor does trying
+        // what a write would come to. A pipeline could be called `_simulate`,
+        // but not be stored under that name.
+        (Some("_ingest"), Some(_)) if path.ends_with("/_simulate") && *method == Method::POST => {
             return Some(Role::Read);
         }
         (Some("_ingest"), _) => return Some(reading_or(Role::Admin)),
@@ -439,6 +440,8 @@ mod tests {
             (Method::GET, "/_ingest/pipeline/a"),
             (Method::POST, "/_ingest/pipeline/_simulate"),
             (Method::POST, "/_ingest/pipeline/a/_simulate"),
+            (Method::POST, "/_ingest/_simulate"),
+            (Method::POST, "/_ingest/logs/_simulate"),
             (Method::GET, "/_ingest/processor/grok"),
             (Method::GET, "/_info/ingest"),
             (Method::POST, "/_index_template/_simulate/a"),
@@ -505,6 +508,7 @@ mod tests {
             (Method::DELETE, "/_scripts/painless"),
             (Method::PUT, "/_ingest/pipeline/a"),
             (Method::PUT, "/_ingest/pipeline/_simulate"),
+            (Method::PUT, "/_ingest/logs/_simulate"),
             (Method::PUT, "/_ingest/pipeline/_doc"),
             (Method::DELETE, "/_ingest/pipeline/_search"),
             (Method::PUT, "/_data_stream/logs"),

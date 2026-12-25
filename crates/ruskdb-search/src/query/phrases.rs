@@ -2,6 +2,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
+use std::hash::Hash;
 
 use tantivy::schema::{Field, Schema};
 use tantivy::{DocId, Score, SegmentReader, TantivyError, Term};
@@ -67,10 +68,8 @@ impl Shape for Phrase {
         let place = |place: &Place| Ok(Place { offset: place.offset, words: place.words.resolve(segments)? });
         let places = self.places.iter().map(place).collect::<tantivy::Result<Vec<Place>>>()?;
         let sets: Vec<&[Term]> = places.iter().map(|place| place.words.terms()).collect();
-        if self.slop > 0 && repeats(&sets).iter().any(|group| group.len() > MAX_REPEATS) {
-            return Err(TantivyError::InvalidArgument(format!(
-                "a phrase with a [slop] can have the same word at most {MAX_REPEATS} times"
-            )));
+        if self.slop > 0 {
+            few_repeats(&sets)?;
         }
         Ok(Self { field: self.field, places, slop: self.slop, times: self.times })
     }
@@ -112,7 +111,7 @@ impl Shape for Phrase {
 }
 
 /// The places that share words with others, each group on its own.
-pub(super) fn repeats(places: &[&[Term]]) -> Vec<Vec<usize>> {
+fn repeats<T: Eq + Hash>(places: &[&[T]]) -> Vec<Vec<usize>> {
     fn first_of(group: &mut [usize], mut n: usize) -> usize {
         while group[n] != n {
             group[n] = group[group[n]];
@@ -121,10 +120,10 @@ pub(super) fn repeats(places: &[&[Term]]) -> Vec<Vec<usize>> {
         n
     }
     let mut group: Vec<usize> = (0..places.len()).collect();
-    let mut seen: HashMap<&Term, usize> = HashMap::new();
-    for (at, terms) in places.iter().enumerate() {
-        for term in *terms {
-            let before = *seen.entry(term).or_insert(at);
+    let mut seen: HashMap<&T, usize> = HashMap::new();
+    for (at, words) in places.iter().enumerate() {
+        for word in *words {
+            let before = *seen.entry(word).or_insert(at);
             let (a, b) = (first_of(&mut group, before), first_of(&mut group, at));
             group[a.max(b)] = a.min(b);
         }
@@ -136,6 +135,17 @@ pub(super) fn repeats(places: &[&[Term]]) -> Vec<Vec<usize>> {
     }
     groups.retain(|group| group.len() > 1);
     groups
+}
+
+/// The same, unless they are too many to look at.
+pub(super) fn few_repeats<T: Eq + Hash>(places: &[&[T]]) -> tantivy::Result<Vec<Vec<usize>>> {
+    let groups = repeats(places);
+    match groups.iter().all(|group| group.len() <= MAX_REPEATS) {
+        true => Ok(groups),
+        false => Err(TantivyError::InvalidArgument(format!(
+            "a phrase with a [slop] can have the same word at most {MAX_REPEATS} times"
+        ))),
+    }
 }
 
 /// Words that some places of a phrase have.
@@ -175,8 +185,7 @@ impl Pattern for PhrasePattern {
         let counts = self.words.iter().map(|one| (u64::from(one.words.frequency()), one.places as u64));
         match self.loose.slop {
             0 => (counts.map(|(count, _)| count).min().unwrap_or(0) * u64::from(self.times)) as Score,
-            // Every match uses up one occurrence of a word at one place.
-            _ => counts.map(|(count, places)| count * places).sum::<u64>() as Score,
+            _ => self.loose.at_most(counts.map(|(count, places)| count * places).sum()),
         }
     }
 
@@ -203,15 +212,31 @@ impl Pattern for PhrasePattern {
 /// How often every place has a word just where it should be, if not `enough`
 /// times. `of` says which positions are those of a place.
 fn exact(positions: &[Vec<u32>], of: &[usize], offsets: &[i64], enough: usize) -> usize {
-    let Some(first) = of.first().map(|at| &positions[*at]) else { return 0 };
-    let mut next = vec![0; of.len()];
     let mut found = 0;
+    each_exact(positions, of, offsets, |_| {
+        found += 1;
+        found < enough
+    });
+    found
+}
+
+/// Calls `found` for every such match with the number of the position that
+/// each place has, as long as it says to go on.
+pub(super) fn each_exact(
+    positions: &[Vec<u32>],
+    of: &[usize],
+    offsets: &[i64],
+    mut found: impl FnMut(&[usize]) -> bool,
+) {
+    let Some(first) = of.first().map(|at| &positions[*at]) else { return };
+    let mut next = vec![0; of.len()];
     let mut previous = None;
-    'starts: for position in first {
+    'starts: for (n, position) in first.iter().enumerate() {
         // Two of the words may stand in one place of the document.
         if previous.replace(*position) == Some(*position) {
             continue;
         }
+        next[0] = n;
         let start = i64::from(*position) - offsets[0];
         for at in 1..of.len() {
             let (wanted, positions) = (start + offsets[at], &positions[of[at]]);
@@ -224,12 +249,10 @@ fn exact(positions: &[Vec<u32>], of: &[usize], offsets: &[i64], enough: usize) -
                 Some(_) => {}
             }
         }
-        found += 1;
-        if found == enough {
+        if !found(&next) {
             break;
         }
     }
-    found
 }
 
 /// Finds loose matches the way Lucene does, so that they count the same.
@@ -238,7 +261,7 @@ fn exact(positions: &[Vec<u32>], of: &[usize], offsets: &[i64], enough: usize) -
 /// own offset, the positions are equal where the phrase is exact; how far
 /// they are apart is how loose the match is. The place furthest behind goes
 /// on to its next position until there is none.
-struct Loose {
+pub(super) struct Loose {
     offsets: Vec<i64>,
     /// Which positions are those of a place.
     of: Vec<usize>,
@@ -253,19 +276,28 @@ struct Loose {
     furthest: i64,
     /// Steps that may still be taken in the document.
     left: usize,
+    /// Room for the places that wait for their turn.
+    waiting: Vec<Reverse<(i64, i64, usize)>>,
 }
 
 type Queue = BinaryHeap<Reverse<(i64, i64, usize)>>;
 
 impl Loose {
-    fn new(offsets: Vec<i64>, of: Vec<usize>, groups: Vec<Vec<usize>>, slop: i64) -> Self {
+    pub fn new(offsets: Vec<i64>, of: Vec<usize>, groups: Vec<Vec<usize>>, slop: i64) -> Self {
         let places = offsets.len();
         let mut group = vec![None; places];
         for (n, members) in groups.iter().enumerate() {
             members.iter().for_each(|place| group[*place] = Some(n));
         }
         let (at, taken) = (vec![0; places], vec![0; places]);
-        Self { offsets, of, groups, group, slop, at, taken, furthest: 0, left: 0 }
+        Self { offsets, of, groups, group, slop, at, taken, furthest: 0, left: 0, waiting: Vec::new() }
+    }
+
+    /// What a frequency cannot exceed if all places together have so many
+    /// positions to go through. Each has taken one of them when the first
+    /// match is found, and every other match takes at least one more.
+    pub fn at_most(&self, positions: u64) -> Score {
+        (positions + 1).saturating_sub(self.of.len() as u64) as Score
     }
 
     /// Moves a place to its next position. False if there is none.
@@ -344,44 +376,75 @@ impl Loose {
     }
 
     /// Counts no further than to more than `enough`.
-    fn frequency(&mut self, positions: &[Vec<u32>], enough: Score) -> Score {
+    pub fn frequency(&mut self, positions: &[Vec<u32>], enough: Score) -> Score {
+        let mut frequency = 0.0;
+        self.each_match(positions, |_, loose, _| {
+            frequency += 1.0 / (1.0 + loose as Score);
+            frequency <= enough
+        });
+        frequency
+    }
+
+    /// Calls `found` for every match with how loose it is, and with the
+    /// place that came first and which of its positions that was, as long as
+    /// it says to go on. All other places are where they are in the match.
+    pub fn each_match(
+        &mut self,
+        positions: &[Vec<u32>],
+        found: impl FnMut(&Self, i64, (usize, usize)) -> bool,
+    ) {
         let read: usize = positions.iter().map(Vec::len).sum();
         self.left = match self.groups.is_empty() {
             true => usize::MAX,
             false => (FULL_REPEATS * read).max(SHORT_DOCUMENT),
         };
         if !self.start(positions) {
-            return 0.0;
+            return;
         }
+        let mut waiting = std::mem::take(&mut self.waiting);
+        waiting.clear();
+        waiting.extend((0..self.of.len()).map(|place| self.entry(place)));
+        let mut queue = Queue::from(waiting);
+        self.go_through(positions, &mut queue, found);
+        self.waiting = queue.into_vec();
+    }
+
+    /// Goes through the matches from where all places are on.
+    fn go_through(
+        &mut self,
+        positions: &[Vec<u32>],
+        queue: &mut Queue,
+        mut found: impl FnMut(&Self, i64, (usize, usize)) -> bool,
+    ) {
         let slop = self.slop;
-        let mut frequency = 0.0;
-        let mut add = |loose: i64| {
-            if loose <= slop {
-                frequency += 1.0 / (1.0 + loose as Score);
-            }
-            frequency > enough
-        };
-        let mut queue: Queue = (0..self.of.len()).map(|place| self.entry(place)).collect();
+        let mut goes_on =
+            |all: &Self, loose: i64, first: (usize, usize)| loose > slop || found(all, loose, first);
         let second = |queue: &Queue| queue.peek().map_or(i64::MAX, |Reverse((at, ..))| *at);
-        let Some(Reverse((.., mut place))) = queue.pop() else { return 0.0 };
-        let mut next = second(&queue);
+        let Some(Reverse((.., mut place))) = queue.pop() else { return };
+        let mut next = second(queue);
         let mut loose = self.furthest - self.at[place];
-        while self.step(positions, place) && self.resolve(positions, place, &mut queue) {
+        let mut leader = (place, self.taken[place]);
+        while self.step(positions, place) && self.resolve(positions, place, queue) {
             if self.at[place] > next {
-                if add(loose) {
-                    return frequency;
+                if !goes_on(self, loose, leader) {
+                    return;
                 }
                 queue.push(self.entry(place));
                 let Some(Reverse((.., first))) = queue.pop() else { break };
                 place = first;
-                next = second(&queue);
+                next = second(queue);
                 loose = self.furthest - self.at[place];
             } else {
                 loose = loose.min(self.furthest - self.at[place]);
             }
+            leader = (place, self.taken[place]);
         }
-        add(loose);
-        frequency
+        goes_on(self, loose, leader);
+    }
+
+    /// The number of the position that each place is at.
+    pub fn standing(&self) -> impl Iterator<Item = usize> {
+        self.taken.iter().map(|taken| taken - 1)
     }
 }
 
@@ -395,6 +458,26 @@ mod tests {
         let of: Vec<usize> = (0..places).map(|place| place % 2).collect();
         let groups = (0..2).map(|word| (word..places).step_by(2).collect()).collect();
         (Loose::new((0..places as i64).collect(), of, groups, 50), positions)
+    }
+
+    #[test]
+    fn no_document_counts_for_more_than_its_words_allow() {
+        // Two different words, then the same one at both ends.
+        for (of, groups) in [(vec![0, 1], vec![]), (vec![0, 1, 0], vec![vec![0, 2]])] {
+            for slop in [1, 3, 20] {
+                let offsets = (0..of.len() as i64).collect();
+                let mut loose = Loose::new(offsets, of.clone(), groups.clone(), slop);
+                // Every way to deal eight places in a text to the two words.
+                for dealt in 0u32..1 << 8 {
+                    let word = |n: u32| (0..8).filter(|at| dealt >> at & 1 == n).collect::<Vec<u32>>();
+                    let positions = [word(0), word(1)];
+                    let read: usize = of.iter().map(|at| positions[*at].len()).sum();
+                    let frequency = loose.frequency(&positions, Score::INFINITY);
+                    assert!(frequency <= loose.at_most(read as u64), "{positions:?} {of:?} {slop}");
+                }
+                assert_eq!(loose.at_most(of.len() as u64), 1.0);
+            }
+        }
     }
 
     #[test]

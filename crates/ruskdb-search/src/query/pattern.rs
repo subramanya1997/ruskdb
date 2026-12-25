@@ -3,16 +3,19 @@
 use std::sync::Arc;
 
 use ruskdb_common::Result;
-use tantivy::query::{AutomatonWeight, BooleanQuery, BoostQuery, EmptyQuery, EnableScoring, Query, Weight};
+use tantivy::query::{AutomatonWeight, BooleanQuery, EmptyQuery, EnableScoring, Query, Weight};
 use tantivy::schema::{Field, IndexRecordOption};
 use tantivy::{Searcher, SegmentReader, TantivyError, Term};
 
 use super::MAX_CLAUSES;
 use super::automaton::Matcher;
 use super::constant::ConstantQuery;
+use super::distance;
 use super::functions::FunctionScoreQuery;
 use super::options::failed_to_create;
 use super::scripts::ScriptScoreQuery;
+use super::telling::Boosted;
+use crate::features::FeatureQuery;
 use crate::fuzzy::Blended;
 use crate::term::CachedTermQuery;
 use crate::together::{Choice, Segments, Together};
@@ -91,6 +94,10 @@ impl PatternQuery {
 
     pub fn field(&self) -> Field {
         self.field
+    }
+
+    pub fn matcher(&self) -> &Arc<Matcher> {
+        &self.matcher
     }
 
     /// The pattern as it was written.
@@ -172,11 +179,17 @@ pub(crate) fn boosted(query: Box<dyn Query>, boost: f32) -> Box<dyn Query> {
     if let Some(constant) = query.downcast_ref::<ConstantQuery>() {
         return constant.boosted(boost);
     }
+    if let Some(features) = query.downcast_ref::<FeatureQuery>() {
+        return features.boosted(boost);
+    }
+    if let Some(boosted) = distance::boosted(&*query, boost) {
+        return boosted;
+    }
     if let Some(scored) = query.downcast_ref::<FunctionScoreQuery>() {
         return scored.boosted(boost);
     }
     match query.downcast_ref::<ScriptScoreQuery>() {
         Some(scored) => scored.boosted(boost),
-        None => Box::new(BoostQuery::new(query, boost)),
+        None => Boosted::boxed(query, boost),
     }
 }

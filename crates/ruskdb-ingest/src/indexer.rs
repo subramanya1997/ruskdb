@@ -22,6 +22,7 @@ use ruskdb_split::{
     DocMapper, DocVector, Objects, ScratchDirectory, VectorSpool, build_split_file, write_objects,
 };
 use ruskdb_storage::Storage;
+use tantivy::indexer::UserOperation;
 use tantivy::merge_policy::NoMergePolicy;
 use tantivy::{Index, IndexWriter, TantivyDocument, Term};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
@@ -31,6 +32,11 @@ use crate::ids::{Found, SplitLookup};
 use crate::publish::{Change, Expected, NewVersion, Published, Publisher, WrittenIds};
 use crate::update::{Chain, Step, Updates};
 use crate::{DocInput, IngestConfig, Outcome, Together};
+
+/// Documents that one thread takes at a time. It keeps them in their order,
+/// so those of a small request come out as they were sent, as hits that are
+/// equally good do in Elasticsearch, and make one segment.
+const TOGETHER: usize = 128;
 
 /// What an operation does if its id exists, and if not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -455,15 +461,19 @@ async fn add(ctx: &IndexerContext, pending: &mut Option<Pending>, batch: Batch) 
     // which is the backpressure we want, but not on an async worker.
     let (writer, spool) = (draft.writer.clone(), draft.vectors.clone());
     tokio::task::spawn_blocking(move || {
+        let err = |e: tantivy::TantivyError| Error::Index(e.to_string());
+        let (mut together, mut left) = (Vec::new(), changes.len());
         for (before, doc) in changes {
-            if let Some(term) = before {
-                writer.delete_term(term);
-            }
+            left -= 1;
+            together.extend(before.map(UserOperation::Delete));
             if let Some((place, Document { doc, vectors, .. })) = doc {
                 if !vectors.is_empty() {
                     spool.lock().add(place, vectors)?;
                 }
-                writer.add_document(doc).map_err(|e| Error::Index(e.to_string()))?;
+                together.push(UserOperation::Add(doc));
+            }
+            if together.len() >= TOGETHER || left == 0 {
+                writer.run(std::mem::take(&mut together)).map_err(err)?;
             }
         }
         Ok(())

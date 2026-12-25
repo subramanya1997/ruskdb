@@ -388,9 +388,9 @@ other write.
   since an index is one shard. A slice that a client asks for by itself is
   made by a hash of `_id`, as the others may come from later snapshots.
 - **Scripts** (`by_query/change.rs`) run on a page before any of it is written,
-  on at most half of the cores. A pipeline would have its place there too.
+  on at most half of the cores, and after them the pipelines, if there are any.
 - **Limits.** `remote` is refused as a host that is not on the list of allowed
-  ones, and so are pipelines. Writes are visible as soon as they are
+  ones. Writes are visible as soon as they are
   acknowledged, so `refresh` changes nothing.
 
 ### Tasks
@@ -493,6 +493,29 @@ In a cluster, the node receiving the request assigns each split to a searcher
 by rendezvous hashing on the split id, so the same split lands on the same
 node and finds a warm cache.
 
+### Highlighting
+
+Nothing is kept in the index for it: the values of the hits that are shown
+are analyzed again. What to look for is read from the built query
+(`query/sought/`), so every clause marks the words that it finds, and
+`highlight/` cuts the text around them.
+
+- `unified`, the default, cuts at the ends of sentences and shows the best
+  five fragments in the order of the text. It marks what made the document
+  match: a phrase as one, and nothing of a clause that does not match as a
+  whole. In a search for vectors too, a hit need not match any words, so
+  every word is marked by itself.
+- `plain` marks every word by itself and cuts after so many characters.
+- `fvh` puts the matches in the middle of a fragment. It is refused for
+  fields without `term_vector: with_positions_offsets`. The option stores
+  nothing here, but clients rely on being told.
+
+The rules for sentences and words are those of Java, which Elasticsearch
+uses. A text is gone through once, from the front to the back, however many
+fragments it has. The work that all hits of an index may take together is
+limited, and so is the length of a value
+(`index.highlight.max_analyzed_offset`).
+
 ### Compaction
 
 Fresh splits are small and numerous. A background compactor merges them in
@@ -556,8 +579,9 @@ they did not exist.
   centimetre off. With `index`, a hidden field named like the field with
   `..cells` behind it has the cell of a grid that each point is in, 1.2 km
   high and up to 2.4 km wide. Cells close to each other are mostly close in the
-  dictionary, for queries to go through the few that they touch instead of
-  through all points. Both together take 10 to 13 bytes per point. With
+  dictionary, for [queries](#points-on-the-earth) to go through the few that
+  they touch instead of through all points. Both together take 10 to 13 bytes
+  per point. With
   `ignore_malformed`, a list that is broken as such is left out as a whole.
   Distances are calculated with the tables that Lucene has, and are the same
   to the last digit on every machine.
@@ -644,7 +668,12 @@ What is different from Elasticsearch:
   document whose objects have a new field with a list of 128 or more floats,
   which would become a `dense_vector`.
 - Inner hits cannot be sorted by a field of the document around them.
-- Fields of objects are only highlighted in `inner_hits`, by their full names.
+- In the hits themselves, words of objects are marked wherever they are in the
+  document, each by itself, whether or not the object matches. That is so in
+  Elasticsearch, too, but it marks nothing in fields with `term_vector`. In
+  `inner_hits` only what matches is marked.
+- Fields of features (`sparse_vector`, `rank_feature`, `rank_features`) cannot
+  be in objects with `include_in_parent` or `include_in_root`.
 - Objects do not count as documents in `_stats` and `_cat/indices`.
 - A split from before the mapping had the field has no such objects, until the
   documents are written again.
@@ -752,6 +781,16 @@ changes. Instead:
 - Where some of the ways to say a word take several words, a document counts by
   the best of them. Elasticsearch adds them up. On a real product catalogue
   that found fewer of the products searched for, so this difference stays.
+- A `minimum_should_match` is not applied to a single typed word, also if it
+  has synonyms of several words. Elasticsearch then takes it for one optional
+  clause, and finds nothing with a minimum of two.
+
+**How long a text is.** Scores weigh a word by the length of the text it is in,
+which is counted as Elasticsearch counts it, with one difference. Where an
+analyzer makes several words of one, all in its place (`AB-12` with `ab`, `12`
+and `ab12`), Elasticsearch counts one and Tantivy each. So a longer text with
+such words in it seems longer here. A value analyzed whole does not: whatever
+pieces there are of it, it is one word long.
 
 **Shingles are not stored either.** A final shingle filter leaves only words
 and positions in the index, which hold all it would add, at a fraction of the
@@ -762,6 +801,18 @@ Elasticsearch; only for shingles of very common words is it estimated how many
 documents hold them. `match` adds to that a fifth of the score of each typed
 shingle's phrase, which Elasticsearch does not: without it a query of nothing
 but `match` clauses found fewer products of the same catalogue.
+
+Some more is different where a field has shingles, and finds more:
+
+- `fuzziness` applies to every typed word. Elasticsearch only looks for words
+  near the last one, as all others share their place with a shingle.
+- Where a stop word was dropped before the shingles were made, the index does
+  not know what stood there. A typed shingle with such a gap finds documents
+  with any word in it, or none.
+- On a field that keeps its words, a pattern without a space goes by these
+  alone, and not by the shingles too.
+- `wildcard`, `regexp`, `fuzzy`, `range` and `term` without regard to case are
+  refused where only the shingles could answer them. `prefix` is not.
 
 The rest of what a search product expects, by milestone:
 
@@ -816,6 +867,47 @@ document by document.
 - **Errors** say what Elasticsearch's do, down to the position in the source.
   The tests hold several thousand scripts with the answers of Elasticsearch
   9.6; a line with `differs` is a known difference.
+
+### Ingest pipelines
+
+`ruskdb-pipeline` turns documents into documents. It knows nothing of HTTP,
+storage or indexes: whoever runs pipelines implements `Pipelines`, which finds
+one by name. What takes texts apart (grok, dissect, user agents, URIs) is in
+`ruskdb-extract`.
+
+- **Where they are kept.** Pipelines are a section of the cluster's registry.
+  Writes read it no older than any other metadata, and once more when a name is
+  not found, so a pipeline can be used on every node as soon as it is there,
+  while a changed one may run in its earlier form until that time is over.
+- **Which ones run.** The one that the request or the item names, or else
+  `index.default_pipeline`, and then `index.final_pipeline`. For an index that
+  the write is about to create they come from its template. A write to an index
+  without pipelines looks at two settings and does nothing else.
+- **Compiling.** A pipeline is compiled once: its scripts, its templates, its
+  grok patterns. What was compiled is kept by the text it was made of, up to
+  256 MiB, and shared by all that use it.
+- **Order.** Documents keep the order of their fields, and new fields come
+  last.
+- **Moving.** A pipeline can give a document another index, by `reroute` or by
+  setting `_index`. The pipelines of that index run then, but no index is
+  visited twice.
+- **Safety.** Patterns run on an engine without backtracking, or, where they
+  need lookaround, on one with a limit of steps. The pipelines of one request
+  may take 30 seconds together. A document may grow to 100 MiB and 128 levels,
+  and all documents of a request together to 512 MiB. Pipelines call each other
+  at most 100 deep, and a circle is an error.
+  Compiling is bounded as well, by 256 MiB and 30 seconds for all expressions
+  of a pipeline.
+- **Trying them out.** `_ingest/pipeline/_simulate` runs a pipeline alone.
+  `_ingest/_simulate` does all that a write would do up to the commit, with
+  other pipelines, templates and mappings than there are if the request brings
+  some, and writes nothing. As in Elasticsearch, it takes the last index of a
+  stream, also for a measurement whose time would lead it to an earlier one.
+- **Compared.** The tests hold inputs with the answers of Elasticsearch 9.6, for
+  processors and for every grok pattern of log formats that both read alike.
+  The expressions of those patterns were written for this project after the
+  formats of the programs; the regular expressions for user agents are those of
+  the uap-core project.
 
 ### Vector search
 
@@ -889,6 +981,33 @@ after reviewing turbopuffer's design; a single incrementally updated index per
 shard is the longer-term option. With a selective filter the exact search is
 both right and faster, and stays.
 
+### Features: tokens with weights
+
+`sparse_vector`, `rank_features` and `rank_feature` fields hold tokens with a
+weight each; the last has a single token without a name. No file is added for
+them: such a field is a text field of Tantivy whose words are the tokens, and
+the position of a word, of which there is just one, is its weight. So merges,
+deletes and checksums treat them like any text, and the weights of a token lie
+packed in blocks beside its documents. A query reads the tokens it names and
+nothing else.
+
+- **Weights** keep nine binary digits, the first of which is not stored, as in
+  Elasticsearch. The number that is stored counts from the weight 1 in both
+  directions, so that common weights take few bits.
+- **Scores** are sums over tokens. They are added up for 4,096 documents at a
+  time, one token after the other. If only the best hits are wanted, blocks
+  and tokens that cannot lift a document over the least score so far are left
+  out. What that takes, the best weight in each block of a token, is found out
+  the first time a segment is asked for the token and kept in memory (up to
+  64 MB for all). It is not stored, so an index is no larger for it.
+- **What is usual in the index**, namely how frequent tokens are (`prune` of
+  `sparse_vector`) and the middle weight (`rank_feature` without a pivot), is
+  counted over all splits before the query runs, in the same step in which the
+  nearest vectors are found. Elasticsearch counts within a shard, and an index
+  is one shard here.
+- `distance_feature` is no such field: it reads the column of a date and
+  scores every document that has one, as Elasticsearch does.
+
 ### Hybrid search
 
 Hybrid search improves result quality rather than latency: text search finds
@@ -906,6 +1025,61 @@ bitmap, then fuse:
 
 The request shape follows Elasticsearch's `knn` search option and `rrf`
 retriever so existing client code carries over.
+
+### Points on the earth
+
+`geo_distance`, `geo_bounding_box`, `geo_polygon` and `geo_grid` all come down
+to an area that can tell of a point whether it lies inside, and of a cell
+whether it lies inside, outside or across the edge (`ruskdb-geo`). Each segment
+finds the documents of an area in the cheapest of three ways:
+
+1. **By cells.** An area is covered with at most eight runs of cells, which are
+   read from the dictionary. The documents of cells inside of it are taken as
+   they are; only the points of those across its edge are looked at.
+2. **All points.** Where the dictionary shows that there are too many cells, the
+   column is read from one end to the other, at 1 to 10 ns per document. A map
+   of the area with 64 times 64 fields decides about most points without a
+   distance being worked out. If a lookup by cells turns out dearer than was
+   thought, it is given up for this, so a bad guess at most doubles the time.
+3. **One by one.** If another clause leaves few documents, only their points are
+   looked at, until that would have cost as much as asking the index.
+
+No thread is woken for any of it, and an index without points does nothing
+more than before. Circles that have a pole in them lie between two parallels
+like all others, so nothing loops over longitudes, and a polygon has at most
+100,000 corners and 1,000 edges on any one parallel. A lookup that takes long
+looks at the time of its request.
+
+The search for the nearest, a sort by `_geo_distance` in ascending order, only
+works out distances within the parallels and meridians around the worst hit so
+far. That leaves two comparisons of whole numbers for almost all documents.
+
+**The size of the cells** is 28 bits, 1.2 km high and up to 2.4 km wide, for
+every index. It was chosen by measuring boxes of 0.5, 5, 50 and 500 km among
+100,000 and a million points, spread evenly, clustered in 300 cities, and all
+in one city. For a million points (µs, best of 7; bytes per point for the
+dictionary and the lists):
+
+| Bits | Cities: 0.5 / 5 / 50 / 500 km | Bytes | One city: 0.5 km | Looked at | Bytes |
+|---|---|---|---|---|---|
+| 24 | 56 / 176 / 390 / 456 | 2.4 | 455 | 64,088 | 0.9 |
+| 28 | 59 / 255 / 579 / 792 | 3.3 | 162 | 9,113 | 1.5 |
+| 32 | 166 / 268 / 1,000 / 2,000 | 4.2 | 255 | 2,259 | 2.0 |
+| 28 and 18 | 60 / 238 / 310 / 356 | 4.9 | 158 | 9,113 | 1.9 |
+
+Larger cells look at too many points where many are close together, which is
+where maps are used most; smaller ones have more words to go through in every
+search and take more room. A second, coarser size beside the first halves the
+time for areas of 500 km, for half as much room again on every point, and such
+searches take less than a millisecond already. With 100,000 points all of them
+are within a few dozen microseconds of each other. The size is part of the
+format: to change it means to write every split again.
+
+What is not the same as in Elasticsearch: `distance_type: plane` always counts
+in a sort, where Elasticsearch leaves it out for a single place in metres; a
+`geo_polygon` on a field without an index finds what it should instead of
+nothing; and a clause with two fields is refused rather than using the last.
+A `geo_grid` query with `geohex` is refused.
 
 ## Performance levers
 
@@ -946,7 +1120,8 @@ traffic it unlocks:
 - Single documents: `_doc`, `_source`, `_mget`.
 - Stored scripts: `_scripts`, `_script_context`, `_script_language`.
 - Search: `match`, `match_phrase`, `term`, `terms`, `range`, `bool`,
-  `query_string`, `exists`; `from`/`size`, `sort`, `search_after`.
+  `query_string`, `exists`; `geo_distance`, `geo_bounding_box`, `geo_polygon`,
+  `geo_grid`; `from`/`size`, `sort`, also by `_geo_distance`, `search_after`.
 - Aggregations by an engine of our own (`ruskdb-search/src/aggs`): buckets of
   terms, histograms, ranges, filters; metrics, percentiles, `top_hits`; and
   pipeline aggregations over their results. It is bound to the mapping of each
@@ -971,8 +1146,10 @@ stays out: moving shards between nodes, and searches across clusters.
 | `ruskdb-metastore` | Manifest versions, put-if-absent commits, epochs |
 | `ruskdb-split` | Split file format, hotcache, tantivy `Directory` |
 | `ruskdb-analysis` | Analyzers, tokenizer filters, synonym sets |
-| `ruskdb-geo` | Points: the forms they are written in, how they are held, distances |
+| `ruskdb-geo` | Points: the forms they are written in, how they are held, distances; areas, and which cells lie in them |
 | `ruskdb-script` | Painless, Lucene expressions and Mustache templates |
+| `ruskdb-extract` | Taking texts apart: grok, dissect, URIs, user agents, sizes, HTML |
+| `ruskdb-pipeline` | Ingest pipelines: processors, conditions, templates; documents in, documents out |
 | `ruskdb-vector` | Clustered vector index: training, quantization, scan, rerank |
 | `ruskdb-ingest` | Group commit, split building, compaction |
 | `ruskdb-search` | ES DSL parsing, pruning, fan-out, merge, hybrid fusion |

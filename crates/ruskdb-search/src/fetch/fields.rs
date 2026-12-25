@@ -12,6 +12,7 @@ use serde_json::{Map, Value, json};
 
 use super::columns::{ColumnAsked, Format, date_format, parse_date_format, point_text, show_date};
 use super::document::{Held, Part};
+use super::features::FeaturePlan;
 use crate::aggs::java_double;
 use crate::nested::inner::{each_object, rest_of};
 use crate::request::{FieldAsked, StoredFields};
@@ -28,6 +29,7 @@ pub(crate) struct FieldPlan {
     pub series: Vec<ColumnAsked>,
     /// Patterns for what is not mapped.
     unmapped: Vec<String>,
+    features: FeaturePlan,
     /// For the nested objects right in here.
     inside: Vec<Inside>,
 }
@@ -53,7 +55,7 @@ impl FieldPlan {
 
     /// For what `ctx` is about.
     fn at(asked: &[FieldAsked], root: &QueryContext, ctx: &QueryContext) -> Result<Self> {
-        let mut plan = Self::default();
+        let mut plan = Self { features: FeaturePlan::resolve(asked, ctx)?, ..Self::default() };
         let (builder, mapper) = (&ctx.builder, ctx.builder.mapper());
         let fails = |name: &str, why: String| {
             let cause = Problem::bad("illegal_argument_exception", why.clone());
@@ -131,7 +133,8 @@ impl FieldPlan {
 
     /// Whether the source has to be read.
     pub fn reads_source(&self) -> bool {
-        !self.mapped.is_empty() || !self.unmapped.is_empty() || !self.inside.is_empty()
+        let has_fields = !self.mapped.is_empty() || !self.unmapped.is_empty();
+        has_fields || !self.features.is_empty() || !self.inside.is_empty()
     }
 
     /// The values of the fields, and those that were left out of the index.
@@ -192,6 +195,7 @@ impl FieldPlan {
                 ignored.insert(name.clone(), Value::Array(left_out));
             }
         }
+        self.features.read(part, ctx, &mut found);
         if !self.unmapped.is_empty() {
             match part {
                 Part::Whole(document) => {
@@ -243,7 +247,7 @@ impl FieldPlan {
     fn unmapped(&self, path: &str, value: &Value, ctx: &QueryContext, found: &mut Map<String, Value>) {
         match value {
             // It is there as a whole.
-            _ if self.shows(path) => {}
+            _ if self.shows(path) || ctx.builder.mapper().special(path).is_some() => {}
             // These have their own.
             _ if self.inside.iter().any(|inside| rest_of(path, &inside.path).is_some()) => {}
             Value::Object(object) => {

@@ -194,6 +194,10 @@ impl Words {
         if self.doc >= target {
             return self.doc;
         }
+        if let [only] = &mut self.postings[..] {
+            self.doc = catch_up(only, target);
+            return self.doc;
+        }
         while let Some(n) = self.here.pop() {
             self.move_to(n, target);
         }
@@ -308,19 +312,25 @@ pub(super) trait Shape: Debug + Clone + Send + Sync + 'static {
     fn typed<'a>(&'a self, visitor: &mut dyn FnMut(&'a Term, bool));
 
     fn open(&self, segment: &SegmentReader) -> tantivy::Result<Box<dyn Pattern>>;
+
+    /// What a resolved shape is worth, if not as much as all its words.
+    fn similarity(&self, _: &Segments<'_>) -> tantivy::Result<Option<Similarity>> {
+        Ok(None)
+    }
 }
 
 #[derive(Debug, Clone)]
 pub(super) struct PositionalQuery<S> {
     shape: S,
     resolved: Choice<S>,
+    similarity: Choice<Option<Similarity>>,
 }
 
 impl<S: Shape> PositionalQuery<S> {
     pub fn boxed(shape: S, splits: &Arc<Together>) -> Box<dyn Query> {
         // Where every word is known there is nothing to choose.
         let resolved = if shape.is_open() { splits.choice() } else { Choice::default() };
-        Box::new(Self { shape, resolved })
+        Box::new(Self { shape, resolved, similarity: splits.for_scores() })
     }
 
     pub fn shape(&self) -> &S {
@@ -350,8 +360,15 @@ impl<S: Shape> Query for PositionalQuery<S> {
             (EnableScoring::Disabled { .. }, _) => None,
             (_, None) => Some(Rank::Closeness),
             (EnableScoring::Enabled { statistics_provider, .. }, Some(field)) => {
-                let stats = FieldStats::new(searcher, *statistics_provider, field)?;
-                Some(Rank::Words(field, Similarity::for_terms(&stats, &shape.terms())?))
+                let own = self.similarity.of(searcher, |segments| shape.similarity(segments))?;
+                let similarity = match &*own {
+                    Some(own) => own.clone(),
+                    None => {
+                        let stats = FieldStats::new(searcher, *statistics_provider, field)?;
+                        Similarity::for_terms(&stats, &shape.terms())?
+                    }
+                };
+                Some(Rank::Words(field, similarity))
             }
         };
         Ok(Box::new(PositionalWeight { shape, rank }))

@@ -107,15 +107,26 @@ impl<'v> Part<'v> {
     pub fn given(self, field: &MappedField, path: &str) -> Vec<&'v Value> {
         match self {
             Self::Whole(document) => document.given(field, path),
-            Self::Object(at, object) => {
-                let mut out = Vec::new();
-                if let Some(rest) = rest_of(path, at) {
-                    collect_from(object, rest, &mut out);
-                }
-                taken_apart(field, out)
-            }
+            Self::Object(at, object) => taken_apart(field, in_object(at, object, path)),
         }
     }
+
+    /// Every value at `path`, those in lists one by one.
+    pub fn values(self, path: &str) -> Vec<&'v Value> {
+        match self {
+            Self::Whole(document) => document.values(path),
+            Self::Object(at, object) => in_object(at, object, path).into_iter().flat_map(leaves).collect(),
+        }
+    }
+}
+
+/// What is at `path` in an object that is `at` a path itself.
+fn in_object<'v>(at: &str, object: &'v Map<String, Value>, path: &str) -> Vec<&'v Value> {
+    let mut out = Vec::new();
+    if let Some(rest) = rest_of(path, at) {
+        collect_from(object, rest, &mut out);
+    }
+    out
 }
 
 fn taken_apart<'v>(field: &MappedField, found: Vec<&'v Value>) -> Vec<&'v Value> {

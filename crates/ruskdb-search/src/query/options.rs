@@ -22,6 +22,11 @@ pub(crate) fn not_yet(what: impl std::fmt::Display) -> Error {
     illegal(format!("{what} is not supported yet"))
 }
 
+/// Whether an error is one of those.
+pub(super) fn is_not_yet(problem: &Problem) -> bool {
+    problem.reason.ends_with("is not supported yet")
+}
+
 /// An error Elasticsearch only finds once it knows the index. The search
 /// adds which index that is.
 pub(crate) fn on_shard(problem: Problem) -> Error {
@@ -37,7 +42,13 @@ pub(crate) fn failed_to_create(why: impl std::fmt::Display) -> Error {
     unfit(format!("failed to create query: {why}"))
 }
 
-fn not_a_number(text: &str) -> Error {
+/// The same with what is wrong as the cause.
+pub(crate) fn not_created(cause: Problem) -> Error {
+    let reason = format!("failed to create query: {}", cause.reason);
+    on_shard(Problem::bad("query_shard_exception", reason).because(cause))
+}
+
+pub(crate) fn not_a_number(text: &str) -> Error {
     Problem::bad("number_format_exception", format!("For input string: \"{text}\"")).into()
 }
 

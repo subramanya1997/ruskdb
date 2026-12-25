@@ -11,11 +11,13 @@ use ruskdb_common::{
 use ruskdb_geo::{Point, geohash, is_point_list};
 use serde_json::{Map, Value};
 use tantivy::schema::{Field, Value as _};
+use tantivy::tokenizer::{PreTokenizedString, Token};
 use tantivy::{DateTime, TantivyDocument};
 
+use crate::features;
 use crate::flattened::{Found, Keyed, MOST_WITH_KEYS, each_value};
 use crate::infer::{Inference, not_allowed};
-use crate::mapper::{DocMapper, MappedField};
+use crate::mapper::{DocMapper, Inspected, MappedField, without_words};
 use crate::nested::{Level, Objects};
 use crate::ranges::ip_at;
 use crate::series::{Dimensions, Identity};
@@ -72,6 +74,8 @@ pub(crate) struct Node {
     fields: Vec<usize>,
     /// The field of vectors it is.
     vector: Option<usize>,
+    /// The fields that take its values for features.
+    features: Vec<usize>,
     /// Paths of the fields that get a copy of the values.
     copy_to: Vec<String>,
     /// Whether it is a field, though maybe one nothing is indexed of.
@@ -153,12 +157,24 @@ pub(crate) struct Frame<'a> {
     pub(crate) counts: Vec<u32>,
     /// The words of keyword fields with several, so that each comes once.
     words: HashSet<(Field, Box<str>)>,
+    /// The fields with words among those that are [inspected](Inspected).
+    pub(crate) worded: HashSet<Field>,
+    /// By the number of the field.
+    features: Vec<(usize, features::Found)>,
 }
 
 impl<'a> Frame<'a> {
     fn new(level: Option<usize>, mapper: &'a DocMapper) -> Self {
         let counts = vec![0; mapper.fields.len()];
-        Self { level, mapper, doc: TantivyDocument::new(), counts, words: HashSet::new() }
+        Self {
+            level,
+            mapper,
+            doc: TantivyDocument::new(),
+            counts,
+            words: HashSet::new(),
+            worded: HashSet::new(),
+            features: Vec::new(),
+        }
     }
 
     /// Adds a word of the keyword field `number`, unless it is there already.
@@ -189,12 +205,42 @@ impl<'a> Frame<'a> {
         self.words.insert((field, word.into()))
     }
 
-    /// Records which fields have a value.
-    fn name_fields(&mut self) {
-        let Some(system) = self.mapper.system_fields() else { return };
-        for (field, count) in self.mapper.fields.iter().zip(&self.counts) {
-            if field.kept && *count > 0 {
-                self.doc.add_text(system.field_names, &field.name);
+    /// Adds a text by its words.
+    fn add_words(&mut self, field: Field, text: &str, inspected: &Inspected) {
+        self.add_tokens(field, inspected.analyzer.tokens(text), inspected.once);
+    }
+
+    /// `once` leaves out words that the field has already.
+    pub(crate) fn add_tokens(&mut self, field: Field, mut tokens: Vec<Token>, once: bool) {
+        if once {
+            tokens.retain(|token| self.words.insert((field, token.text.as_str().into())));
+        }
+        if !tokens.is_empty() {
+            self.worded.insert(field);
+        }
+        self.doc.add_pre_tokenized_text(field, PreTokenizedString { text: String::new(), tokens });
+    }
+
+    /// Adds what is known once all values have been read: the features, and
+    /// which fields have a value.
+    fn finish(&mut self) {
+        let features = std::mem::take(&mut self.features);
+        if let Some(system) = self.mapper.system_fields() {
+            for (field, count) in self.mapper.fields.iter().zip(&self.counts) {
+                if field.kept && *count > 0 {
+                    self.doc.add_text(system.field_names, &field.name);
+                    if field.inspected.is_some() && !self.worded.contains(&field.field) {
+                        self.doc.add_text(system.field_names, without_words(&field.name));
+                    }
+                }
+            }
+            for (number, _) in features.iter().filter(|(_, found)| found.is_there()) {
+                self.doc.add_text(system.field_names, &self.mapper.features[*number].name);
+            }
+        }
+        for (number, found) in features {
+            if let Some(text) = found.into_text() {
+                self.doc.add_pre_tokenized_text(self.mapper.features[number].field, text);
             }
         }
     }
@@ -310,6 +356,12 @@ impl Tree {
                     node.fields.push(number);
                 }
             }
+            for (number, field) in mapper.features.iter().enumerate() {
+                let node = root.at(&field.source);
+                if node.level == level {
+                    node.features.push(number);
+                }
+            }
         }
         for (number, field) in documents.vectors.iter().enumerate() {
             root.at(&field.name).vector = Some(number);
@@ -352,7 +404,8 @@ pub(crate) fn unreadable(field: &str, kind: Kind, id: &str, value: &Value, why: 
     refused(reason, why)
 }
 
-/// The error of a document with a point that is to be copied but is no text.
+/// The error of a document with a point, a vector or an object that is to be
+/// copied.
 fn not_copied(field: &str, targets: &[String]) -> Error {
     let targets = targets.join(", ");
     let reason = format!(
@@ -395,10 +448,10 @@ pub(crate) fn is_longer(text: &str, most: usize) -> bool {
 }
 
 /// Bytes a word may have to be indexed whole, as in Lucene.
-const MAX_WORD: usize = 32_766;
+pub(crate) const MAX_WORD: usize = 32_766;
 
 /// Why a word is too long, the way Elasticsearch tells it.
-fn too_long(field: &str, word: &str) -> String {
+pub(crate) fn too_long(field: &str, word: &str) -> String {
     let start: Vec<String> = word.bytes().take(30).map(|byte| (byte as i8).to_string()).collect();
     format!(
         "Document contains at least one immense term in field=\"{field}\" (whose UTF8 encoding is longer than \
@@ -484,7 +537,7 @@ impl DocMapper {
                 multi_valued.insert(field.name.clone());
             }
         }
-        frame.name_fields();
+        frame.finish();
         if let Some(system) = self.system_fields() {
             for name in &draft.ignored {
                 frame.doc.add_text(system.ignored, name.as_ref());
@@ -590,6 +643,10 @@ impl DocMapper {
                 self.nested(child, draft, |draft| self.entry(child, path, rest, value, draft))
             }
             Some(rest) if child.flat => self.flatten(child, path, Some(rest), value, draft),
+            Some(rest) if !child.features.is_empty() => {
+                let object = Value::Object(Map::from_iter([(rest.to_string(), value.clone())]));
+                self.found(child, path, &object, draft)
+            }
             Some(rest) if child.children.is_empty() && child.leaf => {
                 self.wrong_shape(child, rest, value, draft)
             }
@@ -610,6 +667,9 @@ impl DocMapper {
     ) -> Result<()> {
         if let Some(number) = node.vector {
             return self.found_vector(number, node, value, draft);
+        }
+        if !node.features.is_empty() {
+            return self.found_features(node, value, draft);
         }
         match value {
             Value::Array(items) if !(node.point && is_point_list(items)) => {
@@ -678,7 +738,7 @@ impl DocMapper {
         if let Some(copies) = &level.to_documents {
             copies.carry(&object, draft.around.first_mut().unwrap_or(&mut draft.here));
         }
-        object.name_fields();
+        object.finish();
         // The one it is in comes after all that are done at its level.
         let parent = level.above.map_or(0, |above| draft.objects[above].len());
         draft.objects[number].push((parent as u32, object.doc));
@@ -831,7 +891,10 @@ impl DocMapper {
                 self.flatten(node, path, Some(key), value, draft)
             }
             (None, Some(number)) => self.add_vector(number, value, draft),
-            (None, None) => self.give(node, value, draft),
+            (None, None) => {
+                self.add_features(node, value, draft)?;
+                self.give(node, value, draft)
+            }
         };
         if node.level == draft.here.level {
             return add(draft);
@@ -911,7 +974,10 @@ impl DocMapper {
         match (dynamic, &self.tree.inference) {
             (Dynamic::Strict, _) => {
                 let name = key.split('.').next().unwrap_or(key);
-                Err(not_allowed(parent, name).into())
+                let path = if parent.is_empty() { key.to_string() } else { format!("{parent}.{key}") };
+                let mut why = not_allowed(parent, name);
+                why.reason.insert_str(0, &draft.written.place(&path));
+                Err(why.into())
             }
             (Dynamic::True, Some(inference)) => {
                 if self.tree.max_listed_objects != u64::MAX {
@@ -938,18 +1004,45 @@ impl DocMapper {
         draft: &mut Draft<'a>,
     ) -> Result<()> {
         self.add_vector(number, value, draft)?;
-        if let (Some(target), Value::Array(_)) = (node.copy_to.first(), value) {
-            let why = format!(
-                "Cannot copy field [{}] to fields [{target}]. Copy-to currently only works for value-type \
-                 fields, not objects.",
-                self.vectors[number].name
-            );
-            return Err(refused(format!("failed to parse: {why}"), why));
+        if value.is_array() && !node.copy_to.is_empty() {
+            return Err(not_copied(&self.vectors[number].name, &node.copy_to));
         }
         match value {
             Value::Null => Ok(()),
             _ => node.copy_to.iter().try_for_each(|target| self.copy(target, value, draft)),
         }
+    }
+
+    /// A value of a field that has features, or has a sub-field with them.
+    fn found_features<'a>(&'a self, node: &'a Node, value: &Value, draft: &mut Draft<'a>) -> Result<()> {
+        if let Value::Array(items) = value {
+            return items.iter().try_for_each(|item| {
+                self.count_listed(item.is_object().into(), draft)?;
+                self.found_features(node, item, draft)
+            });
+        }
+        self.add_features(node, value, draft)?;
+        node.fields.iter().try_for_each(|number| self.add(*number, value, draft))?;
+        match (value, node.features.first()) {
+            (Value::Null, _) => Ok(()),
+            (Value::Object(_), Some(number)) if !node.copy_to.is_empty() => {
+                Err(not_copied(&self.features[*number].name, &node.copy_to))
+            }
+            _ => node.copy_to.iter().try_for_each(|target| self.copy(target, value, draft)),
+        }
+    }
+
+    fn add_features(&self, node: &Node, value: &Value, draft: &mut Draft<'_>) -> Result<()> {
+        let Frame { features, mapper, .. } = &mut draft.here;
+        for number in &node.features {
+            let known = features.iter().position(|(other, _)| other == number);
+            let at = known.unwrap_or_else(|| {
+                features.push((*number, features::Found::default()));
+                features.len() - 1
+            });
+            features[at].1.take(&mapper.features[*number], draft.id, value)?;
+        }
+        Ok(())
     }
 
     fn add_vector(&self, number: usize, value: &Value, draft: &mut Draft<'_>) -> Result<()> {
@@ -1047,9 +1140,12 @@ impl DocMapper {
                 let why = too_long(&mapped.name, word);
                 return Err(unreadable(&mapped.name, mapped.kind, draft.id, value, why));
             }
-            match self.tree.exact && mapped.field_type == FieldType::Keyword {
-                true => draft.here.add_word(number, field, word),
-                false => draft.here.doc.add_text(field, word),
+            if let Some(inspected) = &mapped.inspected {
+                draft.here.add_words(field, word, inspected);
+            } else if self.tree.exact && mapped.field_type == FieldType::Keyword {
+                draft.here.add_word(number, field, word);
+            } else {
+                draft.here.doc.add_text(field, word);
             }
             draft.here.counts[number] += 1;
             if mapped.dimension {

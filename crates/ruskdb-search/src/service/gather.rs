@@ -12,7 +12,7 @@ use ruskdb_metastore::SplitMeta;
 use ruskdb_script::Asked;
 use ruskdb_split::DocMapper;
 use serde_json::{Value, json};
-use tantivy::query::{BooleanQuery, BoostQuery, Query};
+use tantivy::query::{BooleanQuery, Query};
 use tantivy::{DocAddress, Searcher};
 
 use super::everywhere::Everywhere;
@@ -30,6 +30,7 @@ use crate::nested::inner::Shown;
 use crate::nested::query::NestedQuery;
 use crate::profile::{Profile, Times};
 use crate::query::mishap::{Abandoned, Mishap};
+use crate::query::telling::Boosted;
 use crate::query::{Built, Occasion, boosted, calls_stored_scripts, everything_scored, narrowed};
 use crate::ranking::{Absent, By, Held, Key, Ranking, SortValue};
 use crate::request::{Rescore, SearchRequest, Slice, TrackTotal};
@@ -309,6 +310,7 @@ impl Job<'_> {
             let fields = if section.fields.is_empty() { &asked.fields } else { &section.fields };
             let section = SearchRequest {
                 query: asked.query.clone(),
+                knn: asked.knn.clone(),
                 named_scores: asked.named_scores,
                 fields: fields.clone(),
                 ..section.clone()
@@ -336,7 +338,7 @@ impl Job<'_> {
         let Queries { mut query, post_filter, passes, named, shown, nested } =
             queries.map_err(Stop::of_query)?;
         if let Some((_, boost)) = request.indices_boost.iter().find(|(name, _)| name == index) {
-            query = Box::new(BoostQuery::new(query, *boost));
+            query = Boosted::boxed(query, *boost);
         }
         let hits_query = post_filter.map(|filter| narrowed(query.box_clone(), filter));
         // Documents asked for by id are as many as there are ids.

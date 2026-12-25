@@ -28,7 +28,7 @@ pub struct Level {
 #[derive(Default)]
 pub(crate) struct Copies {
     /// For each field of the one what it is in the other, and the number of
-    /// the mapped field there if it is one of words, which come once each.
+    /// the mapped field there if each of its words comes once.
     fields: Vec<Option<(Field, Option<usize>)>>,
     /// The same for mapped fields, by their numbers in the mappers.
     numbers: Vec<(usize, usize)>,
@@ -40,7 +40,8 @@ impl Copies {
         for (number, field) in from.fields.iter().enumerate() {
             let Some(other) = to.number_of(&field.name) else { continue };
             copies.numbers.push((number, other));
-            let words = (field.field_type == FieldType::Keyword).then_some(other);
+            let once = field.inspected.as_ref().is_some_and(|inspected| inspected.once);
+            let words = (once || field.field_type == FieldType::Keyword).then_some(other);
             for (field, other) in from.columns_of(field).zip(to.columns_of(&to.fields[other])) {
                 copies.fields[field.field_id() as usize] = Some((other, words));
             }
@@ -50,12 +51,15 @@ impl Copies {
 
     pub fn carry(&self, from: &Frame<'_>, to: &mut Frame<'_>) {
         for (field, value) in from.doc.field_values() {
-            match (self.fields[field.field_id() as usize], value.as_str()) {
-                (Some((other, Some(number))), Some(word)) => to.carry_word(number, other, word),
-                (Some((other, _)), _) => to.doc.add_field_value(other, value),
-                (None, _) => {}
+            let Some((other, once)) = self.fields[field.field_id() as usize] else { continue };
+            match (once, value.as_str(), value.as_pre_tokenized_text()) {
+                (Some(number), Some(word), _) => to.carry_word(number, other, word),
+                (Some(_), _, Some(text)) => to.add_tokens(other, text.tokens, true),
+                _ => to.doc.add_field_value(other, value),
             }
         }
+        let worded = from.worded.iter().filter_map(|field| self.fields[field.field_id() as usize]);
+        to.worded.extend(worded.map(|(other, _)| other));
         for (number, other) in &self.numbers {
             to.counts[*other] = to.counts[*other].saturating_add(from.counts[*number]);
         }
@@ -81,6 +85,11 @@ impl Level {
             if let Some(vector) = mapper.vectors().first() {
                 let why = "type [dense_vector] in nested objects is not supported yet";
                 return Err(Error::invalid(format!("field [{}]: {why}", vector.name)));
+            }
+            if let Some(field) = mapper.features.first().filter(|_| nested.in_above || nested.in_documents) {
+                let (name, kind) = (&field.name, field.options.kind.name());
+                let why = "in nested objects that are included in what they are in is not supported yet";
+                return Err(Error::invalid(format!("field [{name}]: type [{kind}] {why}")));
             }
             mapper.fields.iter_mut().for_each(|field| field.held_apart = false);
             let above = nested.above.filter(|_| nested.in_above).map(|above| &levels[above].mapper);

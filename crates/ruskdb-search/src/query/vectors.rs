@@ -5,24 +5,24 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 use ruskdb_common::{DenseVector, Error, Problem, Result};
 use serde_json::Value;
-use tantivy::query::{EmptyQuery, Query};
+use tantivy::query::{AllQuery, EmptyQuery, Query};
 
 use super::options::not_yet;
 use super::pattern::boosted;
 use super::{Building, QueryBuilder, narrowed};
-use crate::knn::{ExactClause, Findings, Given, Knn, NearestQuery, Sought, VectorQuery, refused};
+use crate::knn::{ExactClause, Findings, Given, Knn, NearestQuery, Needs, Sought, VectorQuery, refused};
 use crate::query::{ON_SHARDS, UNMAPPED};
 
-/// What a builder makes of `knn` clauses.
+/// What a builder makes of clauses that have to know about all of an index.
 #[derive(Debug, Clone, Default)]
 pub(crate) enum Clauses {
-    /// Nothing: there is no search that could find the nearest first.
+    /// Nothing: there is nobody who could find it out first.
     #[default]
     Refused,
     /// What they stand for. The query is looked at, and never run.
     Unasked,
     /// They are only listed, to be looked into before the query is built.
-    Listed(Arc<Mutex<Vec<Knn>>>),
+    Listed(Arc<Mutex<Needs>>),
     Known(Arc<Findings>),
 }
 
@@ -91,6 +91,12 @@ pub(crate) fn in_filter(error: Error) -> Error {
 impl Building<'_> {
     pub(super) fn knn(&self, body: &Value) -> Result<Box<dyn Query>> {
         let knn = Knn::clause(body)?;
+        if self.spent.is_to_mark {
+            knn.filter.iter().try_for_each(|filter| self.clause(filter).map(drop).map_err(in_filter))?;
+            self.index.sought(&knn)?;
+            self.spent.by_words.set(true);
+            return Ok(Box::new(AllQuery));
+        }
         let nearest = &self.occasion.nearest;
         let not_here = || not_yet("query [knn] here");
         if let Clauses::Refused = nearest {
@@ -113,7 +119,7 @@ impl Building<'_> {
                     Box::new(NearestQuery(known.nearest(&knn).ok_or_else(not_here)?.clone()))
                 }
                 Clauses::Listed(listed) => {
-                    listed.lock().push(knn.clone());
+                    listed.lock().nearest.push(knn.clone());
                     Box::new(EmptyQuery)
                 }
                 Clauses::Refused | Clauses::Unasked => Box::new(EmptyQuery),
