@@ -467,3 +467,38 @@ async fn pipelines_route_what_updates_write() {
         api.ok("DELETE", &format!("{doc}?routing={stays}"), Value::Null).await;
     }
 }
+
+/// Copies and changes of many documents at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn queries_send_what_they_find_through_pipelines() {
+    let api = Api::new();
+    let docs: String =
+        (0..250).map(|n| format!("{{\"index\":{{\"_id\":\"{n}\"}}}}\n{{\"n\":{n}}}\n")).collect();
+    api.text("POST", "/from/_bulk?refresh=true", docs).await;
+    put(
+        &api,
+        "drop",
+        json!([{ "drop": { "if": "ctx.n < 120" } }, { "set": { "field": "seen", "value": true } }]),
+    )
+    .await;
+    let copy = |most: u32| {
+        let source = json!({ "index": "from", "sort": ["n"] });
+        json!({ "source": source, "max_docs": most, "dest": { "index": format!("to-{most}"), "pipeline": "drop" } })
+    };
+    let counts = |answer: &Value| {
+        ["total", "updated", "created", "noops"].map(|name| answer[name].as_u64().unwrap_or(0))
+    };
+    // Those that are dropped are done with as well.
+    assert_eq!(counts(&api.ok("POST", "/_reindex?refresh=true", copy(130)).await), [130, 120, 10, 0]);
+    assert_eq!(counts(&api.ok("POST", "/_reindex?refresh=true", copy(250)).await), [250, 120, 130, 0]);
+    assert_eq!(api.ok("GET", "/to-250/_count?q=seen:true", Value::Null).await["count"], 130);
+    let answer = api.ok("POST", "/from/_update_by_query?refresh=true&pipeline=drop", Value::Null).await;
+    assert_eq!(counts(&answer), [250, 250, 0, 0]);
+
+    // They can only be changed where they are.
+    put(&api, "away", json!([{ "set": { "field": "_index", "value": "to-130" } }])).await;
+    let away = "/from/_update_by_query?pipeline=away";
+    assert_eq!(api.call("POST", away, Value::Null).await.0, 409);
+    let answer = api.ok("POST", &format!("{away}&conflicts=proceed"), Value::Null).await;
+    assert_eq!((&answer["version_conflicts"], &answer["failures"]), (&json!(250), &json!([])));
+}
