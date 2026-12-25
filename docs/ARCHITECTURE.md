@@ -417,6 +417,7 @@ One object per split:
 ```
 [ tantivy segment files, concatenated ]
 [ files of vectors, if there are any ]
+[ files of nested objects, if there are any ]
 [ hotcache: the bytes tantivy reads on open (footers, term dictionary index, fast field headers) ]
 [ footer: file name -> byte range, hotcache range, format version ]
 [ footer length: u64 ]
@@ -599,6 +600,117 @@ as it was parsed for indexing.
 
 `_source.mode` in a mapping has no effect but a warning, as in Elasticsearch
 9.
+
+### Nested objects
+
+An order with line items has to be found by one item that costs less than 5
+and is red, not by a cheap item and a red one. That is what `nested` fields
+are for: their objects are indexed one by one. `nested/` in `ruskdb-split`
+writes and merges them, `nested/` in `ruskdb-search` searches them.
+
+The objects at one path make up a **level**: a tantivy index with a schema of
+its own, in the same split object as the documents. For each segment of the
+documents a level has one with their objects, in the order of the documents,
+and a small file that says where those of each document begin. Objects within
+objects are a level below that one, in the same way. The index of the
+documents stays what it is without such fields, and a split without such
+objects has no files for them. An index whose mapping has no `nested` field
+does nothing of all this.
+
+- **Searching.** A `nested` query runs in the index of its level and turns the
+  objects it finds into documents, moving forward through both. As a clause
+  of a `bool` with a filter it only looks at the objects of documents that
+  the filter leaves. `score_mode`, `ignore_unmapped` and `inner_hits` work as
+  in Elasticsearch, also for objects within objects. Scores go by the objects
+  of all splits that are searched, as those of documents go by all documents,
+  so how documents are spread over splits makes no difference.
+- **Aggregating and sorting.** `nested` and `reverse_nested` move between
+  documents and their objects in the same way, with other aggregations below
+  them. `sort` takes `nested` with `path`, `filter`, `max_children` and a
+  `nested` within.
+- **Changing.** Objects come and go with their document. A deleted document
+  only leaves a mark, as always, and its objects are dropped by the next
+  merge. A merge joins the segments of a level as those of the documents were
+  joined.
+- **Limits.** `index.mapping.nested_fields.limit` and
+  `index.mapping.nested_objects.limit` hold as in Elasticsearch.
+
+What is different from Elasticsearch:
+
+- For nested objects, `dense_vector`, `scripted_metric`, `significant_text`,
+  `collapse` in `inner_hits` and `explain` in `top_hits` are refused. So is a
+  document whose objects have a new field with a list of 128 or more floats,
+  which would become a `dense_vector`.
+- Inner hits cannot be sorted by a field of the document around them.
+- Fields of objects are only highlighted in `inner_hits`, by their full names.
+- Objects do not count as documents in `_stats` and `_cat/indices`, and
+  `_disk_usage` leaves them out.
+- A split from before the mapping had the field has no such objects, until the
+  documents are written again.
+
+### Time series
+
+With `index.mode: time_series`, a document is a measurement: it is known by
+its dimensions, the fields with `time_series_dimension`, and its
+`@timestamp`. `series.rs` in `ruskdb-split` works out its id from these, as
+Elasticsearch does, down to the last bit: sent twice it is stored once, and
+ids stay valid when data moves from one to the other. Such an index has two
+more columns, `_tsid` with a hash of the dimensions and `_ts_routing_hash`
+with one of the fields in `routing_path`. No other index has them. They can be
+sorted by, counted and fetched, not searched. The aggregation `time_series`
+makes a bucket of each series and names it by the values of its dimensions,
+which it reads from one of its documents.
+
+The index takes only times from `time_series.start_time` up to `end_time`,
+which can be moved to later but not back. Without them it takes all.
+`_update` and any `routing` are refused as in
+Elasticsearch, `_split` too. `_reindex` gives copies the ids they have in the
+index they go to.
+
+In a data stream every index has such a period, whose bounds are in its
+settings unless the template sets them: the first begins `look_back_time` ago,
+each later one where the one before ends. A document goes to the index whose
+period its `@timestamp` is in, be that the last one or not, and is refused if
+there is none. The last period ends `look_ahead_time` from now. There is no
+clockwork behind this: a write that comes later than the end but not later
+than `look_ahead_time` from now moves the end, in the manifest and with some
+minutes to spare. If the template has no `routing_path`, the index gets one
+from the dimensions of its mapping and of its dynamic templates.
+
+What is different from Elasticsearch:
+
+- **Documents are not sorted by series.** They stay in the order of arrival,
+  so `index.sort.*` tells of no order, results without a `sort` come in
+  another one, and the columns of measurements are not as small as they could
+  be.
+- `index.mapping.synthetic_id`, which is on by default, only decides which of
+  two forms ids have. They are stored and can be searched like all others.
+- The source is stored as it was sent. `index.mapping.source.mode:
+  synthetic` gives documents that form, see above.
+- `_tsid` is sorted as the text that is shown, where Elasticsearch goes by the
+  bytes it stands for. Documents of a series are next to each other either
+  way.
+- In a stream whose template has no `routing_path`, Elasticsearch gives
+  documents ids of a third form, and new dimensions count for routing at once.
+  Here ids have the form they have with a `routing_path`, and dimensions that
+  are added to a mapping count for it from the next index on.
+- There is no downsampling, and no `time_series_metric: position` as long as
+  there are no `geo_point` fields.
+
+### Logs
+
+`index.mode: logsdb` is for lines of logs, where a document with a field that
+is wrong is better than none. Every document needs one `@timestamp`. Other
+values that cannot be read, words of more than 8191 characters and new fields
+beyond the limit are left out of the index and noted in `_ignored`. The mode
+only has other defaults for the settings that say so (`IndexMode::usual`), and
+each can be given to an index of any mode.
+
+Documents stay in the order of arrival, as in all indexes here. In
+Elasticsearch they are sorted by `host.name` and `@timestamp`: there results
+without a `sort` come in that order, and the columns get smaller.
+`index.sort.*` and `index.logsdb.route_on_sort_fields` are refused. The source
+is stored as it was sent unless `index.mapping.source.mode` says otherwise.
 
 ### Text analysis and synonyms
 

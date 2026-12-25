@@ -162,19 +162,18 @@ pub(super) async fn resolve_index(
             }
         }
     }
-    if !modes.is_empty() && !modes.contains(&"standard") {
-        indexes.clear();
-    }
     let indexes: Vec<Value> = everything
         .iter()
         .filter(|manifest| indexes.contains(manifest.config.name.as_str()))
+        .filter(|manifest| modes.is_empty() || modes.contains(&manifest.config.mode().name()))
         .map(|manifest| {
             let config = &manifest.config;
             let mut attributes = vec![if config.closed { "closed" } else { "open" }];
             if config.is_hidden() {
                 attributes.insert(0, "hidden");
             }
-            let mut out = json!({ "name": config.name, "attributes": attributes, "mode": "standard" });
+            let mut out =
+                json!({ "name": config.name, "attributes": attributes, "mode": config.mode().name() });
             let aliases: Vec<String> = aliases_of(&aliases, manifest).into_keys().collect();
             if !aliases.is_empty() {
                 out["aliases"] = aliases.into();

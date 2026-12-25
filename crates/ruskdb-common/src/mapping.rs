@@ -204,6 +204,7 @@ impl FieldMapping {
             *value = Value::Array(vec![value.take()]);
         }
         check_keep(&self.options)?;
+        self.settle_series()?;
         let kind = self.kind;
         if kind == Kind::DenseVector {
             vectors::settle(self, path)?;
@@ -238,6 +239,46 @@ impl FieldMapping {
         }
         let objects = self.kind != Kind::Flattened && self.flag("subobjects", true);
         settle_fields(&mut self.properties, path, objects)
+    }
+
+    /// What only makes sense for measurements over time.
+    fn settle_series(&mut self) -> Result<()> {
+        let is_dimension = self.flag("time_series_dimension", false);
+        if !is_dimension {
+            self.options.remove("time_series_dimension");
+        }
+        if is_dimension && !self.flag("doc_values", true) {
+            return Err(mapping_error("Field [time_series_dimension] requires that [doc_values] is true"));
+        }
+        for (option, other) in
+            [("normalizer", "time_series_dimension"), ("time_series_dimension", "time_series_metric")]
+        {
+            if is_dimension && self.options.contains_key(option) && self.options.contains_key(other) {
+                return Err(mapping_error(format!(
+                    "Field [{option}] cannot be set in conjunction with field [{other}]"
+                )));
+            }
+        }
+        if let Some(metric) = self.options.get("time_series_metric").map(java_text) {
+            let accepted: &[&str] = match self.kind {
+                Kind::AggregateMetricDouble => &["gauge"],
+                Kind::GeoPoint => &["position"],
+                Kind::Histogram | Kind::ExponentialHistogram => &["histogram"],
+                _ => &["gauge", "counter"],
+            };
+            if !accepted.contains(&metric.as_str()) {
+                let accepted = accepted.join(", ");
+                return Err(mapping_error(format!(
+                    "Unknown value [{metric}] for field [time_series_metric] - accepted values are [{accepted}]"
+                )));
+            }
+        }
+        match self.options.get_mut("time_series_dimensions") {
+            Some(Value::Array(keys)) => keys.iter_mut().for_each(|key| *key = java_text(key).into()),
+            Some(_) => return Err(mapping_error("[time_series_dimensions] has to be a list of keys")),
+            None => {}
+        }
+        Ok(())
     }
 
     /// What only makes sense for flattened fields, or not for them.
@@ -422,10 +463,15 @@ impl FieldMapping {
             fixed.find(|option| !changeable(option) && self.options.get(*option) != new.options.get(*option));
         if let Some(option) = changed {
             let is_point = (self.kind, option.as_str()) == (Kind::GeoPoint, "null_value");
+            let unsaid = match option.as_str() {
+                "time_series_dimension" => "false",
+                "time_series_metric" => "null",
+                _ if is_point => "null",
+                _ => "default",
+            };
             let said = |options: &Map<String, Value>| match options.get(option) {
                 Some(point) if is_point => format!("{}, {}", point["lat"], point["lon"]),
-                None if is_point => "null".into(),
-                value => value.map_or("default".into(), java_text),
+                value => value.map_or(unsaid.into(), java_text),
             };
             return Err(conflict(format!(
                 "Mapper for [{path}] conflicts with existing mapper:\n\tCannot update parameter [{option}] \
@@ -457,7 +503,6 @@ const CHANGEABLE: &[&str] = &[
     "search_quote_analyzer",
     "split_queries_on_whitespace",
     "synthetic_source_keep",
-    "time_series_metric",
 ];
 
 /// Options that are either on or off.
@@ -799,6 +844,10 @@ impl Mapping {
     /// Refuses a mapping that wants a [`TIMESTAMP`] and has no field for it
     /// that can be searched by.
     pub fn check_timestamp(&self) -> Result<()> {
+        if self.options.get("_data_stream_timestamp").is_some_and(|options| !options.is_object()) {
+            let reason = "[_data_stream_timestamp] config must be an object";
+            return Err(mapping_error(format!("Failed to parse mapping: {reason}")));
+        }
         if !self.wants_timestamp() {
             return Ok(());
         }
@@ -810,10 +859,15 @@ impl Mapping {
                 refuse(&format!("is of type [{}], but [date,date_nanos] is expected", field.kind.name()))
             }
             Some(field) if !field.flag("doc_values", true) => refuse("doesn't have doc values"),
-            Some(field) if !field.flag("index", true) => refuse("is not indexed"),
+            Some(field) if !field.flag("index", true) => refuse("indexing can't be explicitly disabled"),
             Some(field) if field.options.contains_key("null_value") => {
                 refuse("has disallowed [null_value] attribute specified")
             }
+            Some(field) if field.flag("ignore_malformed", false) => {
+                refuse("has disallowed [ignore_malformed] attribute specified")
+            }
+            Some(field) if field.flag("store", false) => refuse("has disallowed attributes: [store]"),
+            Some(field) if !field.fields.is_empty() => refuse("has disallowed attributes: [fields]"),
             Some(_) => Ok(()),
         }
     }

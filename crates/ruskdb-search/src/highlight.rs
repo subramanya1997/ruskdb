@@ -127,6 +127,13 @@ pub(crate) struct Highlighter {
 
 impl Highlighter {
     pub(crate) fn new(builder: &QueryBuilder, spec: &HighlightSpec, query: Option<&Value>) -> Result<Self> {
+        let is_apart = |name: &str| {
+            builder.mapper().field(name).is_none() && builder.holding(name).level() != builder.level()
+        };
+        if let Some((name, _)) = spec.fields.iter().find(|(name, _)| is_apart(name)) {
+            let why = "of nested objects is only supported in their [inner_hits] so far";
+            return Err(Error::invalid(format!("highlighting the field [{name}] {why}")));
+        }
         let mut wanted: HashMap<String, Vec<Matcher>> = HashMap::new();
         if let Some(query) = query {
             collect(builder, query, &mut wanted);

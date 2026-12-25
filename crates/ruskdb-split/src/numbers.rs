@@ -10,6 +10,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use ruskdb_common::{Error, Result};
 use tantivy::columnar::{Column, StrColumn};
@@ -233,7 +234,7 @@ pub struct SplitNumbers {
     first_seq_no: u64,
     versions: Versions,
     /// Of a merged split, by segment.
-    tables: HashMap<String, SegmentTable>,
+    tables: HashMap<String, Arc<SegmentTable>>,
 }
 
 impl SplitNumbers {
@@ -251,7 +252,7 @@ impl SplitNumbers {
             let path = table_path(&id);
             if directory.exists(&path).map_err(read_error)? {
                 let bytes = directory.atomic_read(&path).map_err(read_error)?;
-                tables.insert(id, SegmentTable::from_bytes(&bytes)?);
+                tables.insert(id, Arc::new(SegmentTable::from_bytes(&bytes)?));
             }
         }
         Ok(Self { first_seq_no, versions, tables })
@@ -265,9 +266,32 @@ impl SplitNumbers {
     pub fn of(&self, segment: &SegmentReader) -> Result<SegmentNumbers<'_>> {
         Ok(SegmentNumbers {
             split: self,
-            table: self.tables.get(&segment.segment_id().uuid_string()),
+            table: self.tables.get(&segment.segment_id().uuid_string()).map(|table| &**table),
             places: places(segment)?,
         })
+    }
+
+    /// For who holds on to them longer than to these.
+    pub fn seq_nos(&self, segment: &SegmentReader) -> Result<SeqNos> {
+        Ok(SeqNos {
+            first: self.first_seq_no,
+            table: self.tables.get(&segment.segment_id().uuid_string()).cloned(),
+            places: places(segment)?,
+        })
+    }
+}
+
+/// The sequence numbers of the documents of one segment.
+pub struct SeqNos {
+    first: u64,
+    table: Option<Arc<SegmentTable>>,
+    places: Option<Column<u64>>,
+}
+
+impl SeqNos {
+    pub fn get(&self, doc: DocId) -> u64 {
+        let first = self.table.as_ref().map_or(self.first, |table| table.first(doc));
+        first.saturating_add(self.places.as_ref().map_or(0, |places| place(places, doc)))
     }
 }
 

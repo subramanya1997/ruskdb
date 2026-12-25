@@ -154,7 +154,7 @@ async fn words_find_synonyms() {
             "format": format,
             "analysis": {
                 "filter": { "names": { "type": "synonym_graph", "synonyms": [
-                    "big apple, new york", "loud, noisy", "tree => oak wood"
+                    "big apple, new york", "loud, noisy", "tree => oak wood", "lode, big york"
                 ] } },
                 "analyzer": { "asked": { "tokenizer": "standard", "filter": ["lowercase", "names"] } },
             },
@@ -210,6 +210,10 @@ async fn words_find_synonyms() {
         let found = scores(&cluster, &query).await;
         assert!(same(&found, &wanted), "{query}: {found:?}");
     }
+
+    // One that stands for several words may still be a mistyped one.
+    let found = scores(&cluster, &json!({ "match": { "t": { "query": "lode", "fuzziness": 2 } } })).await;
+    assert_eq!(found.iter().map(|(n, _)| *n).collect::<Vec<_>>(), [0, 1, 4, 6, 7]);
 
     // An older index goes by the best of them.
     let found = scores(&index(1).await, &json!({ "match": { "t": "loud" } })).await;

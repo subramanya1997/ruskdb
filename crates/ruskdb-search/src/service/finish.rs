@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::Instant;
 
-use ruskdb_common::{Error, FailedShard, Kind, Problem, Result};
+use ruskdb_common::{Error, FailedShard, Kind, Problem, Result, Routing};
 use ruskdb_split::SplitNumbers;
 use serde_json::{Value, json};
 
@@ -55,6 +55,11 @@ impl SearchService {
         aggs: Option<&Arc<aggs::Request>>,
         moment: Moment<'_>,
     ) -> Result<SearchResponse> {
+        if let Some(routing) = &request.routing {
+            for part in parts {
+                Routing::of(&part.manifest.config).check_search(Some(routing))?;
+            }
+        }
         if parts.len() > 1 && in_order(request, moment) {
             return self.search_in_turn(parts, request, moment).await;
         }

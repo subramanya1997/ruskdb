@@ -16,7 +16,7 @@
 use tantivy::postings::{Postings, SegmentPostings};
 use tantivy::query::{Bm25Weight, EnableScoring, Explanation, PhraseQuery, Query, Scorer, Weight};
 use tantivy::schema::IndexRecordOption;
-use tantivy::{DocId, DocSet, Score, SegmentReader, TERMINATED, Term};
+use tantivy::{DocId, DocSet, Score, SeekDangerResult, SegmentReader, TERMINATED, Term};
 
 use crate::query::similarity::{FieldStats, with_field_stats};
 
@@ -65,9 +65,48 @@ struct PrunedPhraseWeight {
     inner: Box<dyn Weight>,
 }
 
+/// Takes being asked for documents it is past, as those that leave out a
+/// phrase do. Tantivy's own scorer stops at that in a debug build.
+struct Patient(Box<dyn Scorer>);
+
+impl DocSet for Patient {
+    fn advance(&mut self) -> DocId {
+        self.0.advance()
+    }
+
+    fn seek(&mut self, target: DocId) -> DocId {
+        self.0.seek(target)
+    }
+
+    fn seek_danger(&mut self, target: DocId) -> SeekDangerResult {
+        match self.0.doc() {
+            doc if doc > target => SeekDangerResult::SeekLowerBound(doc),
+            _ => self.0.seek_danger(target),
+        }
+    }
+
+    fn doc(&self) -> DocId {
+        self.0.doc()
+    }
+
+    fn size_hint(&self) -> u32 {
+        self.0.size_hint()
+    }
+
+    fn cost(&self) -> u64 {
+        self.0.cost()
+    }
+}
+
+impl Scorer for Patient {
+    fn score(&mut self) -> Score {
+        self.0.score()
+    }
+}
+
 impl Weight for PrunedPhraseWeight {
     fn scorer(&self, reader: &SegmentReader, boost: Score) -> tantivy::Result<Box<dyn Scorer>> {
-        self.inner.scorer(reader, boost)
+        Ok(Box::new(Patient(self.inner.scorer(reader, boost)?)))
     }
 
     fn explain(&self, reader: &SegmentReader, doc: DocId) -> tantivy::Result<Explanation> {

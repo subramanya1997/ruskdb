@@ -7,7 +7,7 @@ mod vectors;
 
 use std::sync::Arc;
 
-use ruskdb_common::{Error, KeptSource, Problem, Result};
+use ruskdb_common::{Error, KeptSource, MODE_FIELD, Problem, Result};
 use ruskdb_script::Context;
 use ruskdb_split::{DocNumbers, SplitNumbers, read_error};
 use serde_json::value::RawValue;
@@ -305,6 +305,10 @@ impl Fetcher {
             }
         }
         self.show_system(numbers, &mut hit);
+        for column in &self.fields.series {
+            let values = opened.show(segment, column, doc, None)?;
+            hit.fields.insert(column.name.clone(), values.into());
+        }
         self.vectors.read(split.searcher(), segment, doc, opened, &mut hit.fields)?;
         if let Some(source) = hit.source.take() {
             hit.source = Some(self.vectors.spell_out(source)?);
@@ -323,6 +327,7 @@ impl Fetcher {
             let values: Vec<Value> = match name.as_str() {
                 "_id" => vec![hit.id.clone().into()],
                 "_index" => vec![self.index.clone().into()],
+                MODE_FIELD => vec![self.ctx.builder.mapper().mode().name().into()],
                 "_ignored" => hit.ignored.iter().cloned().map(Value::from).collect(),
                 "_routing" => hit.routing.iter().cloned().map(Value::from).collect(),
                 _ => numbers.iter().map(|numbers| numbers.version.into()).collect(),

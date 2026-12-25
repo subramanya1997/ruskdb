@@ -534,6 +534,10 @@ async fn what_cannot_be_asked_is_refused() {
     let (status, answer) = api.call("POST", "/s/_search", body).await;
     assert_eq!(status, 400);
     assert!(answer.to_string().contains("already contains an entry for key [items]"), "{answer}");
+    let marked = json!({ "query": all(), "highlight": { "fields": { "items.t": {} } } });
+    let (status, answer) = api.call("POST", "/s/_search", marked).await;
+    assert_eq!(status, 400);
+    assert!(answer.to_string().contains("only supported in their [inner_hits]"), "{answer}");
     let unmapped = json!({ "nested": { "path": "none", "query": all(), "ignore_unmapped": true } });
     let answer = api.ok("POST", "/s/_search", json!({ "query": unmapped })).await;
     assert_eq!(answer["hits"]["total"]["value"], 0);
@@ -558,6 +562,8 @@ async fn objects_have_the_id_of_their_document() {
         json!({ "term": { "_id": "0" } }),
         json!({ "terms": { "_id": ["0", "2"] } }),
         json!({ "match": { "_id": "0" } }),
+        json!({ "query_string": { "query": "_id:0" } }),
+        json!({ "simple_query_string": { "query": "0", "fields": ["_id"] } }),
         json!({ "multi_match": { "query": "0", "fields": ["_id"] } }),
         json!({ "multi_match": { "query": "0", "fields": ["_id"], "type": "phrase" } }),
         json!({ "bool": { "must_not": { "ids": { "values": ["1"] } } } }),
@@ -567,12 +573,6 @@ async fn objects_have_the_id_of_their_document() {
         assert_eq!(count(query.clone()).await, (json!(1), json!(objects)), "{query}");
     }
     assert_eq!(count(json!({ "ids": { "values": ["none"] } })).await, (json!(0), json!(0)));
-    for inner in [json!({ "query": "_id:0" }), json!({ "query": "0", "fields": ["_id"] })] {
-        let query = json!({ "nested": { "path": "items", "query": { "query_string": inner } } });
-        let (status, answer) = api.call("POST", "/s/_search", json!({ "query": query })).await;
-        assert_eq!(status, 400, "{answer}");
-        assert!(answer.to_string().contains("[query_string] on [_id] of nested objects"), "{answer}");
-    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -1,5 +1,7 @@
 //! Texts and values of a configuration that take in parts of the document.
 
+use std::borrow::Cow;
+
 use ruskdb_common::Problem;
 use ruskdb_script::{Escape, Template};
 
@@ -48,7 +50,7 @@ impl Text {
                 for part in parts {
                     match part {
                         Part::Text(text) => out.push_str(text),
-                        Part::Name { name, escaped } => match find(document, name) {
+                        Part::Name { name, escaped } => match find(document, name).as_deref() {
                             Some(Value::Str(text)) if *escaped && *how == Escape::Json => {
                                 escape(text, &mut out)
                             }
@@ -114,18 +116,27 @@ fn simple(source: &str) -> Option<Vec<Part>> {
 }
 
 /// What a name in a template stands for: a key as it is, or a path.
-fn find<'a>(document: &'a Document, name: &str) -> Option<&'a Value> {
+fn find<'a>(document: &'a Document, name: &str) -> Option<Cow<'a, Value>> {
     let top = |key: &str| document.meta().get(key).or_else(|| document.source().get(key));
     if let Some(value) = top(name) {
-        return Some(value);
+        return Some(Cow::Borrowed(value));
     }
     let (first, rest) = name.split_once('.')?;
     let below = |value: Option<&'a Value>, rest: &str| {
-        rest.split('.').try_fold(value?, |value, part| match value {
-            Value::Map(map) => map.get(part),
-            Value::List(items) => items.get(part.parse::<u32>().ok()? as usize),
-            _ => None,
-        })
+        let mut parts = rest.split('.');
+        let mut value = value?;
+        while let Some(part) = parts.next() {
+            value = match value {
+                Value::Map(map) => map.get(part)?,
+                Value::List(items) if part == "size" => {
+                    let size = Value::from(items.len() as i64);
+                    return parts.next().is_none().then_some(Cow::Owned(size));
+                }
+                Value::List(items) => items.get(part.parse::<u32>().ok()? as usize)?,
+                _ => return None,
+            }
+        }
+        Some(Cow::Borrowed(value))
     };
     match first {
         "_ingest" | "_source" => {
@@ -133,7 +144,7 @@ fn find<'a>(document: &'a Document, name: &str) -> Option<&'a Value> {
             let value = if first == "_ingest" { document.ingest.get(key) } else { top(key) };
             match rest {
                 Some(rest) => below(value, rest),
-                None => value,
+                None => value.map(Cow::Borrowed),
             }
         }
         _ => below(top(first), rest),
@@ -173,20 +184,20 @@ impl Field {
         Path::new(name).map_or_else(Field::Broken, Field::Fixed)
     }
 
-    pub fn path(&self, document: &Document) -> Result<std::borrow::Cow<'_, Path>> {
+    pub fn path(&self, document: &Document) -> Result<Cow<'_, Path>> {
         match self {
-            Field::Fixed(path) => Ok(std::borrow::Cow::Borrowed(path)),
+            Field::Fixed(path) => Ok(Cow::Borrowed(path)),
             Field::Broken(why) => Err(why.clone()),
-            Field::Template(name) => Path::new(&name.render(document)?).map(std::borrow::Cow::Owned),
+            Field::Template(name) => Path::new(&name.render(document)?).map(Cow::Owned),
         }
     }
 
     /// The same, or none if a template says nothing.
-    pub fn path_if_any(&self, document: &Document) -> Result<Option<std::borrow::Cow<'_, Path>>> {
+    pub fn path_if_any(&self, document: &Document) -> Result<Option<Cow<'_, Path>>> {
         match self {
             Field::Template(name) => match name.render(document)?.as_str() {
                 "" => Ok(None),
-                name => Path::new(name).map(|path| Some(std::borrow::Cow::Owned(path))),
+                name => Path::new(name).map(|path| Some(Cow::Owned(path))),
             },
             _ => self.path(document).map(Some),
         }
@@ -270,6 +281,11 @@ mod tests {
             "a.c.d.7",
             "a.c.d.2.y",
             "a.c.d.2",
+            "a.c.d.size",
+            "a.c.d.size.x",
+            "a.size",
+            "q.size",
+            "_source.a.c.d.size",
             "q",
             "n",
             "f",
