@@ -32,7 +32,6 @@ serde_json = { version = "1", features = ["raw_value"] }
 tantivy = { version = "0.27", features = ["quickwit", "zstd-compression"] }
 bytes = "1"
 futures = "0.3"
-jiff = { version = "0.2", default-features = false, features = ["std", "tzdb-bundle-always"] }
 # The version tantivy itself is built with.
 tantivy-common = "0.27"
 # The version tantivy keeps its dictionaries with.
