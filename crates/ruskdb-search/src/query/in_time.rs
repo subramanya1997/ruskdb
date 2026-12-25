@@ -173,3 +173,53 @@ impl Scorer for InTimeScorer {
         score
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use tantivy::query::{BooleanQuery, Occur, TermQuery};
+    use tantivy::schema::{IndexRecordOption, Schema, TEXT};
+    use tantivy::{Index, IndexWriter, TantivyDocument};
+
+    use super::*;
+
+    /// Terms alone are read in ways of their own, which know nothing of time.
+    #[test]
+    fn the_best_of_words_are_looked_for_no_longer() {
+        let mut schema = Schema::builder();
+        let field = schema.add_text_field("t", TEXT);
+        let index = Index::create_in_ram(schema.build());
+        let mut writer: IndexWriter = index.writer_with_num_threads(1, 20_000_000).unwrap();
+        for _ in 0..1000 {
+            let mut doc = TantivyDocument::new();
+            doc.add_text(field, "a b");
+            writer.add_document(doc).unwrap();
+        }
+        writer.commit().unwrap();
+        let searcher = index.reader().unwrap().searcher();
+        let word = |word| {
+            let term = Term::from_field_text(field, word);
+            Box::new(TermQuery::new(term, IndexRecordOption::WithFreqs)) as Box<dyn Query>
+        };
+        for occur in [Occur::Should, Occur::Must] {
+            let mishap = Mishap::with_deadline(Some(Instant::now() + Duration::from_secs(3600)));
+            let both = BooleanQuery::new(vec![(occur, word("a")), (occur, word("b"))]);
+            let query = InTime::around(Box::new(both), &mishap);
+            let weight = query.weight(EnableScoring::enabled_from_searcher(&searcher)).unwrap();
+            let segment = searcher.segment_reader(0);
+            assert_eq!(weight.count(segment).unwrap(), 1000);
+            let mut seen = 0;
+            let mut look = |_, _| {
+                seen += 1;
+                if seen == 3 {
+                    mishap.end();
+                }
+                Score::MIN
+            };
+            weight.for_each_pruning(Score::MIN, segment, &mut look).unwrap();
+            assert_eq!(seen, 3, "{occur:?}");
+            assert_eq!(weight.count(segment).unwrap(), 0);
+        }
+    }
+}
