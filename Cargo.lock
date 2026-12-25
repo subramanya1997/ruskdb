@@ -2271,6 +2271,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tantivy",
+ "tantivy-common",
  "tantivy-fst",
  "tempfile",
  "tokio",
@@ -2318,6 +2319,7 @@ dependencies = [
 name = "ruskdb-split"
 version = "0.0.1"
 dependencies = [
+ "base64 0.22.1",
  "bytes",
  "memmap2",
  "parking_lot",

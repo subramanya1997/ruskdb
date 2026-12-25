@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
 use futures::{StreamExt, TryStreamExt};
-use ruskdb_common::{Error, Kind, Mapping, Result, glob, java_text};
+use ruskdb_common::{Error, Kind, Mapping, Part as FieldPart, Result, glob, java_text};
 use ruskdb_split::{DocMapper, MappedField};
 use serde_json::{Map, Value, json};
 use tantivy::Searcher;
@@ -73,6 +73,14 @@ impl Capability {
         Self { kind: family(kind), passthrough, ..Self::default() }
     }
 
+    fn of_part(field: &MappedField) -> Self {
+        let kind = match field.part {
+            Some(FieldPart::Beginnings(_)) => "prefix",
+            _ => family(field.kind),
+        };
+        Self { kind, searchable: field.indexed, ..Self::default() }
+    }
+
     fn of_field(path: &str, mapping: &Mapping, mapper: &DocMapper) -> Option<Self> {
         let mut path = path;
         let mut field = mapping.get(path)?;
@@ -81,7 +89,7 @@ impl Capability {
             field = mapping.get(path)?;
         }
         let (searchable, aggregatable) = match mapper.mapped(path) {
-            Some(mapped) => (mapped.indexed || (mapped.fast && field.kind != Kind::Text), mapped.fast),
+            Some(mapped) => (mapped.indexed || mapped.fast, mapped.fast && field.kind != Kind::Binary),
             None => {
                 let unordered = matches!(
                     field.kind,
@@ -168,6 +176,11 @@ fn fields_of(mapping: &Mapping, mapper: &DocMapper, asked: &FieldsAsked, filters
         }
     }
     if filters.metadata != Some(true) {
+        // What fields bring along is not in the mapping.
+        let parts = mapper.all().iter().filter(|field| field.part.is_some() && !filters.no_sub_fields);
+        for field in parts.filter(|field| named(&field.name)) {
+            fields.insert(field.name.clone(), Capability::of_part(field));
+        }
         for leaf in mapping.leaves() {
             let in_nested =
                 || parents(&leaf.path).any(|path| mapping.get(path).is_some_and(|f| f.kind == Kind::Nested));
@@ -350,9 +363,11 @@ impl SearchService {
         for path in fields.keys() {
             let target = mapping.get(path).filter(|field| field.kind == Kind::Alias);
             match mapper.mapped(target.and_then(|field| field.text("path")).unwrap_or(path)) {
-                Some(MappedField { field, .. }) => wanted.push((path.clone(), *field)),
                 // Not known, so it is not left out.
-                None => _ = filled.insert(path.clone()),
+                Some(MappedField { kept: true, kind: Kind::Binary, .. }) | None => {
+                    filled.insert(path.clone());
+                }
+                Some(MappedField { field, .. }) => wanted.push((path.clone(), *field)),
             }
         }
         // Most splits have values for most fields, so the largest settle
@@ -436,6 +451,39 @@ mod tests {
 
     fn names(told: &Value) -> Vec<&str> {
         told.as_object().unwrap().keys().map(String::as_str).collect()
+    }
+
+    #[test]
+    fn fields_bring_others_along() {
+        let config = config(
+            "i",
+            json!({
+                "a": { "type": "search_as_you_type", "max_shingle_size": 2, "meta": { "unit": "x" } },
+                "b": { "type": "binary" }, "d": { "type": "binary", "doc_values": true },
+                "u": { "type": "text", "doc_values": true, "index": false },
+            }),
+        );
+        let names = |filter: &str| FieldsAsked {
+            names: vec!["*".into()],
+            filters: vec!["-metadata".into(), filter.into()],
+            ..FieldsAsked::default()
+        };
+        let all = told(std::slice::from_ref(&config), &names("-nested"));
+        for (path, kind, searchable, aggregatable) in [
+            ("a", "search_as_you_type", true, false),
+            ("a._2gram", "search_as_you_type", true, false),
+            ("a._index_prefix", "prefix", true, false),
+            ("b", "binary", false, false),
+            ("d", "binary", true, false),
+            ("u", "text", true, true),
+        ] {
+            let found = &all[path][kind];
+            assert_eq!(found["searchable"], searchable, "{path}");
+            assert_eq!(found["aggregatable"], aggregatable, "{path}");
+            assert_eq!(found.get("meta").is_some(), path == "a", "{path}");
+        }
+        assert_eq!(all.as_object().unwrap().len(), 6);
+        assert_eq!(told(&[config], &names("-multifield")).as_object().unwrap().len(), 4);
     }
 
     #[test]

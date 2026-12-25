@@ -207,7 +207,7 @@ fn with_defaults(field: &FieldMapping, described: &mut Value) {
             set("analyzer", "default".into());
             set("norms", true.into());
         }
-        _ => set("doc_values", true.into()),
+        kind => set("doc_values", kind.has_column().into()),
     }
     set("index", true.into());
     set("store", false.into());
