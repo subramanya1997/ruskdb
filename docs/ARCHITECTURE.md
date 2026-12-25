@@ -506,6 +506,17 @@ they did not exist.
 - `text` with `doc_values`: the words in the index and the whole text in a
   column, to sort and to group by. Without `index`, terms and patterns are
   compared with the whole text.
+- `integer_range`, `long_range`, `float_range`, `double_range`, `date_range`
+  and `ip_range`: a column for each end, the second one named like the field
+  with `..to` behind it. Ends that a range leaves out are taken off before, so
+  what comes back always includes both. A query looks at the columns of the
+  documents the rest of the query leaves, and passes over splits whose ranges
+  are all elsewhere; there is no index to find ranges by. `histogram` and
+  `date_histogram` count a document once in each bucket that its ranges touch.
+  A range in more buckets than an answer may have is refused, as is one
+  without an end unless there are `hard_bounds`. A range cannot have both `gt`
+  and `gte`: which of them came last, and would win in Elasticsearch, is not
+  known here.
 
 ### What is kept of a source
 

@@ -533,7 +533,7 @@ impl Lane {
                     Some(column) => Source::Ip(column),
                     None => Source::Same(key.absent_value()),
                 },
-                Held::Bytes | Held::Version => {
+                Held::Bytes | Held::Span | Held::Version => {
                     return Err(Error::internal("no order to sort these by"));
                 }
                 Held::Text => match segment.fast_fields().str(name).map_err(err)? {

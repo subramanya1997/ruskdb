@@ -57,7 +57,10 @@ impl Fields {
         }
         let Some(field) = self.mapper.mapped(name) else { return Ok(None) };
         match Held::of(field.kind).filter(|_| field.fast) {
-            Some(held) => Ok(Some((held, kind_of(field)))),
+            Some(held) => match kind_of(field) {
+                Some(kind) => Ok(Some((held, kind))),
+                None => Err(format!("the range field [{name}] cannot be read by scripts yet")),
+            },
             None if field.field_type == FieldType::Text => Err(format!(
                 "Fielddata is disabled on [{name}] in [{}]. Text fields are not optimised for operations that \
                  require per-document field data like aggregations and sorting, so these operations are disabled \
@@ -75,8 +78,8 @@ impl Fields {
     }
 }
 
-fn kind_of(field: &MappedField) -> FieldKind {
-    match field.kind {
+fn kind_of(field: &MappedField) -> Option<FieldKind> {
+    Some(match field.kind {
         Kind::Integer | Kind::TokenCount => FieldKind::Integer,
         Kind::Short => FieldKind::Short,
         Kind::Byte => FieldKind::Byte,
@@ -93,8 +96,9 @@ fn kind_of(field: &MappedField) -> FieldKind {
             FieldType::Ip => FieldKind::Ip,
             FieldType::Binary => FieldKind::Binary,
             FieldType::Text | FieldType::Keyword => FieldKind::Keyword,
+            FieldType::Range => return None,
         },
-    }
+    })
 }
 
 /// A field a script has named.
@@ -230,7 +234,7 @@ impl Host for Documents {
             return Ok(());
         }
         match self.opened(&named)? {
-            Opened::None => {}
+            Opened::None | Opened::Spans(_) => {}
             Opened::Long(column) => each(column.values_for_doc(doc), |n| out.push_long(n), Ord::cmp),
             Opened::Unsigned(column) => {
                 each(column.values_for_doc(doc), |n| out.push_long(n as i64), Ord::cmp)

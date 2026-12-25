@@ -12,6 +12,7 @@ use tantivy::{DateTime, TantivyDocument};
 
 use crate::infer::{Inference, not_allowed};
 use crate::mapper::{DocMapper, MappedField};
+use crate::ranges::ip_at;
 use crate::synthetic::{Form, Keep, forms};
 use crate::values::Scalar;
 use crate::written::Written;
@@ -581,6 +582,17 @@ impl DocMapper {
             Scalar::Boolean(b) => draft.doc.add_bool(field, b),
             Scalar::Ip(ip) => draft.doc.add_ip_addr(field, ip),
             Scalar::Binary(bytes) => draft.doc.add_bytes(field, &bytes),
+            // The two columns have as many values for each document, in the
+            // same order.
+            Scalar::Range(span) => {
+                let ends = [(Some(field), span.from), (mapped.upper, span.to)];
+                for (field, place) in ends.into_iter().filter_map(|(field, place)| Some((field?, place))) {
+                    match mapped.kind {
+                        Kind::IpRange => draft.doc.add_ip_addr(field, ip_at(place)),
+                        _ => draft.doc.add_i64(field, place as i64),
+                    }
+                }
+            }
             Scalar::Date(nanos) => {
                 draft.doc.add_date(field, DateTime::from_timestamp_nanos(nanos));
                 if Some(field) == self.timestamp {

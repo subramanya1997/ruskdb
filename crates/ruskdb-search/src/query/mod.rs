@@ -17,6 +17,7 @@ mod options;
 pub(crate) mod pattern;
 mod phrases;
 mod positions;
+pub(crate) mod ranges;
 pub(crate) mod regexp;
 pub(crate) mod scripts;
 pub(crate) mod similarity;

@@ -18,6 +18,8 @@ pub enum FieldType {
     Ip,
     /// Bytes, in documents as base64.
     Binary,
+    /// All between two values, see [`Kind::ends`].
+    Range,
 }
 
 macro_rules! kinds {
@@ -106,6 +108,20 @@ impl Kind {
             Kind::Date | Kind::DateNanos => FieldType::Date,
             Kind::Ip => FieldType::Ip,
             Kind::Binary => FieldType::Binary,
+            kind if kind.ends().is_some() => FieldType::Range,
+            _ => return None,
+        })
+    }
+
+    /// The type of the ends, if the values are ranges.
+    pub fn ends(self) -> Option<Kind> {
+        Some(match self {
+            Kind::IntegerRange => Kind::Integer,
+            Kind::LongRange => Kind::Long,
+            Kind::FloatRange => Kind::Float,
+            Kind::DoubleRange => Kind::Double,
+            Kind::DateRange => Kind::Date,
+            Kind::IpRange => Kind::Ip,
             _ => return None,
         })
     }
@@ -148,6 +164,18 @@ impl Kind {
             "store",
             "synthetic_source_keep",
             "term_vector",
+        ];
+        const RANGE: &[&str] = &[
+            "coerce",
+            "copy_to",
+            "doc_values",
+            "fields",
+            "format",
+            "index",
+            "locale",
+            "meta",
+            "store",
+            "synthetic_source_keep",
         ];
         const KEYWORD: &[&str] = &[
             "copy_to",
@@ -272,6 +300,7 @@ impl Kind {
             Kind::Boolean | Kind::Ip => SIMPLE,
             Kind::Binary => &["copy_to", "doc_values", "fields", "meta", "store", "synthetic_source_keep"],
             kind if kind.is_numeric() => NUMBER,
+            kind if kind.ends().is_some() => RANGE,
             // What the others take is up to those who implement them.
             _ => &[],
         }
@@ -306,6 +335,7 @@ impl From<FieldType> for Kind {
             FieldType::Date => Kind::Date,
             FieldType::Ip => Kind::Ip,
             FieldType::Binary => Kind::Binary,
+            FieldType::Range => Kind::LongRange,
         }
     }
 }
