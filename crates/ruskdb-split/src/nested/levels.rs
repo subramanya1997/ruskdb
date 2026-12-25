@@ -76,6 +76,10 @@ impl Copies {
             }
         }
         to.apart_bytes += from.apart_bytes;
+        for (number, shapes) in &from.shapes {
+            let Some((_, other)) = self.numbers.iter().find(|(own, _)| own == number) else { continue };
+            shapes.iter().for_each(|shape| to.add_shape(*other, shape.clone()));
+        }
     }
 }
 

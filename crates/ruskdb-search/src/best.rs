@@ -26,8 +26,8 @@ use tantivy::{DocAddress, DocId, Score, Searcher, SegmentReader, Term};
 use crate::leaf::{SplitStats, err, for_all};
 use crate::phrase::PrunedPhraseQuery;
 use crate::query::constant::ConstantQuery;
-use crate::query::is_positional;
 use crate::query::similarity::{FieldQuery, FieldStats};
+use crate::query::{distance, is_positional};
 use crate::term::CachedTermQuery;
 
 /// What rounding may add to a sum of scores that are added in another order.
@@ -76,7 +76,8 @@ pub(crate) fn best(
     let segments: Vec<(u32, &SegmentReader)> = (0..).zip(searcher.segment_readers()).collect();
     let found = for_all(pool, &segments, |(number, segment)| {
         let slack = if is_exact { 1.0 } else { slack(segment, &averages)? };
-        let hits = best_of(&*weight, segment, k, slack, floor);
+        let known = distance::reached(query, segment, k).map_err(err)?;
+        let hits = best_of(&*weight, segment, k, slack, known, floor);
         let hits = hits.map_err(err)?.into_iter();
         Ok(hits.map(|hit| (hit.score, DocAddress::new(*number, hit.doc))).collect::<Vec<_>>())
     })?;
@@ -137,16 +138,24 @@ fn slack(segment: &SegmentReader, averages: &[(Field, Score)]) -> Result<Score> 
     Ok(slack * ROUNDING)
 }
 
-fn best_of(
+pub(crate) fn best_of(
     weight: &dyn Weight,
     segment: &SegmentReader,
     k: usize,
     slack: Score,
+    known: Option<Score>,
     floor: Option<&Floor>,
 ) -> tantivy::Result<Vec<Kept>> {
     let alive = segment.alive_bitset();
     let mut heap: BinaryHeap<Kept> = BinaryHeap::with_capacity(k.min(segment.max_doc() as usize) + 1);
     let mut least = floor.map_or(Score::MIN, Floor::threshold);
+    // As many documents of the segment are at least as good.
+    if let Some(known) = known.filter(|known| *known > 0.0) {
+        least = least.max(known.next_down());
+        if let Some(floor) = floor {
+            floor.raise(known);
+        }
+    }
     let skip_by = |least: Score| if least > 0.0 { least * slack } else { least };
     weight.for_each_pruning(skip_by(least), segment, &mut |doc, score| {
         if score <= least || alive.is_some_and(|alive| alive.is_deleted(doc)) {
@@ -178,9 +187,9 @@ fn best_of(
 /// A hit in a heap that has the worst on top: the one with the lowest score,
 /// and of those the last document.
 #[derive(Clone, Copy)]
-struct Kept {
-    score: Score,
-    doc: DocId,
+pub(crate) struct Kept {
+    pub score: Score,
+    pub doc: DocId,
 }
 
 impl Ord for Kept {

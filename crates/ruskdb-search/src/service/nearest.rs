@@ -501,8 +501,6 @@ impl SearchService {
                     let Ok(sections) = out else { continue };
                     sections.found.push(known.nearest[part].clone());
                     sections.clauses.push(Clauses::default());
-                    // The scores to tell of go by all splits.
-                    let alone = alone && request.told_by().is_none();
                     sections.only = alone.then(|| known.splits[part].clone());
                     let named = known.named.iter().map(|(name, found)| (name.clone(), found[part].clone()));
                     sections.named.extend(named);
@@ -634,6 +632,7 @@ impl SearchService {
     async fn fill_in(&self, dsl: &mut Value, expand: Expand, taken: &mut Taken) -> Result<()> {
         unwrap_all(dsl);
         self.fill_terms(dsl, expand, taken).await?;
+        self.fill_shapes(dsl, expand, taken).await?;
         // One may be in the filter of another.
         while knn::asks_lookup(dsl) {
             for (clause, lookup) in knn::lookups(dsl)? {

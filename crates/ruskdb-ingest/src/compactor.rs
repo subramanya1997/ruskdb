@@ -352,12 +352,16 @@ pub async fn collect_garbage(
     grace: Duration,
 ) -> Result<usize> {
     let manifest = metastore.refresh(index).await?;
-    let cutoff = now_ms().saturating_sub(grace.as_millis() as u64);
-    let expired = |retired: &[RetiredSplit]| -> HashSet<String> {
+    let expired = |now: u64, retired: &[RetiredSplit]| -> HashSet<String> {
+        let cutoff = now.saturating_sub(grace.as_millis() as u64);
         retired.iter().filter(|r| r.retired_at_ms <= cutoff).map(|r| r.id.clone()).collect()
     };
-    let (mut splits, mut deletes) = (expired(&manifest.retired), expired(&manifest.retired_deletes));
+    let expired = |now: u64| (expired(now, &manifest.retired), expired(now, &manifest.retired_deletes));
+    let now = now_ms();
+    let (mut splits, mut deletes) = expired(now);
     if !splits.is_empty() || !deletes.is_empty() {
+        // The clock of this node may be ahead.
+        (splits, deletes) = expired(now.min(metastore.bucket_time().await?));
         let pinned = metastore.pinned(index, &manifest.uuid).await?;
         splits.retain(|id| !pinned.contains(id));
         deletes.retain(|id| !pinned.contains(id));

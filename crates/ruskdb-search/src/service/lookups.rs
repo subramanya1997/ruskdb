@@ -1,5 +1,5 @@
 //! What a request wants to be taken from documents before it is run: the
-//! values of its `terms` clauses. Vectors are taken care of in
+//! values of its `terms` clauses, and shapes. Vectors are taken care of in
 //! [`nearest`](super::nearest), within the same limits.
 
 use std::collections::{HashMap, HashSet};
@@ -8,14 +8,16 @@ use std::time::Duration;
 
 use futures::FutureExt;
 use futures::future::BoxFuture;
-use ruskdb_common::{Error, Result};
+use ruskdb_common::{Error, Problem, Result};
 use ruskdb_metastore::Expand;
 use serde_json::Value;
 
 use super::{Scope, SearchService};
 use crate::fetch::values_at;
 use crate::knn;
-use crate::query::lookups::{TermsLookup, asks_terms, terms_lookups};
+use crate::query::lookups::{
+    ShapeLookup, TermsLookup, asks_shapes, asks_terms, shape_lookups, terms_lookups,
+};
 use crate::query::wrapper::has_wrapped;
 use crate::request::SourceFilter;
 use crate::response::Hit;
@@ -32,11 +34,18 @@ pub(super) struct Taken {
     terms: HashMap<TermsLookup, Arc<Vec<Value>>>,
     /// The indexes whose latest state has been asked for.
     pub up_to_date: HashSet<String>,
+    shapes: HashMap<ShapeLookup, Arc<Value>>,
 }
 
 impl Taken {
     pub fn nothing() -> Self {
-        Self { lookups: 0, bytes: 0, terms: HashMap::new(), up_to_date: HashSet::new() }
+        Self {
+            lookups: 0,
+            bytes: 0,
+            terms: HashMap::new(),
+            shapes: HashMap::new(),
+            up_to_date: HashSet::new(),
+        }
     }
 
     /// Accounts for one more document.
@@ -49,21 +58,40 @@ impl Taken {
     }
 
     fn put(&mut self, values: &[Value]) -> Result<Value> {
-        let bytes = |value: &Value| size_of::<Value>() + value.as_str().map_or(0, str::len);
-        self.bytes += values.iter().map(bytes).sum::<usize>();
-        if self.bytes > MAX_BYTES {
-            return Err(Error::invalid(format!(
-                "the values that [terms] clauses look up take more than {MAX_BYTES} bytes"
-            )));
-        }
+        self.room_for(values.iter().map(bytes).sum(), "values that [terms]")?;
         Ok(Value::Array(values.to_vec()))
     }
+
+    fn put_shape(&mut self, shape: &Value) -> Result<Value> {
+        self.room_for(bytes(shape), "shapes that")?;
+        Ok(shape.clone())
+    }
+
+    fn room_for(&mut self, bytes: usize, what: &str) -> Result<()> {
+        self.bytes += bytes;
+        if self.bytes > MAX_BYTES {
+            return Err(Error::invalid(format!(
+                "the {what} clauses look up take more than {MAX_BYTES} bytes"
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn bytes(value: &Value) -> usize {
+    let within = match value {
+        Value::String(text) => text.len(),
+        Value::Array(items) => items.iter().map(bytes).sum(),
+        Value::Object(object) => object.iter().map(|(key, value)| key.len() + bytes(value)).sum(),
+        _ => 0,
+    };
+    size_of::<Value>() + within
 }
 
 /// Whether there is anything to look up, or a query that has to be taken out
 /// of its wrapper to know.
 pub(super) fn asks(dsl: &Value) -> bool {
-    has_wrapped(dsl) || knn::asks_lookup(dsl) || asks_terms(dsl)
+    has_wrapped(dsl) || knn::asks_lookup(dsl) || asks_terms(dsl) || asks_shapes(dsl)
 }
 
 impl SearchService {
@@ -82,6 +110,43 @@ impl SearchService {
             *place = taken.put(&values)?;
         }
         Ok(())
+    }
+
+    /// Puts the shapes into all clauses that say where they are.
+    pub(super) async fn fill_shapes(&self, dsl: &mut Value, expand: Expand, taken: &mut Taken) -> Result<()> {
+        for (asked, lookup) in shape_lookups(dsl) {
+            let shape = match taken.shapes.get(&lookup) {
+                Some(known) => known.clone(),
+                None => {
+                    taken.one_more()?;
+                    let shape = Arc::new(self.shape_at(&lookup, expand).await?);
+                    taken.shapes.insert(lookup, shape.clone());
+                    shape
+                }
+            };
+            asked.insert("shape".into(), taken.put_shape(&shape)?);
+        }
+        Ok(())
+    }
+
+    async fn shape_at(&self, lookup: &ShapeLookup, expand: Expand) -> Result<Value> {
+        let ShapeLookup { index, id, path } = lookup;
+        let index = self.only_index(index, expand).await?;
+        let illegal = |why: String| Error::from(Problem::bad("illegal_argument_exception", why));
+        let hit = self.document(index, id.clone(), path.clone()).await?;
+        let hit = hit.ok_or_else(|| illegal(format!("Shape with ID [{id}] not found")))?;
+        let source: Value = match &hit.source {
+            Some(source) => serde_json::from_str(source.get()).map_err(Error::internal)?,
+            None => return Err(illegal(format!("Shape with ID [{id}] found but it has no source"))),
+        };
+        let mut found = Some(&source);
+        for name in path.split('.') {
+            found = found.and_then(|object| object.get(name));
+        }
+        let shape = found.or_else(|| source.get(path)).filter(|shape| !shape.is_null());
+        shape
+            .cloned()
+            .ok_or_else(|| illegal(format!("Shape with name [{id}] found but missing {path} field")))
     }
 
     /// None if there is no such document, or if its source is not kept.

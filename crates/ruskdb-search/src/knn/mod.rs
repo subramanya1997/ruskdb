@@ -70,6 +70,9 @@ pub(crate) struct Known {
     pub nearest: Vec<Arc<Nearest>>,
     /// The splits they are in, by number.
     pub splits: Vec<HashSet<usize>>,
+    /// The times that were looked at to find them, all if there is nothing
+    /// for an index.
+    pub within: Vec<(Option<i64>, Option<i64>)>,
     /// What each of the searches found that have a name.
     pub named: Vec<(String, Vec<Arc<Nearest>>)>,
 }

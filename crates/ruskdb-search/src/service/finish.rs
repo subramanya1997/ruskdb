@@ -71,7 +71,7 @@ impl SearchService {
         let request = &*self.comparable(parts, request, moment).await?;
         let everywhere = Everywhere::new(parts, request, moment);
         // A search within another goes by what that goes by.
-        let across = (request.scores_across && parts.len() > 1).then_some(&everywhere);
+        let across = (request.weighs_across() && parts.len() > 1).then_some(&everywhere);
         let others = match aggs {
             Some(aggs) if aggs.fills_in && parts.len() > 1 => self.contexts(parts, request).await,
             _ => Vec::new(),

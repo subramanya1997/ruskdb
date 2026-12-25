@@ -353,19 +353,33 @@ impl Templates {
             .max_by_key(|(_, template)| template.priority.unwrap_or(0))
     }
 
-    /// The data streams whose next index is made by this template.
-    fn streams_of<'a>(&self, template: &str, streams: &'a Streams) -> Vec<&'a str> {
-        let is_its_own = |name: &&str| self.matching(name, false).is_some_and(|(found, _)| found == template);
-        streams.iter().map(|(name, _)| name).filter(is_its_own).collect()
+    /// Whether a data stream of this name can go on with a new index.
+    fn serves(&self, stream: &str) -> bool {
+        self.matching(stream, false).is_some_and(|(_, template)| template.data_stream.is_some())
     }
 
-    /// Those of the data streams that could not go on.
-    fn without_template<'a>(&self, mut streams: Vec<&'a str>) -> Vec<&'a str> {
-        let has_one = |name: &str| {
-            self.matching(name, false).is_some_and(|(_, template)| template.data_stream.is_some())
-        };
-        streams.retain(|name| !has_one(name));
-        streams
+    /// Those of the data streams that could go on `before` and cannot any more.
+    fn orphans<'a>(&self, before: &Self, streams: &'a Streams) -> Vec<&'a str> {
+        let names = streams.iter().map(|(name, _)| name);
+        names.filter(|name| !self.serves(name) && before.serves(name)).collect()
+    }
+
+    /// Refuses the index template `name`, which is among these, if it takes
+    /// data streams away from the ones they had `before`.
+    fn check_orphans(&self, before: &Self, name: &str, streams: &Streams) -> Result<()> {
+        let orphans = self.orphans(before, streams);
+        if orphans.is_empty() {
+            return Ok(());
+        }
+        let IndexTemplate { index_patterns, priority, data_stream, .. } = &self.index[name];
+        Err(Error::invalid(format!(
+            "composable template [{name}] with index patterns [{}], priority [{}]{} would cause data streams \
+             [{}] to no longer match a data stream template",
+            index_patterns.join(", "),
+            priority.unwrap_or(0),
+            if data_stream.is_none() { " and no data stream configuration" } else { "" },
+            orphans.join(", ")
+        )))
     }
 
     fn legacy_matching(&self, index: &str, hidden: bool) -> Vec<&LegacyTemplate> {
@@ -779,22 +793,10 @@ impl Node {
         let (streams, scripts) =
             tokio::try_join!(self.metastore.streams(Duration::ZERO), self.stored_scripts())?;
         let edit = |all: &mut Templates| {
-            let served = all.streams_of(name, &streams);
+            let before = all.clone();
             all.put_index(name, template.clone(), create)?;
             self.check_template(all, name, &all.index[name], &scripts)?;
-            let orphans = all.without_template(served);
-            if orphans.is_empty() {
-                return Ok(());
-            }
-            let IndexTemplate { index_patterns, priority, data_stream, .. } = &all.index[name];
-            Err(Error::invalid(format!(
-                "composable template [{name}] with index patterns [{}], priority [{}]{} would cause data streams \
-                 [{}] to no longer match a data stream template",
-                index_patterns.join(", "),
-                priority.unwrap_or(0),
-                if data_stream.is_none() { " and no data stream configuration" } else { "" },
-                orphans.join(", ")
-            )))
+            all.check_orphans(&before, name, &streams)
         };
         self.metastore.registry().update(edit).await?;
         template.index_patterns.iter().for_each(|pattern| about_dots(pattern));
@@ -847,9 +849,9 @@ impl Node {
         let streams = self.metastore.streams(Duration::ZERO).await?;
         let edit = |all: &mut Templates| {
             let doomed = named(all.index.keys(), names, no_such_template)?;
-            let served = doomed.iter().flat_map(|name| all.streams_of(name, &streams)).collect();
+            let before = all.clone();
             all.index.retain(|name, _| !doomed.contains(name));
-            let orphans = all.without_template(served);
+            let orphans = all.orphans(&before, &streams);
             if orphans.is_empty() {
                 return Ok(());
             }
@@ -879,16 +881,18 @@ impl Node {
     /// were to stay.
     pub async fn with_template(
         &self,
-        all: &Templates,
+        before: &Templates,
         name: &str,
         template: IndexTemplate,
     ) -> Result<Templates> {
-        let mut all = all.clone();
+        let streams = self.metastore.streams(Duration::ZERO).await?;
+        let mut all = before.clone();
         if let Some(content) = &template.template {
             self.check_part(content)?;
         }
         all.put_index(name, template, false)?;
         self.check_template(&all, name, &all.index[name], &self.stored_scripts().await?)?;
+        all.check_orphans(before, name, &streams)?;
         Ok(all)
     }
 }
