@@ -3,9 +3,9 @@
 use std::sync::Arc;
 
 use ruskdb_analysis::Registry;
-use ruskdb_common::{Error, IndexConfig, Result};
+use ruskdb_common::{Error, FieldType, IndexConfig, Result};
 use tantivy::TantivyDocument;
-use tantivy::schema::Field;
+use tantivy::schema::{Field, Value};
 
 use crate::document::Frame;
 use crate::mapper::DocMapper;
@@ -27,8 +27,9 @@ pub struct Level {
 /// Fields that are in two schemas.
 #[derive(Default)]
 pub(crate) struct Copies {
-    /// For each field of the one its number in the other.
-    fields: Vec<Option<Field>>,
+    /// For each field of the one what it is in the other, and the number of
+    /// the mapped field there if it is one of words, which come once each.
+    fields: Vec<Option<(Field, Option<usize>)>>,
     /// The same for mapped fields, by their numbers in the mappers.
     numbers: Vec<(usize, usize)>,
 }
@@ -39,8 +40,9 @@ impl Copies {
         for (number, field) in from.fields.iter().enumerate() {
             let Some(other) = to.number_of(&field.name) else { continue };
             copies.numbers.push((number, other));
+            let words = (field.field_type == FieldType::Keyword).then_some(other);
             for (field, other) in from.columns_of(field).zip(to.columns_of(&to.fields[other])) {
-                copies.fields[field.field_id() as usize] = Some(other);
+                copies.fields[field.field_id() as usize] = Some((other, words));
             }
         }
         copies
@@ -48,8 +50,10 @@ impl Copies {
 
     pub fn carry(&self, from: &Frame<'_>, to: &mut Frame<'_>) {
         for (field, value) in from.doc.field_values() {
-            if let Some(other) = self.fields[field.field_id() as usize] {
-                to.doc.add_field_value(other, value);
+            match (self.fields[field.field_id() as usize], value.as_str()) {
+                (Some((other, Some(number))), Some(word)) => to.carry_word(number, other, word),
+                (Some((other, _)), _) => to.doc.add_field_value(other, value),
+                (None, _) => {}
             }
         }
         for (number, other) in &self.numbers {
@@ -72,6 +76,10 @@ impl Level {
                 ..config.clone()
             };
             let mut mapper = DocMapper::of_level(&config, registry.clone())?;
+            if let Some(vector) = mapper.vectors().first() {
+                let why = "type [dense_vector] in nested objects is not supported yet";
+                return Err(Error::invalid(format!("field [{}]: {why}", vector.name)));
+            }
             mapper.fields.iter_mut().for_each(|field| field.held_apart = false);
             let above = nested.above.filter(|_| nested.in_above).map(|above| &levels[above].mapper);
             levels.push(Self {

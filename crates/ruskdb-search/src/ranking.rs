@@ -8,7 +8,7 @@ use std::sync::Arc;
 use ruskdb_common::{Error, FieldType, Kind, Problem, Result, java_text};
 use ruskdb_dates::DateFormat;
 use ruskdb_script::Context;
-use ruskdb_split::{DocMapper, Scalar, ip_text, parse_ip};
+use ruskdb_split::{DocMapper, MappedField, Scalar, ip_text, parse_ip};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tantivy::query::{BooleanQuery, Occur, Query};
@@ -118,7 +118,11 @@ pub(crate) enum Held {
     Long,
     Unsigned,
     Boolean,
+    /// Dates in milliseconds.
     Millis,
+    /// The same in a column that counts nanoseconds, as the older formats
+    /// have it. Only columns are held like this, not what is made of them.
+    OldMillis,
     Nanos,
     Double,
     /// Numbers of up to 32 bits, with a fraction.
@@ -130,11 +134,19 @@ pub(crate) enum Held {
     Version,
     /// Ranges, which have two columns.
     Span,
+    Point,
 }
 
 impl Held {
     /// Of a column, if a field of this type has one.
-    pub(crate) fn of(kind: Kind) -> Option<Self> {
+    pub(crate) fn of(field: &MappedField) -> Option<Self> {
+        Some(match Self::of_kind(field.kind)? {
+            Held::Millis if field.reading().nanos_per_count == 1 => Held::OldMillis,
+            held => held,
+        })
+    }
+
+    fn of_kind(kind: Kind) -> Option<Self> {
         Some(match kind {
             Kind::Integer | Kind::Short | Kind::Byte => Held::Int,
             Kind::Float | Kind::HalfFloat => Held::Float,
@@ -149,12 +161,27 @@ impl Held {
                 FieldType::Ip => Held::Ip,
                 FieldType::Binary => Held::Bytes,
                 FieldType::Range => Held::Span,
+                FieldType::Point => Held::Point,
             },
         })
     }
 
+    pub(crate) fn is_date(self) -> bool {
+        matches!(self, Held::Millis | Held::OldMillis | Held::Nanos)
+    }
+
+    /// How what is read from such a column is held.
+    pub(crate) fn as_read(self) -> Self {
+        if self == Held::OldMillis { Held::Millis } else { self }
+    }
+
+    /// How many nanoseconds a date in the column counts for each one.
+    pub(crate) fn nanos_per_count(self) -> i64 {
+        if self == Held::Millis { 1_000_000 } else { 1 }
+    }
+
     pub(crate) fn is_number(self) -> bool {
-        !matches!(self, Held::Text | Held::Ip | Held::Bytes | Held::Span | Held::Version)
+        !matches!(self, Held::Text | Held::Ip | Held::Bytes | Held::Span | Held::Point | Held::Version)
     }
 
     /// The name for it in errors about fields that do not go together.
@@ -163,7 +190,7 @@ impl Held {
             Held::Int => "INT",
             Held::Double => "DOUBLE",
             Held::Float => "FLOAT",
-            Held::Text | Held::Ip | Held::Bytes | Held::Span | Held::Version => "STRING",
+            Held::Text | Held::Ip | Held::Bytes | Held::Span | Held::Point | Held::Version => "STRING",
             _ => "LONG",
         }
     }
@@ -177,7 +204,9 @@ impl Held {
             (Held::Unsigned, false) => SortValue::Unsigned(0),
             (Held::Double | Held::Float, true) => SortValue::Double(f64::INFINITY),
             (Held::Double | Held::Float, false) => SortValue::Double(f64::NEG_INFINITY),
-            (Held::Text | Held::Ip | Held::Bytes | Held::Span | Held::Version, _) => SortValue::Missing,
+            (Held::Text | Held::Ip | Held::Bytes | Held::Span | Held::Point | Held::Version, _) => {
+                SortValue::Missing
+            }
             // Dates counted in nanoseconds begin in 1970.
             (Held::Nanos, false) => SortValue::Long(0),
             (_, true) => SortValue::Long(i64::MAX),
@@ -338,10 +367,15 @@ impl Key {
         }
         let (by, native, kind) = match mapper.holder(&key.field) {
             Some((field, column)) => {
-                let held = Held::of(field.kind).filter(|_| field.fast);
+                let held = Held::of(field).filter(|_| field.fast);
                 let held = held.ok_or_else(|| no_column(mapper, index, &key.field))?;
                 if held == Held::Span {
                     let reason = format!("Sorting by range field [{}] is not supported", key.field);
+                    return Err(illegal(reason));
+                }
+                if held == Held::Point {
+                    let reason = "can't sort on geo_point or point field without using specific sorting \
+                                  feature, like geo_distance";
                     return Err(illegal(reason));
                 }
                 if held == Held::Bytes {
@@ -364,10 +398,16 @@ impl Key {
                     let named = Kind::parse(kind)
                         .ok_or_else(|| illegal(format!("No mapper found for type [{kind}]")))?;
                     // What cannot be sorted by has no order to put it in.
-                    let held = Held::of(named).filter(|_| named.has_column()).ok_or_else(|| {
+                    let held = Held::of_kind(named).filter(|_| named.has_column()).ok_or_else(|| {
                         illegal(format!("[unmapped_type] does not support fields of type [{kind}]"))
                     })?;
                     (By::Nothing, held, named)
+                }
+                _ if mapper.vector(&key.field).is_some() => {
+                    let name = &key.field;
+                    return Err(illegal(format!(
+                        "Field [{name}] of type [dense_vector] doesn't support sort"
+                    )));
                 }
                 _ => {
                     return Err(query_shard(format!(
@@ -377,7 +417,7 @@ impl Key {
                 }
             },
         };
-        let is_date = matches!(native, Held::Millis | Held::Nanos);
+        let is_date = native.is_date();
         if !native.is_number() {
             if matches!(key.mode, Some(Mode::Sum | Mode::Avg | Mode::Median)) {
                 return Err(query_shard("we only support AVG, MEDIAN and SUM on number based fields"));
@@ -390,7 +430,7 @@ impl Key {
             }
         }
         let held = match key.numeric_type {
-            None => native,
+            None => native.as_read(),
             Some(NumericType::Long) => Held::Long,
             Some(NumericType::Double) => Held::Double,
             Some(NumericType::Date) => Held::Millis,
@@ -440,9 +480,10 @@ impl Key {
             return Err(illegal(format!("no mapping found for `{field}` in order to collapse on")));
         };
         let field = mapped.name.as_str();
-        let held = Held::of(mapped.kind).filter(|held| {
+        let held = Held::of(mapped).filter(|held| {
             (held.is_number() || *held == Held::Text)
-                && !matches!(held, Held::Boolean | Held::Millis | Held::Nanos)
+                && !held.is_date()
+                && *held != Held::Boolean
                 && mapped.field_type != FieldType::Text
                 && mapped.kind != Kind::Flattened
         });
@@ -514,26 +555,24 @@ impl Key {
             Held::Unsigned => SortValue::Unsigned(text.parse().map_err(|_| failed())?),
             Held::Boolean if text == "true" => SortValue::Long(1),
             Held::Boolean if text == "false" => SortValue::Long(0),
-            Held::Millis | Held::Nanos if value.is_string() => {
+            held if held.is_date() && value.is_string() => {
                 // In the format it was written in, which is the field's own
                 // unless the sort has one.
                 let nanos = match (&self.format, mapper.mapped(&self.field)) {
-                    (Some(format), _) => {
-                        format.parse(&text, None).ok().and_then(|nanos| i64::try_from(nanos).ok())
-                    }
+                    (Some(format), _) => format.parse(&text, None).ok(),
                     (None, Some(field)) => match field.wanted(value) {
                         Ok(Some(Scalar::Date(nanos))) => Some(nanos),
                         _ => None,
                     },
                     (None, None) => None,
                 };
-                let nanos = nanos.ok_or_else(|| {
+                let count = |nanos: i128| i64::try_from(nanos.div_euclid(held.nanos_per_count().into())).ok();
+                SortValue::Long(nanos.and_then(count).ok_or_else(|| {
                     Error::from(Problem::bad(
                         "parse_exception",
                         format!("failed to parse date field [{text}] of [search_after]"),
                     ))
-                })?;
-                SortValue::Long(if self.held == Held::Millis { nanos.div_euclid(1_000_000) } else { nanos })
+                })?)
             }
             _ => SortValue::Long(match (text.parse::<i64>(), text.parse::<f64>()) {
                 (Ok(n), _) => n,
@@ -553,7 +592,7 @@ impl Key {
                     Value::Null
                 }
                 Some(format) => {
-                    let nanos = i128::from(*n) * if self.held == Held::Nanos { 1 } else { 1_000_000 };
+                    let nanos = i128::from(*n) * i128::from(self.held.nanos_per_count());
                     format.format(nanos, None).map_or(Value::Null, Value::from)
                 }
                 None => (*n).into(),
@@ -712,7 +751,7 @@ impl Ranking {
 
 /// Whether numbers of a kind have fractions, if it is one of numbers.
 pub(crate) fn is_fraction(kind: Kind) -> Option<bool> {
-    match Held::of(kind)? {
+    match Held::of_kind(kind)? {
         Held::Double | Held::Float => Some(true),
         Held::Int | Held::Long => Some(false),
         _ => None,

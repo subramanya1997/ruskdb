@@ -8,6 +8,7 @@ use ruskdb_search::{Params, SearchRequest};
 use serde_json::{Map, Value};
 
 use super::request::{COMMON, Kind, Options, Request, Routing, Target, all_found, max_docs_in, proceeds};
+use crate::api::check_pipeline;
 use crate::warnings::warn;
 
 const SORTED: &str = "The sort option in reindex is deprecated. Instead consider using query filtering to \
@@ -92,8 +93,13 @@ fn indexes(given: Option<Value>) -> Result<String> {
     }
 }
 
-/// Where to copy to. What does not go together is added to `wrong`.
-fn target(mut body: Map<String, Value>, require_alias: bool, wrong: &mut Vec<String>) -> Result<Target> {
+/// Where to copy to, and the pipeline that is to run on the way. What does not
+/// go together is added to `wrong`.
+fn target(
+    mut body: Map<String, Value>,
+    require_alias: bool,
+    wrong: &mut Vec<String>,
+) -> Result<(Target, Option<String>)> {
     let bad = |field: &str, reason: String| within("dest", field, Error::invalid(reason));
     let mut text = |name: &str| body.remove(name).filter(|value| !value.is_null()).map(|v| java_text(&v));
     let index = text("index").unwrap_or_default();
@@ -130,11 +136,9 @@ fn target(mut body: Map<String, Value>, require_alias: bool, wrong: &mut Vec<Str
         },
     };
     let pipeline = text("pipeline");
+    check_pipeline(pipeline.as_deref(), wrong);
     unknown_field("dest", &body)?;
-    if pipeline.is_some_and(|name| name != "_none") {
-        return Err(Error::invalid("[pipeline] is not supported yet"));
-    }
-    Ok(Target { index, require_alias, create, external, routing })
+    Ok((Target { index, require_alias, create, external, routing }, pipeline))
 }
 
 impl Request {
@@ -196,7 +200,7 @@ impl Request {
         }
         let require_alias = params.flag("require_alias")?.unwrap_or(false);
         let target = target(dest, require_alias, &mut wrong);
-        let target = target.map_err(|error| match error {
+        let (target, pipeline) = target.map_err(|error| match error {
             Error::Problem(problem) if problem.kind == "x_content_parse_exception" => {
                 within("reindex", "dest", Error::Problem(problem))
             }
@@ -205,7 +209,18 @@ impl Request {
         request::invalid(&wrong)?;
         let tells_versions = target.external.is_some();
         let (kind, expand) = (Kind::Copy(target), Expand::DOCUMENTS);
-        Ok(Self { kind, indexes, expand, search, first, options, may_create, script, tells_versions })
+        Ok(Self {
+            kind,
+            indexes,
+            expand,
+            search,
+            first,
+            options,
+            may_create,
+            script,
+            tells_versions,
+            pipeline,
+        })
     }
 }
 
@@ -250,7 +265,10 @@ mod tests {
             (json!({ "source": from, "dest": to, "max_docs": 0 }), "failed to parse field [max_docs]"),
             (json!({ "source": from, "dest": to, "script": "1" }), "values of type: VALUE_STRING"),
             (json!({ "source": from, "dest": to, "script": {} }), "failed to parse field [script]"),
-            (json!({ "source": from, "dest": { "index": "b", "pipeline": "p" } }), "[pipeline] is not"),
+            (
+                json!({ "source": from, "dest": { "index": "b", "pipeline": "" } }),
+                "pipeline cannot be an empty",
+            ),
             (json!({ "source": host("http://h:1"), "dest": to }), "[h:1] not whitelisted"),
             (json!({ "source": host("h"), "dest": to }), "[host] must be of the form"),
         ] {

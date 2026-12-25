@@ -10,7 +10,7 @@ use serde::ser::{SerializeMap, SerializeSeq};
 use serde::{Deserializer, Serialize, Serializer};
 
 use crate::docs::DocValues;
-use crate::elastic::{Bytes, GeoPoint, Vector};
+use crate::elastic::{Bytes, GeoBox, GeoPoint, Vector};
 use crate::error::{Result, Thrown, illegal_argument, throw, throw_bare};
 use crate::map::{Map, MapKind};
 use crate::meter;
@@ -274,6 +274,13 @@ impl Written<'_> {
             let mut out = to.serialize_map(Some(2))?;
             out.serialize_entry("lat", &point.lat)?;
             out.serialize_entry("lon", &point.lon)?;
+            return out.end();
+        }
+        if let Some(found) = value.as_obj::<GeoBox>() {
+            let corner = |point: GeoPoint| serde_json::json!({ "lat": point.lat, "lon": point.lon });
+            let mut out = to.serialize_map(Some(2))?;
+            out.serialize_entry("top_left", &corner(found.top_left))?;
+            out.serialize_entry("bottom_right", &corner(found.bottom_right))?;
             return out.end();
         }
         if let Some(Bytes(bytes)) = value.as_obj() {

@@ -3,6 +3,8 @@
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
 
+use ruskdb_common::Kind;
+use ruskdb_geo::points_in;
 use ruskdb_split::MappedField;
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
@@ -26,7 +28,7 @@ impl<'a> Held<'a> {
     /// The values that are held apart for a field, if there are any.
     pub fn stored(&self, field: &MappedField) -> Option<Vec<&Value>> {
         let there = field.stored && self.apart.fields.contains_key(&field.stored_as);
-        there.then(|| self.apart.values(&field.stored_as))
+        there.then(|| self.apart.given(field, &field.stored_as))
     }
 }
 
@@ -69,9 +71,19 @@ impl<'a> Document<'a> {
 
     /// Every value at `path`, those in lists one by one.
     pub fn values(&self, path: &str) -> Vec<&Value> {
+        self.at(path).into_iter().flat_map(leaves).collect()
+    }
+
+    /// The same as `field` takes them: a point may be a list.
+    pub fn given(&self, field: &MappedField, path: &str) -> Vec<&Value> {
+        taken_apart(field, self.at(path))
+    }
+
+    /// What is at `path`, in each of the objects of a list.
+    fn at(&self, path: &str) -> Vec<&Value> {
         let mut out = Vec::new();
         if self.fields.contains_key(path) {
-            leaves(self.value(path), &mut out);
+            out.push(self.value(path));
         }
         for (at, _) in path.match_indices('.') {
             if self.fields.contains_key(&path[..at]) {
@@ -91,24 +103,32 @@ pub(crate) enum Part<'v> {
 }
 
 impl<'v> Part<'v> {
-    pub fn values(self, path: &str) -> Vec<&'v Value> {
+    /// Every value at `path` as `field` takes them, see [`Document::given`].
+    pub fn given(self, field: &MappedField, path: &str) -> Vec<&'v Value> {
         match self {
-            Self::Whole(document) => document.values(path),
+            Self::Whole(document) => document.given(field, path),
             Self::Object(at, object) => {
                 let mut out = Vec::new();
                 if let Some(rest) = rest_of(path, at) {
                     collect_from(object, rest, &mut out);
                 }
-                out
+                taken_apart(field, out)
             }
         }
     }
 }
 
-fn leaves<'v>(value: &'v Value, out: &mut Vec<&'v Value>) {
+fn taken_apart<'v>(field: &MappedField, found: Vec<&'v Value>) -> Vec<&'v Value> {
+    match field.kind {
+        Kind::GeoPoint => found.into_iter().flat_map(points_in).collect(),
+        _ => found.into_iter().flat_map(leaves).collect(),
+    }
+}
+
+fn leaves(value: &Value) -> Vec<&Value> {
     match value {
-        Value::Array(items) => items.iter().for_each(|item| leaves(item, out)),
-        value => out.push(value),
+        Value::Array(items) => items.iter().flat_map(leaves).collect(),
+        value => vec![value],
     }
 }
 
@@ -122,7 +142,7 @@ fn collect<'v>(value: &'v Value, path: &str, out: &mut Vec<&'v Value>) {
 
 fn collect_from<'v>(object: &'v Map<String, Value>, path: &str, out: &mut Vec<&'v Value>) {
     if let Some(value) = object.get(path) {
-        leaves(value, out);
+        out.push(value);
     }
     for (at, _) in path.match_indices('.') {
         if let Some(value) = object.get(&path[..at]) {

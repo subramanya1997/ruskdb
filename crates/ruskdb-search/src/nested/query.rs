@@ -11,6 +11,7 @@ use tantivy::{COLLECT_BLOCK_BUFFER_LEN, DocId, DocSet, Score, SegmentReader, TER
 use super::levels::{Levels, OpenLevel, Way, levels_of};
 use crate::describe::with_names;
 use crate::query::constant::no_match;
+use crate::together::Together;
 
 /// What the score of a document is made of those of its objects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,6 +82,8 @@ pub(crate) struct NestedQuery {
     /// The number of the level of the objects, and their schema.
     pub level: usize,
     pub schema: Schema,
+    /// These objects in all splits.
+    pub together: Arc<Together>,
 }
 
 impl fmt::Debug for NestedQuery {
@@ -104,10 +107,11 @@ impl Query for NestedQuery {
         let Some(level) = levels.level(self.level).map_err(internal)?.cloned() else {
             return Ok(Box::new(Nothing));
         };
-        let searcher = level.stats.searcher();
+        let stats = level.stats.within(&self.together);
+        let searcher = stats.searcher();
         let objects = self.objects.weight(match mode {
             Mode::None => EnableScoring::disabled_from_searcher(searcher),
-            _ => EnableScoring::enabled_from_statistics_provider(&*level.stats, searcher),
+            _ => EnableScoring::enabled_from_statistics_provider(&stats, searcher),
         })?;
         Ok(Box::new(NestedWeight { query: self.clone(), mode, objects, levels, level }))
     }

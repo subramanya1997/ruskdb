@@ -11,6 +11,7 @@ mod routing;
 mod script;
 mod shape;
 mod source;
+mod vectors;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
@@ -26,8 +27,9 @@ pub use mapping::{Dynamic, FieldMapping, Leaf, METADATA, Mapping, Part, TIMESTAM
 pub use nested::NestedPath;
 pub use routing::Routing;
 pub use script::{ScriptSource, StoredScripts};
-pub use shape::{names, parsing, token, unknown_key};
+pub use shape::{flag, flag_text, names, parsing, token, unknown_key};
 pub use source::{KeptSource, SourceFilter, check_mode};
+pub use vectors::DenseVector;
 
 /// The `analysis` section of index settings, in Elasticsearch's shape. The
 /// definitions are kept as written and built by `ruskdb-analysis`.

@@ -3,15 +3,20 @@
 use ruskdb_common::Result;
 use ruskdb_split::read_error;
 use serde_json::Value;
-use tantivy::query::{AllQuery, EnableScoring, Query, Scorer};
+use tantivy::query::{AllQuery, EnableScoring, Query, Scorer, Weight};
 use tantivy::{DocId, DocSet};
 
 use super::single::empty_query;
 use crate::aggs::source::Binding;
 use crate::aggs::tree::Segment;
+use crate::leaf::SplitStats;
 
 /// A query as part of an aggregation.
-pub(crate) struct Matcher(Box<dyn Query>);
+pub(crate) struct Matcher {
+    query: Box<dyn Query>,
+    /// Whether some of its words may be chosen among those of all splits.
+    may_choose: bool,
+}
 
 /// The same on a segment.
 pub(crate) enum Matches {
@@ -23,16 +28,28 @@ impl Matcher {
     pub fn bind(dsl: &Value, binding: &Binding<'_>) -> Result<Self> {
         match dsl.as_object().is_some_and(|query| query.is_empty()) {
             true => Err(empty_query()),
-            false => Ok(Self(binding.ctx.builder.build_on(dsl, binding.occasion)?.query)),
+            false => {
+                let query = binding.ctx.builder.build_on(dsl, binding.occasion)?.query;
+                Ok(Self { query, may_choose: binding.occasion.together.is_needed() })
+            }
         }
     }
 
+    fn weight(&self, split: &SplitStats) -> Result<Box<dyn Weight>> {
+        let scoring = EnableScoring::disabled_from_searcher(split.searcher());
+        self.query.weight(scoring).map_err(crate::leaf::err)
+    }
+
+    /// Has the words chosen, once for all segments.
+    pub fn prepare(&self, split: &SplitStats) -> Result<()> {
+        if self.may_choose { self.weight(split).map(|_| ()) } else { Ok(()) }
+    }
+
     pub fn open(&self, segment: &Segment<'_>) -> Result<Matches> {
-        if self.0.downcast_ref::<AllQuery>().is_some() {
+        if self.query.downcast_ref::<AllQuery>().is_some() {
             return Ok(Matches::All);
         }
-        let scoring = EnableScoring::disabled_from_searcher(segment.split.searcher());
-        let weight = self.0.weight(scoring).map_err(crate::leaf::err)?;
+        let weight = self.weight(segment.split)?;
         Ok(Matches::Some(weight.scorer(segment.reader, 1.0).map_err(read_error)?))
     }
 }

@@ -180,6 +180,17 @@ impl Field {
             Field::Template(name) => Path::new(&name.render(document)?).map(std::borrow::Cow::Owned),
         }
     }
+
+    /// The same, or none if a template says nothing.
+    pub fn path_if_any(&self, document: &Document) -> Result<Option<std::borrow::Cow<'_, Path>>> {
+        match self {
+            Field::Template(name) => match name.render(document)?.as_str() {
+                "" => Ok(None),
+                name => Path::new(name).map(|path| Some(std::borrow::Cow::Owned(path))),
+            },
+            _ => self.path(document).map(Some),
+        }
+    }
 }
 
 /// A value to write, with templates in any of its texts and keys.

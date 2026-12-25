@@ -506,6 +506,42 @@ async fn what_cannot_be_asked_is_refused() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn objects_have_the_id_of_their_document() {
+    let api = shop().await;
+    let count = async |query: Value| {
+        let nested = |query: &Value| json!({ "nested": { "path": "items", "query": query } });
+        let body = json!({ "size": 0, "query": nested(&query), "aggs": { "items": {
+            "nested": { "path": "items" }, "aggs": { "all": { "filter": query } },
+        } } });
+        let answer = api.ok("POST", "/s/_search", body).await;
+        (
+            answer["hits"]["total"]["value"].clone(),
+            answer["aggregations"]["items"]["all"]["doc_count"].clone(),
+        )
+    };
+    for query in [
+        json!({ "ids": { "values": ["0", "2", "none"] } }),
+        json!({ "term": { "_id": "0" } }),
+        json!({ "terms": { "_id": ["0", "2"] } }),
+        json!({ "match": { "_id": "0" } }),
+        json!({ "multi_match": { "query": "0", "fields": ["_id"] } }),
+        json!({ "multi_match": { "query": "0", "fields": ["_id"], "type": "phrase" } }),
+        json!({ "bool": { "must_not": { "ids": { "values": ["1"] } } } }),
+        json!({ "nested": { "path": "items.parts", "query": { "ids": { "values": ["0"] } } } }),
+    ] {
+        let objects = if query["nested"].is_null() { 3 } else { 2 };
+        assert_eq!(count(query.clone()).await, (json!(1), json!(objects)), "{query}");
+    }
+    assert_eq!(count(json!({ "ids": { "values": ["none"] } })).await, (json!(0), json!(0)));
+    for inner in [json!({ "query": "_id:0" }), json!({ "query": "0", "fields": ["_id"] })] {
+        let query = json!({ "nested": { "path": "items", "query": { "query_string": inner } } });
+        let (status, answer) = api.call("POST", "/s/_search", json!({ "query": query })).await;
+        assert_eq!(status, 400, "{answer}");
+        assert!(answer.to_string().contains("[query_string] on [_id] of nested objects"), "{answer}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn aggregations_and_sorting_by_objects() {
     let api = shop().await;
     let ask = async |body: Value| api.call("POST", "/s/_search", body).await;
@@ -543,6 +579,14 @@ async fn aggregations_and_sorting_by_objects() {
         answer["hits"]["hits"].as_array().unwrap().iter().map(|hit| &hit["sort"][0]).collect();
     assert_eq!(sorted, [&json!(3), &json!(i64::MAX), &json!(i64::MAX)], "{answer}");
 
+    // They are weighed against all documents, not against all objects.
+    let red = json!({ "filter": { "match": { "items.t": "red" } }, "aggs": {
+        "s": { "significant_terms": { "field": "items.kw", "min_doc_count": 1 } },
+    } });
+    let (_, answer) = ask(items(json!({ "red": red }))).await;
+    let red = &answer["aggregations"]["i"]["red"]["s"];
+    assert_eq!((&red["doc_count"], &red["bg_count"]), (&json!(3), &json!(3)), "{answer}");
+
     let back = |path: &str| items(json!({ "r": { "reverse_nested": { "path": path } } }));
     let sort = |by: Value| json!({ "sort": [{ "items.q": by }] });
     for (body, reason) in [
@@ -552,7 +596,7 @@ async fn aggregations_and_sorting_by_objects() {
             "can only be used inside a [nested] aggregation",
         ),
         (json!({ "aggs": { "i": { "nested": {} } } }), "Missing [path] field for nested aggregation [i]"),
-        (items(json!({ "s": { "significant_terms": { "field": "items.kw" } } })), "is not supported yet"),
+        (items(json!({ "s": { "significant_text": { "field": "items.t" } } })), "is not supported yet"),
         (
             sort(json!("asc")),
             "it is mandatory to set the [nested] context on the nested sort field: [items.q].",

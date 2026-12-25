@@ -29,6 +29,7 @@ use crate::index_err;
 use crate::nested::{LEVELS_FILE, LevelDirectory, LevelsFile, path_of_links};
 use crate::numbers::{HOT_TABLE_BYTES, table_path};
 use crate::scratch::ScratchDirectory;
+use crate::vectors::{SegmentVectors, vectors_path};
 
 pub(crate) const MAGIC: &[u8; 4] = b"RSK1";
 const FORMAT_VERSION: u32 = 1;
@@ -141,7 +142,11 @@ fn write_split(scratch: &ScratchDirectory, out: &mut impl Write) -> Result<Layou
     names.extend(metas.list_segment_files());
     let tables = metas.segments.iter().map(|segment| table_path(&segment.id().uuid_string()));
     names.extend(tables);
+    names.extend(metas.segments.iter().map(|segment| vectors_path(&segment.id().uuid_string())));
     replay(&index, scratch, &recorder, table_path)?;
+    for segment in &metas.segments {
+        SegmentVectors::open(index.directory(), &segment.id().uuid_string())?;
+    }
     let levels = Path::new(LEVELS_FILE);
     if scratch.has(levels) {
         names.push(levels.to_path_buf());

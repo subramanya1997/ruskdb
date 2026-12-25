@@ -21,6 +21,7 @@ use crate::rescore::Scoring;
 use crate::response::{Hit, InnerResult};
 use crate::restrict::{Ranges, Restricted};
 use crate::service::QueryContext;
+use crate::together::Together;
 use crate::top::{Candidate, Wanted, top};
 
 /// Objects that the hits of a split may show together.
@@ -50,6 +51,8 @@ pub(crate) struct Section {
     from: usize,
     size: usize,
     fetcher: Fetcher,
+    /// These objects in all splits.
+    together: Arc<Together>,
 }
 
 impl Section {
@@ -62,7 +65,15 @@ impl Section {
         let ranking = Ranking::resolve(&request.sort, None, request.track_scores, &level, occasion, 0)?;
         let (from, size) = (request.from, request.size);
         let fetcher = Fetcher::of_objects(root, number, index, &request, explain, named, within, occasion)?;
-        Ok(Self { name, around, level: number, query, ranking, from, size, fetcher })
+        let together = level.among(occasion);
+        Ok(Self { name, around, level: number, query, ranking, from, size, fetcher, together })
+    }
+
+    /// Whether scores are shown, of these objects or of some in them. They are
+    /// even where the clause has no say in the score of the document.
+    pub fn is_scored(&self) -> bool {
+        let shown = self.size > 0 && (self.ranking.scores() || self.fetcher.explains());
+        shown || self.fetcher.scores_objects()
     }
 
     /// The path of the outermost objects that are needed to show these.
@@ -88,7 +99,8 @@ impl Section {
         if let Some(levels) = split.levels()
             && let Some(level) = levels.level(self.level)?
         {
-            let mut finder = Finder::new(self, level, pool)?;
+            let stats = level.stats.within(&self.together);
+            let mut finder = Finder::new(self, level, &stats, pool)?;
             let mut open: Option<(SegmentOrdinal, Option<Way>)> = None;
             for (at, (Candidate { doc, .. }, _)) in hits.iter().enumerate() {
                 if open.as_ref().is_none_or(|(segment, _)| *segment != doc.segment_ord) {
@@ -100,7 +112,7 @@ impl Section {
                 let result = finder.find(way, doc.doc_id)?;
                 found.push((at, way.clone(), result));
             }
-            self.show(level, hits, sources, &mut found, pool)?;
+            self.show(&stats, hits, sources, &mut found, pool)?;
         }
         for (_, hit) in hits.iter_mut() {
             hit.inner.push((self.name.clone(), InnerResult::default()));
@@ -117,7 +129,7 @@ impl Section {
     /// Loads what is wanted of the objects that were found.
     fn show(
         &self,
-        level: &OpenLevel,
+        stats: &SplitStats,
         hits: &[(&Candidate, &mut Hit)],
         sources: &[Source],
         found: &mut [(usize, Way, Found)],
@@ -144,14 +156,7 @@ impl Section {
                 };
                 let source = &sources[*at];
                 let object = source.at(&hit.nested);
-                self.fetcher.load_object(
-                    &level.stats,
-                    candidate,
-                    source,
-                    object.as_ref(),
-                    &mut opened,
-                    hit,
-                )?;
+                self.fetcher.load_object(stats, candidate, source, object.as_ref(), &mut opened, hit)?;
                 inner.push((&*candidate, hit, source.clone()));
             }
         }
@@ -159,7 +164,7 @@ impl Section {
             inner.sort_by_key(|(candidate, ..)| candidate.doc);
             let sources: Vec<Source> = inner.iter().map(|(_, _, source)| source.clone()).collect();
             let mut inner: Vec<_> = inner.into_iter().map(|(candidate, hit, _)| (candidate, hit)).collect();
-            self.fetcher.account_for(&level.stats, &mut inner, &sources, pool)?;
+            self.fetcher.account_for(stats, &mut inner, &sources, pool)?;
         }
         Ok(())
     }
@@ -190,16 +195,22 @@ struct Found {
 struct Finder<'a> {
     section: &'a Section,
     level: &'a OpenLevel,
+    stats: &'a SplitStats,
     pool: &'a rayon::ThreadPool,
     weight: Box<dyn Weight>,
     open: Option<(SegmentOrdinal, Box<dyn Scorer>)>,
 }
 
 impl<'a> Finder<'a> {
-    fn new(section: &'a Section, level: &'a OpenLevel, pool: &'a rayon::ThreadPool) -> Result<Self> {
-        let scoring = EnableScoring::enabled_from_statistics_provider(&*level.stats, level.stats.searcher());
+    fn new(
+        section: &'a Section,
+        level: &'a OpenLevel,
+        stats: &'a SplitStats,
+        pool: &'a rayon::ThreadPool,
+    ) -> Result<Self> {
+        let scoring = EnableScoring::enabled_from_statistics_provider(stats, stats.searcher());
         let weight = section.query.weight(scoring).map_err(err)?;
-        Ok(Self { section, level, pool, weight, open: None })
+        Ok(Self { section, level, stats, pool, weight, open: None })
     }
 
     fn find(&mut self, way: &Way, parent: DocId) -> Result<Found> {
@@ -213,7 +224,7 @@ impl<'a> Finder<'a> {
             let segment = self.level.segment(way).segment_id();
             let query = Restricted::to_docs(query.box_clone(), Ranges::from_iter([(segment, range)]));
             let wanted = Wanted { ranking, collapse: None, k: depth, base: 0 };
-            let found = top(&self.level.stats, &query, &wanted, self.pool, true)?;
+            let found = top(self.stats, &query, &wanted, self.pool, true)?;
             let objects = found.hits.into_iter().skip(*from).map(|hit| (hit, Hit::default())).collect();
             let total = found.matched.unwrap_or_default();
             return Ok(Found { total, max_score: found.max_score, objects });

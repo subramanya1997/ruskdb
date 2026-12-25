@@ -32,6 +32,7 @@ impl Building<'_> {
             return Err(unfit(format!("[nested] failed to find nested object under path [{path}]")));
         };
         let inside = Building::new(level, self.occasion, self.spent);
+        let together = inside.splits().clone();
         let objects = inside.clause(clause)?;
         let inside = inside.done(objects);
         if let Some((name, mut request)) = asked {
@@ -53,6 +54,7 @@ impl Building<'_> {
             around: self.index.level(),
             level: level.level().unwrap_or_default(),
             schema: level.mapper().schema().clone(),
+            together,
         };
         self.spent.nested.borrow_mut().push(query.clone());
         self.finish(&options, Box::new(query))

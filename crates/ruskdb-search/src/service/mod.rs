@@ -2,11 +2,13 @@
 
 mod capabilities;
 mod contexts;
+mod everywhere;
 mod failures;
 mod finish;
 mod gather;
 mod inner;
 mod maintenance;
+mod nearest;
 mod possible;
 mod snapshot;
 mod suggestions;
@@ -15,7 +17,7 @@ mod vectors;
 mod vocabulary;
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -28,15 +30,18 @@ use serde_json::Value;
 use tantivy::{Executor, Index, ReloadPolicy, Searcher};
 use tokio::sync::OnceCell;
 
+use self::everywhere::Everywhere;
 use crate::aggs;
 use crate::leaf::SplitStats;
 use crate::nested::levels::Levels;
+use crate::query::mishap::Mishap;
 use crate::query::{QueryBuilder, changes_with_time};
 use crate::ranking::SortValue;
 use crate::request::{SearchRequest, SourceFilter, StoredFields, TrackTotal};
 use crate::response::{Hit, SearchResponse};
 use crate::restrict::IdHashes;
 use crate::suggest::Vocabulary;
+use crate::together::{Split, Together};
 use crate::turn;
 
 pub use capabilities::FieldsAsked;
@@ -98,6 +103,8 @@ impl Default for SearchConfig {
 }
 
 pub(crate) struct QueryContext {
+    /// Another one each time a mapping or a setting has changed.
+    pub number: u64,
     pub config: IndexConfig,
     pub builder: Arc<QueryBuilder>,
     /// The same for nested objects, by their numbers, as if they were the
@@ -105,20 +112,24 @@ pub(crate) struct QueryContext {
     pub levels: Vec<Arc<QueryContext>>,
     /// The fields whose values are copied to another, by that one.
     copies: BTreeMap<String, Vec<String>>,
+    /// Fields that sources are returned without unless they are asked for.
+    pub long_fields: Vec<String>,
 }
 
 impl QueryContext {
     fn new(config: &IndexConfig) -> Result<Self> {
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        let number = LAST.fetch_add(1, Relaxed);
         let builder = Arc::new(QueryBuilder::for_index(config)?);
         let levels = builder.mapper().levels().iter().filter_map(|level| {
             let config = IndexConfig { mapping: config.mapping.of_objects(&level.path), ..config.clone() };
-            Some(Arc::new(Self::with(config, builder.inside(&level.path)?.clone(), Vec::new())))
+            Some(Arc::new(Self::with(number, config, builder.inside(&level.path)?.clone(), Vec::new())))
         });
         let levels = levels.collect();
-        Ok(Self::with(config.clone(), builder, levels))
+        Ok(Self::with(number, config.clone(), builder, levels))
     }
 
-    fn with(config: IndexConfig, builder: Arc<QueryBuilder>, levels: Vec<Arc<Self>>) -> Self {
+    fn with(number: u64, config: IndexConfig, builder: Arc<QueryBuilder>, levels: Vec<Arc<Self>>) -> Self {
         let mut copies: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for leaf in config.mapping.leaves() {
             let targets = leaf.field.options.get("copy_to").and_then(Value::as_array);
@@ -126,7 +137,12 @@ impl QueryContext {
                 copies.entry(target.to_string()).or_default().push(leaf.path.clone());
             }
         }
-        Self { config, builder, levels, copies }
+        let long = config.mapping.leaves().into_iter().filter(|leaf| crate::fetch::is_long(leaf.field.kind));
+        let long_fields = match builder.mapper().system_fields() {
+            Some(_) => long.map(|leaf| leaf.path).collect(),
+            None => Vec::new(),
+        };
+        Self { number, config, builder, levels, copies, long_fields }
     }
 
     /// A setting of the index that is a number, which may be given as text.
@@ -273,11 +289,13 @@ struct Moment<'a> {
     now: i128,
     /// What the last hit of the page before was ranked by.
     after: Option<&'a [SortValue]>,
+    /// The splits of all indexes, where scores go by them together.
+    everywhere: Option<&'a Everywhere<'a>>,
 }
 
 impl Moment<'_> {
     fn begin() -> Self {
-        Self { started: Instant::now(), now: crate::query::now(), after: None }
+        Self { started: Instant::now(), now: crate::query::now(), after: None, everywhere: None }
     }
 }
 
@@ -502,11 +520,11 @@ impl SearchService {
                     let reader =
                         index.reader_builder().reload_policy(ReloadPolicy::Manual).try_into().map_err(err)?;
                     let searcher = reader.searcher();
-                    let mut stats = SplitStats::new(searcher.clone())?;
+                    let mut split = Split::new(searcher.clone())?;
                     if let Some(levels) = Levels::open(&directory, &searcher, &mapper, Some(pool))? {
-                        stats = stats.with(levels);
+                        split = split.with(levels);
                     }
-                    Ok::<_, Error>((searcher, Arc::new(stats), directory))
+                    Ok::<_, Error>((searcher, Arc::new(SplitStats::of(split)), directory))
                 })
                 .await
                 .map_err(join_err)??;
@@ -519,6 +537,23 @@ impl SearchService {
             })
             .await
             .map_err(|e: Arc<Error>| (*e).clone())
+    }
+
+    /// Makes splits known to each other, see [`Together::open`].
+    async fn open_together(
+        &self,
+        together: &Arc<Together>,
+        splits: Vec<Arc<Split>>,
+        others: Vec<Arc<Split>>,
+        pool: &Arc<rayon::ThreadPool>,
+        mishap: &Mishap,
+    ) -> Result<()> {
+        let (pool, mishap) = (pool.clone(), mishap.clone());
+        if !together.looks_inside() {
+            return together.open(splits, others, pool, mishap);
+        }
+        let together = together.clone();
+        self.compute(move || together.open(splits, others, pool, mishap)).await?
     }
 
     /// A turn at keeping a thread waiting for the bucket. It goes with the
@@ -674,6 +709,8 @@ impl SearchService {
         }
         let aggs = request.aggs.as_ref().map(aggs::Request::parse).transpose()?.map(Arc::new);
         let aggs = aggs.as_ref();
+        let looked_up = self.looked_up(request, scope.expand).await?;
+        let request = looked_up.as_ref().unwrap_or(request);
         self.settled(scope, || async {
             let moment = Moment::begin();
             let parts = self.parts(scope).await?;

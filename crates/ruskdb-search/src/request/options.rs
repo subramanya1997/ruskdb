@@ -152,6 +152,13 @@ impl Rescore {
         }
     }
 
+    pub fn query_mut(&mut self) -> Option<&mut Value> {
+        match &mut self.by {
+            Rescorer::Query { query, .. } => Some(query),
+            Rescorer::Script(_) => None,
+        }
+    }
+
     pub(super) fn list(value: &Value) -> Result<Vec<Self>> {
         /// Passes over the best hits one search may ask for.
         const MAX_PASSES: usize = 16;
@@ -504,12 +511,8 @@ pub(super) fn source(value: &Value) -> Result<(bool, Option<SourceFilter>)> {
         other => {
             // Where fields are named, a flag may be given as text.
             let mut filter = SourceFilter::from_json(other)?;
-            let vectors = other.as_object().and_then(|options| options.get("exclude_vectors"));
-            if vectors.is_some() {
-                return Err(Error::invalid("[exclude_vectors] is not supported yet"));
-            }
             filter.includes.retain(|name| !name.is_empty());
-            Ok((true, Some(filter).filter(|f| !f.includes.is_empty() || !f.excludes.is_empty())))
+            Ok((true, Some(filter).filter(|f| f.chooses() || f.exclude_vectors.is_some())))
         }
     }
 }

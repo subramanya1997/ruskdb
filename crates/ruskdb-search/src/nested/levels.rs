@@ -13,6 +13,7 @@ use tantivy::index::SegmentId;
 use tantivy::{DocId, Executor, ReloadPolicy, Searcher, SegmentOrdinal, SegmentReader};
 
 use crate::leaf::SplitStats;
+use crate::together::Split;
 
 /// Queries are given a searcher and nothing else, so what belongs to one is
 /// found by where it is in memory. Only splits with nested objects are here.
@@ -114,6 +115,14 @@ impl Levels {
         &self.documents
     }
 
+    /// The objects at a path, if there are any.
+    pub fn at(&self, path: &str) -> Result<Option<&Arc<OpenLevel>>> {
+        match self.mapper.levels().iter().position(|level| *level.path == *path) {
+            Some(number) => self.level(number),
+            None => Ok(None),
+        }
+    }
+
     /// The objects of a level, if there are any. Call from a blocking thread.
     pub fn level(&self, number: usize) -> Result<Option<&Arc<OpenLevel>>> {
         let Some(Some((held, opened))) = self.levels.get(number) else { return Ok(None) };
@@ -143,7 +152,7 @@ impl Levels {
             })?;
             segments.insert(around, (ordinal, held.links(segment)?));
         }
-        let stats = Arc::new(SplitStats::new(searcher)?.within(self));
+        let stats = Arc::new(SplitStats::of(Split::new(searcher)?.among(self)));
         Ok(Some(opened.get_or_init(|| Arc::new(OpenLevel { stats, segments }))))
     }
 

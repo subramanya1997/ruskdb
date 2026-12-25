@@ -86,19 +86,19 @@ impl WriteField {
         })
     }
 
-    /// The map that holds the value and its key there. Keys with dots in them
-    /// win over nested objects. Objects on the way are made if `create` says
-    /// so; otherwise there is no such place.
+    /// The map that holds the value and its key there. Where the path does not
+    /// lead to another object, all that is left of it may be a key with dots.
+    /// Objects on the way are made if `create` says so; otherwise there is no
+    /// such place.
     fn place(&self, vm: &mut Vm, create: bool) -> Result<Option<(Rc<Map>, Value)>> {
         let path = self.path()?;
         let Some(mut map) = as_map(&self.root).cloned() else { return Ok(None) };
-        if map.get_str(&path).is_some() {
-            return Ok(Some((map, Value::str(path))));
-        }
         let parts = segments(&path);
+        let mut rest = path.as_str();
         for (at, part) in parts.iter().enumerate().take(parts.len() - 1) {
             let next = match map.get_str(part) {
                 Some(Value::Map(next)) if !next.set => next,
+                _ if map.get_str(rest).is_some() => return Ok(Some((map, Value::str(rest)))),
                 None | Some(Value::Null) if create => {
                     let next = Map::new(MapKind::Hash);
                     maps::insert(vm, &map, Value::str(*part), Value::Map(next.clone()))?;
@@ -114,6 +114,7 @@ impl WriteField {
                 _ => return Ok(None),
             };
             map = next;
+            rest = &rest[part.len() + 1..];
         }
         Ok(Some((map, Value::str(parts[parts.len() - 1]))))
     }
@@ -544,7 +545,7 @@ fn install_metadata(b: &mut Builder) {
         ($($functions:ident $class:ident;)*) => {
             $(b.class(types::$functions).fixed("Metadata metadata()", |vm, _| {
                 Ok(Value::obj(Metadata { ctx: vm.globals.subject.clone(), class: types::$class }))
-            });)*
+            }).returning(types::$class);)*
         };
     }
     metadata! {

@@ -42,6 +42,11 @@ impl From {
         }
     }
 
+    /// Whether it is the same for every document.
+    pub fn is_fixed(&self) -> bool {
+        matches!(self, From::Value(Source::Fixed(_)))
+    }
+
     /// The value. A missing field is as good as null if that is allowed.
     pub fn get(&self, document: &Document, ignore_missing: bool) -> Result<Value> {
         match self {
@@ -85,7 +90,8 @@ impl Processor for Set {
             return Ok(Flow::Next);
         }
         let value = self.value.get(document, self.ignore_empty)?;
-        if !(self.ignore_empty && is_empty(&value)) {
+        // What is written there as it is was meant, also if it is nothing.
+        if !(self.ignore_empty && !self.value.is_fixed() && is_empty(&value)) {
             document.set(&path, value)?;
         }
         Ok(Flow::Next)
@@ -157,21 +163,23 @@ pub fn rename(options: &mut Options, _: &mut Making) -> Made {
 
 impl Processor for Rename {
     fn run(&self, document: &mut Document, _: &mut Run) -> Result<Flow, Failed> {
-        let path = self.field.path(document)?;
-        if !document.has_in_range(&path)? {
+        let path = self.field.path_if_any(document)?;
+        let there = path.as_ref().map_or(Ok(false), |path| document.has_in_range(path))?;
+        let Some(path) = path.as_ref().filter(|_| there) else {
+            let name = path.map(|path| path.text.clone()).unwrap_or_default();
             return match self.ignore_missing {
                 true => Ok(Flow::Next),
-                false => Err(illegal(format!("field [{}] doesn't exist", path.text)).into()),
+                false => Err(illegal(format!("field [{name}] doesn't exist")).into()),
             };
-        }
+        };
         let target = self.target.path(document)?;
         if !self.overrides && document.has_in_range(&target)? {
             return Err(illegal(format!("field [{}] already exists", target.text)).into());
         }
-        let value = document.remove(&path)?;
+        let value = document.remove(path)?;
         if let Err(why) = document.set(&target, value.clone()) {
             // The field goes back to where it was.
-            document.set(&path, value)?;
+            document.set(path, value)?;
             return Err(why.into());
         }
         Ok(Flow::Next)

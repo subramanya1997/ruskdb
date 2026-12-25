@@ -120,6 +120,31 @@ fn objects_further_out_have_what_is_included_once() {
 }
 
 #[test]
+fn a_word_comes_once_in_each_object() {
+    let mapper = mapper(json!({
+        "k": { "type": "keyword" },
+        "a": { "type": "nested", "include_in_root": true, "properties": {
+            "k": { "type": "keyword" },
+            "b": { "type": "nested", "include_in_parent": true, "properties": { "k": { "type": "keyword" } } },
+        } },
+    }));
+    let doc = json!({ "k": ["x", "x"], "a": [
+        { "k": ["x", "y", "x"], "b": [{ "k": ["x", "x"] }, { "k": ["z", "x", "z"] }] },
+        { "k": "x", "b": { "k": "x" } },
+        { "k": ["y", "x"] },
+    ] });
+    let built = build(&mapper, doc);
+    let of = |path, field| objects(&mapper, &built, path, field);
+    let words = |parent: u32, words: &[&str]| (parent, words.iter().map(|word| json!(word)).collect());
+    assert_eq!(of("a", "a.k"), [words(0, &["x", "y"]), words(0, &["x"]), words(0, &["y", "x"])]);
+    assert_eq!(of("a.b", "a.b.k"), [words(0, &["x"]), words(0, &["z", "x"]), words(1, &["x"])]);
+    // What is included is that of several objects, and comes once as well.
+    assert_eq!(of("a", "a.b.k"), [words(0, &["x", "z"]), words(0, &["x"]), words(0, &[])]);
+    assert_eq!(values(&mapper, &built.doc, "k"), ["x"]);
+    assert_eq!(values(&mapper, &built.doc, "a.k"), ["x", "y"]);
+}
+
+#[test]
 fn there_is_a_limit_to_objects_and_to_levels() {
     let nested = json!({ "properties": { "a": { "type": "nested", "properties": {
         "b": { "type": "nested" },
