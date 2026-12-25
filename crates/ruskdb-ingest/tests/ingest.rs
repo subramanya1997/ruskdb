@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use ruskdb_common::Error;
-use ruskdb_ingest::{DocInput, PreparedBatch, Together};
+use ruskdb_ingest::{DocInput, PreparedBatch, Terms, Together};
 use ruskdb_split::DocMapper;
 use ruskdb_testkit::{LogGenerator, TestCluster, logs_config};
 use serde_json::json;
@@ -182,7 +182,7 @@ async fn writes_that_belong_together_become_one_commit_at_once() {
     let together = Together::of(3);
     let write = |n: usize| {
         let docs = vec![DocInput { raw: format!("{{\"status\":{n}}}"), ..Default::default() }; n];
-        cluster.ingest.write_together("logs", docs, Some(&together))
+        cluster.ingest.write_on("logs", docs, Terms { together: Some(&together), ..Default::default() })
     };
     let (one, two, three) = tokio::join!(write(1), write(2), write(3));
     assert_eq!([one, two, three].map(|items| items.unwrap().len()), [1, 2, 3]);

@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use ruskdb_common::{Error, Problem, Result};
-use ruskdb_ingest::{DocInput, ItemResult, Outcome, Together};
+use ruskdb_ingest::{DocInput, ItemResult, Outcome, Terms, Together};
 use ruskdb_metastore::names::Destination;
 use ruskdb_search::Hit;
 
@@ -134,17 +134,15 @@ impl Run {
         docs: Vec<DocInput>,
         together: Option<&Together>,
     ) -> Result<Vec<ItemResult>> {
-        let request = &self.operation.request;
-        if !matches!(request.kind, Kind::Copy(_)) {
-            // Another index of the same name may well have a document with
-            // the same id and the same numbers.
-            let now = self.node.manifest(index).await?;
-            if self.snapshot.uuid_of(index) != Some(now.uuid.as_str()) {
-                return Err(Error::NotFound(format!("index [{index}]")));
-            }
-        }
         self.check_copies(index, docs.len()).await?;
-        self.node.write_together(index, docs, request.may_create, together).await
+        if let Kind::Copy(_) = self.operation.request.kind {
+            let terms = Terms { uuid: None, together };
+            return self.node.write_on(index, docs, self.operation.request.may_create, terms).await;
+        }
+        // Not to an index that has got the name since, nor to create one.
+        let missing = || Error::NotFound(format!("index [{index}]"));
+        let uuid = Some(self.snapshot.uuid_of(index).ok_or_else(missing)?);
+        self.node.write_on(index, docs, false, Terms { uuid, together }).await
     }
 
     /// There is one copy of the data that anybody here knows of.

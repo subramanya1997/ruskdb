@@ -18,13 +18,18 @@ struct Api {
 }
 
 fn node_on(bucket: &str) -> Api {
+    trusting(bucket, Duration::ZERO)
+}
+
+/// A node that takes what it knows about an index for true for so long.
+fn trusting(bucket: &str, manifest_staleness: Duration) -> Api {
     let scratch = tempfile::tempdir().unwrap();
     let mut config = NodeConfig::new(bucket);
     config.ingest.data_dir = scratch.path().into();
     config.ingest.commit_interval = Duration::from_millis(5);
     config.ingest.writer_threads = 1;
     config.ingest.writer_memory_bytes = 32 << 20;
-    config.search.manifest_staleness = Duration::ZERO;
+    config.search.manifest_staleness = manifest_staleness;
     let node = Node::open(config).unwrap();
     Api { router: api::router(node.clone()), node, _scratch: scratch }
 }
@@ -195,6 +200,32 @@ async fn never_overwrites_what_has_changed_meanwhile() {
         tokio::join!(one.ok("POST", "/a/_delete_by_query?conflicts=proceed&scroll_size=50", query), again);
     assert_eq!(one.count("a", json!({ "term": { "again": true } })).await, 40, "{deleted}");
     assert_eq!(one.count("a", all()["query"].clone()).await, 40);
+}
+
+/// The new index has the same ids, with the same sequence numbers.
+#[tokio::test(flavor = "multi_thread")]
+async fn never_touches_an_index_made_again_through_another_node() {
+    let bucket = tempfile::tempdir().unwrap();
+    let bucket = format!("file://{}", bucket.path().display());
+    let (one, other) = (trusting(&bucket, Duration::from_secs(60)), node_on(&bucket));
+    for (index, operation) in [("a", "_delete_by_query"), ("b", "_update_by_query")] {
+        one.fill(index, 6).await;
+        let slowly = "wait_for_completion=false&scroll_size=1&requests_per_second=0.01&conflicts=proceed";
+        let begun = one.ok("POST", &format!("/{index}/{operation}?{slowly}"), all()).await;
+        let task = begun["task"].as_str().unwrap();
+        while one.ok("GET", &format!("/_tasks/{task}"), Value::Null).await["task"]["status"]["batches"] == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        other.ok("DELETE", &format!("/{index}"), Value::Null).await;
+        other.fill(index, 6).await;
+        one.ok("POST", &format!("/_reindex/{task}/_rethrottle?requests_per_second=-1"), Value::Null).await;
+        one.ok("GET", &format!("/_tasks/{task}?wait_for_completion=true"), Value::Null).await;
+        for id in 0..6 {
+            let now = other.call("GET", &format!("/{index}/_doc/{id}"), Value::Null).await.1;
+            assert_eq!((&now["found"], &now["_version"]), (&json!(true), &json!(1)), "{operation}: {now}");
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

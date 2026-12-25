@@ -198,6 +198,16 @@ pub struct ItemResult {
     pub seq_no: u64,
 }
 
+/// What else goes for a write.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Terms<'a> {
+    /// The index it is for, and no other that has got the same name since. It
+    /// may well have a document with the same id and the same numbers.
+    pub uuid: Option<&'a str>,
+    /// Other writes that it belongs to.
+    pub together: Option<&'a Together>,
+}
+
 /// Writes that are meant for one commit. It begins when the last of them has
 /// arrived, without waiting for others that may come within the interval. If
 /// one never arrives, the interval ends as usual.
@@ -492,15 +502,14 @@ impl IngestService {
     /// Writes, deletes and updates documents, in any number, and returns what
     /// became of each once that is durable and visible to search.
     pub async fn write(&self, index: &str, docs: Vec<DocInput>) -> Result<Vec<ItemResult>> {
-        self.write_together(index, docs, None).await
+        self.write_on(index, docs, Terms::default()).await
     }
 
-    /// Writes documents, `together` with those of other calls.
-    pub async fn write_together(
+    pub async fn write_on(
         &self,
         index: &str,
         docs: Vec<DocInput>,
-        together: Option<&Together>,
+        terms: Terms<'_>,
     ) -> Result<Vec<ItemResult>> {
         // Looked up afresh before saying no: it may be allowed again.
         if let Some(known) = self.inner.metastore.cached(index).filter(|known| !known.deleted)
@@ -510,7 +519,7 @@ impl IngestService {
         }
         let docs = Arc::new(docs);
         for last in (0..MAX_PREPARATIONS).rev().map(|left| left == 0) {
-            let (mapper, batch) = self.prepare(index, &docs).await?;
+            let (mapper, batch) = self.prepare(index, terms.uuid, &docs).await?;
             // Refused by the mapping, which may be that of an index deleted
             // and recreated through another node a moment ago.
             if !last && batch.num_valid() < docs.len() {
@@ -519,7 +528,7 @@ impl IngestService {
                     continue;
                 }
             }
-            match self.carry_out(index, batch, together).await {
+            match self.carry_out(index, batch, terms.together).await {
                 Err(Error::Unavailable(_)) if !last && !Arc::ptr_eq(&self.mapper(index).await?, &mapper) => {}
                 result => return result,
             }
@@ -528,10 +537,11 @@ impl IngestService {
     }
 
     /// Prepares documents, after adding to the mapping what they bring that
-    /// is new.
+    /// is new. `meant` is the uuid of the only index they are for.
     async fn prepare(
         &self,
         index: &str,
+        meant: Option<&str>,
         docs: &Arc<Vec<DocInput>>,
     ) -> Result<(Arc<DocMapper>, PreparedBatch)> {
         let mut refused = Arc::new(HashMap::new());
@@ -539,6 +549,9 @@ impl IngestService {
             let handle = self.indexer(index).await?;
             let (uuid, mapper) = (handle.uuid.clone(), handle.mappers.now());
             drop(handle);
+            if meant.is_some_and(|meant| meant != uuid) {
+                return Err(Error::NotFound(format!("index [{index}]")));
+            }
             // Parsing and analysis are CPU-bound; keep them off the reactor.
             let batch = {
                 let (mapper, docs, refused) = (mapper.clone(), docs.clone(), refused.clone());
