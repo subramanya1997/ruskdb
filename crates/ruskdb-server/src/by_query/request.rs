@@ -7,6 +7,7 @@ use ruskdb_search::request::{self, StoredFields, time_value};
 use ruskdb_search::{Params, SearchRequest, TrackTotal};
 use serde_json::{Map, Value};
 
+use crate::api::check_pipeline;
 use crate::streams::Goal;
 
 /// Documents in a page, unless the request says otherwise.
@@ -74,6 +75,9 @@ pub(crate) struct Request {
     pub script: Option<Asked>,
     /// Whether the versions they have are of concern to it.
     pub tells_versions: bool,
+    /// The pipeline to run over what is written, in place of the one that
+    /// the index has.
+    pub pipeline: Option<String>,
 }
 
 /// What all operations can be told.
@@ -322,9 +326,6 @@ impl Request {
         };
         let conflicts = params.get("conflicts").or(conflicts.as_deref()).unwrap_or("abort");
         let options = Options::read(params, max, proceeds(conflicts)?)?;
-        if params.get("pipeline").is_some_and(|name| name != "_none") {
-            return Err(Error::invalid("[pipeline] is not supported yet"));
-        }
         if let Some(size) = params.int("scroll_size")? {
             search.size = usize::try_from(size).map_err(|_| {
                 Error::invalid(format!("[size] parameter cannot be negative, found [{size}]"))
@@ -359,13 +360,26 @@ impl Request {
             wrong.push("can't specify both manual and automatic slicing at the same time".into());
         }
         let (first, tells_versions) = (search.terminate_after, search.version);
+        let pipeline = params.get("pipeline").map(str::to_string);
+        check_pipeline(pipeline.as_deref(), &mut wrong);
         let mut search = all_found(search, &mut wrong)?;
         request::invalid(&wrong)?;
         if kind == Kind::Delete {
             (search.include_source, search.source_filter) = (false, None);
         }
         let (indexes, may_create) = (indexes.to_string(), false);
-        Ok(Self { kind, indexes, expand, search, first, options, may_create, script, tells_versions })
+        Ok(Self {
+            kind,
+            indexes,
+            expand,
+            search,
+            first,
+            options,
+            may_create,
+            script,
+            tells_versions,
+            pipeline,
+        })
     }
 }
 
@@ -427,6 +441,8 @@ mod tests {
             let found = refused(Kind::Update, &[], &json!({ "script": script }));
             assert!(found.contains(why), "{found}");
         }
-        assert!(refused(Kind::Update, &[("pipeline", "p")], &json!({})).contains("not supported yet"));
+        let wrong = refused(Kind::Update, &[("pipeline", "")], &json!({}));
+        assert!(wrong.contains("1: pipeline cannot be an empty string;"), "{wrong}");
+        assert_eq!(read(Kind::Update, &[("pipeline", "p")], json!({})).unwrap().pipeline.unwrap(), "p");
     }
 }

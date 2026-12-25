@@ -24,7 +24,7 @@ use self::reading::Making;
 use super::Span;
 use super::automaton::Matcher;
 use super::intervals::Intervals;
-use crate::fuzzy::ScoredFuzzyQuery;
+use crate::fuzzy::Near;
 
 /// A match in a text, in bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -131,7 +131,7 @@ enum Test {
     Is(u32),
     AnyOf(HashSet<u32>),
     Like(Arc<Matcher>),
-    Near(ScoredFuzzyQuery),
+    Near(Near),
     Between(Bound<String>, Bound<String>),
 }
 

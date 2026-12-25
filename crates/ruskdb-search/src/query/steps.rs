@@ -1,5 +1,7 @@
 //! One step of a typed text: a word and everything that may stand for it.
 
+use std::sync::Arc;
+
 use ruskdb_analysis::{Expansion, Piece};
 use ruskdb_common::Result;
 use tantivy::Term;
@@ -13,11 +15,13 @@ use super::telling::{BegunQuery, BestOf};
 use crate::fuzzy::{MAX_EXPANSIONS, ScoredFuzzyQuery};
 use crate::phrase::PrunedPhraseQuery;
 use crate::term::CachedTermQuery;
+use crate::together::Together;
 
 /// Finds single words in a field of text.
 pub(super) struct Finder<'a, 'm> {
     pub field: Field,
     pub matching: &'a Matching<'m>,
+    pub splits: &'a Arc<Together>,
     /// What the analyzers of the documents and of the query add to each
     /// word, which is not in the index.
     pub indexed: Option<Expansion>,
@@ -71,7 +75,7 @@ impl Finder<'_, '_> {
                 _ => (min..=max).contains(&length).then(|| text.to_string()),
             };
             return match typed {
-                Some(prefix) => Box::new(ScoredFuzzyQuery::prefix(self.term(&prefix))),
+                Some(prefix) => Box::new(ScoredFuzzyQuery::prefix(self.term(&prefix), self.splits)),
                 None => Box::new(EmptyQuery),
             };
         }
@@ -80,7 +84,7 @@ impl Finder<'_, '_> {
             0 => self.exactly(text),
             // Near misses score like the words they turn out to be, a
             // little lower per edit, so exact matches rank first.
-            _ => self.matching.near(self.term(text), edits),
+            _ => self.matching.near(self.term(text), edits, self.splits),
         }
     }
 

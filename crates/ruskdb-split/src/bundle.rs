@@ -28,6 +28,7 @@ use crate::directory::RecordingDirectory;
 use crate::index_err;
 use crate::numbers::{HOT_TABLE_BYTES, table_path};
 use crate::scratch::ScratchDirectory;
+use crate::vectors::{SegmentVectors, vectors_path};
 
 pub(crate) const MAGIC: &[u8; 4] = b"RSK1";
 const FORMAT_VERSION: u32 = 1;
@@ -140,6 +141,7 @@ fn write_split(scratch: &ScratchDirectory, out: &mut impl Write) -> Result<Layou
     names.extend(metas.list_segment_files());
     let tables = metas.segments.iter().map(|segment| table_path(&segment.id().uuid_string()));
     names.extend(tables);
+    names.extend(metas.segments.iter().map(|segment| vectors_path(&segment.id().uuid_string())));
     names.retain(|name| scratch.has(name));
     names.sort();
 
@@ -157,6 +159,7 @@ fn write_split(scratch: &ScratchDirectory, out: &mut impl Write) -> Result<Layou
         if scratch.get_file_handle(&table).is_ok_and(|table| table.len() as u64 <= HOT_TABLE_BYTES) {
             recorder.atomic_read(&table).map_err(index_err)?;
         }
+        SegmentVectors::open(index.directory(), &segment.segment_id().uuid_string())?;
     }
     let recorded = recorder.take();
     drop(searcher);

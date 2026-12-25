@@ -314,7 +314,7 @@ fn only_what_is_asked_for_is_in_the_schema() {
     };
     let whole_numbers = json!({
         "name": "f", "type": "i64",
-        "options": { "indexed": true, "fieldnorms": true, "fast": true, "stored": false },
+        "options": { "indexed": true, "fieldnorms": false, "fast": true, "stored": false },
     });
     let ends = |kind: &str| {
         let options = json!({ "indexed": false, "fieldnorms": false, "fast": true, "stored": false });
@@ -355,6 +355,24 @@ fn only_what_is_asked_for_is_in_the_schema() {
         let mut field = json!({ "type": "flattened" });
         field.as_object_mut().unwrap().extend(options.as_object().unwrap().clone());
         let wanted = json!([text("f", indexing.clone(), fast), text("f..keyed", indexing, fast)]);
+        assert_eq!(schema_of(json!({ "properties": { "f": field } })), wanted, "{options}");
+    }
+    let column = &ends("i64")[0];
+    let cells = json!({
+        "name": "f..cells", "type": "u64",
+        "options": { "indexed": true, "fieldnorms": false, "fast": false, "stored": false },
+    });
+    let mut nothing = column.clone();
+    nothing["options"]["fast"] = false.into();
+    for (options, wanted) in [
+        (json!({}), json!([column, cells])),
+        (json!({ "index": false }), json!([column])),
+        // What is found by its cell is compared with the column.
+        (json!({ "doc_values": false }), json!([column, cells])),
+        (json!({ "doc_values": false, "index": false }), json!([nothing])),
+    ] {
+        let mut field = json!({ "type": "geo_point" });
+        field.as_object_mut().unwrap().extend(options.as_object().unwrap().clone());
         assert_eq!(schema_of(json!({ "properties": { "f": field } })), wanted, "{options}");
     }
 }

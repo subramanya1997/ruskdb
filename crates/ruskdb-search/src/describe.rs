@@ -9,6 +9,7 @@ use tantivy::query::{
 use tantivy::schema::{Field, Schema, Type};
 
 use crate::fuzzy::ScoredFuzzyQuery;
+use crate::knn::{NearestQuery, VectorQuery};
 use crate::phrase::PrunedPhraseQuery;
 use crate::query::constant::ConstantQuery;
 use crate::query::pattern::PatternQuery;
@@ -184,7 +185,7 @@ fn with_parts(query: &dyn Query, schema: &Schema) -> Described {
         return Described::new("PhrasePrefixQuery", phrase(&query.phrase_terms(), "*", schema));
     }
     if let Some(query) = query.downcast_ref::<ScoredFuzzyQuery>() {
-        let end = if query.is_prefix() { "*" } else { "~" };
+        let end = if query.near().is_prefix() { "*" } else { "~" };
         return Described::new("FuzzyQuery", term(query.term(), schema) + end);
     }
     if let Some(query) = query.downcast_ref::<BegunQuery>() {
@@ -215,6 +216,12 @@ fn with_parts(query: &dyn Query, schema: &Schema) -> Described {
     }
     if let Some(text) = positions_text(query, schema) {
         return Described::new("PhraseQuery", text);
+    }
+    if let Some(VectorQuery { sought, .. }) = query.downcast_ref() {
+        return Described::new("KnnVectorQuery", format!("KnnVectorQuery [field={}]", sought.field));
+    }
+    if query.is::<NearestQuery>() {
+        return Described::new("KnnScoreDocQuery", "KnnScoreDocQuery");
     }
     if let Some(query) = query.downcast_ref::<FieldQuery>() {
         return describe(query.inner(), schema);

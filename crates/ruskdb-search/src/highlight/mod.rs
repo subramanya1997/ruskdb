@@ -18,12 +18,12 @@ use ruskdb_common::{FieldType, Kind, Problem, Result};
 use ruskdb_split::{MappedField, Scalar};
 use serde_json::{Map, Value};
 use smallvec::{SmallVec, smallvec};
-use tantivy::query::{AllQuery, Query};
+use tantivy::query::AllQuery;
 use tantivy::schema::Field;
 
 use crate::fetch::Held;
 use crate::query::sought::{Budget, Few, Granted, Holds, How, Mark, On, Run, Sought};
-use crate::query::{Occasion, Span};
+use crate::query::{Occasion, Span, ToMark};
 use crate::service::QueryContext;
 
 use passages::{Cut, forth, units};
@@ -122,20 +122,23 @@ fn is_words(field: &MappedField) -> bool {
 }
 
 impl Highlighter {
-    /// `query` is the one that all hits match.
+    /// `query` is the one that all hits match, unless some may be there for
+    /// their vectors.
     pub fn new(
         ctx: &QueryContext,
         spec: &HighlightSpec,
         query: Option<&Value>,
+        beside_vectors: bool,
         occasion: &Occasion,
     ) -> Result<Self> {
         let mapper = ctx.builder.mapper();
         let budget = Budget::new(EFFORT);
         let build = |dsl: &Value| ctx.builder.build_to_mark(dsl, occasion);
-        let query = match query {
+        let mut query = match query {
             Some(query) if !spec.fields.is_empty() => build(query)?,
-            _ => Box::new(AllQuery) as Box<dyn Query>,
+            _ => ToMark { query: Box::new(AllQuery), has_vectors: false },
         };
+        query.has_vectors |= beside_vectors;
         let of_words: HashSet<Field> =
             mapper.all().iter().filter(|field| is_words(field)).map(|field| field.field).collect();
         let most = ctx.number_setting("highlight.max_number_of_fragments", MAX_FRAGMENTS);
@@ -152,13 +155,13 @@ impl Highlighter {
                 .into());
             }
             let own = asked.query.as_ref().map(build).transpose()?;
-            let known = own.is_none();
+            let is_own = own.is_some();
             let query = own.as_ref().unwrap_or(&query);
             for field in mapper.matching(name) {
                 if name.contains('*') && !fits_pattern(ctx, field, asked) {
                     continue;
                 }
-                let planned = Planned::new(ctx, field, asked, &**query, known, &of_words, &budget)?;
+                let planned = Planned::new(ctx, field, asked, query, is_own, &of_words, &budget)?;
                 if planned.style.is_ok() && planned.sought.is_empty() && asked.no_match == 0 {
                     continue;
                 }
@@ -258,8 +261,8 @@ impl Planned {
         ctx: &QueryContext,
         field: &MappedField,
         asked: &Asked,
-        query: &dyn Query,
-        known: bool,
+        query: &ToMark,
+        is_own: bool,
         of_words: &HashSet<Field>,
         budget: &Budget,
     ) -> Result<Self> {
@@ -277,11 +280,13 @@ impl Planned {
             || option(ctx, field, "term_vector").contains("offsets");
         // Elsewhere, Elasticsearch looks into an index of the words that it
         // is to find, in which there are none that exclude a document.
-        let granted = Granted { matches: known, is_included: !has_offsets };
+        let granted = Granted { matches: !is_own && !query.has_vectors, is_included: !has_offsets };
         let by_clause = ctx.config.settings.get("highlight.weight_matches_mode.enabled");
         let by_clause = by_clause.is_none_or(|value| *value != Value::Bool(false) && *value != "false");
         let how = match style {
-            Ok(Style::Unified(_)) if asked.require_field_match && by_clause => How::Whole,
+            Ok(Style::Unified(_)) if asked.require_field_match && by_clause && !query.has_vectors => {
+                How::Whole
+            }
             Ok(Style::Unified(_)) => How::Parts,
             _ => How::Words,
         };
@@ -291,7 +296,7 @@ impl Planned {
                 continue;
             }
             let on = if asked.require_field_match { On::Field(looked_at) } else { On::Any(of_words) };
-            if let Some(found) = Sought::new(query, on, how, granted, budget)? {
+            if let Some(found) = Sought::new(&*query.query, on, how, granted, budget)? {
                 sought.push((looked_at.clone(), found));
             }
         }

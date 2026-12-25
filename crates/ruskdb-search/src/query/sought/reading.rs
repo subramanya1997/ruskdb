@@ -10,7 +10,7 @@ use tantivy::query::{
 use tantivy::schema::Type;
 
 use super::{How, Leaf, Looks, Node, Numbers, On, Several, Test};
-use crate::fuzzy::{Blended, ScoredFuzzyQuery};
+use crate::fuzzy::{Blended, Near, ScoredFuzzyQuery};
 use crate::phrase::PrunedPhraseQuery;
 use crate::query::compound::DemotingQuery;
 use crate::query::constant::ConstantQuery;
@@ -222,12 +222,12 @@ impl<'a> Making<'a> {
         if let Some(query) = query.downcast_ref::<ScoredFuzzyQuery>() {
             let has = self.has(query.term(), named);
             self.tests += 1;
-            return has.then(|| Looks::Word(Test::Near(query.clone())));
+            return has.then(|| Looks::Word(Test::Near(query.near().clone())));
         }
         if let Some(query) = query.downcast_ref::<BegunQuery>() {
             let has = self.has(query.term(), named);
             self.tests += 1;
-            return has.then(|| Looks::Word(Test::Near(ScoredFuzzyQuery::prefix(query.term().clone()))));
+            return has.then(|| Looks::Word(Test::Near(Near::prefix(query.term().clone()))));
         }
         if let Some(query) = query.downcast_ref::<PatternQuery>() {
             let has = match self.on {
@@ -252,14 +252,16 @@ impl<'a> Making<'a> {
             let mut terms: Vec<(usize, Term)> = query.phrase_terms().into_iter().enumerate().collect();
             let (at, last) = terms.pop()?;
             let Looks::Phrase(mut places, slop) = self.phrase(&terms, 0, named)? else { return None };
-            places.push((at as i64, Test::Near(ScoredFuzzyQuery::prefix(last))));
+            places.push((at as i64, Test::Near(Near::prefix(last))));
             self.tests += 1;
             return Some(Looks::Phrase(places, slop));
         }
-        if let Some(PositionalQuery(shingled)) = query.downcast_ref::<PositionalQuery<ShingledWord>>() {
+        if let Some(shingled) =
+            query.downcast_ref::<PositionalQuery<ShingledWord>>().map(PositionalQuery::shape)
+        {
             return self.word(&shingled.word, named);
         }
-        if let Some(PositionalQuery(phrase)) = query.downcast_ref::<PositionalQuery<Phrase>>() {
+        if let Some(phrase) = query.downcast_ref::<PositionalQuery<Phrase>>().map(PositionalQuery::shape) {
             let has = match self.on {
                 On::Field(field) => named || field.field == phrase.field,
                 On::Any(fields) => fields.contains(&phrase.field),
@@ -268,7 +270,9 @@ impl<'a> Making<'a> {
             let places: Vec<(i64, Test)> = phrase.places.iter().map(place).collect();
             return has.then_some(Looks::Phrase(places, i64::from(phrase.slop)));
         }
-        if let Some(PositionalQuery(intervals)) = query.downcast_ref::<PositionalQuery<Intervals>>() {
+        if let Some(intervals) =
+            query.downcast_ref::<PositionalQuery<Intervals>>().map(PositionalQuery::shape)
+        {
             // Its words may be of several fields, which only the name tells.
             if !named {
                 return None;

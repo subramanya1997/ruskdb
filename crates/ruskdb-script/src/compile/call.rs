@@ -309,7 +309,7 @@ impl<'a> Compiler<'a> {
             self.mark(pos);
             return Ok(self.typed(Op::BoundRef { name: name.into(), on: op_on, interface: id }, ty, pos));
         }
-        let Some(target) = Ty::named(&on.name, on.dims) else {
+        let Some(target) = self.ty_named(&on.name, on.dims) else {
             return invalid(pos, format!("variable [{}] is not defined", on.name));
         };
         self.mark(pos);

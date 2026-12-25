@@ -102,15 +102,7 @@ const KNOWN: &[&str] = &[
 
 /// Settings that change what is stored or found in ways not built yet. An
 /// index that quietly behaved otherwise would be worse than none.
-const NOT_YET: &[&str] = &[
-    "default_pipeline",
-    "final_pipeline",
-    "routing_partition_size",
-    "routing_path",
-    "similarity.",
-    "sort.",
-    "time_series.",
-];
+const NOT_YET: &[&str] = &["routing_partition_size", "routing_path", "similarity.", "sort.", "time_series."];
 
 fn check_source_mode(mode: &str) -> Result<()> {
     check_mode(mode).map_err(Error::invalid)?;

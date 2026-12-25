@@ -7,7 +7,7 @@ use std::ops::RangeBounds;
 use ruskdb_common::Result;
 
 use super::{Budget, Few, Holds, How, Leaf, Looks, Mark, Node, Several, Sought, Test, Together};
-use crate::fuzzy::{ScoredFuzzyQuery, edit_distance};
+use crate::fuzzy::{Near, edit_distance};
 use crate::leaf::err;
 use crate::query::Span;
 use crate::query::intervals::Intervals;
@@ -325,8 +325,8 @@ impl<'a> Finding<'a> {
 }
 
 /// How much a word is like the one it stands for, from 0 to 1.
-fn likeness(near: &ScoredFuzzyQuery, word: &str) -> f32 {
-    let value = near.term().value();
+fn likeness(near: &Near, word: &str) -> f32 {
+    let value = near.term.value();
     let typed = value.as_str().unwrap_or_default();
     if near.is_prefix() || typed == word {
         return 1.0;
@@ -409,7 +409,7 @@ mod tests {
     fn how_like_a_word_another_is() {
         let typed = |word: &str| {
             let term = Term::from_field_text(Field::from_field_id(0), word);
-            ScoredFuzzyQuery::new(term, Reach::edits(2))
+            Near { term, reach: Reach::edits(2) }
         };
         assert_eq!(likeness(&typed("quick"), "quick"), 1.0);
         assert_eq!(likeness(&typed("quack"), "quick"), 0.8);
