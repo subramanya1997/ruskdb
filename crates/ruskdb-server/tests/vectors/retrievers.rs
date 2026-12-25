@@ -434,6 +434,48 @@ async fn a_merged_list_is_searched_like_any_other() {
     assert!(answer["error"]["reason"].as_str().unwrap().starts_with("[rrf] search failed"), "{answer}");
 }
 
+/// No search returns more for a list than for a page. Where all lists are cut
+/// short before they are merged, any number may be asked for.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merged_list_is_as_long_as_a_page_may_be() {
+    let (api, both) = two_lists().await;
+    let first_two = |list: &Value| {
+        let pass = json!({ "window_size": 2, "query": { "rescore_query": { "match_all": {} } } });
+        json!({ "rescorer": { "retriever": list, "rescore": pass } })
+    };
+    let merged = |kind: &str, lists: &[Value], window: i64| {
+        let list = |list: &Value| if kind == "rrf" { list.clone() } else { json!({ "retriever": list }) };
+        let lists: Vec<Value> = lists.iter().map(list).collect();
+        json!({ kind: { "retrievers": lists, "rank_window_size": window } })
+    };
+    let short = both.each_ref().map(first_two);
+    let ask = |retriever: Value| {
+        let api = &api;
+        async move { api.call("POST", "/few/_search", json!({ "retriever": retriever })).await }
+    };
+    for kind in ["rrf", "linear"] {
+        assert_eq!(ask(merged(kind, &both, 10_000)).await.0, 200);
+        let within = merged("rrf", &[merged(kind, &both, 10_001), both[0].clone()], 10);
+        for (too_long, window) in [
+            (merged(kind, &both, 10_001), 10_001),
+            (merged(kind, &both, i64::from(i32::MAX)), i32::MAX),
+            (merged(kind, &[short[0].clone(), both[1].clone()], 10_001), 10_001),
+            (within, 10_001),
+        ] {
+            let (status, answer) = ask(too_long).await;
+            let reason = format!("must be less than or equal to: [10000] but was [{window}]");
+            assert_eq!(status, 400, "{answer}");
+            assert!(answer.to_string().contains(&reason), "{answer}");
+        }
+        let (status, answer) = ask(merged(kind, &short, i64::from(i32::MAX))).await;
+        assert_eq!((status, ids(&answer).len(), total(&answer)), (200, 4, &json!(5)), "{answer}");
+        assert_eq!(ask(merged(kind, &short, i64::from(i32::MAX) + 1)).await.0, 400);
+    }
+    api.ok("PUT", "/few/_settings", json!({ "index.max_result_window": 10_001 })).await;
+    assert_eq!(ask(merged("rrf", &both, 10_001)).await.0, 200);
+    assert_eq!(ask(merged("rrf", &both, 10_002)).await.0, 400);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_text_is_sought_in_fields() {
     let (api, _) = two_lists().await;
