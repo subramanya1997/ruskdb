@@ -7,8 +7,8 @@ license.workspace = true
 
 [dependencies]
 ruskdb-common.workspace = true
-ruskdb-analysis.workspace = true
 ruskdb-dates.workspace = true
+ruskdb-analysis.workspace = true
 ruskdb-storage.workspace = true
 ruskdb-metastore.workspace = true
 ruskdb-split.workspace = true

@@ -68,6 +68,25 @@ impl MappedField {
         self.reading.wanted(value)
     }
 
+    /// What this field makes of a value in a document: nothing of `null`,
+    /// and an error of one that is left out.
+    pub fn taken(&self, value: &Value) -> Result<Option<Scalar>, String> {
+        let value = match (value, &self.null_value) {
+            (Value::Null, None) => return Ok(None),
+            (Value::Null, Some(instead)) => instead,
+            _ => value,
+        };
+        let taken = self.reading.read(value)?;
+        let Some(Scalar::Text(text)) = taken else { return Ok(taken) };
+        if self.ignore_above.is_some_and(|max| text.encode_utf16().count() > max) {
+            return Err("longer than [ignore_above]".into());
+        }
+        Ok(Some(Scalar::Text(match &self.normalizer {
+            Some(normalizer) => normalizer.normalize(&text),
+            None => text,
+        })))
+    }
+
     /// How the values are read.
     pub fn reading(&self) -> &Reading {
         &self.reading
@@ -586,6 +605,14 @@ impl DocMapper {
         };
         let object = self.mapped(name).is_none().then(|| self.fields.iter().filter(inside));
         self.mapped(name).into_iter().chain(object.into_iter().flatten())
+    }
+
+    /// The mapped fields that a name with `*` in it stands for.
+    pub fn matching<'a>(&'a self, pattern: &'a str) -> impl Iterator<Item = &'a MappedField> {
+        let named = self.mapped(pattern);
+        let matching = move |field: &&MappedField| ruskdb_common::glob(pattern, &field.name);
+        let others = pattern.contains('*').then(|| self.fields.iter().filter(matching));
+        named.into_iter().chain(others.into_iter().flatten())
     }
 
     /// Every mapped field, sub-fields included, with its type and whether

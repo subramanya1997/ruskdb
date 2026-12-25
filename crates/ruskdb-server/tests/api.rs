@@ -324,6 +324,37 @@ async fn repeated_searches_are_answered_from_the_result_cache_until_the_index_ch
         assert_eq!(headers["x-ruskdb-cache"], second, "{path} {body}");
     }
 
+    // Whatever the URL says makes it another request.
+    for options in [
+        "size=1",
+        "from=1",
+        "q=status:200",
+        "q=status:200%0Asize=1",
+        "q=status:200&size=1",
+        "sort=status",
+        "_source=false",
+        "_source_includes=level",
+        "rest_total_hits_as_int=true",
+        "track_total_hits=false",
+        "version=true",
+        "seq_no_primary_term=true",
+        "filter_path=hits.total",
+        "expand_wildcards=all",
+    ] {
+        let path = format!("{logs}?{options}");
+        for expected in ["miss", "hit"] {
+            let (status, answer, headers) = api.call(Method::POST, &path, body).await;
+            let seen = (status, headers["x-ruskdb-cache"].to_str().unwrap());
+            assert_eq!(seen, (StatusCode::OK, expected), "{options} {answer}");
+        }
+    }
+    for options in ["q=know+now", "request_cache=false"] {
+        for _ in 0..2 {
+            let (_, _, headers) = api.call(Method::POST, &format!("{logs}?{options}"), body).await;
+            assert_eq!(headers["x-ruskdb-cache"], "miss", "{options}");
+        }
+    }
+
     // Bad requests are not cached as answers.
     let (status, _, _) = api.call(Method::POST, "/logs/_search", r#"{"query":{"bogus":{}}}"#).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -490,17 +521,32 @@ async fn search_request_forms_and_errors() {
     let buckets = body["aggregations"]["levels"]["buckets"].as_array().unwrap();
     assert_eq!(buckets.iter().map(|b| b["doc_count"].as_u64().unwrap()).sum::<u64>(), 40);
 
-    for (body, needle) in [
-        (json!({ "size": 20000 }), "from + size"),
-        (json!({ "sort": [{ "message": "asc" }] }), "Fielddata is disabled on [message] in [logs]"),
-        (json!({ "suggest": {} }), "unsupported search option"),
-        (json!({ "aggs": { "a": { "terms": { "field": "level" }, "bogus": 1 } } }), "aggregations"),
+    // What is wrong with the request itself, and what does not go with the
+    // index: that is for each index to say.
+    let (invalid, failed) = ("illegal_argument_exception", "search_phase_execution_exception");
+    for (body, kind, cause, needle) in [
+        (json!({ "size": 20000 }), failed, invalid, "from + size"),
+        (
+            json!({ "sort": [{ "message": "asc" }] }),
+            failed,
+            invalid,
+            "Fielddata is disabled on [message] in [logs]",
+        ),
+        (json!({ "sort": ["nope"] }), failed, "query_shard_exception", "No mapping found for [nope]"),
+        (json!({ "sugest": {} }), "parsing_exception", "parsing_exception", "[sugest]"),
+        (
+            json!({ "aggs": { "a": { "terms": { "field": "level" }, "bogus": 1 } } }),
+            invalid,
+            invalid,
+            "aggregations",
+        ),
     ] {
         let (status, response) = api.post("/logs/_search", body.clone()).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body} -> {response}");
-        assert_eq!(error_type(&response), "illegal_argument_exception");
-        assert!(response["error"]["reason"].as_str().unwrap().contains(needle), "{response}");
-        assert_eq!(response["error"]["root_cause"][0]["type"], "illegal_argument_exception");
+        assert_eq!(error_type(&response), kind, "{body} -> {response}");
+        let root = &response["error"]["root_cause"][0];
+        assert_eq!(root["type"], cause, "{response}");
+        assert!(root["reason"].as_str().unwrap().contains(needle), "{response}");
     }
     let (status, body) = api.post("/logs/_search", json!({ "query": { "nope": {} } })).await;
     assert_eq!((status, error_type(&body)), (StatusCode::BAD_REQUEST, "parsing_exception"));

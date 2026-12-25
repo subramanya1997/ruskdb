@@ -206,7 +206,7 @@ async fn highlighting_marks_what_matched() {
     let c = catalogue().await;
     let search = |body: Value| {
         let c = &c;
-        async move { c.search("products", body).await.unwrap().to_json("products") }
+        async move { c.search("products", body).await.unwrap().to_json() }
     };
     let highlight_of = |response: &Value, id: &str| -> Value {
         let hits = response["hits"]["hits"].as_array().unwrap();
@@ -429,7 +429,7 @@ async fn analyzers_decide_what_matches() {
         .search("parts", json!({ "size": 0, "aggs": { "brands": { "terms": { "field": "brand" } } } }))
         .await
         .unwrap()
-        .to_json("parts");
+        .to_json();
     let keys: Vec<&str> = facets["aggregations"]["brands"]["buckets"]
         .as_array()
         .unwrap()
@@ -447,7 +447,7 @@ async fn analyzers_decide_what_matches() {
         )
         .await
         .unwrap()
-        .to_json("parts");
+        .to_json();
     let hits = response["hits"]["hits"].as_array().unwrap();
     let ball = hits.iter().find(|h| h["_id"] == "ball").unwrap();
     assert_eq!(ball["highlight"]["name"][0], "Brass ball <em>valves</em>, <em>1-1/2\"</em> full port");

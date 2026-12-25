@@ -1,0 +1,240 @@
+//! Turning the documents of a page into hits.
+
+mod columns;
+mod document;
+mod fields;
+
+use std::sync::Arc;
+
+use ruskdb_common::{Error, Problem, Result};
+use ruskdb_split::{DocNumbers, SplitNumbers, read_error};
+use serde_json::value::RawValue;
+use serde_json::{Map, Value, json};
+use tantivy::query::{EnableScoring, Explanation, Query};
+use tantivy::schema::Value as _;
+use tantivy::{DocSet, TantivyDocument};
+
+use crate::highlight::Highlighter;
+use crate::leaf::{SplitStats, err};
+use crate::request::{SearchRequest, SourceFilter, StoredFields};
+use crate::rescore::{self, Scoring};
+use crate::response::{About, Hit, single};
+use crate::service::QueryContext;
+use crate::top::Candidate;
+
+use columns::ColumnAsked;
+pub(crate) use columns::{Opened, SystemColumns};
+pub(crate) use document::Document;
+use fields::FieldPlan;
+
+/// Fields that may be read from columns, unless the index says otherwise.
+const MAX_COLUMNS: u64 = 100;
+
+/// What to load of each hit from one index.
+pub(crate) struct Fetcher {
+    ctx: Arc<QueryContext>,
+    index: String,
+    with_id: bool,
+    with_source: bool,
+    filter: Option<SourceFilter>,
+    fields: FieldPlan,
+    columns: Vec<ColumnAsked>,
+    version: bool,
+    seq_no: bool,
+    about: bool,
+    explain: Option<Scoring>,
+    named: Vec<(String, Box<dyn Query>)>,
+    named_scores: bool,
+    highlighter: Option<Highlighter>,
+}
+
+impl Fetcher {
+    /// `explain` is what scores are made of, if that is to be told, and
+    /// `named` are the clauses to report on.
+    pub fn new(
+        ctx: &Arc<QueryContext>,
+        index: &str,
+        request: &SearchRequest,
+        explain: Option<Scoring>,
+        mut named: Vec<(String, Box<dyn Query>)>,
+    ) -> Result<Self> {
+        let limit = ctx.number_setting("max_docvalue_fields_search", MAX_COLUMNS);
+        let wanted: usize = request.docvalue_fields.iter().map(|asked| ColumnAsked::count(asked, ctx)).sum();
+        if wanted as u64 > limit {
+            return Err(Problem::bad(
+                "illegal_argument_exception",
+                format!(
+                    "Trying to retrieve too many docvalue_fields. Must be less than or equal to: [{limit}] but was \
+                     [{wanted}]. This limit can be set by changing the [index.max_docvalue_fields_search] index \
+                     level setting."
+                ),
+            )
+            .into());
+        }
+        let mut columns: Vec<ColumnAsked> = Vec::new();
+        for asked in &request.docvalue_fields {
+            columns.extend(ColumnAsked::resolve(asked, ctx, index)?);
+        }
+        let builder = &ctx.builder;
+        // Of clauses with the same name the last one counts.
+        named.reverse();
+        named.sort_by(|a, b| a.0.cmp(&b.0));
+        named.dedup_by(|a, b| a.0 == b.0);
+        Ok(Self {
+            ctx: ctx.clone(),
+            index: index.to_string(),
+            with_id: request.stored_fields != Some(StoredFields::None),
+            with_source: request.returns_source(),
+            filter: request.source_filter.clone(),
+            fields: FieldPlan::resolve(&request.fields, ctx)?,
+            columns,
+            version: request.version,
+            seq_no: request.seq_no_primary_term,
+            about: request.about,
+            explain,
+            named,
+            named_scores: request.named_scores,
+            highlighter: match &request.highlight {
+                Some(spec) => Some(Highlighter::new(builder, spec, request.query.as_ref())?),
+                None => None,
+            },
+        })
+    }
+
+    pub fn index(&self) -> &str {
+        &self.index
+    }
+
+    /// Whether versions or sequence numbers are wanted, which are read apart
+    /// from everything else.
+    pub fn needs_numbers(&self) -> bool {
+        self.version
+            || self.seq_no
+            || self.about
+            || self.columns.iter().any(ColumnAsked::is_number)
+            || self.fields.system.iter().any(|name| name == "_version")
+    }
+
+    /// Loads one hit. Call from a blocking thread.
+    pub fn load(
+        &self,
+        split: &SplitStats,
+        numbers: Option<&SplitNumbers>,
+        candidate: &Candidate,
+        opened: &mut Opened,
+    ) -> Result<Hit> {
+        let mapper = self.ctx.builder.mapper();
+        let address = candidate.doc;
+        let segment = split.searcher().segment_reader(address.segment_ord);
+        let doc = address.doc_id;
+        let stored: TantivyDocument = split.searcher().doc(address).map_err(read_error)?;
+        let text = |field| stored.get_first(field).and_then(|v| v.as_str()).map(str::to_owned);
+        let mut hit = Hit {
+            index: self.index.clone(),
+            id: text(mapper.id_field()).unwrap_or_default(),
+            hide_id: !self.with_id,
+            score: candidate.score,
+            ..Hit::default()
+        };
+        if let Some(raw) = text(mapper.source_field()) {
+            self.read_source(raw, &mut hit)?;
+        }
+        if mapper.system_fields().is_some() && self.with_id {
+            let system = split.system_columns()?;
+            let at = address.segment_ord as usize;
+            hit.ignored = system.ignored[at].of(doc)?;
+            hit.routing = system.routing[at].of(doc)?.pop();
+        }
+        let numbers = numbers.map(|numbers| Ok::<_, Error>(numbers.of(segment)?.get(doc))).transpose()?;
+        if let Some(DocNumbers { version, seq_no }) = numbers {
+            hit.version = self.version.then_some(version);
+            hit.seq_no = self.seq_no.then_some(seq_no);
+            if self.about {
+                let (routing, ignored) = (hit.routing.clone(), hit.ignored.clone());
+                hit.about = Some(About { version, seq_no, routing, ignored });
+            }
+        }
+        for name in &self.fields.system {
+            let values: Vec<Value> = match name.as_str() {
+                "_id" => vec![hit.id.clone().into()],
+                "_index" => vec![self.index.clone().into()],
+                "_ignored" => hit.ignored.iter().cloned().map(Value::from).collect(),
+                "_routing" => hit.routing.iter().cloned().map(Value::from).collect(),
+                _ => numbers.iter().map(|numbers| numbers.version.into()).collect(),
+            };
+            if !values.is_empty() {
+                hit.fields.insert(name.clone(), values.into());
+            }
+        }
+        for column in &self.columns {
+            let values = opened.show(segment, column, doc, numbers)?;
+            if !values.is_empty() {
+                hit.fields.insert(column.name.clone(), values.into());
+            }
+        }
+        let scoring = EnableScoring::enabled_from_statistics_provider(split, split.searcher());
+        if !self.named.is_empty() {
+            let mut matched = Map::new();
+            for (name, query) in &self.named {
+                let weight = query.weight(scoring).map_err(err)?;
+                let mut scorer = weight.scorer(segment, 1.0).map_err(err)?;
+                if scorer.doc() == doc || (scorer.doc() < doc && scorer.seek(doc) == doc) {
+                    matched.insert(name.clone(), single(scorer.score()));
+                }
+            }
+            if !matched.is_empty() {
+                hit.matched_queries = Some(match self.named_scores {
+                    true => Value::Object(matched),
+                    false => matched.into_iter().map(|(name, _)| Value::from(name)).collect(),
+                });
+            }
+        }
+        if let Some(Scoring { query, passes }) = &self.explain {
+            let weight = query.weight(scoring).map_err(err)?;
+            let first = explained(&weight.explain(segment, doc).map_err(err)?)?;
+            hit.explanation = Some(rescore::explain(passes, first, split, segment, doc)?);
+        }
+        Ok(hit)
+    }
+
+    /// Fills in everything that comes from the source.
+    fn read_source(&self, raw: String, hit: &mut Hit) -> Result<()> {
+        let whole = self.with_source && self.filter.is_none();
+        if self.highlighter.is_none() && !self.fields.reads_source() && (whole || !self.with_source) {
+            if whole {
+                hit.source = Some(RawValue::from_string(raw).map_err(Error::internal)?);
+            }
+            return Ok(());
+        }
+        let document = Document::new(&raw);
+        if let Some(highlighter) = &self.highlighter {
+            hit.highlight = highlighter.highlight(&self.ctx.builder, &document)?;
+        }
+        if self.fields.reads_source() {
+            (hit.fields, hit.ignored_values) = self.fields.read(&document, &self.ctx);
+        }
+        if let (true, Some(filter)) = (self.with_source, &self.filter) {
+            hit.source = Some(filter.pick(&document.fields)?);
+        }
+        drop(document);
+        if whole {
+            hit.source = Some(RawValue::from_string(raw).map_err(Error::internal)?);
+        }
+        Ok(())
+    }
+}
+
+/// How a score came about, in Elasticsearch's shape.
+pub(crate) fn explained(explanation: &Explanation) -> Result<Value> {
+    fn shape(node: &Value) -> Value {
+        let mut description = node["description"].as_str().unwrap_or_default().to_string();
+        for context in node["context"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            description.push_str(&format!(" [{context}]"));
+        }
+        let details: Vec<Value> = node["details"].as_array().into_iter().flatten().map(shape).collect();
+        json!({ "value": node["value"], "description": description, "details": details })
+    }
+    // Its parts cannot be reached but by writing it.
+    let text = serde_json::to_string(explanation).map_err(Error::internal)?;
+    Ok(shape(&serde_json::from_str(&text).map_err(Error::internal)?))
+}

@@ -3,6 +3,7 @@
 
 mod aliases;
 mod analyze;
+mod asked;
 mod bulk;
 mod cat;
 mod cluster;
@@ -13,15 +14,18 @@ mod index;
 mod keys;
 mod maintain;
 mod manage;
+mod msearch;
 mod nodes;
 mod options;
 mod resolve;
 mod search;
 mod setting_rules;
 pub(crate) mod settings;
+mod shape;
 mod shards;
 mod stats;
 mod templates;
+mod tree;
 
 use axum::extract::DefaultBodyLimit;
 use axum::routing::{get, post, put};
@@ -48,8 +52,8 @@ pub fn router(node: Node) -> Router {
         .route("/_mget", get(documents::mget_all).post(documents::mget_all))
         .route("/_search", get(search::search_all).post(search::search_all))
         .route("/_count", get(search::count_all).post(search::count_all))
-        .route("/_msearch", get(search::msearch_all).post(search::msearch_all))
-        .route("/{index}/_msearch", get(search::msearch).post(search::msearch))
+        .route("/_msearch", get(msearch::msearch_all).post(msearch::msearch_all))
+        .route("/{index}/_msearch", get(msearch::msearch).post(msearch::msearch))
         .route("/_ruskdb/stats", get(storage_stats))
         .route("/_ruskdb/cache/clear", post(clear_caches))
         .route("/_ruskdb/cache/warm", post(warm_caches))
@@ -150,6 +154,7 @@ pub fn router(node: Node) -> Router {
         .route("/{index}/_forcemerge", post(maintain::force_merge))
         .route("/_cache/clear", post(maintain::clear_cache_all))
         .route("/{index}/_cache/clear", post(maintain::clear_cache))
+        .layer(axum::middleware::from_fn(shape::shape))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         // Bodies sent with `Content-Encoding: gzip` or `zstd`. JSON shrinks
         // about tenfold, which matters when the client's uplink is the
