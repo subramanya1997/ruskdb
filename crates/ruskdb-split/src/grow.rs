@@ -21,6 +21,42 @@ pub fn widest_schema(metas: &[serde_json::Value]) -> Result<serde_json::Value> {
     Ok(widest.clone())
 }
 
+/// The `meta.json` of an index that has the segments of several, whose files
+/// have been put together.
+pub fn combine_metas(metas: Vec<serde_json::Value>) -> Result<serde_json::Value> {
+    let schema = widest_schema(&metas)?;
+    let mut metas = metas.into_iter();
+    let mut combined = metas.next().ok_or_else(|| Error::invalid("nothing to merge"))?;
+    combined["schema"] = schema;
+    for mut meta in metas {
+        let segments = meta["segments"].take();
+        let (Some(all), serde_json::Value::Array(more)) = (combined["segments"].as_array_mut(), segments)
+        else {
+            return Err(Error::Index("split meta.json has no segments".into()));
+        };
+        all.extend(more);
+        let opstamp = combined["opstamp"].as_u64().max(meta["opstamp"].as_u64());
+        combined["opstamp"] = opstamp.into();
+    }
+    Ok(combined)
+}
+
+/// Whether the files of an index are as they were written. Merging copies
+/// much of the data without looking at it, and what went into it is removed
+/// after. So damage has to be noticed before.
+pub fn check_files(index: &Index) -> Result<()> {
+    let directory = index.directory();
+    for file in index.load_metas().map_err(index_err)?.list_segment_files() {
+        let intact = !directory.exists(&file).map_err(index_err)?
+            || directory.validate_checksum(&file).map_err(index_err)?;
+        if !intact {
+            let file = file.display();
+            return Err(Error::Index(format!("a split to merge is damaged: checksum of {file}")));
+        }
+    }
+    Ok(())
+}
+
 /// Records for the segments of `index` that lack them the lengths of fields
 /// they do not have: zero for every document. Merging asks for the lengths
 /// of all fields of the schema, though it does without everything else.

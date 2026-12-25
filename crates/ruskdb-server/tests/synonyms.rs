@@ -261,6 +261,46 @@ async fn a_change_shows_in_every_search_at_once() {
 }
 
 #[tokio::test]
+async fn a_change_shows_in_nested_objects_and_in_what_is_marked() {
+    let api = Api::new();
+    api.ok("PUT", "/_synonyms/s", set(&[("1", "vehicle => car")])).await;
+    let mut body = index_with(json!("s"), Value::Null);
+    let text = json!({ "type": "text", "search_analyzer": "search" });
+    body["mappings"] = json!({ "properties": {
+        "t": text,
+        "parts": { "type": "nested", "properties": { "t": text } },
+    } });
+    api.ok("PUT", "/a", body).await;
+    for word in ["car", "bike"] {
+        let parts = json!([{ "t": word }, { "t": "wheel" }]);
+        let path = format!("/a/_doc/{word}?refresh=true");
+        api.ok("PUT", &path, json!({ "t": format!("a red {word}"), "parts": parts })).await;
+    }
+    let look = async || {
+        let of = |field: &str| json!({ "match": { field: "vehicle" } });
+        let marks = json!({ "fields": { "t": {} } });
+        let nested = json!({ "nested": { "path": "parts", "query": of("parts.t"), "inner_hits": {} } });
+        let inside = api.ok("POST", "/a/_search", json!({ "query": nested })).await;
+        let marked = api.ok("POST", "/a/_search", json!({ "query": of("t"), "highlight": marks })).await;
+        let retriever = json!({ "retriever": { "rrf": { "retrievers": [
+            { "standard": { "query": of("t") } }, { "standard": { "query": nested } },
+        ] } } });
+        let fused = api.ok("POST", "/a/_search", retriever).await;
+        assert_eq!(ids(&fused), ids(&marked));
+        let inner = &inside["hits"]["hits"][0]["inner_hits"]["parts"]["hits"]["hits"][0];
+        let marked = &marked["hits"]["hits"][0]["highlight"]["t"][0];
+        [ids(&inside).join(" "), inner["_source"]["t"].to_string(), marked.to_string()]
+    };
+    for _ in 0..2 {
+        assert_eq!(look().await, ["car", "\"car\"", "\"a red <em>car</em>\""]);
+    }
+    api.ok("PUT", "/_synonyms/s/1", json!({ "synonyms": "vehicle => bike" })).await;
+    for _ in 0..2 {
+        assert_eq!(look().await, ["bike", "\"bike\"", "\"a red <em>bike</em>\""]);
+    }
+}
+
+#[tokio::test]
 async fn indexes_follow_when_they_are_told_to() {
     let api = Api::new();
     api.ok("PUT", "/_synonyms/s", set(&[("1", "vehicle => car")])).await;
@@ -391,6 +431,10 @@ async fn documents_are_not_indexed_with_what_may_change() {
     let (status, kind, reason) = api.refused("PUT", "/a", body.clone()).await;
     assert_eq!((status, kind.as_str()), (400, "mapper_parsing_exception"));
     assert!(reason.contains("not allowed to run in index time mode"), "{reason}");
+    let inside = body["mappings"].take();
+    body["mappings"] =
+        json!({ "properties": { "o": { "type": "nested", "properties": inside["properties"] } } });
+    assert_eq!(api.refused("PUT", "/a", body.clone()).await.0, 400);
     body.as_object_mut().unwrap().remove("mappings");
     api.ok("PUT", "/a", body.clone()).await;
     let field = json!({ "properties": { "t": { "type": "text", "analyzer": "search" } } });

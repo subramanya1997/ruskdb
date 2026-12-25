@@ -51,8 +51,8 @@ impl SearchService {
             let opened = AtomicUsize::new(0);
             let mut counts: HashMap<String, u64> = HashMap::new();
             for split in &manifest.splits {
-                let schema = ctx.builder.mapper().schema();
-                let searcher = self.reader(index, split, schema, &opened).await?.searcher;
+                let mapper = ctx.builder.mapper();
+                let searcher = self.reader(index, split, mapper, &opened).await?.searcher;
                 let pool = self.inner.io_pool.clone();
                 let terms =
                     tokio::task::spawn_blocking(move || leaf::term_counts(&searcher, tantivy_field, &pool))
@@ -203,8 +203,8 @@ impl SearchService {
                 let index = index.to_string();
                 let ctx = ctx.clone();
                 async move {
-                    let schema = ctx.builder.mapper().schema();
-                    let searcher = service.reader(&index, &split, schema, &opened).await?.searcher;
+                    let mapper = ctx.builder.mapper();
+                    let searcher = service.reader(&index, &split, mapper, &opened).await?.searcher;
                     let pool = service.inner.io_pool.clone();
                     tokio::task::spawn_blocking(move || leaf::term_counts(&searcher, field, &pool))
                         .await

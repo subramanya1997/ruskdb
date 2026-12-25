@@ -28,6 +28,7 @@ use tantivy::{DocId, DocSet, Searcher, SegmentReader, TERMINATED, Term};
 use crate::aggs;
 use crate::best::{Floor, best};
 use crate::fetch::SystemColumns;
+use crate::nested::levels::Levels;
 use crate::ranking::{Key, Ranking};
 use crate::restrict::{Ranges, Restricted, Share};
 use crate::together::{Split, Together};
@@ -42,8 +43,8 @@ pub(crate) struct SplitStats {
 }
 
 impl SplitStats {
-    pub(crate) fn new(searcher: Searcher) -> Result<Self> {
-        Ok(Self { split: Arc::new(Split::new(searcher)?), together: None })
+    pub(crate) fn of(split: Split) -> Self {
+        Self { split: Arc::new(split), together: None }
     }
 
     pub(crate) fn split(&self) -> &Arc<Split> {
@@ -53,6 +54,11 @@ impl SplitStats {
     /// The same split, whose scores go by all that are searched with it.
     pub(crate) fn within(&self, together: &Arc<Together>) -> Self {
         Self { split: self.split.clone(), together: together.is_open().then(|| together.clone()) }
+    }
+
+    /// All nested objects of the split, if it has any.
+    pub fn levels(&self) -> Option<Arc<Levels>> {
+        self.split.levels()
     }
 
     pub(crate) fn searcher(&self) -> &Searcher {

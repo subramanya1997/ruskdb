@@ -23,6 +23,7 @@ use tantivy::{DateTime, DocAddress, DocId, DocSet, SegmentReader, TERMINATED};
 
 use crate::geo::{Distances, Nearest};
 use crate::leaf::{SplitStats, err, for_all};
+use crate::nested::sort::Counted;
 use crate::query::flat_score;
 use crate::ranking::{Absent, By, Held, Key, Ranking, SortValue};
 use crate::request::Mode;
@@ -190,6 +191,7 @@ fn one_number(ranking: &Ranking) -> Option<(&Key, Held)> {
     let simple = native.is_number()
         && native.as_read() == key.held
         && ranking.after.is_none()
+        && key.within.is_none()
         && key.absent == Absent::Last
         && matches!(key.mode, None | Some(Mode::Min | Mode::Max));
     simple.then_some((key, native))
@@ -532,6 +534,8 @@ pub(crate) struct Lane {
     source: Source,
     /// The rank of documents without a value.
     absent: i128,
+    /// The nested objects that have the values. `source` is about these.
+    objects: Option<Counted>,
 }
 
 enum Source {
@@ -561,9 +565,18 @@ const ORD_STEP: i128 = 4;
 
 impl Lane {
     /// `place` is how many documents the index has before the segment.
-    pub(crate) fn open(segment: &SegmentReader, key: &Key, place: u64) -> Result<Self> {
+    pub(crate) fn open(split: &SplitStats, segment: &SegmentReader, key: &Key, place: u64) -> Result<Self> {
         let name = key.field.as_str();
+        let within = key.within.as_ref().filter(|_| key.by != By::Nothing);
+        let (objects, inner) = match within.map(|within| within.open(split, segment)).transpose()? {
+            Some(Some((objects, inner))) => (Some(objects), Some(inner)),
+            Some(None) => (None, None),
+            None => (None, Some(segment.clone())),
+        };
+        let nowhere = inner.is_none();
+        let segment = inner.as_ref().unwrap_or(segment);
         let source = match &key.by {
+            _ if nowhere => Source::Same(key.absent_value()),
             By::Score => Source::Score,
             By::Place(before) => Source::Place(before + place),
             By::Index(name) => Source::Same(SortValue::Text(name.clone())),
@@ -600,7 +613,7 @@ impl Lane {
                 None => Source::Same(key.absent_value()),
             },
         };
-        let mut lane = Self { key: key.clone(), source, absent: 0 };
+        let mut lane = Self { key: key.clone(), source, absent: 0, objects };
         if !key.is_worded() {
             lane.absent = lane.rank_of(&key.absent_value())?;
         }
@@ -718,23 +731,61 @@ impl Lane {
 
     #[inline]
     fn ascending(&self, doc: DocId, score: f32) -> Option<i128> {
+        match &self.objects {
+            None => self.own(doc, score),
+            Some(objects) => self.of_objects(objects, doc, score),
+        }
+    }
+
+    /// What the values of nested objects amount to.
+    fn of_objects(&self, objects: &Counted, doc: DocId, score: f32) -> Option<i128> {
+        if let Some(mode @ (Mode::Sum | Mode::Avg)) = self.key.mode {
+            let mut values = Vec::new();
+            objects.each(doc, |object| self.all(object, score, &mut values));
+            return combined(mode, values, self.key.held);
+        }
+        let greatest = matches!((self.key.mode, self.key.descending), (Some(Mode::Max), _) | (None, true));
+        let mut best = None;
+        objects.each(doc, |object| {
+            let Some(value) = self.own(object, score) else { return };
+            best = Some(match best {
+                Some(best) if greatest => value.max(best),
+                Some(best) => value.min(best),
+                None => value,
+            });
+        });
+        best
+    }
+
+    /// Adds each value on its own.
+    fn all(&self, doc: DocId, score: f32, values: &mut Vec<i128>) {
+        match &self.source {
+            Source::Long(column) => values.extend(column.values_for_doc(doc).map(|n| self.whole(n))),
+            Source::Unsigned(column) => values.extend(column.values_for_doc(doc).map(|n| self.unsigned(n))),
+            Source::Boolean(column) => {
+                values.extend(column.values_for_doc(doc).map(|n| self.whole(n.into())));
+            }
+            Source::Date(column) => values.extend(column.values_for_doc(doc).map(|date| self.date(date))),
+            Source::Double(column) => values.extend(column.values_for_doc(doc).map(|n| self.double(n))),
+            Source::Distance(distances) => {
+                distances.each(doc, |distance| values.push(f64_key(distance).into()));
+            }
+            _ => values.extend(self.own(doc, score)),
+        }
+    }
+
+    #[inline]
+    fn own(&self, doc: DocId, score: f32) -> Option<i128> {
         match &self.source {
             Source::Score => Some(f64_key(f64::from(score)).into()),
             Source::Place(first) => Some(i128::from(first + u64::from(doc))),
             // Zero, whichever way it is turned.
             Source::Same(_) => Some(self.direct(0)),
             Source::Long(column) => self.pick(column, doc, |n| self.whole(n)),
-            Source::Unsigned(column) => self.pick(column, doc, |n| match self.key.held {
-                Held::Unsigned => n.into(),
-                Held::Double | Held::Float => f64_key(n as f64).into(),
-                _ => i64::try_from(n).unwrap_or(i64::MAX).into(),
-            }),
+            Source::Unsigned(column) => self.pick(column, doc, |n| self.unsigned(n)),
             Source::Boolean(column) => self.pick(column, doc, |n| self.whole(n.into())),
             Source::Date(column) => self.pick(column, doc, |date| self.date(date)),
-            Source::Double(column) => self.pick(column, doc, |n| match self.key.held {
-                Held::Double | Held::Float => f64_key(n).into(),
-                _ => (n as i64).into(),
-            }),
+            Source::Double(column) => self.pick(column, doc, |n| self.double(n)),
             Source::Ip(column) => {
                 let above = self.missing_is_lowest();
                 self.pick(column, doc, |ip| ip_key(ip, above))
@@ -804,6 +855,21 @@ impl Lane {
         }
     }
 
+    fn unsigned(&self, n: u64) -> i128 {
+        match self.key.held {
+            Held::Unsigned => n.into(),
+            Held::Double | Held::Float => f64_key(n as f64).into(),
+            _ => i64::try_from(n).unwrap_or(i64::MAX).into(),
+        }
+    }
+
+    fn double(&self, n: f64) -> i128 {
+        match self.key.held {
+            Held::Double | Held::Float => f64_key(n).into(),
+            _ => (n as i64).into(),
+        }
+    }
+
     fn date(&self, date: DateTime) -> i128 {
         let count = date.into_timestamp_nanos();
         let native = if let By::Column(native) = &self.key.by { *native } else { self.key.held };
@@ -855,7 +921,7 @@ impl Lane {
     /// The best rank a document of the segment may have, and the worst.
     fn bounds(&self) -> (i128, i128) {
         const ANY: (i128, i128) = (i128::MAX, i128::MIN);
-        if !matches!(self.key.mode, None | Some(Mode::Min | Mode::Max)) {
+        if !matches!(self.key.mode, None | Some(Mode::Min | Mode::Max)) || self.objects.is_some() {
             return ANY;
         }
         let (cardinality, min, max) = match &self.source {
@@ -1274,7 +1340,8 @@ fn by_any<R: Rank>(
     let mut skipped: Vec<&SegmentReader> = Vec::new();
     let mut place = wanted.base;
     for (ord, reader) in split.searcher().segment_readers().iter().enumerate() {
-        let lanes = keys.iter().map(|key| Lane::open(reader, key, place)).collect::<Result<Vec<_>>>()?;
+        let lanes =
+            keys.iter().map(|key| Lane::open(split, reader, key, place)).collect::<Result<Vec<_>>>()?;
         place += u64::from(reader.max_doc());
         let after = match &ranking.after {
             Some(after) => {
@@ -1291,7 +1358,7 @@ fn by_any<R: Rank>(
             skipped.push(reader);
             continue;
         }
-        let group = wanted.collapse.map(|key| Lane::open(reader, key, place)).transpose()?;
+        let group = wanted.collapse.map(|key| Lane::open(split, reader, key, place)).transpose()?;
         segments.push(Segment { ord: ord as u32, reader, lanes, group, after, best, unscored });
     }
     segments.sort_by_key(|segment| (Reverse(segment.best), segment.ord));

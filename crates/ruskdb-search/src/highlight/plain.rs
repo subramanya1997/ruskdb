@@ -121,6 +121,7 @@ mod tests {
             list: words.iter().filter_map(mark).collect(),
             weights: smallvec::smallvec![1.0, 3.0],
             phrases: vec![together],
+            ..Marks::default()
         };
         let (found, count) = fragments(text, &words, &marks, size, simple);
         let shown = |(number, one): (usize, Fragment)| (number, &text[one.start..one.end], one.score);

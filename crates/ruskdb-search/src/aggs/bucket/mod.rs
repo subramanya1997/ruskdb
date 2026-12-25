@@ -10,6 +10,7 @@ pub(crate) mod histogram;
 pub(crate) mod include;
 pub(crate) mod matcher;
 pub(crate) mod multi;
+pub(crate) mod nested;
 pub(crate) mod prefix;
 pub(crate) mod range;
 pub(crate) mod rare;

@@ -24,7 +24,7 @@ impl TantivyAnalyzer {
     pub fn tokens(&self, text: &str) -> Vec<TantivyToken> {
         let mut tokens: Vec<TantivyToken> = self
             .analyzer
-            .words_for_index(text)
+            .words(text)
             .into_iter()
             .map(|token| TantivyToken {
                 offset_from: token.start,

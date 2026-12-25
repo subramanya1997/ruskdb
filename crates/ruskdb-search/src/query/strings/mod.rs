@@ -224,6 +224,7 @@ impl Asked<'_> {
                 Err(Error::Problem(why)) if self.matching.lenient && !(alone && is_not_yet(&why)) => {
                     Some(Made::nothing())
                 }
+                Ok(Some(Made::One(query))) => Some(Made::One(self.building.of_documents(&name, query))),
                 made => made?,
             };
             each.extend(made.map(|made| made.scored().on(self.building, &name).boosted(boost)));

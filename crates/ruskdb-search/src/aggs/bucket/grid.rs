@@ -4,7 +4,7 @@
 use std::cmp::Ordering;
 
 use ruskdb_common::{Problem, Result};
-use ruskdb_geo::{Point, geohash_number, letters_for, metres_of, name_of_geohash, tile_of};
+use ruskdb_geo::{Point, geohash_number, letters_for, metres_of, name_of_geohash, tile_of, tiles_in};
 use serde_json::Value;
 use tantivy::columnar::MonotonicallyMappableToU64;
 
@@ -158,32 +158,39 @@ struct Window {
 }
 
 impl Window {
-    /// `sides` is on the earth.
+    /// For tiles, `sides` is on the earth.
     fn new(cells: Cells, sides: &Sides) -> Self {
+        let crosses = sides.left > sides.right;
+        if let Cells::Tiles(zoom) = cells {
+            let (north_west, south_east) =
+                (Point::new(sides.top, sides.left), Point::new(sides.bottom, sides.right));
+            let [columns, rows] = tiles_in(north_west, south_east, zoom);
+            return Self { columns, rows, crosses };
+        }
         let (columns, rows) = cells.bits();
         let (columns, rows) = (f64::from(1u32 << columns), f64::from(1u32 << rows));
         let column = |lon: f64| (lon + 180.0) / 360.0 * columns;
-        let (from, to) = match cells {
-            Cells::Hashes(_) => {
-                let row = |lat: f64| (lat + 90.0) / 180.0 * rows;
-                (row(sides.bottom), row(sides.top))
-            }
-            Cells::Tiles(_) => {
-                let row = |lat: f64| {
-                    let sin = lat.to_radians().sin();
-                    (0.5 - ((1.0 + sin) / (1.0 - sin)).ln() / (4.0 * std::f64::consts::PI)) * rows
-                };
-                (row(sides.top), row(sides.bottom))
-            }
-        };
-        // What is beyond the last tile is counted to it, if the box has some
-        // of the tile.
+        let row = |lat: f64| (lat + 90.0) / 180.0 * rows;
+        // What is beyond the last cell is counted to it, if the box has some
+        // of the cell.
         let last = |to: f64, count: f64| (to.ceil() - 1.0).min(count - 1.0) as i64;
-        Self {
+        let window = Self {
             columns: (column(sides.left).floor() as i64, last(column(sides.right), columns)),
-            rows: (from.floor().max(0.0) as i64, last(to, rows)),
-            crosses: sides.left > sides.right,
+            rows: (row(sides.bottom).floor().max(0.0) as i64, last(row(sides.top), rows)),
+            crosses,
+        };
+        if cells == Cells::Hashes(MOST_LETTERS) { window.with_date_line(columns as i64 - 1) } else { window }
+    }
+
+    /// The cells of twelve letters that end at the date line are also in the
+    /// boxes that go across it from there.
+    fn with_date_line(self, last: i64) -> Self {
+        let (from, to) = self.columns;
+        if to < 0 || !self.crosses && from >= 0 {
+            return self;
         }
+        let from = if self.crosses { from.min(last) } else { last };
+        Self { columns: (from, to), crosses: true, ..self }
     }
 
     #[inline]
@@ -394,6 +401,30 @@ mod tests {
         assert_eq!(tiles(sides(90.0, 1.0, 85.5, 2.0)), []);
         assert_eq!(tiles(sides(90.0, 1.0, 84.0, 2.0)), [(4, 0)]);
         assert_eq!(cells_in(Cells::Hashes(1), &sides(90.0, 0.0, 45.0, 45.0)), [(4, 3)]);
+    }
+
+    /// As Elasticsearch 9.6 has them: with all letters, the last cells before
+    /// the date line are in boxes that begin there.
+    #[test]
+    fn boxes_that_begin_at_the_date_line() {
+        let last = Point::new(0.0, 180.0).held();
+        for (letters, left, right, has) in [
+            (12, 180.0, -90.0, true),
+            (11, 180.0, -90.0, false),
+            (11, 179.5, -90.0, true),
+            (12, 180.0, -180.0, false),
+            (12, 179.0, -180.0, true),
+            (12, 180.0, 180.0, false),
+            (12, -190.0, -90.0, true),
+            (11, -190.0, -90.0, false),
+            (12, -190.0, -180.0, false),
+            (12, -180.0, -90.0, false),
+            (12, -180.0, 180.0, true),
+        ] {
+            let cells = Cells::Hashes(letters);
+            let window = Window::new(cells, &sides(10.0, left, -10.0, right));
+            assert_eq!(window.has(cells.place(last)), has, "{letters} {left} {right}");
+        }
     }
 
     /// A window has the cells whose corners say that they share some of its

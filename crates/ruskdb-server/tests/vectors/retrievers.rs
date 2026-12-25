@@ -265,6 +265,239 @@ async fn pinned_documents_come_first() {
     assert_eq!((ids(&answer), total(&answer)), (vec!["a0", "a1", "a2", "a3", "a4"], &json!(15)));
 }
 
+/// Five documents of which two lists are made: by `p` it is `one` to `four`,
+/// by `q` it is `five`, `four`, `three`, `one`.
+async fn two_lists() -> (Api, [Value; 2]) {
+    let api = Api::new();
+    let mapping = json!({ "mappings": { "properties": {
+        "p": { "type": "float" }, "q": { "type": "float" }, "kind": { "type": "keyword" },
+        "title": { "type": "text" }, "note": { "type": "text" }
+    } } });
+    api.ok("PUT", "/few", mapping).await;
+    // Together, so that those with the same score have an order.
+    let docs = [
+        ("one", json!({ "p": 8, "q": 2, "kind": "odd", "title": "green tea" })),
+        ("two", json!({ "p": 4, "kind": "even", "title": "tea", "note": "green and green" })),
+        ("three", json!({ "p": 2, "q": 5, "kind": "odd", "note": "green" })),
+        ("four", json!({ "p": 1, "q": 6, "kind": "even" })),
+        ("five", json!({ "q": 10, "kind": "odd" })),
+        ("six", json!({ "kind": "even" })),
+    ];
+    let lines: String =
+        docs.iter().map(|(id, doc)| format!("{{\"index\":{{\"_id\":\"{id}\"}}}}\n{doc}\n")).collect();
+    api.ok("POST", "/few/_bulk?refresh=true", Value::String(lines)).await;
+    let by = |field: &str| {
+        json!({ "standard": { "_name": field, "query": { "function_score": {
+            "query": { "exists": { "field": field } }, "field_value_factor": { "field": field },
+            "boost_mode": "replace" } } } })
+    };
+    (api, [by("p"), by("q")])
+}
+
+/// Each document and its score, to four places.
+fn scores(answer: &Value) -> Vec<(&str, f64)> {
+    let hits = answer["hits"]["hits"].as_array().unwrap().iter();
+    let rounded = |score: &Value| (score.as_f64().unwrap() * 1e4).round() / 1e4;
+    hits.map(|hit| (hit["_id"].as_str().unwrap(), rounded(&hit["_score"]))).collect()
+}
+
+/// The scores are worked out by hand from the formulas. `one` to `four` have
+/// the ranks 1 to 4 by `p`, and `five`, `four`, `three`, `one` by `q`. Of those
+/// with the same score, the one that was indexed first is first.
+#[tokio::test(flavor = "multi_thread")]
+async fn lists_are_merged_by_ranks_or_scores() {
+    let (api, [p, q]) = two_lists().await;
+    let both = json!([p, q]);
+    let weighed = |p_counts: f64, q_counts: f64| json!([{ "retriever": p, "weight": p_counts }, { "retriever": q, "weight": q_counts }]);
+    for (retriever, expected) in [
+        (
+            // 1/2 + 1/5, 1/5 + 1/3, 1/4 + 1/4 and 1/2 are the same, 1/3
+            json!({ "rrf": { "retrievers": both, "rank_constant": 1 } }),
+            vec![("one", 0.7), ("four", 0.5333), ("three", 0.5), ("five", 0.5), ("two", 0.3333)],
+        ),
+        (
+            // 2/2 + 1/5, 2/4 + 1/4, 2/5 + 1/3, 2/3, 1/2
+            json!({ "rrf": { "retrievers": weighed(2.0, 1.0), "rank_constant": 1 } }),
+            vec![("one", 1.2), ("three", 0.75), ("four", 0.7333), ("two", 0.6667), ("five", 0.5)],
+        ),
+        (
+            // 1/61 + 1/64, 1/64 + 1/62, 1/63 + 1/63, 1/61, 1/62
+            json!({ "rrf": { "retrievers": both } }),
+            vec![("one", 0.032), ("four", 0.0318), ("three", 0.0317), ("five", 0.0164), ("two", 0.0161)],
+        ),
+        (
+            // 8 + 1, 5, 2 + 2.5, 4 and 1 + 3 are the same
+            json!({ "linear": { "retrievers": weighed(1.0, 0.5) } }),
+            vec![("one", 9.0), ("five", 5.0), ("three", 4.5), ("two", 4.0), ("four", 4.0)],
+        ),
+        (
+            // 1 + 0 and 1 are the same, 1/7 + 3/8, 0 + 1/2, 3/7
+            json!({ "linear": { "retrievers": weighed(1.0, 1.0), "normalizer": "minmax" } }),
+            vec![("one", 1.0), ("five", 1.0), ("three", 0.5179), ("four", 0.5), ("two", 0.4286)],
+        ),
+        (
+            // Of lengths that are the roots of 85 and 165.
+            json!({ "linear": { "retrievers": weighed(1.0, 1.0), "normalizer": "l2_norm" } }),
+            vec![("one", 1.0234), ("five", 0.7785), ("three", 0.6062), ("four", 0.5756), ("two", 0.4339)],
+        ),
+        (
+            // Only the first two of each list count, and only two are kept.
+            json!({ "rrf": { "retrievers": both, "rank_constant": 1, "rank_window_size": 2 } }),
+            vec![("one", 0.5), ("five", 0.5)],
+        ),
+        (
+            json!({ "rrf": { "retrievers": both, "rank_constant": 1, "filter": { "term": { "kind": "even" } } } }),
+            vec![("four", 0.8333), ("two", 0.5)],
+        ),
+        (
+            // Of a merged list, `one`, `five`, `three`, `two`, `four`, and `q`:
+            // 1/3 + 1/2, 1/2 + 1/5, 1/4 + 1/4 and 1/6 + 1/3 are the same, 1/5
+            json!({ "rrf": { "rank_constant": 1, "retrievers": [
+                { "linear": { "retrievers": weighed(1.0, 0.5) } }, q ] } }),
+            vec![("five", 0.8333), ("one", 0.7), ("three", 0.5), ("four", 0.5), ("two", 0.2)],
+        ),
+    ] {
+        let size = if retriever["rrf"]["rank_window_size"] == 2 { 2 } else { 10 };
+        let answer = api.ok("POST", "/few/_search", json!({ "retriever": retriever, "size": size })).await;
+        assert_eq!(scores(&answer), expected, "{retriever}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merged_list_is_searched_like_any_other() {
+    let (api, [p, q]) = two_lists().await;
+    let merged = json!({ "rrf": { "retrievers": [p, q], "rank_constant": 1, "_name": "both" } });
+    let kinds = json!({ "kinds": { "terms": { "field": "kind" } } });
+    let count = |answer: &Value| {
+        let buckets = answer["aggregations"]["kinds"]["buckets"].as_array().unwrap().iter();
+        buckets.map(|bucket| bucket["doc_count"].as_u64().unwrap()).collect::<Vec<_>>()
+    };
+    // Whatever any of the lists has is counted, also what is not looked at.
+    let mut few = merged.clone();
+    few["rrf"]["rank_window_size"] = json!(1);
+    let answer = api.ok("POST", "/few/_search", json!({ "retriever": few, "size": 1, "aggs": kinds })).await;
+    assert_eq!((ids(&answer), total(&answer), count(&answer)), (vec!["one"], &json!(5), vec![3, 2]));
+    let names = &answer["hits"]["hits"][0]["matched_queries"];
+    assert_eq!(names, &json!(["p", "both"]));
+
+    for (more, found, of) in [
+        (json!({ "from": 1, "size": 2 }), vec!["four", "three"], 5),
+        (json!({ "collapse": { "field": "kind" } }), vec!["one", "four"], 5),
+        (json!({ "post_filter": { "term": { "kind": "even" } } }), vec!["four", "two"], 2),
+        (json!({ "min_score": 0.5 }), vec!["one", "four", "three", "five"], 4),
+        (json!({ "size": 0 }), vec![], 5),
+    ] {
+        let mut body = more.clone();
+        body["retriever"] = merged.clone();
+        let answer = api.ok("POST", "/few/_search", body).await;
+        assert_eq!((ids(&answer), total(&answer)), (found, &json!(of)), "{more}");
+    }
+
+    // A score that the merged list asks for decides what there is at all.
+    let good = json!({ "linear": {
+        "retrievers": [{ "retriever": p }, { "retriever": q }], "normalizer": "minmax", "min_score": 0.5 } });
+    let answer = api.ok("POST", "/few/_search", json!({ "retriever": good, "aggs": kinds })).await;
+    assert_eq!(ids(&answer), ["one", "five", "three", "four"]);
+    assert_eq!((total(&answer), count(&answer)), (&json!(4), vec![3, 1]));
+
+    // Other parts go on with it.
+    let last = json!({ "query": { "rescore_query": { "term": { "kind": "even" } }, "query_weight": 0.01 },
+        "window_size": 10 });
+    let answer = json!({ "retriever": { "rescorer": { "retriever": merged, "rescore": last } } });
+    let answer = api.ok("POST", "/few/_search", answer).await;
+    assert_eq!((ids(&answer), total(&answer)), (vec!["four", "two", "one", "three", "five"], &json!(5)));
+    let first = json!({ "retriever": { "pinned": { "retriever": merged, "ids": ["six", "five"] } } });
+    let answer = api.ok("POST", "/few/_search", first).await;
+    assert_eq!(ids(&answer), ["six", "five", "one", "four", "three", "two"]);
+    assert_eq!(total(&answer), 6);
+
+    // Vectors and words, in two indexes.
+    let api = world().await;
+    let near = json!({ "knn": { "field": "v", "query_vector": [1, 0], "k": 3 } });
+    let words = json!({ "standard": { "query": { "match": { "text": "number7 number0" } } } });
+    let body = json!({
+        "retriever": { "rrf": { "retrievers": [near, words], "rank_constant": 1 } },
+        "highlight": { "fields": { "text": {} } }, "explain": true
+    });
+    let answer = api.ok("POST", "/a,b/_search", body).await;
+    // Those near are a0, b0 and a1, and four have the words.
+    assert_eq!((ids(&answer).len(), total(&answer)), (5, &json!(5)));
+    let hit = &answer["hits"]["hits"][0];
+    assert_eq!((&hit["_id"], &hit["highlight"]["text"]), (&json!("a0"), &json!(["tea <em>number0</em>"])));
+    assert_eq!(hit["_explanation"]["value"], hit["_score"]);
+    // One that cannot be searched is told.
+    let wrong =
+        json!({ "standard": { "query": { "knn": { "field": "v", "query_vector": [1, 2, 3], "k": 2 } } } });
+    let body = json!({ "retriever": { "rrf": { "retrievers": [words, wrong] } } });
+    let (status, answer) = api.call("POST", "/a/_search", body).await;
+    assert_eq!(status, 400, "{answer}");
+    assert!(answer["error"]["reason"].as_str().unwrap().starts_with("[rrf] search failed"), "{answer}");
+}
+
+/// No search returns more for a list than for a page. Where all lists are cut
+/// short before they are merged, any number may be asked for.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merged_list_is_as_long_as_a_page_may_be() {
+    let (api, both) = two_lists().await;
+    let first_two = |list: &Value| {
+        let pass = json!({ "window_size": 2, "query": { "rescore_query": { "match_all": {} } } });
+        json!({ "rescorer": { "retriever": list, "rescore": pass } })
+    };
+    let merged = |kind: &str, lists: &[Value], window: i64| {
+        let list = |list: &Value| if kind == "rrf" { list.clone() } else { json!({ "retriever": list }) };
+        let lists: Vec<Value> = lists.iter().map(list).collect();
+        json!({ kind: { "retrievers": lists, "rank_window_size": window } })
+    };
+    let short = both.each_ref().map(first_two);
+    let ask = |retriever: Value| {
+        let api = &api;
+        async move { api.call("POST", "/few/_search", json!({ "retriever": retriever })).await }
+    };
+    for kind in ["rrf", "linear"] {
+        assert_eq!(ask(merged(kind, &both, 10_000)).await.0, 200);
+        let within = merged("rrf", &[merged(kind, &both, 10_001), both[0].clone()], 10);
+        for (too_long, window) in [
+            (merged(kind, &both, 10_001), 10_001),
+            (merged(kind, &both, i64::from(i32::MAX)), i32::MAX),
+            (merged(kind, &[short[0].clone(), both[1].clone()], 10_001), 10_001),
+            (within, 10_001),
+        ] {
+            let (status, answer) = ask(too_long).await;
+            let reason = format!("must be less than or equal to: [10000] but was [{window}]");
+            assert_eq!(status, 400, "{answer}");
+            assert!(answer.to_string().contains(&reason), "{answer}");
+        }
+        let (status, answer) = ask(merged(kind, &short, i64::from(i32::MAX))).await;
+        assert_eq!((status, ids(&answer).len(), total(&answer)), (200, 4, &json!(5)), "{answer}");
+        assert_eq!(ask(merged(kind, &short, i64::from(i32::MAX) + 1)).await.0, 400);
+    }
+    api.ok("PUT", "/few/_settings", json!({ "index.max_result_window": 10_001 })).await;
+    assert_eq!(ask(merged("rrf", &both, 10_001)).await.0, 200);
+    assert_eq!(ask(merged("rrf", &both, 10_002)).await.0, 400);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_text_is_sought_in_fields() {
+    let (api, _) = two_lists().await;
+    let explicit = json!({ "standard": { "query": { "multi_match": {
+        "query": "green tea", "type": "most_fields", "fields": ["title", "note"] } } } });
+    let of = |retriever: Value| {
+        let api = &api;
+        async move {
+            let answer = api.ok("POST", "/few/_search", json!({ "retriever": retriever })).await;
+            scores(&answer).into_iter().map(|(id, score)| (id.to_string(), score)).collect::<Vec<_>>()
+        }
+    };
+    let expected = of(json!({ "rrf": { "retrievers": [explicit] } })).await;
+    assert_eq!(expected.len(), 3);
+    assert_eq!(of(json!({ "rrf": { "query": "green tea", "fields": ["title", "note"] } })).await, expected);
+    // All fields, of which numbers have no such value.
+    assert_eq!(of(json!({ "rrf": { "query": "green tea" } })).await, expected);
+    assert_eq!(of(json!({ "rrf": { "query": "green tea", "fields": ["*"] } })).await, expected);
+    let linear = json!({ "linear": { "query": "tea", "fields": ["title^3"], "normalizer": "minmax" } });
+    assert_eq!(of(linear).await, [("two".to_string(), 1.0), ("one".to_string(), 0.0)]);
+}
+
 /// A total that is only counted so far is never called exact when it is not.
 #[tokio::test(flavor = "multi_thread")]
 async fn limited_totals_agree_with_exact_ones() {
@@ -274,7 +507,9 @@ async fn limited_totals_agree_with_exact_ones() {
     let differing = json!({ "diversify": {
         "retriever": numbers, "type": "mmr", "field": "v", "lambda": 0.5, "rank_window_size": 8, "size": 3 } });
     let pinned = json!({ "pinned": { "retriever": numbers, "ids": ["b0", "a1"] } });
-    for retriever in [&numbers, &again, &differing, &pinned] {
+    let near = json!({ "knn": { "field": "v", "query_vector": [1, 0], "k": 6 } });
+    let merged = json!({ "rrf": { "retrievers": [near, pinned], "rank_window_size": 7 } });
+    for retriever in [&numbers, &again, &differing, &pinned, &merged] {
         for more in
             [json!({}), json!({ "post_filter": { "term": { "half": "low" } } }), json!({ "min_score": 3 })]
         {

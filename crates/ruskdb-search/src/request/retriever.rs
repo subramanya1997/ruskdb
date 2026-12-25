@@ -8,14 +8,19 @@ use serde_json::{Map, Value, json};
 
 use super::parse::{float, int, object, parsing, token, unknown_key, x_content};
 use super::{Collapse, Rescore, SearchRequest};
+use crate::fusion::{Merge, Normalizer};
 use crate::knn::Knn;
 
-/// Parts one retriever may have. Most take a search of their own.
+/// Parts that may follow each other. Most take a search of their own.
 const MAX_STEPS: usize = 16;
+/// Parts there may be in all.
+const MAX_PARTS: usize = 64;
 /// Documents one `pinned` retriever may put first.
 const MAX_PINNED: usize = 100;
 /// How many of the best a part looks at if nothing is said.
 const WINDOW: i64 = 10;
+/// What `rrf` adds to each rank if nothing is said.
+const RANK_CONSTANT: u32 = 60;
 const KINDS: [&str; 10] = [
     "standard",
     "knn",
@@ -33,11 +38,46 @@ const KINDS: [&str; 10] = [
 /// them, one thing after the other.
 #[derive(Debug, Clone)]
 pub struct Retriever {
-    /// What a `standard` or `knn` retriever says, as a search.
-    pub(crate) base: Box<SearchRequest>,
-    /// What a `standard` one is called. The other has it with the rest.
+    pub(crate) source: Source,
+    /// What the source is called, unless it is a `knn` retriever, which has
+    /// it with the rest.
     name: Option<String>,
     pub(crate) steps: Vec<Step>,
+}
+
+/// What finds documents.
+#[derive(Debug, Clone)]
+pub(crate) enum Source {
+    /// What a `standard` or `knn` retriever says, as a search.
+    Search(Box<SearchRequest>),
+    /// An `rrf` or `linear` one: the lists of several others made into one.
+    Fusion(Fusion),
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Fusion {
+    pub merge: Merge,
+    pub children: Vec<Child>,
+    /// How many of the best of each child count, and how many are kept.
+    pub window: usize,
+    /// The score a document needs once the lists are one.
+    pub least: Option<f32>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Child {
+    pub retriever: Retriever,
+    pub weight: f32,
+    pub normalizer: Normalizer,
+}
+
+impl Fusion {
+    pub fn kind(&self) -> &'static str {
+        match self.merge {
+            Merge::Ranks { .. } => "rrf",
+            Merge::Scores => "linear",
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -161,8 +201,8 @@ impl Retriever {
             return Err(parsing("retriever malformed, empty clause found"));
         };
         match kind.as_str() {
-            "standard" | "knn" | "rescorer" | "diversify" | "pinned" => {}
-            "rrf" | "linear" | "rule" | "text_similarity_reranker" | "random_reranker" => {
+            "standard" | "knn" | "rescorer" | "diversify" | "pinned" | "rrf" | "linear" => {}
+            "rule" | "text_similarity_reranker" | "random_reranker" => {
                 return Err(Error::invalid(format!("the retriever [{kind}] is not supported yet")));
             }
             _ => {
@@ -181,7 +221,8 @@ impl Retriever {
             "knn" => nearest(body)?,
             "rescorer" => rescorer(body)?,
             "diversify" => diversify(body)?,
-            _ => pinned(body)?,
+            "pinned" => pinned(body)?,
+            _ => fusion(kind, body)?,
         };
         match clauses.len() {
             1 => Ok(retriever),
@@ -212,52 +253,109 @@ impl Retriever {
         self.steps.last().map(|step| step.action.window())
     }
 
-    /// What the part that finds documents is called in a request, and the
-    /// name it was given there.
-    pub(crate) fn base_kind(&self) -> &'static str {
-        if self.base.knn.is_empty() { "standard" } else { "knn" }
+    /// What the source is called in a request, and the name it was given
+    /// there.
+    pub(crate) fn source_kind(&self) -> &'static str {
+        match &self.source {
+            Source::Search(base) if base.knn.is_empty() => "standard",
+            Source::Search(_) => "knn",
+            Source::Fusion(fusion) => fusion.kind(),
+        }
     }
 
-    pub(crate) fn base_name(&self) -> Option<&String> {
-        self.name.as_ref().or_else(|| self.base.knn.first()?.name.as_ref())
+    pub(crate) fn source_name(&self) -> Option<&String> {
+        let of_knn = || self.search()?.knn.first()?.name.as_ref();
+        self.name.as_ref().or_else(of_knn)
     }
 
-    /// The passes of all parts that score documents once more.
-    pub(crate) fn passes(&mut self) -> impl Iterator<Item = &mut Rescore> {
-        let passes = self.steps.iter_mut().filter_map(|step| match &mut step.action {
-            Action::Rescore(passes) => Some(passes),
-            _ => None,
-        });
-        passes.flatten()
+    /// What the whole of it is called.
+    pub(crate) fn kind(&self) -> &'static str {
+        self.steps.last().map_or(self.source_kind(), |step| step.action.kind())
+    }
+
+    /// The source, if it is a search.
+    fn search(&self) -> Option<&SearchRequest> {
+        match &self.source {
+            Source::Search(base) => Some(base),
+            Source::Fusion(_) => None,
+        }
+    }
+
+    /// It and all that are within its source.
+    fn all(&self) -> Vec<&Self> {
+        let mut all = vec![self];
+        let mut at = 0;
+        while let Some(next) = all.get(at) {
+            if let Source::Fusion(fusion) = &next.source {
+                all.extend(fusion.children.iter().map(|child| &child.retriever));
+            }
+            at += 1;
+        }
+        all
+    }
+
+    /// The searches it begins with, and the passes of all parts that score
+    /// documents once more.
+    pub(crate) fn searches(&mut self) -> (Vec<&mut SearchRequest>, Vec<&mut Rescore>) {
+        let (mut searches, mut passes) = (Vec::new(), Vec::new());
+        let mut left = vec![self];
+        while let Some(Self { source, steps, .. }) = left.pop() {
+            match source {
+                Source::Search(base) => searches.push(&mut **base),
+                Source::Fusion(fusion) => {
+                    left.extend(fusion.children.iter_mut().rev().map(|child| &mut child.retriever));
+                }
+            }
+            for step in steps {
+                if let Action::Rescore(some) = &mut step.action {
+                    passes.extend(some);
+                }
+            }
+        }
+        (searches, passes)
     }
 
     /// Has only documents found in the first place that match these too.
-    fn narrow(&mut self, filters: Vec<Value>) {
+    fn narrow(&mut self, filters: &[Value]) {
         if filters.is_empty() {
             return;
         }
-        if let Some(knn) = self.base.knn.first_mut() {
-            knn.filter.extend(filters);
+        let base = match &mut self.source {
+            Source::Search(base) => base,
+            Source::Fusion(fusion) => {
+                fusion.children.iter_mut().for_each(|child| child.retriever.narrow(filters));
+                return;
+            }
+        };
+        if let Some(knn) = base.knn.first_mut() {
+            knn.filter.extend_from_slice(filters);
             return;
         }
         let mut clauses = json!({ "filter": filters });
-        if let Some(query) = self.base.query.take() {
+        if let Some(query) = base.query.take() {
             clauses["must"] = json!([query]);
         }
-        self.base.query = Some(json!({ "bool": clauses }));
+        base.query = Some(json!({ "bool": clauses }));
     }
 
-    /// Adds a part, which works on what this one finds.
-    fn then(mut self, name: Option<String>, action: Action) -> Result<Self> {
+    /// Refuses one that cannot be a part of another.
+    fn check_child(&self) -> Result<()> {
+        let Some(base) = self.search() else { return Ok(()) };
         for (is_there, option) in [
-            (self.base.search_after.is_some(), "search_after"),
-            (self.base.terminate_after.is_some(), "terminate_after"),
+            (base.search_after.is_some(), "search_after"),
+            (base.terminate_after.is_some(), "terminate_after"),
         ] {
             if is_there {
                 let reason = format!("[{option}] cannot be used in children of compound retrievers");
                 return Err(Error::invalid(reason));
             }
         }
+        Ok(())
+    }
+
+    /// Adds a part, which works on what this one finds.
+    fn then(mut self, name: Option<String>, action: Action) -> Result<Self> {
+        self.check_child()?;
         if self.steps.len() == MAX_STEPS {
             return Err(Error::invalid(format!("retrievers may be nested [{MAX_STEPS}] deep at most")));
         }
@@ -281,6 +379,41 @@ impl Retriever {
         if !besides.is_empty() {
             wrong.push(format!("cannot specify [retriever] and [{}]", besides.join(", ")).into());
         }
+        let all = self.all();
+        all.iter().for_each(|one| one.check_steps(wrong));
+        let (window, option) = match (self.steps.last().map(|step| &step.action), &self.source) {
+            (Some(last), _) => {
+                let option = match last {
+                    Action::Rescore(_) => Some("window_size"),
+                    Action::Pin(_) => Some("rank_window_size"),
+                    Action::Diversify(_) => None,
+                };
+                (last.window(), option)
+            }
+            (None, Source::Fusion(fusion)) => (fusion.window, Some("rank_window_size")),
+            (None, Source::Search(_)) => return,
+        };
+        let (kind, size) = (self.kind(), request.size);
+        if let Some(option) = option.filter(|_| window < size) {
+            let needs = format!("[{option}: {window}] be greater than or equal to [size: {size}]");
+            wrong.push(format!("[{kind}] requires {needs}").into());
+        }
+        if request.scroll.is_some() {
+            wrong.push(format!("cannot specify [{kind}] and [scroll]").into());
+        }
+        let within = all.iter().filter_map(|one| one.search()?.collapse.as_ref());
+        let has_groups = request.collapse.iter().chain(within).any(|groups| !groups.inner_hits.is_empty());
+        for (is_there, option) in
+            [(!request.indices_boost.is_empty(), "indices_boost"), (has_groups, "inner_hits")]
+        {
+            if is_there {
+                wrong.push(format!("[{option}] with a [{kind}] retriever is not supported yet").into());
+            }
+        }
+    }
+
+    /// What is wrong with the parts that follow the source.
+    fn check_steps(&self, wrong: &mut Vec<Cow<'_, str>>) {
         let mut before = None;
         for step in &self.steps {
             let mut within = None;
@@ -301,29 +434,6 @@ impl Retriever {
             }
             before = within;
         }
-        let Some(last) = self.steps.last() else { return };
-        let (kind, size, window) = (last.action.kind(), request.size, last.action.window());
-        let option = match &last.action {
-            Action::Rescore(_) => Some("window_size"),
-            Action::Pin(_) => Some("rank_window_size"),
-            Action::Diversify(_) => None,
-        };
-        if let Some(option) = option.filter(|_| window < size) {
-            let needs = format!("[{option}: {window}] be greater than or equal to [size: {size}]");
-            wrong.push(format!("[{kind}] requires {needs}").into());
-        }
-        if request.scroll.is_some() {
-            wrong.push(format!("cannot specify [{kind}] and [scroll]").into());
-        }
-        let mut groups = request.collapse.iter().chain(&self.base.collapse);
-        let has_groups = groups.any(|collapse| !collapse.inner_hits.is_empty());
-        for (is_there, option) in
-            [(!request.indices_boost.is_empty(), "indices_boost"), (has_groups, "inner_hits")]
-        {
-            if is_there {
-                wrong.push(format!("[{option}] with a [{kind}] retriever is not supported yet").into());
-            }
-        }
     }
 }
 
@@ -331,10 +441,11 @@ impl SearchRequest {
     /// The request with a retriever that only finds documents in the place of
     /// the sections that would do the same.
     pub(crate) fn unwrapped(&self) -> Cow<'_, Self> {
-        let Some(retriever) = self.retriever.as_ref().filter(|retriever| retriever.steps.is_empty()) else {
+        let retriever = self.retriever.as_ref().filter(|retriever| retriever.steps.is_empty());
+        let Some((retriever, base)) = retriever.and_then(|retriever| Some((retriever, retriever.search()?)))
+        else {
             return Cow::Borrowed(self);
         };
-        let base = &retriever.base;
         let query = match &retriever.name {
             None => base.query.clone(),
             Some(name) => {
@@ -450,14 +561,14 @@ fn standard(body: &Map<String, Value>) -> Result<Retriever> {
             })?,
         }
     }
-    let mut retriever = Retriever { base: Box::new(base), name, steps: Vec::new() };
-    retriever.narrow(filters);
+    let mut retriever = Retriever { source: Source::Search(Box::new(base)), name, steps: Vec::new() };
+    retriever.narrow(&filters);
     Ok(retriever)
 }
 
 fn nearest(body: &Map<String, Value>) -> Result<Retriever> {
     let base = SearchRequest { knn: vec![Knn::retriever(body)?], ..SearchRequest::default() };
-    Ok(Retriever { base: Box::new(base), name: None, steps: Vec::new() })
+    Ok(Retriever { source: Source::Search(Box::new(base)), name: None, steps: Vec::new() })
 }
 
 /// What retrievers have in common that work on what another one finds.
@@ -498,7 +609,7 @@ impl Common {
     /// The whole of it, given what it does.
     fn build(self, action: Action) -> Result<Retriever> {
         let mut child = self.child.ok_or_else(|| Error::internal("a retriever that works on nothing"))?;
-        child.narrow(self.filters);
+        child.narrow(&self.filters);
         child.then(self.name, action)
     }
 }
@@ -611,13 +722,158 @@ fn pinned(body: &Map<String, Value>) -> Result<Retriever> {
     if let Some((_, twice)) = docs.iter().enumerate().find(|(at, doc)| docs[..*at].contains(doc)) {
         return Err(Error::invalid(format!("[{KIND}] duplicate id found in list: {}", twice.id)));
     }
-    if child.steps.is_empty() && !child.base.knn.is_empty() {
+    let search = child.search().filter(|_| child.steps.is_empty());
+    if search.is_some_and(|search| !search.knn.is_empty()) {
         return Err(Error::invalid("pinned retriever requires retriever with associated query"));
     }
-    if child.steps.is_empty() && !child.base.sort.is_empty() {
+    if search.is_some_and(|search| !search.sort.is_empty()) {
         return Err(Error::invalid(format!("[{KIND}] retriever only supports sorting by score")));
     }
     common.build(Action::Pin(Pin { docs, window }))
+}
+
+/// An `rrf` or `linear` retriever.
+fn fusion(kind: &str, body: &Map<String, Value>) -> Result<Retriever> {
+    let by_rank = kind == "rrf";
+    let mut constant = RANK_CONSTANT;
+    let (mut children, mut query, mut fields) = (None, None, None);
+    let (mut filters, mut name, mut window, mut least) = (Vec::new(), None, WINDOW, None);
+    // Those of the children go before this one, wherever it stands.
+    let normalizer = match body.get("normalizer").filter(|_| !by_rank) {
+        Some(name) => Some(normalizer(kind, name)?),
+        None => None,
+    };
+    for (option, value) in body {
+        let in_option = |error| failed(kind, option, error);
+        match (option.as_str(), value) {
+            ("retrievers", Value::Array(items)) => {
+                let read = |item| child_of(kind, normalizer.unwrap_or_default(), item).map_err(in_option);
+                children = Some(items.iter().map(read).collect::<Result<Vec<_>>>()?);
+            }
+            ("query", Value::String(text)) => query = Some(text),
+            ("fields", Value::Array(names)) if names.iter().all(Value::is_string) => fields = Some(names),
+            ("rank_constant", Value::Number(_) | Value::String(_)) if by_rank => {
+                let given = int(option, value).map_err(in_option)?;
+                constant = u32::try_from(given).ok().filter(|constant| *constant > 0).ok_or_else(|| {
+                    Error::invalid(format!(
+                        "[{kind}] [rank_constant] must be at least [1], but was [{given}]"
+                    ))
+                })?;
+            }
+            ("rank_window_size", Value::Number(_) | Value::String(_)) => {
+                window = int(option, value).map_err(in_option)?;
+            }
+            ("min_score", Value::Number(_) | Value::String(_)) => {
+                least = Some(float(option, value).map_err(in_option)?);
+            }
+            ("filter", Value::Object(_) | Value::Array(_)) => filters = list(value),
+            ("_name", Value::String(text)) => name = Some(text.clone()),
+            ("normalizer", _) if !by_rank => {}
+            (
+                "retrievers" | "query" | "fields" | "rank_window_size" | "min_score" | "filter" | "_name",
+                _,
+            ) => {
+                return Err(wrong_type(kind, option, value));
+            }
+            ("rank_constant", _) if by_rank => return Err(wrong_type(kind, option, value)),
+            _ => return Err(unknown(kind, option)),
+        }
+    }
+    let window = usize::try_from(window).ok().filter(|window| *window > 0).ok_or_else(|| {
+        Error::invalid(format!("[{kind}] [rank_window_size] must be at least [1], but was [{window}]"))
+    })?;
+    let children = match (children, query) {
+        (Some(_), Some(_)) => {
+            return Err(Error::invalid(format!("[{kind}] takes either [query] or [retrievers], not both")));
+        }
+        (Some(children), None) if !children.is_empty() => match fields {
+            None => children,
+            Some(_) => return Err(Error::invalid(format!("[{kind}] takes [fields] only with a [query]"))),
+        },
+        (_, None) => return Err(Error::invalid(format!("[{kind}] needs [retrievers] or a [query]"))),
+        (None, Some(_)) if !by_rank && normalizer.is_none() => {
+            return Err(Error::invalid(format!("[{kind}] with a [query] needs a [normalizer]")));
+        }
+        (None, Some(text)) => vec![Child {
+            retriever: in_fields(kind, text, fields)?,
+            weight: 1.0,
+            normalizer: normalizer.unwrap_or_default(),
+        }],
+    };
+    let merge = if by_rank { Merge::Ranks { constant } } else { Merge::Scores };
+    let source = Source::Fusion(Fusion { merge, children, window, least });
+    let mut retriever = Retriever { source, name, steps: Vec::new() };
+    let parts: usize = retriever.all().iter().map(|one| 1 + one.steps.len()).sum();
+    if parts > MAX_PARTS {
+        return Err(Error::invalid(format!("a retriever may have [{MAX_PARTS}] parts at most")));
+    }
+    retriever.narrow(&filters);
+    Ok(retriever)
+}
+
+/// `{"retriever": {..}, "weight": 2}`, and for `rrf` a retriever by itself.
+fn child_of(kind: &str, normalizer_of_all: Normalizer, value: &Value) -> Result<Child> {
+    let Value::Object(body) = value else { return Err(wrong_type(kind, "retrievers", value)) };
+    let mut child = Child {
+        retriever: match body.get("retriever") {
+            Some(retriever) => Retriever::child(retriever)?,
+            None if kind == "rrf" && !body.contains_key("weight") => Retriever::child(value)?,
+            None => return Err(Error::invalid("Required [retriever]")),
+        },
+        weight: 1.0,
+        normalizer: normalizer_of_all,
+    };
+    child.retriever.check_child()?;
+    if !body.contains_key("retriever") {
+        return Ok(child);
+    }
+    for (option, value) in body {
+        match (option.as_str(), value) {
+            ("retriever", _) => {}
+            ("weight", Value::Number(_) | Value::String(_)) => {
+                child.weight = float(option, value).map_err(|error| failed(kind, option, error))?;
+                if !(child.weight.is_finite() && child.weight >= 0.0) {
+                    let given = java_text(value);
+                    let reason = format!("[{kind}] [weight] must be a number not below 0, but was [{given}]");
+                    return Err(Error::invalid(reason));
+                }
+            }
+            ("weight", _) => return Err(wrong_type(kind, option, value)),
+            ("normalizer", _) if kind == "linear" => child.normalizer = normalizer(kind, value)?,
+            _ => return Err(unknown(kind, option)),
+        }
+    }
+    Ok(child)
+}
+
+fn normalizer(kind: &str, value: &Value) -> Result<Normalizer> {
+    let Value::String(name) = value else { return Err(wrong_type(kind, "normalizer", value)) };
+    Normalizer::named(name).ok_or_else(|| {
+        let known = Normalizer::NAMES.map(|(name, _)| name).join(", ");
+        Error::invalid(format!("[{kind}] unknown normalizer [{name}], there are [{known}]"))
+    })
+}
+
+/// What finds a text in some fields, where the scores of the fields are added
+/// up.
+fn in_fields(kind: &str, text: &str, fields: Option<&Vec<Value>>) -> Result<Retriever> {
+    let mut clause = json!({ "query": text, "type": "most_fields" });
+    if let Some(fields) = fields {
+        let mut names = fields.iter().filter_map(Value::as_str);
+        if kind == "rrf"
+            && let Some(name) = names.clone().find(|name| name.contains('^'))
+        {
+            return Err(Error::invalid(format!("[{kind}] takes no boosts of fields, but there is [{name}]")));
+        }
+        // A pattern may fit numbers and dates, too.
+        if names.any(|name| name.contains('*')) {
+            clause["lenient"] = json!(true);
+        }
+        clause["fields"] = json!(fields);
+    }
+    let query = Some(json!({ "multi_match": clause }));
+    let base = SearchRequest { query, ..SearchRequest::default() };
+    Ok(Retriever { source: Source::Search(Box::new(base)), name: None, steps: Vec::new() })
 }
 
 /// `"1"`
@@ -656,6 +912,17 @@ mod tests {
 
     fn reason(body: Value) -> String {
         read(body).unwrap_err().to_string()
+    }
+
+    /// What caused what caused the error.
+    fn innermost(body: Value) -> String {
+        match read(body).unwrap_err() {
+            Error::Problem(told) => {
+                let all = std::iter::successors(Some(&*told), |told| told.cause.as_deref());
+                all.last().map(|told| told.reason.clone()).unwrap_or_default()
+            }
+            other => other.to_string(),
+        }
     }
 
     fn again(child: &Value, window: usize) -> Value {
@@ -698,7 +965,7 @@ mod tests {
         let request = read(json!({ "retriever": outer })).unwrap();
         let retriever = request.retriever.as_ref().unwrap();
         let filters = [json!({ "term": { "a": 1 } }), json!({ "term": { "b": 1 } })];
-        assert_eq!(retriever.base.knn[0].filter, filters);
+        assert_eq!(retriever.search().unwrap().knn[0].filter, filters);
         let kinds: Vec<_> = retriever.steps.iter().map(|step| step.action.kind()).collect();
         assert_eq!(kinds, ["rescorer", "diversify"]);
         // There is no simpler way to say it.
@@ -706,6 +973,87 @@ mod tests {
         assert_eq!(request.size, 10);
         let request = read(json!({ "retriever": again(&json!({ "standard": {} }), 3) })).unwrap();
         assert_eq!(request.size, 3);
+    }
+
+    #[test]
+    fn several_lists_become_one() {
+        let text = json!({ "standard": { "query": { "match": { "text": "tea" } } } });
+        let near = json!({ "knn": { "field": "v", "query_vector": [1, 2], "k": 4 } });
+        let fused = |body: Value| {
+            let request = read(json!({ "retriever": body, "size": 1 })).unwrap();
+            let Source::Fusion(fusion) = &request.retriever.as_ref().unwrap().source else { panic!() };
+            fusion.clone()
+        };
+        let mixed = fused(json!({ "rrf": {
+            "retrievers": [text, { "retriever": near, "weight": 2 }], "filter": { "term": { "a": 1 } } } }));
+        assert_eq!((mixed.merge, mixed.window), (Merge::Ranks { constant: 60 }, 10));
+        assert_eq!(mixed.children.iter().map(|child| child.weight).collect::<Vec<_>>(), [1.0, 2.0]);
+        // The filter reaches both.
+        let filter = json!({ "term": { "a": 1 } });
+        let searches: Vec<_> = mixed.children.iter().map(|child| child.retriever.search().unwrap()).collect();
+        assert_eq!(searches[0].query.as_ref().unwrap()["bool"]["filter"], json!([filter]));
+        assert_eq!(searches[1].knn[0].filter, [filter]);
+
+        // What a child says itself goes before what is said for all.
+        let children = json!([{ "retriever": text, "normalizer": "none" }, { "retriever": near }]);
+        let weighed = fused(json!({ "linear": {
+            "retrievers": children, "normalizer": "l2_norm", "rank_window_size": 3, "min_score": 0.5 } }));
+        assert_eq!((weighed.merge, weighed.window, weighed.least), (Merge::Scores, 3, Some(0.5)));
+        let normalizers: Vec<_> = weighed.children.iter().map(|child| child.normalizer).collect();
+        assert_eq!(normalizers, [Normalizer::None, Normalizer::L2]);
+
+        // A text sought in fields is one list.
+        let in_fields = fused(json!({ "linear": {
+            "query": "green tea", "fields": ["a^2", "b*"], "normalizer": "minmax" } }));
+        let query = json!({ "multi_match": {
+            "query": "green tea", "type": "most_fields", "fields": ["a^2", "b*"], "lenient": true } });
+        assert_eq!(in_fields.children[0].retriever.search().unwrap().query, Some(query));
+
+        // It is asked for a page of ten.
+        let request =
+            read(json!({ "retriever": { "rrf": { "retrievers": [text], "rank_window_size": 50 } } }));
+        assert_eq!(request.unwrap().size, 10);
+
+        let (one, two) = (json!([text]), json!([{ "retriever": text }]));
+        let mut nested = json!({ "standard": {} });
+        (0..40).for_each(|_| nested = json!({ "rrf": { "retrievers": [nested, { "standard": {} }] } }));
+        for (body, why) in [
+            (json!({ "rrf": {} }), "needs [retrievers] or a [query]"),
+            (json!({ "rrf": { "retrievers": [] } }), "needs [retrievers] or a [query]"),
+            (json!({ "rrf": { "retrievers": one, "query": "tea" } }), "either [query] or [retrievers]"),
+            (json!({ "rrf": { "retrievers": one, "fields": ["a"] } }), "[fields] only with a [query]"),
+            (json!({ "rrf": { "query": "tea", "fields": ["a^2"] } }), "no boosts of fields"),
+            (json!({ "linear": { "query": "tea" } }), "needs a [normalizer]"),
+            (json!({ "rrf": { "retrievers": one, "normalizer": "none" } }), "unknown field [normalizer]"),
+            (json!({ "linear": { "retrievers": two, "rank_constant": 1 } }), "unknown field [rank_constant]"),
+            (json!({ "linear": { "retrievers": two, "normalizer": "max" } }), "unknown normalizer [max]"),
+            (json!({ "linear": { "retrievers": two, "normalizer": 1 } }), "doesn't support values of type"),
+            (json!({ "rrf": { "retrievers": one, "rank_constant": 0 } }), "must be at least [1]"),
+            (json!({ "rrf": { "retrievers": one, "rank_window_size": 0 } }), "must be at least [1]"),
+            (
+                json!({ "rrf": { "retrievers": one, "rank_window_size": 9 } }),
+                "[rank_window_size: 9] be greater",
+            ),
+            (json!({ "rrf": { "retrievers": text } }), "retrievers doesn't support values of type"),
+            (nested, "may have [64] parts at most"),
+        ] {
+            let told = innermost(json!({ "retriever": body }));
+            assert!(told.contains(why), "{told} is not {why}");
+        }
+        for (child, why) in [
+            (json!({ "retriever": text, "weight": -1 }), "[weight] must be a number not below 0"),
+            (json!({ "retriever": text, "weight": "NaN" }), "[weight] must be a number not below 0"),
+            (json!({ "retriever": text, "boost": 1 }), "unknown field [boost]"),
+            (json!({ "weight": 1 }), "Required [retriever]"),
+            (text.clone(), "Required [retriever]"),
+            (
+                json!({ "retriever": { "standard": { "terminate_after": 3 } } }),
+                "[terminate_after] cannot be used",
+            ),
+        ] {
+            let told = innermost(json!({ "retriever": { "linear": { "retrievers": [child] } } }));
+            assert!(told.contains(why), "{told} is not {why}");
+        }
     }
 
     #[test]
@@ -720,8 +1068,8 @@ mod tests {
         let after = json!({ "standard": { "terminate_after": 3 } });
         let why = reason(json!({ "retriever": again(&after, 10) }));
         assert!(why.contains("[terminate_after] cannot be used in children"), "{why}");
-        let why = reason(json!({ "retriever": { "rrf": { "retrievers": [all] } } }));
-        assert!(why.contains("the retriever [rrf] is not supported yet"), "{why}");
+        let why = reason(json!({ "retriever": { "rule": { "retriever": all } } }));
+        assert!(why.contains("the retriever [rule] is not supported yet"), "{why}");
 
         // What is wrong within another is told as an option of that.
         let lacking = json!({ "knn": { "field": "v", "query_vector": [1, 2] } });
