@@ -8,24 +8,25 @@ use tantivy::directory::Directory;
 use tantivy::{Index, SegmentReader, Term};
 
 use super::SegmentVectors;
-use crate::index_err;
 use crate::nested::{LEVELS_FILE, LevelDirectory, LevelsFile};
+use crate::{ScratchDirectory, index_err};
 
-/// Counts the vectors of each field that has any: those in files of vectors,
-/// and those of the `others`, as far as these are not in such files. A
-/// document has one at most, and so has a nested object. No document may be
-/// marked as deleted, and the nested objects have to be written. Call from a
-/// blocking thread.
+/// Counts the vectors of each field that has any in the `index` in `files`:
+/// those in files of vectors, and those of the `others`, as far as these are
+/// not in such files. A document has one at most, and so has a nested object.
+/// No document may be marked as deleted, and the nested objects have to be
+/// written. Call from a blocking thread.
 pub fn count_vectors<'a>(
     index: &Index,
+    files: &ScratchDirectory,
     others: impl IntoIterator<Item = &'a str>,
 ) -> Result<BTreeMap<String, u64>> {
     let mut others: Vec<&str> = others.into_iter().collect();
     let mut counts = BTreeMap::new();
-    let (directory, file) = (index.directory(), Path::new(LEVELS_FILE));
-    if !others.is_empty() && directory.exists(file).map_err(index_err)? {
+    let file = Path::new(LEVELS_FILE);
+    if !others.is_empty() && files.exists(file).map_err(index_err)? {
         // A level comes after the one around it, which has none of its fields.
-        let levels = LevelsFile::parse(&directory.atomic_read(file).map_err(index_err)?)?.levels;
+        let levels = LevelsFile::parse(&files.atomic_read(file).map_err(index_err)?)?.levels;
         for level in levels.into_iter().rev() {
             let is_in =
                 |name: &&str| name.strip_prefix(&*level.path).is_some_and(|rest| rest.starts_with('.'));
@@ -33,7 +34,7 @@ pub fn count_vectors<'a>(
             others = rest;
             if !within.is_empty() {
                 let meta = serde_json::to_vec(&level.meta).map_err(index_err)?;
-                let objects = LevelDirectory::with_meta(directory.clone(), meta);
+                let objects = LevelDirectory::with_meta(files.clone(), meta);
                 count_in(&Index::open(objects).map_err(index_err)?, &within, &mut counts)?;
             }
         }

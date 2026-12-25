@@ -247,7 +247,7 @@ pub async fn merge_splits(
         });
         let dead = dead.into_iter().map(|id| MergedSegment { parts: vec![id], merged: None });
         nested.merge(&scratch, merged.chain(dead).collect(), &sizes, &dropped, concurrent_merges)?;
-        let vectors = count_vectors(&index, of_vectors.iter().map(String::as_str))?;
+        let vectors = count_vectors(&index, &scratch, of_vectors.iter().map(String::as_str))?;
         Ok::<_, Error>((build_split_file(&scratch, &bundle)?, vectors))
     })
     .await

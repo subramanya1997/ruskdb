@@ -746,7 +746,7 @@ async fn publish_split(
         let of_objects = mapper.levels().iter().flat_map(|level| level.mapper.given_features());
         let features = mapper.given_features().iter().chain(of_objects);
         let sparse = features.filter(|field| field.options.kind == Kind::SparseVector);
-        let vectors = count_vectors(&index, sparse.map(|field| &*field.name))?;
+        let vectors = count_vectors(&index, &files, sparse.map(|field| &*field.name))?;
         Ok::<_, Error>((build_split_file(&files, &bundle)?, vectors))
     })
     .await
