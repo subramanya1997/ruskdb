@@ -1,11 +1,16 @@
 //! What goes wrong while documents are scored, where nothing can be returned
 //! but a score.
 
+use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
+use parking_lot::Mutex;
 use ruskdb_common::{Error, Problem};
+use tantivy::DocId;
+use tantivy::index::SegmentId;
 
 /// Ends the work on a request in one index: because of an error, because its
 /// time is up, or because nobody waits for the answer any more. Whoever scores
@@ -15,13 +20,16 @@ pub(crate) struct Mishap(Arc<State>);
 
 #[derive(Debug, Default)]
 struct State {
-    /// Scripts are given this one, to look at while they run.
-    over: Arc<AtomicBool>,
+    over: AtomicBool,
     problem: OnceLock<Problem>,
     deadline: Option<Instant>,
     /// Whether the deadline does not count any more.
     is_past_searching: AtomicBool,
     has_scripts: AtomicBool,
+    asks_numbers: AtomicBool,
+    /// By segment the first document that a script was not done with when the
+    /// work ended.
+    missed: Mutex<HashMap<SegmentId, DocId>>,
 }
 
 impl Mishap {
@@ -58,6 +66,18 @@ impl Mishap {
         }
     }
 
+    /// To be told of documents for which a script did not come to an end, of
+    /// each segment in their order.
+    pub fn miss(&self, segment: SegmentId, doc: DocId) {
+        self.0.missed.lock().entry(segment).or_insert(doc);
+    }
+
+    /// Whether what is said about a document is worth nothing, as the work
+    /// ended before its script did.
+    pub fn is_missed(&self, segment: SegmentId, doc: DocId) -> bool {
+        self.0.missed.lock().get(&segment).is_some_and(|first| doc >= *first)
+    }
+
     /// Lets the work go on with what was found until now, however little
     /// that is: showing it takes no part in the time there is for searching.
     /// Tells whether the time was up.
@@ -82,12 +102,31 @@ impl Mishap {
         self.0.has_scripts.load(Relaxed)
     }
 
+    /// To be told of every script that reads the versions or sequence numbers
+    /// of documents.
+    pub fn expect_numbers(&self) {
+        self.0.asks_numbers.store(true, Relaxed);
+    }
+
+    pub fn asks_numbers(&self) -> bool {
+        self.0.asks_numbers.load(Relaxed)
+    }
+
     pub fn is_set(&self) -> bool {
         self.0.over.load(Relaxed)
     }
 
-    pub fn flag(&self) -> Arc<AtomicBool> {
-        self.0.over.clone()
+    /// The same for what takes long, and may have been busy when the time
+    /// was up.
+    pub fn is_due(&self) -> bool {
+        self.look_at(Instant::now());
+        self.is_set()
+    }
+
+    /// The same for scripts that work together.
+    pub fn as_stop(&self) -> Rc<dyn Fn() -> bool> {
+        let mishap = self.clone();
+        Rc::new(move || mishap.is_due())
     }
 }
 

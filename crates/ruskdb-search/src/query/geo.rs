@@ -105,7 +105,8 @@ impl Building<'_> {
                 Err(unfit(format!("failed to find {kind} field [{name}]")))
             };
         };
-        if field.field_type != FieldType::Point {
+        let is_refused = is_polygon && field.runtime.is_some();
+        if field.field_type != FieldType::Point || is_refused {
             return Err(unfit(match is_polygon {
                 true => format!("field [{name}] is not a geo_point field"),
                 false => format!(
@@ -130,10 +131,13 @@ impl Building<'_> {
         text: String,
     ) -> Result<Box<dyn Query>> {
         let query: Box<dyn Query> = match field {
-            Some(field) => {
-                let mishap = self.occasion.mishap.clone();
-                Box::new(WithinQuery::new(&field.name, field.cells, area, text, mishap))
-            }
+            Some(field) => match self.computed(&field.name) {
+                Some(computed) => self.computed_in(computed, area),
+                None => {
+                    let mishap = self.occasion.mishap.clone();
+                    Box::new(WithinQuery::new(&field.name, field.cells, area, text, mishap))
+                }
+            },
             None => Box::new(EmptyQuery),
         };
         self.finish(options, query)

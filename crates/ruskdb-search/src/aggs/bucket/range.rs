@@ -154,7 +154,10 @@ impl Ranges {
             of,
             asked: asked.collect::<Result<_>>()?,
             keyed: options.flag("keyed")?.unwrap_or(false),
-            source: Source::parse(options)?,
+            source: match of {
+                Of::Addresses => Source::parse_field(options)?.given()?,
+                _ => Source::parse(options)?,
+            },
         })
     }
 
@@ -346,7 +349,7 @@ impl Bound for BoundRanges {
     }
 
     fn collector(&self, segment: &Segment<'_>, subs: Subs) -> Result<Box<dyn Collector>> {
-        let column = self.values.open(segment.reader)?;
+        let column = self.values.open(segment)?;
         let mut found = Vec::new();
         for (place, range) in self.ranges.iter().enumerate() {
             let interval = |(from, last)| Interval { from, last, place: place as u32 };

@@ -790,7 +790,8 @@ document by document.
   Elasticsearch has for them (`score`, `filter`, `update`, `ingest`, ...).
 - **Safety.** Whoever may call the API may send a script, and it runs inside
   the server. Loops end after 1,000,000 iterations, as in Elasticsearch, though
-  counted over the whole run rather than per function. Memory held by strings,
+  counted over the whole run rather than per function; a query, which can be
+  stopped, has a generous limit of steps instead. Memory held by strings,
   lists and maps, steps of work, and nesting of the source, of calls and of
   values are bounded as well. A script reaches no file, no network and no
   environment, only the clock and what the host hands it.
@@ -809,6 +810,26 @@ document by document.
   Scripted searches give their core back now and then, and end with the
   request's timeout, its cancellation or the client's leaving. The first error
   of a script ends the search and is what the request answers.
+- **Aggregations** take a script for their values, alone or to change those of
+  a field. Its results for the documents that match are written into columns of
+  a segment before the aggregations run (`ruskdb-search/src/aggs/made.rs`), so
+  that these need not know where values come from. Runtime fields go the same
+  way.
+- **Runtime fields** (`ruskdb-split/src/runtime.rs`) are part of a mapping or a
+  request and take no space in the index. Their values come from a script, or
+  from the document's source if they have none, and are made for one document
+  after the other: queries judge them last, sorting and `fields` read them as
+  if they were columns, and for aggregations a column is made in memory of the
+  documents that matched. Queries, sorting and aggregations see no difference
+  but the time it takes: there is no index to skip documents by. Points are
+  rounded as a column would, and only `fields` shows them as the script has
+  them. What aggregations find in a split is not kept for later requests when
+  runtime fields are involved.
+- **Fields with a script** (`ruskdb-split/src/scripted.rs`) are calculated when
+  a document is indexed, right after its other fields are known, and stored
+  like any other. A script may read a field that another one makes; then that
+  one runs first. The scripts of one batch may take 30 seconds and a little for
+  each document.
 - **Regular expressions** run on the `regex` crate, in linear time. Lookaround,
   back references, possessive quantifiers and atomic groups are refused when
   the script is compiled.
@@ -849,7 +870,8 @@ one by name. What takes texts apart (grok, dissect, user agents, URIs) is in
 - **Trying them out.** `_ingest/pipeline/_simulate` runs a pipeline alone.
   `_ingest/_simulate` does all that a write would do up to the commit, with
   other pipelines, templates and mappings than there are if the request brings
-  some, and writes nothing. As in Elasticsearch, it takes the last index of a
+  some, and writes nothing. What either keeps for its answer is limited to 100
+  MiB. As in Elasticsearch, it takes the last index of a
   stream, also for a measurement whose time would lead it to an earlier one.
 - **Compared.** The tests hold inputs with the answers of Elasticsearch 9.6, for
   processors and for every grok pattern of log formats that both read alike.

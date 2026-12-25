@@ -3,15 +3,14 @@
 
 use std::collections::BTreeMap;
 
-use ruskdb_common::{DOC_COUNT, Kind, MODE_FIELD, Problem, Result, glob, java_text};
-use ruskdb_geo::Point;
+use ruskdb_common::{DOC_COUNT, Kind, MODE_FIELD, Result, glob, java_text};
 use ruskdb_split::{MappedField, Scalar, base64_text, ip_text};
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 
-use super::columns::{ColumnAsked, Format, date_format, parse_date_format, point_text, show_date};
+use super::columns::{ColumnAsked, Format, date_format, not_fetched, parse_date_format, show_date};
 use super::document::Held;
 use super::features::FeaturePlan;
-use crate::aggs::java_double;
+use crate::query::Occasion;
 use crate::request::{FieldAsked, StoredFields};
 use crate::response::single;
 use crate::service::QueryContext;
@@ -20,6 +19,8 @@ use crate::service::QueryContext;
 #[derive(Debug, Default)]
 pub(crate) struct FieldPlan {
     mapped: BTreeMap<String, Format>,
+    /// Those that the source says nothing about.
+    pub computed: Vec<ColumnAsked>,
     /// Metadata, by name.
     pub system: Vec<String>,
     /// What says which series a document belongs to.
@@ -34,18 +35,13 @@ const READABLE: &[&str] = &[DOC_COUNT, "_id", "_ignored", "_index", MODE_FIELD, 
 const INTERNAL: &[&str] = &["_field_names", "_primary_term", "_seq_no", "_source"];
 
 impl FieldPlan {
-    pub fn resolve(asked: &[FieldAsked], ctx: &QueryContext) -> Result<Self> {
+    pub fn resolve(asked: &[FieldAsked], ctx: &QueryContext, occasion: &Occasion) -> Result<Self> {
         let mut plan = Self { features: FeaturePlan::resolve(asked, ctx)?, ..Self::default() };
-        let fails = |name: &str, why: String| {
-            let cause = Problem::bad("illegal_argument_exception", why.clone());
-            Problem::bad("illegal_argument_exception", format!("error fetching [{name}]: {why}"))
-                .because(cause)
-        };
         for asked in asked {
             let name = asked.name.as_str();
             if INTERNAL.contains(&name) {
                 let why = format!("Cannot fetch values for internal field [{name}].");
-                return Err(fails(name, why).into());
+                return Err(not_fetched(name, name, why).into());
             }
             if READABLE.contains(&name) {
                 plan.system.push(name.to_string());
@@ -57,28 +53,25 @@ impl FieldPlan {
                 continue;
             }
             for (field, name, _) in ctx.builder.mapper().holders(name) {
+                if field.runtime.is_some() || field.script.is_some() {
+                    plan.computed.retain(|known| known.name != name);
+                    plan.computed.push(ColumnAsked::made(field, Some(asked), ctx, occasion)?);
+                    continue;
+                }
                 let is_date = matches!(field.kind, Kind::Date | Kind::DateNanos | Kind::DateRange);
                 let is_point = field.kind == Kind::GeoPoint;
                 let format = match &asked.format {
+                    form if is_point => {
+                        let format = Format::of_points(form.as_deref(), name);
+                        format.map_err(|why| not_fetched(name, &asked.name, why))?
+                    }
                     None if is_date => Format::Date(date_format(ctx, name, field.kind)?),
                     None => Format::Plain,
                     Some(pattern) if is_date => Format::Date(parse_date_format(pattern)?),
-                    Some(form) if is_point => match form.as_str() {
-                        "geojson" => Format::Plain,
-                        "wkt" => Format::Wkt,
-                        form if form.starts_with("mvt") => {
-                            let why = format!("the format [mvt] of the field [{name}] is not supported yet");
-                            return Err(fails(&asked.name, why).into());
-                        }
-                        _ => {
-                            let why = format!("Unrecognized geometry format [{form}].");
-                            return Err(fails(&asked.name, why).into());
-                        }
-                    },
                     Some(_) => {
                         let kind = field.kind.name();
                         let why = format!("Field [{name}] of type [{kind}] doesn't support formats.");
-                        return Err(fails(&asked.name, why).into());
+                        return Err(not_fetched(name, &asked.name, why).into());
                     }
                 };
                 // Of several requests for a field, the last one counts.
@@ -266,7 +259,6 @@ fn as_stored(field: &MappedField, given: Vec<&Value>, format: &Format) -> Vec<Va
     let shown = taken.map(|scalar| match scalar {
         // Clients expect these as text, as they may not fit.
         Scalar::UnsignedLong(n) => n.to_string().into(),
-        Scalar::Point(point) => point_text(point).into(),
         scalar => shown(field, scalar, format),
     });
     shown.collect()
@@ -298,9 +290,6 @@ fn shown(field: &MappedField, scalar: Scalar, format: &Format) -> Value {
         Scalar::Ip(ip) => ip_text(ip).into(),
         Scalar::Binary(bytes) => base64_text(&bytes).into(),
         Scalar::Range(span) => format.show_span(span),
-        Scalar::Point(Point { lat, lon }) => match format {
-            Format::Wkt => format!("POINT ({} {})", java_double(lon), java_double(lat)).into(),
-            _ => json!({ "type": "Point", "coordinates": [lon, lat] }),
-        },
+        Scalar::Point(point) => format.show_point(point),
     }
 }

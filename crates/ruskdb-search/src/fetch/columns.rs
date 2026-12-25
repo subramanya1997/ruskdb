@@ -1,5 +1,6 @@
 //! Values of the documents of a page read from columns.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::sync::Arc;
@@ -8,11 +9,11 @@ use ruskdb_common::{DOC_COUNT, Kind, MODE_FIELD, Problem, Result, glob};
 use ruskdb_dates::DateFormat;
 use ruskdb_geo::Point;
 use ruskdb_split::{
-    DocNumbers, IGNORED_FIELD, Names, ROUTING_FIELD, Reading, SegmentVectors, Span, base64_text, ip_text,
-    read_error,
+    DocNumbers, IGNORED_FIELD, MappedField, Names, ROUTING_FIELD, Reading, Scalar, SegmentVectors, Span,
+    base64_text, ip_text, read_error,
 };
 use ruskdb_vector::Numbers;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tantivy::columnar::{BytesColumn, Column};
 use tantivy::index::SegmentId;
 use tantivy::query::{EnableScoring, Query, Scorer};
@@ -21,10 +22,11 @@ use tantivy::{DateTime, DocAddress, DocId, Searcher, SegmentReader};
 use crate::aggs::java_double;
 use crate::decimal::DecimalFormat;
 use crate::leaf::err;
+use crate::query::Occasion;
 use crate::query::ranges::SpanColumns;
 use crate::ranking::{Held, no_column};
 use crate::request::FieldAsked;
-use crate::scripts::{Ready, Run};
+use crate::scripts::{Computed, Reader, Ready, Run};
 use crate::service::QueryContext;
 use crate::texts::Texts;
 
@@ -37,8 +39,11 @@ pub(crate) enum Format {
     Decimal(DecimalFormat),
     /// With how the ends are read, and the form of those that are dates.
     Range(Box<Reading>, DateFormat),
-    /// For points, instead of GeoJSON.
+    /// These are for points, which otherwise are written as in columns.
+    GeoJson,
     Wkt,
+    /// The same in bytes.
+    Wkb,
 }
 
 impl Format {
@@ -46,6 +51,33 @@ impl Format {
         match self {
             Self::Date(format) => Some(format),
             _ => None,
+        }
+    }
+
+    /// What `fields` shows of points, or why there is no such format.
+    pub fn of_points(name: Option<&str>, field: &str) -> std::result::Result<Self, String> {
+        Ok(match name {
+            None | Some("geojson") => Self::GeoJson,
+            Some("wkt") => Self::Wkt,
+            Some("wkb") => Self::Wkb,
+            Some(form) if form.starts_with("mvt") => {
+                return Err(format!("the format [mvt] of the field [{field}] is not supported yet"));
+            }
+            Some(form) => return Err(format!("Unrecognized geometry format [{form}].")),
+        })
+    }
+
+    pub fn show_point(&self, point: Point) -> Value {
+        let Point { lat, lon } = point;
+        match self {
+            Self::GeoJson => json!({ "type": "Point", "coordinates": [lon, lat] }),
+            Self::Wkt => format!("POINT ({} {})", java_double(lon), java_double(lat)).into(),
+            // Little-endian, and a point.
+            Self::Wkb => {
+                let head = [1, 1, 0, 0, 0];
+                base64_text(&[&head[..], &lon.to_le_bytes(), &lat.to_le_bytes()].concat()).into()
+            }
+            _ => point_text(point).into(),
         }
     }
 
@@ -59,6 +91,9 @@ impl Format {
 
 /// The format dates of a field are written in if nobody asks for another.
 pub(crate) fn date_format(ctx: &QueryContext, name: &str, kind: Kind) -> Result<DateFormat> {
+    if let Some(field) = ctx.builder.mapper().mapped(name).filter(|field| field.runtime.is_some()) {
+        return Ok(field.reading().format.clone());
+    }
     let own = ctx.config.mapping.get(name).and_then(|field| field.text("format"));
     parse_date_format(own.unwrap_or(match kind {
         Kind::DateNanos => "strict_date_optional_time_nanos",
@@ -79,6 +114,8 @@ pub(crate) struct ColumnAsked {
     column: String,
     held: Held,
     format: Format,
+    /// The runtime field that has the values, instead of a column.
+    computed: Option<Computed>,
     /// What it is for every document, if that is known.
     same: Option<String>,
 }
@@ -87,7 +124,7 @@ impl ColumnAsked {
     /// A column that is there for the series of an index.
     pub fn of_series(name: &str) -> Self {
         let (name, column) = (name.to_owned(), name.to_owned());
-        Self { name, column, held: Held::Text, format: Format::Plain, same: None }
+        Self { name, column, held: Held::Text, format: Format::Plain, computed: None, same: None }
     }
 
     /// Whether the values are among the numbers that are kept beside a
@@ -106,12 +143,17 @@ impl ColumnAsked {
 
     /// The fields that a name or pattern stands for. Those that are not
     /// mapped are left out.
-    pub fn resolve(asked: &FieldAsked, ctx: &QueryContext, index: &str) -> Result<Vec<Self>> {
+    pub fn resolve(
+        asked: &FieldAsked,
+        ctx: &QueryContext,
+        index: &str,
+        occasion: &Occasion,
+    ) -> Result<Vec<Self>> {
         let mapper = ctx.builder.mapper();
         let illegal = |reason: String| Problem::bad("illegal_argument_exception", reason);
         let system = |held| {
             let (name, column) = (asked.name.clone(), asked.name.clone());
-            vec![Self { name, column, held, format: Format::Plain, same: None }]
+            vec![Self { name, column, held, format: Format::Plain, computed: None, same: None }]
         };
         match (asked.name.as_str(), mapper.system_fields()) {
             ("_seq_no" | "_version", Some(_)) => return Ok(system(Held::Long)),
@@ -129,40 +171,71 @@ impl ColumnAsked {
             }
             _ => {}
         }
-        let mut features = mapper.feature_fields().iter().filter(|field| glob(&asked.name, &field.name));
+        let mut features = mapper.feature_fields().filter(|field| glob(&asked.name, &field.name));
         if let Some(field) = features.next() {
             return Err(illegal(super::features::no_column(field.options.kind)).into());
         }
-        let mut columns = Vec::new();
-        for (field, name, column) in mapper.holders(&asked.name) {
+        let format = asked.format.as_deref();
+        let one = |(field, name, column): (&MappedField, &str, Cow<'_, str>)| {
             let held = Held::of(field).filter(|_| field.fast);
             let held = held.ok_or_else(|| no_column(mapper, index, name))?;
-            let is_date = held.is_date() || field.kind == Kind::DateRange;
-            let format = match asked.format.as_deref().filter(|format| *format != "use_field_mapping") {
-                None if is_date => Format::Date(date_format(ctx, name, field.kind)?),
-                None => Format::Plain,
-                Some(_) if held == Held::Bytes => Format::Plain,
-                Some(pattern) if is_date => Format::Date(parse_date_format(pattern)?),
-                Some(pattern) if held.is_number() && held != Held::Boolean => {
-                    Format::Decimal(DecimalFormat::new(pattern).map_err(|why| illegal(why.to_string()))?)
-                }
-                Some(_) => {
-                    return Err(illegal(format!(
-                        "Field [{name}] of type [{}] does not support custom formats",
-                        field.kind.name()
-                    ))
-                    .into());
-                }
-            };
-            let format = match (&field.reading().ends, format) {
-                (Some(ends), Format::Date(format)) => Format::Range(ends.clone(), format),
-                (Some(ends), _) => Format::Range(ends.clone(), ends.format.clone()),
-                (None, format) => format,
-            };
-            let (name, column) = (name.to_string(), column.into_owned());
-            columns.push(Self { name, column, held, format, same: None });
-        }
-        Ok(columns)
+            let format = Self::format(field, name, held, format, ctx)?;
+            let computed = Computed::of(name, ctx.builder.fields(), occasion);
+            let (name, column) = (name.to_owned(), column.into_owned());
+            Ok(Self { name, column, held, format, computed, same: None })
+        };
+        mapper.holders(&asked.name).map(one).collect()
+    }
+
+    /// A field whose values its script makes, or makes again.
+    pub fn made(
+        field: &MappedField,
+        asked: Option<&FieldAsked>,
+        ctx: &QueryContext,
+        occasion: &Occasion,
+    ) -> Result<Self> {
+        let format = asked.and_then(|asked| asked.format.as_deref());
+        let (name, column) = (field.name.clone(), field.name.clone());
+        let held = Held::of(field).unwrap_or(Held::Text);
+        let format = match held {
+            Held::Point => Format::of_points(format, &name)
+                .map_err(|why| not_fetched(&name, asked.map_or(&name, |asked| &asked.name), why))?,
+            _ => Self::format(field, &name, held, format, ctx)?,
+        };
+        let computed = Computed::made(&name, ctx.builder.fields(), occasion);
+        Ok(Self { name, column, held, format, computed, same: None })
+    }
+
+    fn format(
+        field: &MappedField,
+        name: &str,
+        held: Held,
+        format: Option<&str>,
+        ctx: &QueryContext,
+    ) -> Result<Format> {
+        let illegal = |reason: String| Problem::bad("illegal_argument_exception", reason);
+        let is_date = held.is_date() || field.kind == Kind::DateRange;
+        let format = match format.filter(|format| *format != "use_field_mapping") {
+            None if is_date => Format::Date(date_format(ctx, name, field.kind)?),
+            None => Format::Plain,
+            Some(_) if held == Held::Bytes => Format::Plain,
+            Some(pattern) if is_date => Format::Date(parse_date_format(pattern)?),
+            Some(pattern) if held.is_number() && held != Held::Boolean => {
+                Format::Decimal(DecimalFormat::new(pattern).map_err(|why| illegal(why.to_string()))?)
+            }
+            Some(_) => {
+                return Err(illegal(format!(
+                    "Field [{name}] of type [{}] does not support custom formats",
+                    field.kind.name()
+                ))
+                .into());
+            }
+        };
+        Ok(match (&field.reading().ends, format) {
+            (Some(ends), Format::Date(format)) => Format::Range(ends.clone(), format),
+            (Some(ends), _) => Format::Range(ends.clone(), ends.format.clone()),
+            (None, format) => format,
+        })
     }
 }
 
@@ -267,9 +340,38 @@ impl Values {
             }
             Self::Points(column) => {
                 let points = sorted(column.values_for_doc(doc)).into_iter().map(Point::of_held);
-                points.map(|point| point_text(point).into()).collect()
+                points.map(|point| format.show_point(point)).collect()
             }
         })
+    }
+}
+
+/// The error for a field among those that `asked` stands for.
+pub(super) fn not_fetched(name: &str, asked: &str, why: String) -> Problem {
+    let by = if asked == name { String::new() } else { format!(" which matched [{asked}]") };
+    let cause = Problem::bad("illegal_argument_exception", why.clone());
+    Problem::bad("illegal_argument_exception", format!("error fetching [{name}]{by}: {why}")).because(cause)
+}
+
+/// A value of a runtime field.
+fn show_scalar(value: Scalar, format: &Format) -> Value {
+    match (value, format) {
+        (Scalar::Long(n), Format::Decimal(format)) => format.write(n as f64).into(),
+        (Scalar::Double(n), Format::Decimal(format)) => format.write(n).into(),
+        (Scalar::Long(n), _) => n.into(),
+        (Scalar::Double(n), _) if n.is_finite() => n.into(),
+        // The way Java writes what JSON has no numbers for.
+        (Scalar::Double(n), _) => match n {
+            f64::INFINITY => "Infinity".into(),
+            f64::NEG_INFINITY => "-Infinity".into(),
+            _ => "NaN".into(),
+        },
+        (Scalar::Boolean(flag), _) => flag.into(),
+        (Scalar::Date(nanos), format) => show_date(nanos, format),
+        (Scalar::Ip(ip), _) => ip_text(ip).into(),
+        (Scalar::Text(text), _) => text.into(),
+        (Scalar::Point(point), format) => format.show_point(point),
+        _ => Value::Null,
     }
 }
 
@@ -298,6 +400,7 @@ pub(crate) struct Opened {
     columns: HashMap<(SegmentId, String), Values>,
     vectors: HashMap<SegmentId, SegmentVectors>,
     runs: Vec<(SegmentId, Ready, Run)>,
+    readers: Vec<(SegmentId, Computed, Reader)>,
     /// By where the query is, which stays there for as long as it is here.
     queries: HashMap<(SegmentId, usize), Asking>,
 }
@@ -364,6 +467,16 @@ impl Opened {
         &mut self.runs[at].2
     }
 
+    fn reader(&mut self, field: &Computed, segment: &SegmentReader) -> &mut Reader {
+        let id = segment.segment_id();
+        let found = self.readers.iter().position(|(of, known, _)| *of == id && known == field);
+        let at = found.unwrap_or_else(|| {
+            self.readers.push((id, field.clone(), field.on(segment)));
+            self.readers.len() - 1
+        });
+        &mut self.readers[at].2
+    }
+
     pub fn show(
         &mut self,
         segment: &SegmentReader,
@@ -378,6 +491,11 @@ impl Opened {
             ("_seq_no", Some(numbers)) => return Ok(vec![numbers.seq_no.into()]),
             ("_version", Some(numbers)) => return Ok(vec![numbers.version.into()]),
             _ => {}
+        }
+        if let Some(field) = &asked.computed {
+            // Without them the search has failed, and nobody sees this hit.
+            let values = self.reader(field, segment).values(doc).unwrap_or_default();
+            return Ok(values.into_iter().map(|value| show_scalar(value, &asked.format)).collect());
         }
         self.get(segment, &asked.column, asked.held)?.show(doc, &asked.format)
     }

@@ -70,18 +70,17 @@ impl Sorted {
             "geotile_grid" => return Err(not_yet("[geotile_grid] in a composite aggregation")),
             other => return Err(unparsable(format!("invalid source type: {other}"))),
         };
-        if options.has("script") {
-            return Err(not_yet("[script] in an aggregation"));
-        }
         let dates = kind == "date_histogram";
         let text = |key| Ok::<_, Error>(options.text(key)?.map(str::to_owned));
         let source = Source {
-            field: Some(options.required("field")?.to_owned()),
+            field: text("field")?,
+            script: options.script("script")?,
             missing: None,
             format: if dates { text("format")? } else { None },
             zone: if dates { text("time_zone")? } else { None },
             kind: value_type(&options)?,
         };
+        let source = source.given()?;
         let descending = match options.text("order")?.map(str::to_lowercase).as_deref() {
             None | Some("asc") => false,
             Some("desc") => true,
@@ -412,7 +411,7 @@ impl Bound for BoundComposite {
 
     fn collector(&self, segment: &Segment<'_>, mut subs: Subs) -> Result<Box<dyn Collector>> {
         let part = |source: &BoundSource| -> Result<Part> {
-            let column = source.values.open(segment.reader)?;
+            let column = source.values.open(segment)?;
             let part = match &source.steps {
                 None => Part::values(column),
                 Some(steps) => {

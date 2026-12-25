@@ -25,7 +25,7 @@ use crate::aggs::answer::{Answer, Answers, Bucket, Finishing};
 use crate::aggs::block::{Block, Budget, Collector, Lease, Owners, Subs};
 use crate::aggs::column::Fetched;
 use crate::aggs::metric::grow;
-use crate::aggs::options::{Options, refused};
+use crate::aggs::options::{Options, not_yet, refused};
 use crate::aggs::partial::{Group, Keyed, Partial, join_keyed};
 use crate::aggs::script::Scripted;
 use crate::aggs::source::{Accepts, Binding, Shape, Source, Values};
@@ -60,7 +60,11 @@ struct Text {
 impl Significant {
     pub fn parse(name: &str, options: &Options<'_>) -> Result<Self> {
         parse_hint(options)?;
-        Self::parse_with(name, options, Source::parse(options)?, None)
+        let source = Source::parse(options)?;
+        if source.script.is_some() {
+            return Err(not_yet("[script] in [significant_terms]"));
+        }
+        Self::parse_with(name, options, source, None)
     }
 
     pub fn parse_text(name: &str, options: &Options<'_>) -> Result<Self> {
@@ -128,6 +132,14 @@ impl Aggregation for Significant {
         let name = self.source.field.as_deref().unwrap_or_default();
         let field_type = binding.ctx.builder.mapper().field(name).map(|(_, field_type)| field_type);
         if let Some(text) = &self.text {
+            let mapped =
+                binding.ctx.builder.mapper().mapped(self.source.field.as_deref().unwrap_or_default());
+            if let Some(field) = mapped.filter(|field| field.runtime.is_some()) {
+                return Err(refused(format!(
+                    "Field [{}] has no analyzer, but SignificantText requires an analyzed field",
+                    field.name
+                )));
+            }
             match field_type {
                 None | Some(FieldType::Keyword) if text.sources.is_none() => {}
                 Some(FieldType::Text) => {
@@ -270,7 +282,7 @@ impl Bound for BoundValues {
     }
 
     fn collector(&self, segment: &Segment<'_>, mut subs: Subs) -> Result<Box<dyn Collector>> {
-        let column = self.values.open(segment.reader)?;
+        let column = self.values.open(segment)?;
         let allowed = self.filter.allowed(&column, &self.values.format)?;
         if subs.is_heavy() {
             subs.defer(segment.budget);
@@ -446,7 +458,7 @@ struct BoundCount {
 
 impl Bound for BoundCount {
     fn collector(&self, segment: &Segment<'_>, subs: Subs) -> Result<Box<dyn Collector>> {
-        let column = self.values.open(segment.reader)?;
+        let column = self.values.open(segment)?;
         let mut raws = crate::aggs::value::NumberSet::default();
         for key in &self.wanted.keys {
             raws.extend(column.raw_of(key)?);

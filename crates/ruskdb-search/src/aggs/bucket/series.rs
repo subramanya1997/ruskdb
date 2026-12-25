@@ -172,13 +172,13 @@ impl Bound for BoundSeries {
     }
 
     fn collector(&self, segment: &Segment<'_>, subs: Subs) -> Result<Box<dyn Collector>> {
-        let series = self.series.open(segment.reader)?;
+        let series = self.series.open(segment)?;
         let codes = series.codes().unwrap_or(0);
         let mut lease = Lease::new(segment.budget);
         lease.hold(4 * codes as usize)?;
         let mut dimensions = Vec::new();
         for (values, name) in &self.dimensions {
-            let column = values.open(segment.reader)?;
+            let column = values.open(segment)?;
             if !column.is_empty() {
                 dimensions.push((column, name.clone()));
             }

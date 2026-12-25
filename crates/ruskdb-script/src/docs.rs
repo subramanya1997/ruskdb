@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use crate::api::vectors::Elements;
 use crate::elastic::{Bytes, GeoPoint, IpAddress, Vector};
-use crate::error::{Result, illegal_argument, illegal_state, throw};
+use crate::error::{Refusal, Result, illegal_argument, illegal_state, throw};
 use crate::ir::Program;
 use crate::map::MapKind;
 use crate::text::Out;
@@ -88,7 +88,7 @@ pub trait Host {
     fn column(&self, field: &str) -> std::result::Result<Option<Column>, String>;
 
     /// Adds the values a document has in a column, sorted as doc values are.
-    fn read(&self, column: usize, doc: u32, out: &mut Values) -> std::result::Result<(), String>;
+    fn read(&self, column: usize, doc: u32, out: &mut Values) -> std::result::Result<(), Refusal>;
 
     /// The `_source` of a document as JSON.
     fn source(&self, _doc: u32) -> std::result::Result<Option<Cow<'_, str>>, String> {
@@ -307,6 +307,10 @@ impl DocField {
             FieldKind::Ip => match value.as_str().ok()?.parse() {
                 Ok(address) => Value::obj(IpAddress(address)),
                 Err(_) => value,
+            },
+            FieldKind::Binary => match value.as_obj::<Bytes>() {
+                Some(bytes) => crate::api::buffer(&bytes.0),
+                None => value,
             },
             _ => value,
         })
@@ -634,7 +638,7 @@ fn load(host: Option<&dyn Host>, field: &DocField, doc: u32, turn: u64) -> Resul
     let mut values = field.values.borrow_mut();
     values.clear();
     if let (Some(host), Some(_)) = (host, field.kind) {
-        host.read(field.column, doc, &mut values).map_err(illegal_argument)?;
+        host.read(field.column, doc, &mut values)?;
     }
     field.loaded.set(turn);
     Ok(())

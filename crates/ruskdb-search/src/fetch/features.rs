@@ -23,7 +23,7 @@ impl FeaturePlan {
     pub fn resolve(asked: &[FieldAsked], ctx: &QueryContext) -> Result<Self> {
         let mut plan: Vec<FeatureField> = Vec::new();
         for asked in asked {
-            let fields = ctx.builder.mapper().feature_fields().iter();
+            let fields = ctx.builder.mapper().feature_fields();
             for field in fields.filter(|field| glob(&asked.name, &field.name)) {
                 if asked.format.is_some() {
                     let of_type = match field.options.kind {

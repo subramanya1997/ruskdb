@@ -3,15 +3,16 @@
 use std::borrow::Cow;
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
+use std::fmt;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use ruskdb_common::{Error, FieldType, Kind};
+use ruskdb_common::Error;
 use ruskdb_geo::Point;
-use ruskdb_script::{Column, FieldKind, Host, Values};
+use ruskdb_script::{Column, FieldKind, Host, Refusal, Script, Values};
 use ruskdb_split::{
-    DocMapper, ID_FIELD, IGNORED_FIELD, MappedField, ROUTING_FIELD, SegmentVectors, ip_text, read_error,
-    to_half,
+    DocMapper, DocNumbers, ID_FIELD, ROUTING_FIELD, SegmentNumbers, SegmentVectors, as_precise, ip_text,
+    metadata, read_error,
 };
 use ruskdb_vector::{Element, Numbers};
 use serde_json::Value;
@@ -20,6 +21,8 @@ use tantivy::store::StoreReader;
 use tantivy::{DateTime, DocId, SegmentReader, TantivyDocument};
 
 use super::Splits;
+use super::computed::{Chain, MAX_CHAIN, Reader};
+use super::numbers::{Numbers as DocsNumbers, SEQ_NO, VERSION};
 use crate::fetch::{Held as Stored, Values as Opened, stored_values};
 use crate::knn::VectorReader;
 use crate::query::mishap::Mishap;
@@ -40,9 +43,41 @@ type InColumn<'a> = (Cow<'a, str>, Held);
 pub(crate) struct Fields {
     pub mapper: Arc<DocMapper>,
     pub index: Arc<str>,
+    pub numbers: DocsNumbers,
+}
+
+impl fmt::Debug for Fields {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Fields({})", self.index)
+    }
 }
 
 impl Fields {
+    pub fn new(mapper: Arc<DocMapper>, index: Arc<str>) -> Self {
+        Self { mapper, index, numbers: DocsNumbers::default() }
+    }
+
+    /// Says what a script will need, by the names that are written in it.
+    pub(super) fn announce(&self, script: &Script, mishap: &Mishap) {
+        mishap.expect_scripts();
+        if self.leads_to_numbers(script, MAX_CHAIN) {
+            mishap.expect_numbers();
+        }
+    }
+
+    fn leads_to_numbers(&self, script: &Script, depth: usize) -> bool {
+        // Not only names of fields count: `randomScore(1, '_seq_no')`.
+        if [VERSION, SEQ_NO].iter().any(|name| script.source().contains(name)) {
+            return true;
+        }
+        depth > 0
+            && script.fields().any(|name| {
+                let runtime = self.mapper.mapped(name).and_then(|field| field.runtime.as_ref());
+                let inner = runtime.and_then(|runtime| runtime.script.as_ref());
+                inner.is_some_and(|inner| self.leads_to_numbers(&inner.script, depth - 1))
+            })
+    }
+
     /// The column of a field and how it is held, unless it is a vector, and
     /// what scripts take it for, or why its values cannot be read document by
     /// document.
@@ -50,24 +85,8 @@ impl Fields {
         &'a self,
         name: &'a str,
     ) -> Result<Option<(Option<InColumn<'a>>, FieldKind)>, String> {
-        match name {
-            "_index" | IGNORED_FIELD => {
-                return Ok(Some((Some((name.into(), Held::Text)), FieldKind::Keyword)));
-            }
-            ID_FIELD => {
-                return Err(
-                    "Fielddata access on the _id field is disallowed, you can re-enable it by updating \
-                            the dynamic cluster setting: indices.id_field_data.enabled"
-                        .into(),
-                );
-            }
-            ROUTING_FIELD | "_source" | "_field_names" => {
-                return Err(format!("Fielddata is not supported on field [{name}] of type [{name}]"));
-            }
-            "_seq_no" | "_version" | "_primary_term" => {
-                return Err(format!("the field [{name}] cannot be read document by document yet"));
-            }
-            _ => {}
+        if matches!(name, VERSION | SEQ_NO) {
+            return Ok(Some((Some((name.into(), Held::Long)), FieldKind::Long)));
         }
         if let Some(field) = self.mapper.vector(name) {
             let kind = match field.vector.element {
@@ -80,52 +99,14 @@ impl Fields {
         if let Some(kind) = self.mapper.special(name) {
             return Err(crate::fetch::no_column(kind));
         }
-        let Some((field, column)) = self.mapper.holder(name) else { return Ok(None) };
-        let name = field.name.as_str();
-        match Held::of(field).filter(|_| field.fast) {
-            Some(held) => match kind_of(field) {
-                Some(kind) => Ok(Some((Some((column, held)), kind))),
-                None => Err(format!("the range field [{name}] cannot be read document by document yet")),
-            },
-            None if field.field_type == FieldType::Text => Err(format!(
-                "Fielddata is disabled on [{name}] in [{}]. Text fields are not optimised for operations that \
-                 require per-document field data like aggregations and sorting, so these operations are disabled \
-                 by default. Please use a keyword field instead. Alternatively, set fielddata=true on [{name}] in \
-                 order to load field data by uninverting the inverted index. Note that this can use significant \
-                 memory.",
-                self.index
-            )),
-            None => Err(format!(
-                "Can't load fielddata on [{name}] because fielddata is unsupported on fields of type [{}]. Use \
-                 doc values instead.",
-                field.kind.name()
-            )),
+        match self.mapper.holder(name) {
+            Some((field, column)) => {
+                let kind = field.seen_by_scripts(&self.index)?;
+                Ok(Held::of(field).map(|held| (Some((column, held)), kind)))
+            }
+            None => Ok(metadata(name)?.map(|kind| (Some((name.into(), Held::Text)), kind))),
         }
     }
-}
-
-fn kind_of(field: &MappedField) -> Option<FieldKind> {
-    Some(match field.kind {
-        Kind::Integer | Kind::TokenCount => FieldKind::Integer,
-        Kind::Short => FieldKind::Short,
-        Kind::Byte => FieldKind::Byte,
-        Kind::Float => FieldKind::Float,
-        Kind::HalfFloat => FieldKind::HalfFloat,
-        Kind::ScaledFloat => FieldKind::ScaledFloat,
-        Kind::DateNanos => FieldKind::DateNanos,
-        _ => match field.field_type {
-            FieldType::Long => FieldKind::Long,
-            FieldType::UnsignedLong => FieldKind::UnsignedLong,
-            FieldType::Double => FieldKind::Double,
-            FieldType::Boolean => FieldKind::Boolean,
-            FieldType::Date => FieldKind::Date,
-            FieldType::Ip => FieldKind::Ip,
-            FieldType::Binary => FieldKind::Binary,
-            FieldType::Text | FieldType::Keyword => FieldKind::Keyword,
-            FieldType::Point => FieldKind::GeoPoint,
-            FieldType::Range => return None,
-        },
-    })
 }
 
 /// A field a script has named.
@@ -139,6 +120,9 @@ struct Named {
     column: OnceCell<Opened>,
     vectors: OnceCell<Option<RefCell<VectorReader>>>,
     words: RefCell<HashMap<u64, Rc<str>>>,
+    /// Makes the values if they are in no column.
+    computed: Option<RefCell<Reader>>,
+    numbers: Option<SegmentNumbers>,
 }
 
 pub(super) struct Documents {
@@ -149,6 +133,8 @@ pub(super) struct Documents {
     /// Whether `params._source` is there.
     has_source: bool,
     mishap: Mishap,
+    /// Whom the script runs for.
+    chain: Chain,
     named: RefCell<Vec<Rc<Named>>>,
     store: OnceCell<StoreReader>,
 }
@@ -188,9 +174,10 @@ impl Documents {
         splits: Splits,
         has_source: bool,
         mishap: Mishap,
+        chain: Chain,
     ) -> Self {
         let (named, store) = (RefCell::default(), OnceCell::new());
-        Self { fields, segment, splits, has_source, mishap, named, store }
+        Self { fields, segment, splits, has_source, mishap, chain, named, store }
     }
 
     /// What cannot be read is not the fault of the script.
@@ -211,6 +198,30 @@ impl Documents {
             _ => Opened::None,
         };
         Ok(named.column.get_or_init(|| column))
+    }
+
+    /// What makes the values of a runtime field.
+    fn computed(&self, name: &str) -> Result<Option<RefCell<Reader>>, String> {
+        let (Some(segment), Some(field)) = (&self.segment, self.fields.mapper.mapped(name)) else {
+            return Ok(None);
+        };
+        if field.runtime.is_none() {
+            return Ok(None);
+        }
+        let chain = self.chain.to(name)?;
+        let (fields, splits) = (&self.fields, &self.splits);
+        Ok(Some(RefCell::new(Reader::new(fields, field, segment, splits, &self.mishap, chain, true))))
+    }
+
+    /// Where the version or the sequence number of a document is found.
+    fn numbers(&self, name: &str) -> Result<Option<SegmentNumbers>, String> {
+        let Some(segment) = self.segment.as_ref().filter(|_| [VERSION, SEQ_NO].contains(&name)) else {
+            return Ok(None);
+        };
+        let numbers = self.fields.numbers.of(segment).ok_or_else(|| {
+            format!("the field [{name}] can only be read by scripts that have its name written in them")
+        })?;
+        numbers.of(segment).map(Some).map_err(|error| self.unreadable(error))
     }
 
     fn vector(&self, named: &Named, doc: DocId) -> Result<Option<Numbers>, String> {
@@ -269,15 +280,28 @@ impl Host for Documents {
         }
         let Some((held, kind)) = self.fields.find(name)? else { return Ok(None) };
         let held = held.map(|(column, held)| (column.into(), held));
+        let (computed, numbers) = (self.computed(name)?, self.numbers(name)?);
         let (column, vectors, words) = (OnceCell::new(), OnceCell::new(), RefCell::default());
-        all.push(Rc::new(Named { name: name.into(), held, kind, column, vectors, words }));
+        let named = Named { name: name.into(), held, kind, column, vectors, words, computed, numbers };
+        all.push(Rc::new(named));
         Ok(Some(Column { id: all.len() - 1, kind }))
     }
 
-    fn read(&self, column: usize, doc: DocId, out: &mut Values) -> Result<(), String> {
+    fn read(&self, column: usize, doc: DocId, out: &mut Values) -> Result<(), Refusal> {
         let named = self.named.borrow()[column].clone();
         if &*named.name == "_index" {
             out.push_str(&self.fields.index);
+            return Ok(());
+        }
+        if let Some(computed) = &named.computed {
+            let values = computed.borrow_mut().attempt(doc);
+            let over = || Err(Refusal::Because("the work on the request is over".into()));
+            values.unwrap_or_else(over)?.iter().for_each(|value| value.give(named.kind, out));
+            return Ok(());
+        }
+        if let Some(numbers) = &named.numbers {
+            let DocNumbers { version, seq_no } = numbers.get(doc);
+            out.push_long(if &*named.name == VERSION { version } else { seq_no } as i64);
             return Ok(());
         }
         if named.held.is_none() {
@@ -304,13 +328,11 @@ impl Host for Documents {
                 each(counts, |count| out.push_long(count.div_euclid(unit)), Ord::cmp);
             }
             Opened::Double(column) => {
-                // As precise as the field is, whatever the column holds.
-                let rounded = |n: f64| match named.kind {
-                    FieldKind::Float => f64::from(n as f32),
-                    FieldKind::HalfFloat => to_half(n as f32),
-                    _ => n,
-                };
-                each(column.values_for_doc(doc), |n| out.push_double(rounded(n)), f64::total_cmp);
+                each(
+                    column.values_for_doc(doc),
+                    |n| out.push_double(as_precise(n, named.kind)),
+                    f64::total_cmp,
+                );
             }
             Opened::Points(column) => {
                 let push = |held| {
@@ -373,11 +395,21 @@ impl Host for Documents {
         Ok(Some(Cow::Owned(source.to_owned())))
     }
 
-    /// As Java hashes the name of an index and the number of a shard.
+    /// By the format of the field that the script runs for.
+    fn parse_date(&self, text: &str) -> Result<i64, String> {
+        let field = self.chain.last().and_then(|name| self.fields.mapper.mapped(name));
+        field.map_or_else(
+            || Err(format!("failed to parse date [{text}]")),
+            |field| field.reading().millis(text),
+        )
+    }
+
+    /// As Java hashes the name of an index, with room for the number of a
+    /// shard, which is always 0.
     fn salt(&self) -> i32 {
         let units = self.fields.index.encode_utf16();
         let name = units.fold(0i32, |hash, unit| hash.wrapping_mul(31).wrapping_add(i32::from(unit)));
-        name.wrapping_add(31).wrapping_mul(31)
+        name << 10
     }
 
     /// Only for telling documents of different segments apart, so any number

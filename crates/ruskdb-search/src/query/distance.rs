@@ -5,7 +5,7 @@ use std::fmt::Debug;
 
 use ruskdb_common::{Error, Kind, Problem, Result};
 use ruskdb_geo::{NOT_NUMBERS, Point, metres_of};
-use ruskdb_split::MappedField;
+use ruskdb_split::{MappedField, Scalar};
 use serde_json::Value;
 use tantivy::columnar::Column;
 use tantivy::query::{EmptyScorer, EnableScoring, Explanation, Query, Scorer, Weight};
@@ -20,6 +20,7 @@ use crate::geo::{self, Distance, Measure, Nearest, asked_point, invalid, no_poin
 use crate::knn::refused;
 use crate::request::Mode;
 use crate::request::parse::{token, x_content};
+use crate::scripts::{Computed, Reader};
 use crate::turn::Pace;
 
 /// Something documents have a distance to.
@@ -242,22 +243,43 @@ impl<O: Origin> Scorer for DistanceScorer<O> {
 #[derive(Debug, Clone)]
 pub(crate) struct Moment {
     field: String,
+    /// The runtime field that has the dates, instead of a column.
+    computed: Option<Computed>,
     at: i64,
     /// How far apart two numbers of the column are that differ by one unit.
     unit: i64,
 }
 
 pub(crate) struct Times {
-    column: Column<DateTime>,
+    dates: Dates,
     at: i64,
     unit: i64,
 }
 
+enum Dates {
+    Column(Column<DateTime>),
+    Made(Box<Reader>),
+}
+
 impl Distances for Times {
     fn of(&mut self, doc: DocId) -> Option<f64> {
-        let away = |time: DateTime| time.into_timestamp_nanos().div_euclid(self.unit).abs_diff(self.at);
+        let (at, unit) = (self.at, self.unit);
+        let nearest = match &mut self.dates {
+            Dates::Column(column) => {
+                let away = |time: DateTime| time.into_timestamp_nanos().div_euclid(unit).abs_diff(at);
+                column.values_for_doc(doc).map(away).min()
+            }
+            Dates::Made(reader) => {
+                let away = |value| match value {
+                    Scalar::Date(nanos) => i64::try_from(nanos.div_euclid(unit.into())).ok(),
+                    _ => None,
+                };
+                let counts = reader.values(doc)?.into_iter().filter_map(away);
+                counts.map(|count| count.abs_diff(at)).min()
+            }
+        };
         // To add up floating point numbers is all that is done with them.
-        self.column.values_for_doc(doc).map(away).min().map(|distance| distance as f64)
+        nearest.map(|distance| distance as f64)
     }
 }
 
@@ -267,8 +289,11 @@ impl Origin for Moment {
     const NAME: &'static str = "LongDistanceFeatureQuery";
 
     fn distances(&self, segment: &SegmentReader) -> tantivy::Result<Option<Times>> {
-        let column = segment.fast_fields().column_opt::<DateTime>(&self.field)?;
-        Ok(column.map(|column| Times { column, at: self.at, unit: self.unit }))
+        let dates = match &self.computed {
+            Some(field) => Some(Dates::Made(Box::new(field.on(segment)))),
+            None => segment.fast_fields().column_opt(&self.field)?.map(Dates::Column),
+        };
+        Ok(dates.map(|dates| Times { dates, at: self.at, unit: self.unit }))
     }
 
     fn text(&self) -> String {
@@ -397,13 +422,14 @@ impl Building<'_> {
                 Kind::GeoPoint => 0,
                 other => return Err(unfit(other.name())),
             };
-            if !field.fast {
+            let computed = self.computed(&name);
+            if computed.is_none() && !field.fast {
                 return Err(not_yet(format!("[{CLAUSE}] on the field [{name}], which has no [doc_values],")));
             }
             let mishap = self.occasion.mishap.clone();
             if field.reading().kind == Kind::GeoPoint {
                 let (point, pivot) = place(origin, &pivot)?;
-                let at = Measure { distance: Distance::from(point), mishap: mishap.clone() };
+                let at = Measure { distance: Distance::from(point), computed, mishap: mishap.clone() };
                 let origin = Place { field: field.stored_as.clone(), at };
                 return Ok(Box::new(DistanceQuery { origin, pivot, boost: 1.0, mishap }));
             }
@@ -414,10 +440,12 @@ impl Building<'_> {
             }
             let at = self.origin_of(field, origin)?.div_euclid(unit);
             let at = at.clamp(i64::MIN.into(), i64::MAX.into()) as i64;
-            // A column of an older index counts nanoseconds in any case.
-            let unit = (unit / field.reading().date_of_count(1)).max(1) as i64;
+            // A column of an older index counts nanoseconds in any case, as do
+            // dates that are made.
+            let counted = if computed.is_some() { 1 } else { field.reading().date_of_count(1) };
+            let unit = (unit / counted).max(1) as i64;
             Ok(Box::new(DistanceQuery {
-                origin: Moment { field: field.stored_as.clone(), at, unit },
+                origin: Moment { field: field.stored_as.clone(), computed, at, unit },
                 pivot: pivot as f64,
                 boost: 1.0,
                 mishap,

@@ -139,7 +139,7 @@ impl Bound for BoundPrefixes {
     }
 
     fn collector(&self, segment: &Segment<'_>, subs: Subs) -> Result<Box<dyn Collector>> {
-        let column = self.values.open(segment.reader)?;
+        let column = self.values.open(segment)?;
         // There are no more networks than addresses.
         let codes = column.codes().unwrap_or(0);
         Ok(Box::new(PrefixCollector {

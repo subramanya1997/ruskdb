@@ -669,3 +669,36 @@ async fn the_nearest_are_the_same_whether_all_are_scored_or_not() {
         }
     }
 }
+
+#[tokio::test]
+async fn values_that_are_made_have_distances_as_well() {
+    let api = Api::new();
+    let script = |emits: &str| json!({ "source": emits });
+    let mapping = json!({
+        "runtime": {
+            "points": { "type": "geo_point", "script": script("for (def x : params._source.at) emit(x[1], x[0])") },
+            "days": { "type": "date", "script": script("emit(doc['day'].value.millis)") },
+        },
+        "properties": { "at": { "type": "geo_point" }, "day": { "type": "date" } },
+    });
+    api.ok("PUT", "/f", json!({ "mappings": mapping })).await;
+    for (id, at, day) in [
+        (0, json!([[-71.34, 41.12]]), "2020-01-01"),
+        (1, json!([[-80, 41], [-71.34, 41.13]]), "2020-01-05"),
+        (2, json!([[108.65, -41.12]]), "2020-03-01"),
+    ] {
+        api.ok("PUT", &format!("/f/_doc/{id}?refresh"), json!({ "at": at, "day": day })).await;
+    }
+    for (column, made, origin, pivot) in
+        [("at", "points", json!([-71.35, 41.12]), "1km"), ("day", "days", json!("2020-01-04"), "2d")]
+    {
+        let scores = async |field: &str| {
+            let clause = json!({ "field": field, "origin": origin, "pivot": pivot });
+            let body = json!({ "_source": false, "query": { "distance_feature": clause } });
+            api.ok("POST", "/f/_search", body).await["hits"].clone()
+        };
+        let expected = scores(column).await;
+        assert_eq!(expected["total"]["value"], 3, "{column}");
+        assert_eq!(scores(made).await, expected, "{made}");
+    }
+}
