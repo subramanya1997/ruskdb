@@ -669,6 +669,45 @@ impl Node {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::NodeConfig;
+
+    /// Whatever keeps an index from joining comes after it was made to fit.
+    #[tokio::test]
+    async fn an_index_that_has_not_joined_is_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = Node::open(NodeConfig::in_memory(dir.path())).unwrap();
+        let config = IndexConfig { name: "a".into(), ..IndexConfig::default() };
+        let before = node.create_index(config).await.unwrap();
+        let is_hidden = async || node.metastore.refresh("a").await.unwrap().config.is_hidden();
+        let refused = async {
+            assert!(is_hidden().await);
+            Err::<(), _>(Error::invalid("no"))
+        };
+        assert!(node.adopting(&[&before], refused).await.is_err());
+        assert!(!is_hidden().await);
+        // It has joined, but the answer got lost, or somebody else was faster.
+        let lost = async {
+            let stream = Stream { indexes: vec![Backing::of(&before)], ..some_stream() };
+            node.metastore.change_names(|_, streams| streams.create("s", stream.clone())).await?;
+            Err::<(), _>(Error::internal("lost"))
+        };
+        assert!(node.adopting(&[&before], lost).await.is_err());
+        assert!(is_hidden().await);
+    }
+
+    fn some_stream() -> Stream {
+        Stream {
+            id: "1".into(),
+            generation: 1,
+            indexes: Vec::new(),
+            hidden: false,
+            allow_custom_routing: false,
+            rollover_on_write: false,
+            own: Own::default(),
+            lifecycle: None,
+            failures: Failures::default(),
+        }
+    }
 
     /// As in Elasticsearch 9.6.
     #[test]

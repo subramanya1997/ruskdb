@@ -365,7 +365,7 @@ async fn failures_are_only_found_if_asked_for() {
     // An index that does not get in stays as it is.
     api.ok("PUT", "/other", json!({ "mappings": { "properties": { "@timestamp": { "type": "date" } } } }))
         .await;
-    let before = api.get("/other").await;
+    let before = api.node.metastore.refresh("other").await.unwrap();
     let about =
         |failures: bool| json!({ "data_stream": "logs", "index": "other", "failure_store": failures });
     for actions in [
@@ -378,7 +378,7 @@ async fn failures_are_only_found_if_asked_for() {
     ] {
         let body = json!({ "actions": actions });
         assert_eq!(api.refused("POST", "/_data_stream/_modify", body).await.0, 400);
-        assert_eq!(api.get("/other").await, before);
+        assert_eq!(api.node.metastore.refresh("other").await.unwrap(), before);
     }
     // One that a stream has given up does not come back by another request.
     api.ok("DELETE", &format!("/{last}"), Value::Null).await;
