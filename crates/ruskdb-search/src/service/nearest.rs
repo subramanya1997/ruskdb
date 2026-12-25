@@ -18,9 +18,11 @@ use tantivy::query::Query;
 use super::failures::Stop;
 use super::gather::overlaps;
 use super::{Moment, OpenSplit, Part, QueryContext, Scope, SearchService, join_err};
+use crate::describe::Described;
 use crate::features::{Ask, Tally};
 use crate::knn::{self, Best, Findings, Found, Given, Knn, Lookup, Nearest, Needs, Sought, Unit};
 use crate::limits;
+use crate::profile::Effort;
 use crate::query::mishap::{Abandoned, Mishap};
 use crate::query::{Built, Clauses, Occasion, calls_stored_scripts, in_filter, narrowed};
 use crate::request::{FieldAsked, Rescore, SearchRequest};
@@ -45,6 +47,8 @@ pub(super) const LOOKUP_FAILED: &str = "status_exception";
 #[derive(Clone, Default)]
 pub(super) struct Sections {
     pub found: Vec<Arc<Nearest>>,
+    /// What each has taken, if that is asked for.
+    pub efforts: Vec<(Described, Effort)>,
     pub timed_out: bool,
 }
 
@@ -64,6 +68,7 @@ pub(super) struct Hunt<'a> {
 struct Hits {
     found: Vec<Found>,
     segments: HashMap<(u32, u32), SegmentId>,
+    effort: Effort,
     timed_out: bool,
 }
 
@@ -207,6 +212,7 @@ impl Hunt<'_> {
         let Self { service, part, ctx, occasion, .. } = self;
         let mishap = &occasion.mishap;
         let manifest = &part.manifest;
+        let started = Instant::now();
         let sought = ctx.builder.sought(knn).map_err(Stop::of_query)?;
         let filter = self.filter(knn).await?;
         let wanted = wanted.min(manifest.num_docs() as usize);
@@ -240,6 +246,8 @@ impl Hunt<'_> {
             let open = open.iter().map(|open| open.stats.split().clone()).collect();
             filter.together.open(open, Vec::new(), pool.clone(), mishap.clone());
         }
+        let mut effort = Effort { planning: started.elapsed(), ..Effort::default() };
+        let started = Instant::now();
         let mut best = Best::new(wanted);
         let mut segments = HashMap::new();
         let mut units = Vec::new();
@@ -249,7 +257,10 @@ impl Hunt<'_> {
                 async move { chase.open(number, &split).await }
             })
             .buffer_unordered(concurrency);
-        while let Some(Opened { segments: of_split, found, rest }) = opened.try_next().await? {
+        while let Some(Opened { segments: of_split, found, rest, effort: of_opening }) =
+            opened.try_next().await?
+        {
+            effort.add(of_opening);
             segments.extend(of_split);
             found.into_iter().for_each(|found| best.push(found));
             units.extend(rest);
@@ -260,11 +271,14 @@ impl Hunt<'_> {
             let mut compared = futures::stream::iter(units)
                 .map(|(is_local, unit)| chase.clone().compare(is_local, unit))
                 .buffer_unordered(concurrency);
-            while let Some(found) = compared.try_next().await? {
+            while let Some((found, of_unit)) = compared.try_next().await? {
+                effort.add(of_unit);
                 found.into_iter().for_each(|found| best.push(found));
             }
         }
-        Ok(Hits { found: best.into_sorted(), segments, timed_out: mishap.is_set() })
+        let found = best.into_sorted();
+        effort.searching = started.elapsed();
+        Ok(Hits { found, segments, effort, timed_out: mishap.is_set() })
     }
 }
 
@@ -287,6 +301,7 @@ struct Opened {
     /// What is too much to be done at once, and whether it is on this
     /// machine.
     rest: Vec<(bool, Unit)>,
+    effort: Effort,
 }
 
 impl Chase {
@@ -302,7 +317,9 @@ impl Chase {
             return Ok(Opened::default());
         }
         let schema = self.ctx.builder.mapper().schema();
+        let started = Instant::now();
         let open: OpenSplit = self.service.reader(&self.index, split, schema, &AtomicUsize::new(0)).await?;
+        let mut effort = Effort { opening: started.elapsed(), splits: 1, ..Effort::default() };
         let id = split.id.clone();
         let chase = self.clone();
         let opened = self.service.compute(move || {
@@ -319,29 +336,40 @@ impl Chase {
                 chase.service.warm(&open, &id, filter);
             }
             let size = if is_local { UNIT } else { REMOTE_UNIT };
+            let started = Instant::now();
             let units = Unit::divide(number, &open.searcher, &chase.sought, filter, size)?;
+            effort.choosing = started.elapsed();
+            effort.vectors = units.iter().map(Unit::len).sum();
             let segments = open.searcher.segment_readers().iter().enumerate();
             let segments =
                 segments.map(|(at, segment)| ((number, at as u32), segment.segment_id())).collect();
             if units.iter().map(Unit::size).sum::<usize>() > size {
                 let rest = units.into_iter().map(|unit| (is_local, unit)).collect();
-                return Ok(Opened { segments, found: Vec::new(), rest });
+                return Ok(Opened { segments, found: Vec::new(), rest, effort });
             }
+            let started = Instant::now();
             let mut best = Best::new(chase.wanted);
-            units.iter().try_for_each(|unit| unit.compare(&chase.sought, &mut best))?;
-            Ok(Opened { segments, found: best.into_sorted(), rest: Vec::new() })
+            for unit in &units {
+                effort.compared += unit.compare(&chase.sought, &mut best)?;
+            }
+            let found = best.into_sorted();
+            effort.comparing = started.elapsed();
+            Ok(Opened { segments, found, rest: Vec::new(), effort })
         });
         opened.await?
     }
 
-    async fn compare(self: Arc<Self>, is_local: bool, unit: Unit) -> Result<Vec<Found>> {
+    async fn compare(self: Arc<Self>, is_local: bool, unit: Unit) -> Result<(Vec<Found>, Effort)> {
         let chase = self.clone();
         let work = move || {
             let mut best = Best::new(chase.wanted);
+            let (started, mut effort) = (Instant::now(), Effort::default());
             if !chase.is_late() {
-                unit.compare(&chase.sought, &mut best)?;
+                effort.compared = unit.compare(&chase.sought, &mut best)?;
             }
-            Ok(best.into_sorted())
+            let found = best.into_sorted();
+            effort.comparing = started.elapsed();
+            Ok((found, effort))
         };
         if is_local {
             return self.service.compute(work).await?;
@@ -402,6 +430,7 @@ impl SearchService {
                     _ => None,
                 })
                 .collect();
+            let started = Instant::now();
             let mut all: Vec<(usize, Found)> = Vec::new();
             for (part, hits) in hits.iter().enumerate() {
                 all.extend(hits.iter().flat_map(|hits| &hits.found).map(|found| (part, *found)));
@@ -415,6 +444,10 @@ impl SearchService {
                     let own = all.iter().filter(|(of, _)| *of == part).map(|(_, found)| *found);
                     sections.found.push(Arc::new(hits.nearest(own)));
                     sections.timed_out |= hits.timed_out;
+                    if request.profile {
+                        let query = Described::of_nearest(&knn.field);
+                        sections.efforts.push((query, Effort { keeping: started.elapsed(), ..hits.effort }));
+                    }
                 }
             }
         }

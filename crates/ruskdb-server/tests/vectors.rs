@@ -298,6 +298,39 @@ async fn flat_fields_are_found_as_a_whole() {
     }
 }
 
+/// A profile tells of each section how many vectors it has compared.
+#[tokio::test(flavor = "multi_thread")]
+async fn profiles_count_comparisons() {
+    let api = Api::new();
+    api.ok("PUT", "/a", mapping("hnsw")).await;
+    for half in 0..2 {
+        let doc = |n: u32| {
+            let vector = (n % 5 != 4).then(|| vec![n as f32; DIMS]);
+            (n.to_string(), Doc { vector, n })
+        };
+        api.write("a", &(half * 5..half * 5 + 5).map(doc).collect::<Vec<_>>()).await;
+    }
+    let section = |filter: Value| json!({ "field": "v", "query_vector": vec![0; DIMS], "k": 2, "num_candidates": 4, "filter": filter });
+    let sections = [section(json!([])), section(json!({ "range": { "n": { "gte": 7 } } }))];
+    let answer = api.ok("POST", "/a/_search", json!({ "profile": true, "knn": sections })).await;
+    let shard = &answer["profile"]["shards"][0];
+    let sections = shard["dfs"]["knn"].as_array().unwrap();
+    let counts: Vec<&Value> = sections.iter().map(|section| &section["vector_operations_count"]).collect();
+    // Of 0 to 3 and 5 to 8, and of 7 and 8.
+    assert_eq!(counts, [8, 2]);
+    for section in sections {
+        let (query, collector) = (&section["query"][0], &section["collector"][0]);
+        assert_eq!(query["breakdown"]["score_count"], section["vector_operations_count"]);
+        assert!(query["time_in_nanos"].as_u64() > Some(0) && section["rewrite_time"].is_u64(), "{section}");
+        assert_eq!(collector["reason"], "search_top_hits");
+    }
+    assert_eq!(shard["searches"].as_array().unwrap().len(), 1);
+
+    let clause = json!({ "profile": true, "query": { "match_all": {} } });
+    let answer = api.ok("POST", "/a/_search", clause).await;
+    assert!(answer["profile"]["shards"][0].get("dfs").is_none());
+}
+
 /// Vectors are left out of sources unless somebody asks for them, and never
 /// when documents are written again.
 #[tokio::test(flavor = "multi_thread")]
