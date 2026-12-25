@@ -1,0 +1,357 @@
+//! `terms`: a bucket for each value of a field.
+
+use ruskdb_common::{Problem, Result};
+use tantivy::DocId;
+
+use super::counter::{Counted, Counter};
+use super::include::Filter;
+use crate::aggs::answer::{Answer, Bucket, Finishing, object};
+use crate::aggs::block::{Block, Collector, NOWHERE, Subs};
+use crate::aggs::options::{Options, refused};
+use crate::aggs::order::{self, Order, sort_by};
+use crate::aggs::partial::{Group, Keyed, Partial, UNKNOWN, join_keyed};
+use crate::aggs::source::{Accepts, Binding, Shape, Source, Values};
+use crate::aggs::tree::{Agg, Aggregation, Bound, Level, Segment};
+use crate::aggs::value::{Held, Key, Real};
+
+/// How many buckets, and which.
+#[derive(Debug, Clone)]
+pub(crate) struct Sizes {
+    pub size: usize,
+    pub shard_size: usize,
+    pub least: u64,
+    pub shard_least: u64,
+}
+
+pub(crate) struct Terms {
+    source: Source,
+    sizes: Sizes,
+    order: order::Asked,
+    filter: Filter,
+    show_errors: bool,
+}
+
+impl Sizes {
+    /// `least` is the default of `min_doc_count`.
+    pub fn parse(name: &str, options: &Options<'_>, least: u64) -> Result<Self> {
+        let positive = |key: &'static str, shown: &str| -> Result<Option<usize>> {
+            match options.whole(key)? {
+                Some(n) if n < 1 => Err(options.failed(
+                    key,
+                    refused(format!("[{shown}] must be greater than 0. Found [{n}] in [{name}]")),
+                )),
+                _ => options.count(name, key, 1),
+            }
+        };
+        let any = |key: &'static str, shown: &str| -> Result<Option<u64>> {
+            match options.whole(key)? {
+                None => Ok(None),
+                Some(n) => u64::try_from(n).map(Some).map_err(|_| {
+                    options.failed(
+                        key,
+                        refused(format!(
+                            "[{shown}] must be greater than or equal to 0. Found [{n}] in [{name}]"
+                        )),
+                    )
+                }),
+            }
+        };
+        let size = positive("size", "size")?.unwrap_or(10);
+        let shard_size = positive("shard_size", "shardSize")?.unwrap_or(size.saturating_mul(3) / 2 + 10);
+        Ok(Self {
+            size,
+            shard_size: shard_size.max(size),
+            least: any("min_doc_count", "minDocCount")?.unwrap_or(least),
+            shard_least: any("shard_min_doc_count", "shardMinDocCount")?.unwrap_or(0),
+        })
+    }
+
+    /// Buckets a segment tells of. More than a shard of Elasticsearch would,
+    /// as there are more segments than shards.
+    pub fn cut(&self, order: &Order) -> usize {
+        if order.is_by_key() && self.least <= 1 && self.shard_least <= 1 {
+            return self.size;
+        }
+        self.shard_size.max(self.size.saturating_mul(10))
+    }
+
+    /// The least number of documents a bucket has to have. Segments do not
+    /// go by that of a shard, as it takes them all to know.
+    pub fn floor(&self) -> u64 {
+        self.least.max(self.shard_least)
+    }
+}
+
+/// Reads options that only say how to go about it.
+pub(crate) fn parse_hints(options: &Options<'_>) -> Result<()> {
+    if let Some(hint) = options.text("execution_hint")?
+        && !matches!(hint, "map" | "global_ordinals")
+    {
+        return Err(refused(format!(
+            "Unknown `execution_hint`: [{hint}], expected any of [map, global_ordinals]"
+        )));
+    }
+    if let Some(mode) = options.text("collect_mode")?
+        && !matches!(mode, "depth_first" | "breadth_first")
+    {
+        let cause = Problem::bad("parse_exception", format!("no [collect_mode] found for value [{mode}]"));
+        return Err(options.failed("collect_mode", cause.into()));
+    }
+    Ok(())
+}
+
+impl Terms {
+    pub fn parse(name: &str, options: &Options<'_>) -> Result<Self> {
+        parse_hints(options)?;
+        Ok(Self {
+            sizes: Sizes::parse(name, options, 1)?,
+            order: order::parse(options)?.unwrap_or_else(|| vec![("_count".into(), true)]),
+            filter: Filter::parse(options)?,
+            show_errors: options.flag("show_term_doc_count_error")?.unwrap_or(false),
+            source: Source::parse(options)?,
+        })
+    }
+}
+
+/// Whole numbers become fractions if some of the parts have those, so that
+/// equal ones meet.
+pub(crate) fn unify(parts: &mut [Partial]) {
+    let keys = |part: &Partial| match part {
+        Partial::Keyed(keyed) => keyed.buckets.first().map(|(key, _)| matches!(key, Key::Double(_))),
+        _ => None,
+    };
+    let kinds: Vec<bool> = parts.iter().filter_map(keys).collect();
+    if !kinds.contains(&true) || !kinds.contains(&false) {
+        return;
+    }
+    for part in parts {
+        if let Partial::Keyed(keyed) = part {
+            for (key, _) in &mut keyed.buckets {
+                if let Some(number) = key.number() {
+                    *key = Key::Double(Real::new(number));
+                }
+            }
+            keyed.buckets.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+    }
+}
+
+/// What `typed_keys` calls buckets of such values.
+pub(crate) fn kind_of(shape: &Shape) -> &'static str {
+    match shape.held {
+        None | Some(Held::Word | Held::Address) => "sterms",
+        Some(Held::Double) => "dterms",
+        Some(_) => "lterms",
+    }
+}
+
+/// Picks the first of the buckets and finishes what is inside. `bucket`
+/// makes one of a key.
+pub(crate) fn pick(
+    mut keyed: Keyed,
+    sizes: &Sizes,
+    order: &Order,
+    agg: &Agg,
+    finishing: &Finishing<'_>,
+    show_errors: bool,
+    bucket: impl Fn(Key, u64, crate::aggs::answer::Answers) -> Bucket,
+) -> Result<(Vec<Bucket>, u64, u64)> {
+    struct One {
+        key: Key,
+        count: u64,
+        error: u64,
+        subs: crate::aggs::answer::Answers,
+        noted: usize,
+    }
+    let floor = sizes.floor();
+    // A part that was joined with nothing knows what it left out.
+    let error = if keyed.errors.is_empty() { 0 } else { keyed.error };
+    keyed.errors.resize(keyed.buckets.len(), 0);
+    let mut waiting: Vec<(Key, Group, u64)> = std::mem::take(&mut keyed.buckets)
+        .into_iter()
+        .zip(keyed.errors)
+        .filter(|((_, group), _)| group.count >= floor)
+        .map(|((key, group), error)| (key, group, error))
+        .collect();
+    let mut other = keyed.other;
+    if !order.needs_subs() {
+        let compare = |a: &(Key, Group, u64), b: &(Key, Group, u64)| {
+            order.compare((a.1.count, &[]), (b.1.count, &[]), || a.0.cmp(&b.0))
+        };
+        if waiting.len() > sizes.size {
+            waiting.select_nth_unstable_by(sizes.size, compare);
+            other += waiting.drain(sizes.size..).map(|(_, group, _)| group.count).sum::<u64>();
+        }
+        waiting.sort_unstable_by(compare);
+    }
+    let mut list = Vec::with_capacity(waiting.len());
+    for (key, group, error) in waiting {
+        let (subs, noted) = finishing.aside(|| agg.subs.finish(group.subs, finishing))?;
+        list.push(One { key, count: group.count, error, subs, noted });
+    }
+    if order.needs_subs() {
+        sort_by(&mut list, order, |one| one.count, |one| &one.subs, |one| &one.key);
+        if list.len() > sizes.size {
+            other += list.drain(sizes.size..).map(|one| one.count).sum::<u64>();
+        }
+    }
+    finishing.add_buckets(list.len() + list.iter().map(|one| one.noted).sum::<usize>())?;
+    let shown = list.into_iter().map(|one| {
+        let mut bucket = bucket(one.key, one.count, one.subs);
+        if show_errors {
+            bucket.json.insert("doc_count_error_upper_bound".into(), error_json(one.error));
+        }
+        bucket
+    });
+    Ok((shown.collect(), other, error))
+}
+
+/// One that cannot be told is -1.
+pub(crate) fn error_json(error: u64) -> serde_json::Value {
+    if error == UNKNOWN { (-1).into() } else { error.into() }
+}
+
+impl Aggregation for Terms {
+    fn bind(&self, binding: &Binding<'_>, agg: &Agg) -> Result<Box<dyn Bound>> {
+        let order = Order::resolve(&self.order, &agg.subs)?;
+        let values = self.source.bind(binding, Accepts::Anything, "terms")?;
+        self.filter.check(&agg.name, values.held, &values.format)?;
+        let cut = self.sizes.cut(&order);
+        Ok(Box::new(BoundTerms { values, order, cut, filter: self.filter.clone(), zeros: self.sizes.floor() == 0 }))
+    }
+
+    fn merge(&self, mut parts: Vec<Partial>, subs: &Level) -> Result<Partial> {
+        unify(&mut parts);
+        Ok(Partial::Keyed(Box::new(join_keyed(parts, subs)?)))
+    }
+
+    fn finish(&self, part: Partial, agg: &Agg, finishing: &Finishing<'_>) -> Result<Answer> {
+        let shape = finishing.shape(agg);
+        let order = Order::resolve(&self.order, &agg.subs)?;
+        let keyed = if let Partial::Keyed(keyed) = part { *keyed } else { Keyed::default() };
+        let bucket = |key, count, subs| Bucket::with_key(key, &shape.format, count, subs);
+        let (list, other, error) =
+            pick(keyed, &self.sizes, &order, agg, finishing, self.show_errors, bucket)?;
+        let mut answer = Answer::buckets(kind_of(shape), list, false);
+        answer.json = object([
+            ("doc_count_error_upper_bound", error_json(error)),
+            ("sum_other_doc_count", other.into()),
+        ]);
+        Ok(answer)
+    }
+}
+
+struct BoundTerms {
+    values: Values,
+    order: Order,
+    cut: usize,
+    filter: Filter,
+    /// Whether values no document of the query has get a bucket as well.
+    zeros: bool,
+}
+
+impl Bound for BoundTerms {
+    fn shape(&self) -> Shape {
+        self.values.shape()
+    }
+
+    fn collector(&self, segment: &Segment<'_>, mut subs: Subs) -> Result<Box<dyn Collector>> {
+        let column = self.values.open(segment.reader)?;
+        let allowed = self.filter.allowed(&column, &self.values.format)?;
+        let many = column.codes().is_none_or(|codes| codes > self.cut as u64);
+        if subs.is_heavy() && many && !self.order.needs_subs() {
+            subs.defer(segment.budget);
+        }
+        Ok(Box::new(TermsCollector {
+            counter: Counter::new(column, allowed, subs, segment.budget),
+            order: self.order.clone(),
+            cut: self.cut,
+            zeros: self.zeros.then(|| segment.reader.max_doc()),
+        }))
+    }
+}
+
+struct TermsCollector {
+    counter: Counter,
+    order: Order,
+    cut: usize,
+    zeros: Option<DocId>,
+}
+
+/// Keeps the first `cut` buckets, and tells how many documents the others
+/// have and how many the largest of them may have.
+pub(crate) fn cut_down(
+    buckets: &mut Vec<Counted>,
+    cut: usize,
+    order: &Order,
+    subs: &mut Subs,
+) -> Result<(u64, u64)> {
+    if buckets.len() <= cut {
+        return Ok((0, 0));
+    }
+    let numbers: Vec<u32> = buckets.iter().map(|bucket| bucket.number).collect();
+    let mut by_target = Vec::new();
+    for target in order.targets() {
+        by_target.push(subs.peek(&numbers, &target.steps, target.property.as_deref())?);
+    }
+    let first_out = if by_target.is_empty() {
+        let compare = |a: &Counted, b: &Counted| {
+            order.compare((a.count, &[]), (b.count, &[]), || a.raw.cmp(&b.raw))
+        };
+        *buckets.select_nth_unstable_by(cut, compare).1
+    } else {
+        let mut with: Vec<(Counted, Vec<f64>)> = buckets
+            .iter()
+            .enumerate()
+            .map(|(at, bucket)| (*bucket, by_target.iter().map(|numbers| numbers[at]).collect()))
+            .collect();
+        with.select_nth_unstable_by(cut, |(a, na), (b, nb)| {
+            order.compare((a.count, na), (b.count, nb), || a.raw.cmp(&b.raw))
+        });
+        *buckets = with.into_iter().map(|(bucket, _)| bucket).collect();
+        buckets[cut]
+    };
+    let other = buckets[cut..].iter().map(|bucket| bucket.count).sum();
+    buckets.truncate(cut);
+    let error = match () {
+        () if order.is_most_first() => first_out.count,
+        () if order.is_by_key() => 0,
+        () => UNKNOWN,
+    };
+    Ok((other, error))
+}
+
+impl Collector for TermsCollector {
+    fn collect(&mut self, block: &Block<'_>) -> Result<()> {
+        self.counter.collect(block)
+    }
+
+    fn finish(&mut self, owners: &[u32]) -> Result<Vec<Partial>> {
+        let mut wanted = self.counter.counted(owners);
+        if let Some(docs) = self.zeros {
+            let all = self.counter.everything(docs);
+            let backwards = matches!(self.order.0.first(), Some((order::By::Key, true)));
+            for buckets in &mut wanted {
+                buckets.sort_unstable_by_key(|bucket| bucket.raw);
+                let has = |raw: &u64| buckets.binary_search_by_key(raw, |bucket| bucket.raw).is_ok();
+                let none = |raw: u64| Counted { raw, number: NOWHERE, count: 0 };
+                // No more than could be kept.
+                let more: Vec<Counted> = match backwards {
+                    true => all.iter().rev().copied().filter(|r| !has(r)).take(self.cut).map(none).collect(),
+                    false => all.iter().copied().filter(|r| !has(r)).take(self.cut).map(none).collect(),
+                };
+                buckets.extend(more);
+            }
+        }
+        let mut cuts = Vec::with_capacity(owners.len());
+        for buckets in &mut wanted {
+            cuts.push(cut_down(buckets, self.cut, &self.order, &mut self.counter.subs)?);
+        }
+        let groups = self.counter.groups(wanted)?;
+        let part = |(buckets, (other, error)): (Vec<(Key, Group)>, (u64, u64))| match buckets.is_empty() {
+            true => Partial::Nothing,
+            false => Partial::Keyed(Box::new(Keyed { buckets, other, error, ..Keyed::default() })),
+        };
+        Ok(groups.into_iter().zip(cuts).map(part).collect())
+    }
+}
