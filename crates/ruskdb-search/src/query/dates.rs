@@ -58,6 +58,16 @@ impl Reader<'_> {
     }
 }
 
+/// The `time_zone` of a clause.
+pub(crate) fn zone(options: &Options<'_>) -> Result<Option<TimeZone>> {
+    let Some(id) = options.text("time_zone")? else { return Ok(None) };
+    let zone = TimeZone::parse(&id).map_err(|why| {
+        let cause = Problem::bad("zone_rules_exception", why.to_string());
+        Problem::bad("illegal_argument_exception", why.to_string()).because(cause)
+    });
+    Ok(Some(zone?))
+}
+
 /// The ends of a range as they are given, in nanoseconds.
 fn given(field: &MappedField, options: &Options<'_>, now: i128, old: bool) -> Result<(End, End)> {
     let given = match options.text("format")? {
@@ -67,13 +77,7 @@ fn given(field: &MappedField, options: &Options<'_>, now: i128, old: bool) -> Re
         }
         None => None,
     };
-    let zone = match options.text("time_zone")? {
-        Some(id) => Some(TimeZone::parse(&id).map_err(|why| {
-            let cause = Problem::bad("zone_rules_exception", why.to_string());
-            Problem::bad("illegal_argument_exception", why.to_string()).because(cause)
-        })?),
-        None => None,
-    };
+    let zone = zone(options)?;
     let reader = Reader { field, given, zone, now, old };
     let lower = match (options.get("gte"), options.get("gt")) {
         (Some(from), _) => Some((reader.read(from, false)?, true)),
