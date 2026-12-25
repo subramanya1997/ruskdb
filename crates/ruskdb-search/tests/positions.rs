@@ -480,7 +480,7 @@ async fn intervals_are_read_strictly_and_bounded() {
         (
             "t",
             json!({ "match": { "query": "a", "filter": { "script": { "source": "1" } } } }),
-            "not supported",
+            "Cannot cast from [int] to [boolean]",
         ),
         ("k", word("a"), "Can only use interval queries on text fields"),
         // Two to the fortieth ways to fulfil it.

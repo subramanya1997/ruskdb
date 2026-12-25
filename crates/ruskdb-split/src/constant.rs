@@ -99,7 +99,7 @@ mod tests {
             let document = json!({ "c": c, "n": 1 });
             with.build("1", &document.to_string(), &document)
         };
-        assert_eq!(build(json!(["a", "a"])).unwrap().missing["c"].constant(), Some("a"));
+        assert_eq!(build(json!(["a", "a"])).unwrap().missing.properties["c"].constant(), Some("a"));
         for (value, why) in [
             (json!(["a", "b"]), "only accepts values that are equal"),
             (json!("x".repeat(40_000)), "at most 32766 bytes"),

@@ -1,6 +1,5 @@
 //! Clauses that ask a script: which documents match, or what they score.
 
-use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::sync::Arc;
 
@@ -8,32 +7,25 @@ use ruskdb_common::{Error, Problem, Result};
 use ruskdb_script::{Asked, Context};
 use serde_json::Value;
 use tantivy::fastfield::AliveBitSet;
-use tantivy::query::{BooleanQuery, ConstScorer, EnableScoring, Explanation, Query, Scorer, Weight};
-use tantivy::{DocId, DocSet, Score, SeekDangerResult, SegmentReader, TERMINATED, Term};
+use tantivy::query::{BooleanQuery, EnableScoring, Explanation, Query, Scorer, Weight};
+use tantivy::{DocId, DocSet, Score, SegmentReader, TERMINATED, Term};
 
 use super::constant::{ConstantQuery, no_match, unscored};
 use super::functions::FunctionScoreQuery;
-use super::options::{Options, illegal, on_shard, token, unreadable};
+use super::judged::{COST, Judge, JudgedWeight, Judging};
+use super::options::{Options, illegal, token, uncreated, unreadable};
+use super::runtime::RuntimeQuery;
 use super::word_stats::{Words, WordsHere};
 use super::{Building, Occasion, QueryBuilder};
 use crate::scripts::{Ready, Run};
 use crate::together::{Choice, Together};
 
-/// What running a script on a document costs, compared to finding the
-/// document in a list.
-const COST: u64 = 1000;
-
 fn malformed(reason: String) -> Error {
     Problem::bad("x_content_parse_exception", reason).into()
 }
 
-fn uncreated(why: Problem) -> Error {
-    let reason = format!("failed to create query: {}", why.reason);
-    on_shard(Problem::bad("query_shard_exception", reason).because(why))
-}
-
 impl Building<'_> {
-    fn compiled(&self, asked: Asked, context: Context) -> Result<Ready> {
+    pub(super) fn compiled(&self, asked: Asked, context: Context) -> Result<Ready> {
         Ready::new(asked, context, &self.index.fields, self.occasion).map_err(uncreated)
     }
 
@@ -104,7 +96,7 @@ pub(super) fn asks_script(query: &dyn Query) -> bool {
     } else if let Some(query) = query.downcast_ref::<FunctionScoreQuery>() {
         query.asks_script()
     } else {
-        query.is::<ScriptQuery>()
+        query.is::<ScriptQuery>() || query.is::<RuntimeQuery>()
     }
 }
 
@@ -420,132 +412,24 @@ impl fmt::Display for ScriptQuery {
 
 impl Query for ScriptQuery {
     fn weight(&self, _: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
-        Ok(Box::new(ScriptWeight(self.0.clone())))
+        Ok(Box::new(JudgedWeight(self.0.clone())))
     }
 }
 
-struct ScriptWeight(Ready);
+impl Judging for Ready {
+    type Judge = Run;
 
-impl Weight for ScriptWeight {
-    fn scorer(&self, segment: &SegmentReader, boost: Score) -> tantivy::Result<Box<dyn Scorer>> {
-        Ok(Box::new(ConstScorer::new(Matches::new(&self.0, segment), boost)))
-    }
-
-    fn scorer_danger(
-        &self,
-        segment: &SegmentReader,
-        target: DocId,
-        boost: Score,
-    ) -> tantivy::Result<(SeekDangerResult, Box<dyn Scorer>)> {
-        let mut matches = Matches::new(&self.0, segment);
-        let found = matches.seek_danger(target);
-        Ok((found, Box::new(ConstScorer::new(matches, boost))))
-    }
-
-    fn explain(&self, segment: &SegmentReader, doc: DocId) -> tantivy::Result<Explanation> {
-        match Matches::new(&self.0, segment).seek_danger(doc) {
-            SeekDangerResult::Found => Ok(Explanation::new("a script says yes", 1.0)),
-            SeekDangerResult::SeekLowerBound(_) => Err(no_match(doc)),
-        }
+    fn on(&self, segment: &SegmentReader) -> Run {
+        self.on(segment)
     }
 }
 
-/// Runs the script on no document before it has to. Among other clauses it
-/// is asked last, about what all of them have found: people rely on it not to
-/// see the documents that another clause excludes.
-struct Matches {
-    run: RefCell<Run>,
-    alive: Option<AliveBitSet>,
-    /// Documents before this one are of no interest any more.
-    at: Cell<DocId>,
-    /// Whether that one is known to match.
-    is_match: Cell<bool>,
-    end: DocId,
-}
-
-impl Matches {
-    fn new(script: &Ready, segment: &SegmentReader) -> Self {
-        Self {
-            run: RefCell::new(script.on(segment)),
-            alive: segment.alive_bitset().cloned(),
-            at: Cell::new(0),
-            is_match: Cell::new(false),
-            end: segment.max_doc(),
-        }
+impl Judge for Run {
+    fn accepts(&mut self, doc: DocId) -> bool {
+        self.on(doc, |env| env.run_bool()).unwrap_or(false)
     }
 
-    fn has(&self, doc: DocId) -> bool {
-        self.alive.as_ref().is_none_or(|alive| alive.is_alive(doc))
-            && self.run.borrow_mut().on(doc, |env| env.run_bool()).unwrap_or(false)
-    }
-
-    fn go_to(&self, doc: DocId, is_match: bool) {
-        self.at.set(doc);
-        self.is_match.set(is_match);
-    }
-
-    /// Finds the next match, unless it is there.
-    fn settle(&self) -> DocId {
-        while !self.is_match.get() {
-            let doc = self.at.get();
-            if doc >= self.end || self.run.borrow().is_over() {
-                self.go_to(TERMINATED, true);
-            } else if self.has(doc) {
-                self.go_to(doc, true);
-            } else {
-                self.go_to(doc + 1, false);
-            }
-        }
-        self.at.get()
-    }
-}
-
-impl DocSet for Matches {
-    fn advance(&mut self) -> DocId {
-        let doc = self.settle();
-        if doc != TERMINATED {
-            self.go_to(doc + 1, false);
-        }
-        self.settle()
-    }
-
-    fn seek(&mut self, target: DocId) -> DocId {
-        if self.at.get() < target {
-            self.go_to(target, target >= TERMINATED);
-        }
-        self.settle()
-    }
-
-    fn seek_danger(&mut self, target: DocId) -> SeekDangerResult {
-        let at = self.at.get();
-        if self.is_match.get() && at >= target {
-            return match at == target && target != TERMINATED {
-                true => SeekDangerResult::Found,
-                false => SeekDangerResult::SeekLowerBound(at),
-            };
-        }
-        if target >= self.end || self.run.borrow().is_over() {
-            self.go_to(TERMINATED, true);
-            return SeekDangerResult::SeekLowerBound(TERMINATED);
-        }
-        // It may have been asked about documents up to here, and said no.
-        if at <= target && self.has(target) {
-            self.go_to(target, true);
-            return SeekDangerResult::Found;
-        }
-        self.go_to(at.max(target + 1), false);
-        SeekDangerResult::SeekLowerBound(self.at.get())
-    }
-
-    fn doc(&self) -> DocId {
-        self.settle()
-    }
-
-    fn size_hint(&self) -> u32 {
-        self.end
-    }
-
-    fn cost(&self) -> u64 {
-        u64::from(self.end) * COST
+    fn is_over(&self) -> bool {
+        self.is_over()
     }
 }

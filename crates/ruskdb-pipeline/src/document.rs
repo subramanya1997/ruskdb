@@ -49,9 +49,16 @@ enum Holder<'a> {
     Meta(&'a mut Map),
 }
 
-/// Fails if the source has members that are metadata.
+/// What every document has, so that it cannot be part of one as well.
+const ALWAYS: [&str; 4] = ["_index", "_id", "_version", "_version_type"];
+
+fn is_meta(key: &str) -> bool {
+    METADATA.contains(&key)
+}
+
+/// Fails if the source has members that are metadata of every document.
 pub fn check_source(source: &Map) -> Result<()> {
-    let odd = METADATA.iter().filter_map(|key| Some(format!("{key}:{}", source.get(*key)?.show())));
+    let odd = ALWAYS.iter().filter_map(|key| Some(format!("{key}:{}", source.get(*key)?.show())));
     let mut odd: Vec<String> = odd.collect();
     odd.sort();
     match odd.is_empty() {
@@ -60,15 +67,24 @@ pub fn check_source(source: &Map) -> Result<()> {
     }
 }
 
+/// Fails if the source has a member that is about to become metadata too.
+fn check_free(source: &Map, key: &str) -> Result<()> {
+    match source.get(key) {
+        Some(value) => Err(illegal(format!("unexpected metadata [{key}:{}] in source", value.show()))),
+        None => Ok(()),
+    }
+}
+
 impl Document {
-    /// Fails if the source has members that are metadata.
+    /// Fails if the source has members that are metadata of every document.
+    /// Others that are called like metadata stay where they are, and no
+    /// processor sees them.
     pub fn new(index: &str, id: Option<&str>, source: Map) -> Result<Document> {
         check_source(&source)?;
         let mut meta = Map::new();
         meta.insert("_index".into(), index.into());
-        if let Some(id) = id {
-            meta.insert("_id".into(), id.into());
-        }
+        // Null for one that is yet to get one.
+        meta.insert("_id".into(), id.map_or(Value::Null, Value::from));
         let size = source.values().map(Value::weight).sum();
         Ok(Document { meta, source, size, ..Document::default() })
     }
@@ -105,6 +121,7 @@ impl Document {
     /// Sets metadata.
     pub fn set_meta(&mut self, key: &str, value: Value) -> Result<()> {
         check_meta(key, &value)?;
+        check_free(&self.source, key)?;
         self.changes += 1;
         self.meta.insert(key.to_string(), value);
         Ok(())
@@ -125,7 +142,7 @@ impl Document {
     pub fn whole(&self) -> String {
         let mut out = String::with_capacity(self.size / 2 + 128);
         out.push('{');
-        write_members(&self.source, &mut out);
+        write_members(self.source.iter().filter(|(key, _)| !is_meta(key)), &mut out);
         write_members(&self.meta, &mut out);
         out.push('}');
         out
@@ -134,21 +151,15 @@ impl Document {
     /// Takes over what a script made of [`Self::whole`].
     pub fn replace(&mut self, whole: Map) -> Result<()> {
         self.meta.clear();
-        self.source.clear();
-        self.size = 0;
+        self.source.retain(|key, _| is_meta(key));
+        self.size = self.source.values().map(Value::weight).sum();
         self.changes += 1;
         for (key, value) in whole {
-            match METADATA.contains(&key.as_str()) {
-                // Taken out by the script, or set to null.
-                true if value.is_null() => {}
-                true => {
-                    check_meta(&key, &value)?;
-                    self.meta.insert(key, value);
-                }
-                false => {
-                    self.grow(&value, 0)?;
-                    self.source.insert(key, value);
-                }
+            if is_meta(&key) {
+                self.set_meta(&key, value)?;
+            } else {
+                self.grow(&value, 0)?;
+                self.source.insert(key, value);
             }
         }
         Ok(())
@@ -166,7 +177,7 @@ impl Document {
     fn top(&self, path: &Path, key: &str) -> Option<&Value> {
         match path.ingest {
             true => self.ingest.get(key),
-            false if METADATA.contains(&key) => self.meta.get(key),
+            false if is_meta(key) => self.meta.get(key),
             false => self.source.get(key),
         }
     }
@@ -233,21 +244,33 @@ impl Document {
     /// that is wanted.
     fn holder<'a>(&'a mut self, path: &'a Path, verb: &str) -> Result<(Holder<'a>, &'a str)> {
         let create = verb == "set";
+        // Whether it is in the source, but called like metadata.
+        let mut hides = false;
         let access = self.access;
         let mut from = 0;
         let mut map = if path.ingest {
             &mut self.ingest
         } else {
-            let is_meta = |key: &str| METADATA.contains(&key) && (create || self.meta.contains_key(key));
-            match path.next_key(0, access, is_meta) {
-                Some((key, next)) if next == path.len() => return Ok((Holder::Meta(&mut self.meta), key)),
+            let leads_there = |key: &str| is_meta(key) && (create || self.meta.contains_key(key));
+            match path.next_key(0, access, leads_there) {
+                Some((key, next)) if next == path.len() => {
+                    if create {
+                        check_free(&self.source, key)?;
+                    }
+                    return Ok((Holder::Meta(&mut self.meta), key));
+                }
                 Some(_) => &mut self.meta,
-                None => &mut self.source,
+                None => {
+                    hides = true;
+                    &mut self.source
+                }
             }
         };
         loop {
             // In an object.
-            let key = match path.next_key(from, access, |key| map.contains_key(key)) {
+            let hidden = std::mem::take(&mut hides);
+            let is_there = |key: &str| map.contains_key(key) && !(hidden && is_meta(key));
+            let key = match path.next_key(from, access, is_there) {
                 Some((key, next)) if next == path.len() => return Ok((Holder::Map(map), key)),
                 Some((key, next)) => {
                     from = next;
@@ -411,7 +434,7 @@ impl Document {
                         merge_into(there, new);
                     }
                 }
-                _ if METADATA.contains(&key.as_str()) => self.set_meta(&key, value)?,
+                _ if is_meta(&key) => self.set_meta(&key, value)?,
                 _ => {
                     self.source.insert(key, value);
                 }
@@ -425,7 +448,7 @@ impl Document {
     /// them. What no path leads to stays, whatever it is called.
     pub fn keep(&mut self, names: &[String]) {
         self.changes += 1;
-        let kept: Vec<&str> = names.iter().map(String::as_str).collect();
+        let kept: Vec<&str> = names.iter().map(String::as_str).chain(METADATA).collect();
         keep_in(&mut self.source, &kept, self.access);
         self.size = self.source.values().map(Value::weight).sum();
     }
@@ -634,6 +657,38 @@ mod tests {
         assert_eq!(document.meta_text("_routing"), Some("r"));
         document.keep(&["a.b".into(), "m.k.z".into()]);
         assert_eq!(source(&document), r#"{"a":[{"b":2},["new"]],"m":{"k":{"z":{"w":7}}}}"#);
+    }
+
+    /// Members that are called like metadata a document may but need not have
+    /// are part of the source, out of sight.
+    #[test]
+    fn members_called_like_metadata_stay() {
+        let text = r#"{"_type":"x","_if_seq_no":3,"n":1}"#;
+        let mut odd = document(text);
+        for name in ["_type", "_if_seq_no"] {
+            assert!(!odd.has(&path(name)) && odd.remove(&path(name)).is_err(), "{name}");
+        }
+        assert_eq!(odd.whole(), r#"{"n":1,"_index":"i","_id":"1"}"#);
+        let Value::Map(whole) = read(r#"{"m":2,"_index":"j","_id":null}"#).unwrap() else { panic!() };
+        odd.replace(whole).unwrap();
+        assert_eq!(source(&odd), r#"{"_type":"x","_if_seq_no":3,"m":2}"#);
+        assert_eq!((odd.meta_text("_index"), odd.get(&path("_id")).unwrap()), (Some("j"), &Value::Null));
+        odd.keep(&["m".into()]);
+        assert_eq!(source(&odd), r#"{"_type":"x","_if_seq_no":3,"m":2}"#);
+        let twice = odd.set(&path("_if_seq_no"), 5i64).unwrap_err().reason;
+        assert_eq!(twice, "unexpected metadata [_if_seq_no:3] in source");
+        let Value::Map(always) = read(r#"{"_version":1}"#).unwrap() else { panic!() };
+        assert!(Document::new("i", None, always).is_err());
+    }
+
+    /// One that has no id yet can be asked for it, and it can be taken away.
+    #[test]
+    fn an_id_may_be_yet_to_come() {
+        let mut document = Document::new("i", None, Map::new()).unwrap();
+        assert_eq!(document.get(&path("_id")).unwrap(), &Value::Null);
+        assert_eq!(document.whole(), r#"{"_index":"i","_id":null}"#);
+        assert_eq!(document.remove(&path("_id")).unwrap(), Value::Null);
+        assert!(!document.has(&path("_id")));
     }
 
     #[test]

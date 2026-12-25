@@ -94,7 +94,9 @@ impl Mapping {
                 let mut before = target.match_indices('.').filter_map(|(at, _)| self.get(&target[..at]));
                 before.any(|field| field.kind == Kind::Flattened)
             };
-            if !is_field && !METADATA.contains(&target.as_str()) && !is_key() {
+            // It is not found by the name of an alias, but can have one.
+            let is_runtime = || self.runtime().any(|(name, field)| is_or_makes(name, field, target));
+            if !is_field && !METADATA.contains(&target.as_str()) && !is_key() && !is_runtime() {
                 return refuse("an alias must refer to an existing field in the mappings.");
             }
         }
@@ -109,6 +111,18 @@ impl Mapping {
             }
         }
         Ok(())
+    }
+}
+
+/// Whether the runtime field `name` is the one called `wanted`, or one of
+/// several with this name.
+fn is_or_makes(name: &str, field: &Value, wanted: &str) -> bool {
+    match field.get("fields").and_then(Value::as_object) {
+        Some(members) => {
+            let member = wanted.strip_prefix(name).and_then(|rest| rest.strip_prefix('.'));
+            member.is_some_and(|member| members.contains_key(member))
+        }
+        None => name == wanted,
     }
 }
 

@@ -129,8 +129,9 @@ impl Bound for BoundGlobal {
 
 impl Bound for BoundMissing {
     fn collector(&self, segment: &Segment<'_>, subs: Subs) -> Result<Box<dyn Collector>> {
-        let column: Column = self.0.open(segment.reader)?;
+        let column: Column = self.0.open(segment)?;
         Ok(OneBucket::boxed(subs, move |block, buckets| {
+            column.check(block.docs);
             for (doc, bucket) in block.docs.iter().zip(buckets) {
                 if column.has(*doc) {
                     *bucket = NOWHERE;

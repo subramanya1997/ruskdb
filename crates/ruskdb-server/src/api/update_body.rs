@@ -135,7 +135,8 @@ pub(super) fn parse_update(id: String, body: &str, source: Option<Source>) -> Re
     };
     // The stored scripts are looked up later, if the script is one of them.
     let script = script.map(|script| Scripted { script, stored: Arc::default(), on_insert: scripted_upsert });
-    let update = Update { script, upsert, detect_noop, return_source: source.is_wanted(), finish: None };
+    let update =
+        Update { script, upsert, detect_noop, return_source: source.is_wanted(), ..Update::default() };
     let (raw, action) = (doc.unwrap_or_default(), Action::Update(update));
     let input = DocInput { id: Some(id), raw, action, ..Default::default() };
     Ok(UpdateBody { input, problems, source, condition })

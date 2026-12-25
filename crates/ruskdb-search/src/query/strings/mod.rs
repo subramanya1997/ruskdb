@@ -18,8 +18,8 @@ use super::compound::{combined, with_beside};
 use super::constant::{ConstantQuery, everything_scored};
 use super::full_text::Matching;
 use super::options::{
-    Fuzziness, Minimum, Options, conjunction, failed_to_create, illegal, not_yet, scalar_text, token, unfit,
-    unreadable,
+    Fuzziness, Minimum, Options, conjunction, failed_to_create, illegal, is_not_yet, not_yet, scalar_text,
+    token, unfit, unreadable,
 };
 use super::pattern::{Rewrite, boosted};
 use super::regexp::Flags;
@@ -215,10 +215,15 @@ impl Asked<'_> {
         if fields.is_empty() {
             return Ok(Some(Made::nothing()));
         }
+        let alone = fields.len() == 1;
         let mut each = Vec::with_capacity(fields.len());
         for (name, boost) in fields {
             let made = match make(&name) {
-                Err(Error::Problem(_)) if self.matching.lenient => Some(Made::nothing()),
+                // What only is not known here is no reason to find nothing in
+                // the one field asked for.
+                Err(Error::Problem(why)) if self.matching.lenient && !(alone && is_not_yet(&why)) => {
+                    Some(Made::nothing())
+                }
                 made => made?,
             };
             each.extend(made.map(|made| made.scored().on(self.building, &name).boosted(boost)));
@@ -235,7 +240,7 @@ impl Asked<'_> {
     }
 
     fn exists(&self, name: &str) -> Result<Option<Made>> {
-        let query = everything_scored(self.building.index.exists(name)?);
+        let query = everything_scored(self.building.exists(name)?);
         // The word this looks for is the name of the field, not one in it.
         Ok(Some(Made::One(self.building.on("_field_names", || None, query))))
     }

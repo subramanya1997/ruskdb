@@ -236,7 +236,36 @@ pub(crate) fn check(config: &IndexConfig) -> Result<()> {
     if says("_routing", "required").is_some_and(|required| java_text(required) == "true") {
         return Err(Error::invalid(NO_ROUTING));
     }
+    check_shadows(&config.mapping, &leaves)?;
     check_path(&config.mapping, &leaves, &routing_path)
+}
+
+/// Runtime fields must not hide what says which series a document belongs to.
+fn check_shadows(mapping: &Mapping, leaves: &[Leaf<'_>]) -> Result<()> {
+    for (name, _) in mapping.runtime() {
+        for Leaf { path, field, .. } in leaves {
+            let is_key = |key: &str| name.strip_prefix(path.as_str()) == Some(&format!(".{key}"));
+            if path == name && (is_dimension(field) || dimension_keys(field).next().is_some())
+                || dimension_keys(field).any(is_key)
+            {
+                return Err(shadowed(name, "dimension"));
+            }
+            if path == name && field.text("time_series_metric").is_some() {
+                return Err(shadowed(name, "metric"));
+            }
+        }
+        if [TIMESTAMP, SERIES_FIELD].contains(&name.as_str()) {
+            return Err(mapping_error(format!(
+                "runtime field [{name}] shadows an index sort field, which would prevent shards from being \
+                 allocated"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn shadowed(name: &str, what: &str) -> Error {
+    mapping_error(format!("Field [{name}] attempted to shadow a time_series_{what}"))
 }
 
 /// Why nobody can say how the documents of such an index are to be routed.
@@ -294,6 +323,9 @@ fn check_path(mapping: &Mapping, leaves: &[Leaf<'_>], routing_path: &[String]) -
             let fits = is_dimension(leaf.field) || dimension_keys(leaf.field).next().is_some();
             if found && !fits {
                 return refuse(format!("[{}] was not a dimension.", leaf.path));
+            }
+            if found && leaf.field.options.contains_key("script") {
+                return refuse(format!("[{}] has a [script] parameter.", leaf.path));
             }
         }
     }
@@ -605,13 +637,33 @@ impl Found<'_> {
 impl DocMapper {
     /// How documents are told apart, for an index in `time_series` mode.
     pub fn series(&self) -> Option<&Series> {
-        self.series.as_ref()
+        self.series.as_deref()
+    }
+
+    /// Refuses a runtime field of a request that would hide what tells series
+    /// apart.
+    pub(crate) fn check_shadow(&self, name: &str) -> Result<()> {
+        let Some(series) = &self.series else { return Ok(()) };
+        if series.settings.routing_path.iter().any(|path| glob(path, name)) {
+            let reason = format!("runtime fields may not match [routing_path] but [{name}] matched");
+            return Err(Error::invalid(reason));
+        }
+        let field = self.fields.iter().find(|field| field.name == name);
+        if field.is_some_and(|field| field.dimension || !field.dimension_keys.is_empty())
+            || self.dimensions().any(|dimension| dimension == name)
+        {
+            return Err(shadowed(name, "dimension"));
+        }
+        match field.is_some_and(|field| field.metric.is_some()) {
+            true => Err(shadowed(name, "metric")),
+            false => Ok(()),
+        }
     }
 
     /// The fields and keys that tell series apart, in an index in that mode.
     pub fn dimensions(&self) -> impl Iterator<Item = String> {
-        let fields = if self.series.is_some() { self.all() } else { &[] };
-        fields.iter().flat_map(|field| {
+        let fields = self.series.iter().flat_map(|_| self.all());
+        fields.flat_map(|field| {
             let own = field.dimension.then(|| field.name.clone());
             own.into_iter().chain(field.dimension_keys.iter().map(|key| format!("{}.{key}", field.name)))
         })

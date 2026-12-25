@@ -21,6 +21,7 @@ use super::ApiResult;
 use super::error::error_body;
 use super::options::{Params, flag, only_known, strict_flag};
 use super::shape;
+use super::simulate::LARGEST_ANSWER;
 use crate::Node;
 use crate::pipelines::{Kept, Waiting, timestamp};
 
@@ -369,7 +370,7 @@ async fn try_out(
             },
         };
         let documents = read_documents(&mut body)?;
-        let run = Run::new(&book, &book.scripts).cancelled_by(gone);
+        let run = Run::new(&book, &book.scripts).within(LARGEST_ANSWER).cancelled_by(gone);
         simulate_all(run, &pipeline, documents, verbose)
     };
     Ok(answer(tokio::task::spawn_blocking(work).await.map_err(Error::internal)??))

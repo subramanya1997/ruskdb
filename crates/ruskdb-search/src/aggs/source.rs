@@ -8,7 +8,6 @@ use ruskdb_dates::{DateFormat, TimeZone};
 use ruskdb_geo::{Rules, read_point};
 use ruskdb_split::{ConstantField, Reading, parse_ip};
 use serde_json::Value;
-use tantivy::SegmentReader;
 use tantivy::columnar::MonotonicallyMappableToU64;
 
 use super::bucket::histogram::Limits;
@@ -16,9 +15,11 @@ use super::bucket::range::Range;
 use super::column::{Column, Filler};
 use super::decimal::Decimal;
 use super::options::{Options, no_number, not_yet, refused};
+use super::tree::Segment;
 use super::value::{Format, Held};
 use crate::query::Occasion;
 use crate::ranking::Ranking;
+use crate::scripts::Computed;
 use crate::service::QueryContext;
 
 /// The index an aggregation is about to run on.
@@ -64,6 +65,8 @@ pub(crate) struct Source {
 pub(crate) struct Values {
     /// None if the index has no such field.
     pub column: Option<String>,
+    /// If it is a runtime field.
+    pub computed: Option<Computed>,
     pub kind: Option<Kind>,
     /// As the column holds them, and as they are to be read.
     pub stored: Held,
@@ -192,6 +195,21 @@ impl Source {
         if let Some(constant) = mapper.constant(name) {
             return self.bind_constant(constant, accepts, agg, zone);
         }
+        if let Some(kind) = mapper.special(name) {
+            let as_words = matches!(accepts, Accepts::Anything | Accepts::Presence | Accepts::Words);
+            return Err(refused(match kind {
+                Kind::DenseVector if agg == "cardinality" => {
+                    "Cardinality aggregation does not support vector fields".into()
+                }
+                Kind::DenseVector if as_words => {
+                    "String representation of doc values for vector fields is not supported".into()
+                }
+                Kind::DenseVector => {
+                    format!("Field [{name}] of type [dense_vector] is not supported for aggregation [{agg}]")
+                }
+                kind => crate::fetch::no_column(kind),
+            }));
+        }
         let holder = mapper.holder(name);
         let mapped = holder.as_ref().map(|(field, _)| *field);
         let field_type = mapped.map(|field| field.field_type);
@@ -255,6 +273,7 @@ impl Source {
             Accepts::Anything | Accepts::Presence => true,
         };
         let type_name = kind.map_or("keyword", Kind::name);
+        let computed = Computed::of(name, binding.ctx.builder.fields(), binding.occasion);
         let (column, name) = match &holder {
             Some((field, column)) => (column.to_string(), field.name.as_str()),
             None => (name.to_owned(), name),
@@ -286,7 +305,10 @@ impl Source {
         }
         let format = match (held, &self.format) {
             (held, pattern) if held.is_date() => {
-                let own = binding.ctx.config.mapping.get(name).and_then(|field| field.text("format"));
+                let own = match &computed {
+                    Some(computed) => Some(computed.field().reading().format.pattern()),
+                    None => binding.ctx.config.mapping.get(name).and_then(|field| field.text("format")),
+                };
                 let pattern = pattern.as_deref().or(own).unwrap_or(default_date_format(kind));
                 Format::date(date_format(pattern)?, zone)
             }
@@ -304,7 +326,7 @@ impl Source {
             }
             _ => self.filler(held, &format)?,
         };
-        Ok(Values { column: Some(column), kind, stored: held, held: read, filler, format })
+        Ok(Values { column: Some(column), computed, kind, stored: held, held: read, filler, format })
     }
 
     fn bind_constant(
@@ -378,7 +400,8 @@ impl Source {
             Format::Plain
         };
         let column = Some(name.to_owned());
-        let values = Values { column, kind: Some(field.kind), stored: held, held, filler: None, format };
+        let (computed, kind) = (None, Some(field.kind));
+        let values = Values { column, computed, kind, stored: held, held, filler: None, format };
         Ok(Some((values, ends.clone())))
     }
 
@@ -400,7 +423,7 @@ impl Source {
             _ => Format::Plain,
         };
         let (filler, read) = self.filler(held, &format)?;
-        Ok(Values { column: None, kind: None, stored: held, held: read, filler, format })
+        Ok(Values { column: None, computed: None, kind: None, stored: held, held: read, filler, format })
     }
 
     /// What stands in for missing values, and how the column has to be read
@@ -485,16 +508,26 @@ impl Values {
     fn same(text: &str) -> Self {
         let filler = Some(Filler::Text(text.to_owned()));
         let (stored, held, format) = (Held::Word, Held::Word, Format::Plain);
-        Self { column: None, kind: None, stored, held, filler, format }
+        Self { column: None, computed: None, kind: None, stored, held, filler, format }
     }
 
-    pub fn open(&self, segment: &SegmentReader) -> Result<Column> {
-        Column::open(segment, self.column.as_deref(), self.stored, self.held, self.filler.as_ref())
+    pub fn open(&self, segment: &Segment<'_>) -> Result<Column> {
+        let column = match (&self.computed, &self.column) {
+            (Some(field), _) => segment.sight.column(field, self.stored, segment.reader, segment.budget)?,
+            (None, Some(name)) => Column::stored(segment.reader, name, self.stored)?,
+            (None, None) => Column::empty(segment.reader.max_doc(), self.stored),
+        };
+        column.read_as(self.held, self.filler.as_ref())
     }
 
     /// Whether there may be anything to see.
     pub fn is_unmapped(&self) -> bool {
         self.column.is_none() && self.filler.is_none()
+    }
+
+    /// Whether its values are numbers of words or addresses.
+    pub fn codes_words(&self) -> bool {
+        matches!(self.stored, Held::Word | Held::Address)
     }
 
     pub fn shape(&self) -> Shape {

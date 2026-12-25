@@ -129,6 +129,14 @@ impl Aggregation for Significant {
         let field_type = binding.ctx.builder.mapper().field(name).map(|(_, field_type)| field_type);
         let is_constant = binding.ctx.builder.mapper().constant(name).is_some();
         if let Some(text) = &self.text {
+            let mapped =
+                binding.ctx.builder.mapper().mapped(self.source.field.as_deref().unwrap_or_default());
+            if let Some(field) = mapped.filter(|field| field.runtime.is_some()) {
+                return Err(refused(format!(
+                    "Field [{}] has no analyzer, but SignificantText requires an analyzed field",
+                    field.name
+                )));
+            }
             match field_type {
                 None | Some(FieldType::Keyword) if text.sources.is_none() && !is_constant => {}
                 Some(FieldType::Text) => {
@@ -271,7 +279,7 @@ impl Bound for BoundValues {
     }
 
     fn collector(&self, segment: &Segment<'_>, mut subs: Subs) -> Result<Box<dyn Collector>> {
-        let column = self.values.open(segment.reader)?;
+        let column = self.values.open(segment)?;
         let allowed = self.filter.allowed(&column, &self.values.format)?;
         if subs.is_heavy() {
             subs.defer(segment.budget);
@@ -447,7 +455,7 @@ struct BoundCount {
 
 impl Bound for BoundCount {
     fn collector(&self, segment: &Segment<'_>, subs: Subs) -> Result<Box<dyn Collector>> {
-        let column = self.values.open(segment.reader)?;
+        let column = self.values.open(segment)?;
         let mut raws = crate::aggs::value::NumberSet::default();
         for key in &self.wanted.keys {
             raws.extend(column.raw_of(key)?);

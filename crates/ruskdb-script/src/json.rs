@@ -2,13 +2,16 @@
 //! detour through `serde_json::Value` would lose.
 
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::fmt;
 
 use base64::Engine;
+use num_bigint::BigInt;
 use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde::ser::{SerializeMap, SerializeSeq};
 use serde::{Deserializer, Serialize, Serializer};
 
+use crate::api::big::Whole;
 use crate::docs::DocValues;
 use crate::elastic::{Bytes, GeoBox, GeoPoint, Vector};
 use crate::error::{Result, Thrown, illegal_argument, throw, throw_bare};
@@ -25,7 +28,8 @@ const DEEP: u32 = 200;
 /// Reads JSON text. The kind is that of the maps it makes.
 pub(crate) fn read(text: &str, kind: MapKind) -> std::result::Result<Value, String> {
     let mut reader = serde_json::Deserializer::from_str(text);
-    let value = Reader(kind).deserialize(&mut reader).map_err(|e| e.to_string())?;
+    let wide = wide_numbers(text);
+    let value = Reader { kind, wide: &wide }.deserialize(&mut reader).map_err(|e| e.to_string())?;
     reader.end().map_err(|e| e.to_string())?;
     Ok(value)
 }
@@ -36,7 +40,9 @@ pub(crate) fn load(text: &str, strict: bool) -> Result {
     meter::work(text.len());
     meter::reserve(text.len() * 4)?;
     let mut reader = serde_json::Deserializer::from_str(text);
-    let value = Reader(MapKind::Hash).deserialize(&mut reader).map_err(|error| unreadable(&error))?;
+    let wide = wide_numbers(text);
+    let hashed = Reader { kind: MapKind::Hash, wide: &wide };
+    let value = hashed.deserialize(&mut reader).map_err(|error| unreadable(&error))?;
     if strict && let Err(error) = reader.end() {
         let message =
             format!("The input {text} is not valid JSON and the strict_json_parsing parameter is true");
@@ -57,13 +63,69 @@ fn unreadable(error: &serde_json::Error) -> Thrown {
 }
 
 pub(crate) fn from_json(json: &serde_json::Value, kind: MapKind) -> Value {
-    Reader(kind).deserialize(json).unwrap_or_default()
+    Reader { kind, wide: &Wide::default() }.deserialize(json).unwrap_or_default()
+}
+
+/// The numbers of a text that `serde_json` makes doubles of from [`WIDE`] on,
+/// in their order: the whole ones, and nothing for the others.
+type Wide = RefCell<VecDeque<Option<BigInt>>>;
+
+/// Whole numbers beyond 64 bits are at least that far from zero.
+const WIDE: f64 = (1u64 << 63) as f64;
+
+/// Digits that whole numbers beyond 64 bits have at least.
+const WIDE_DIGITS: usize = 19;
+
+fn wide_numbers(text: &str) -> Wide {
+    let bytes = text.as_bytes();
+    // So many digits in a row have one at one of these places.
+    let mut places = (WIDE_DIGITS - 1..bytes.len()).step_by(WIDE_DIGITS);
+    let is_digit = |byte: &&u8| byte.is_ascii_digit();
+    let is_in_many = |at: usize| {
+        let before = bytes[..at].iter().rev().take(WIDE_DIGITS).take_while(is_digit).count();
+        before + bytes[at..].iter().take(WIDE_DIGITS).take_while(is_digit).count() >= WIDE_DIGITS
+    };
+    let mut wide = VecDeque::new();
+    if !places.any(|at| bytes[at].is_ascii_digit() && is_in_many(at)) {
+        return Wide::default();
+    }
+    let mut at = 0;
+    while let Some(byte) = bytes.get(at) {
+        match byte {
+            b'"' => {
+                at += 1;
+                while let Some(byte) = bytes.get(at).filter(|byte| **byte != b'"') {
+                    at += if *byte == b'\\' { 2 } else { 1 };
+                }
+                at += 1;
+            }
+            b'-' | b'0'..=b'9' => {
+                let is_part = |byte: &&u8| byte.is_ascii_digit() || b"+-.eE".contains(byte);
+                let length = bytes[at..].iter().take_while(is_part).count();
+                let number = &text[at..at + length];
+                at += length;
+                let is_whole = !number.contains(['.', 'e', 'E']);
+                if is_whole && (number.parse::<i64>().is_ok() || number.parse::<u64>().is_ok()) {
+                    continue;
+                }
+                // Those that are infinite are refused.
+                if number.parse::<f64>().is_ok_and(|double| double.is_finite() && double.abs() >= WIDE) {
+                    wide.push_back(number.parse().ok().filter(|_| is_whole));
+                }
+            }
+            _ => at += 1,
+        }
+    }
+    RefCell::new(wide)
 }
 
 #[derive(Clone, Copy)]
-struct Reader(MapKind);
+struct Reader<'a> {
+    kind: MapKind,
+    wide: &'a Wide,
+}
 
-impl<'de> DeserializeSeed<'de> for Reader {
+impl<'de> DeserializeSeed<'de> for Reader<'_> {
     type Value = Value;
 
     fn deserialize<D: Deserializer<'de>>(self, from: D) -> std::result::Result<Value, D::Error> {
@@ -71,7 +133,7 @@ impl<'de> DeserializeSeed<'de> for Reader {
     }
 }
 
-impl<'de> Visitor<'de> for Reader {
+impl<'de> Visitor<'de> for Reader<'_> {
     type Value = Value;
 
     fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
@@ -93,12 +155,14 @@ impl<'de> Visitor<'de> for Reader {
     fn visit_u64<E>(self, v: u64) -> std::result::Result<Value, E> {
         Ok(match i64::try_from(v) {
             Ok(v) => whole(v),
-            Err(_) => Value::obj(crate::api::big::Whole(v.into())),
+            Err(_) => Value::obj(Whole(v.into())),
         })
     }
 
     fn visit_f64<E>(self, v: f64) -> std::result::Result<Value, E> {
-        Ok(Value::Double(v))
+        let is_wide = v.abs() >= WIDE;
+        let whole = is_wide.then(|| self.wide.borrow_mut().pop_front()).flatten().flatten();
+        Ok(whole.map_or(Value::Double(v), |whole| Value::obj(Whole(whole))))
     }
 
     fn visit_str<E>(self, v: &str) -> std::result::Result<Value, E> {
@@ -110,12 +174,12 @@ impl<'de> Visitor<'de> for Reader {
         while let Some(item) = from.next_element_seed(self)? {
             items.push(item);
         }
-        let kind = if self.0 == MapKind::Frozen { ListKind::Frozen } else { ListKind::ArrayList };
+        let kind = if self.kind == MapKind::Frozen { ListKind::Frozen } else { ListKind::ArrayList };
         Ok(Value::List(List::new(kind, items)))
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut from: A) -> std::result::Result<Value, A::Error> {
-        let map = Map::new(self.0);
+        let map = Map::new(self.kind);
         while let Some(key) = from.next_key::<String>()? {
             if map.get_str(&key).is_some() {
                 return Err(serde::de::Error::custom(format!("Duplicate field '{key}'")));
@@ -319,4 +383,27 @@ impl Written<'_> {
 fn short(v: f32) -> f64 {
     let read: f64 = v.to_string().parse().unwrap_or(v as f64);
     if compare_doubles(read, v as f64).is_eq() { v as f64 } else { read }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn whole_numbers_keep_their_digits() {
+        for (text, written) in [
+            ("123456789012345678901234567890", ""),
+            ("[-9223372036854775808,-9223372036854775809,18446744073709551615,18446744073709551616]", ""),
+            // Doubles as large among them, and digits that are none.
+            (
+                r#"{"12345678901234567890123":"9\"99999999999999999999","a":[1e30,99999999999999999999,2.5e19,-1e25],"b":[88888888888888888888]}"#,
+                r#"{"12345678901234567890123":"9\"99999999999999999999","a":[1e+30,99999999999999999999,2.5e+19,-1e+25],"b":[88888888888888888888]}"#,
+            ),
+            ("[1.5,1e18,1234567890123456789]", "[1.5,1e+18,1234567890123456789]"),
+        ] {
+            let value = read(text, MapKind::Linked).unwrap();
+            assert_eq!(write(&value).unwrap(), if written.is_empty() { text } else { written });
+        }
+        assert!(read(&"9".repeat(400), MapKind::Linked).is_err());
+    }
 }

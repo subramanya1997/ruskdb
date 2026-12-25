@@ -16,7 +16,7 @@ use crate::query::mishap::Mishap;
 use crate::query::{Occasion, QueryBuilder, on_shard};
 use crate::request::{Missing, Mode, NumericType, ScriptKind, SortDistance, SortKey, SortScript};
 use crate::response::single;
-use crate::scripts::Ready;
+use crate::scripts::{Computed, Ready};
 use crate::software_version::SoftwareVersion;
 
 /// What a hit is ranked by, for one key. Numbers of documents without a
@@ -227,6 +227,8 @@ pub(crate) enum By {
     Index(String),
     /// What a script says.
     Script(Ready),
+    /// A runtime field and how its values are held.
+    Computed(Computed, Held),
     /// How far away the points of a column are.
     Distance(Measure),
     /// A field this index does not have.
@@ -296,7 +298,9 @@ impl Key {
 
     fn resolve(key: &SortKey, builder: &QueryBuilder, occasion: &Occasion, number: u64) -> Result<Self> {
         let (mapper, index) = (builder.mapper(), &*builder.fields().index);
-        let field = &*mapper.whole_name(&key.field);
+        let whole = mapper.whole_name(&key.field);
+        // The columns of splits are not hidden by runtime fields.
+        let field = mapper.mapped(&key.field).map_or(&*whole, |mapped| &mapped.name);
         let plain = |by: By, held: Held| Self::new(field, by, held, key.descending);
         if let Some(SortScript { kind, script }) = &key.script {
             let (context, held) = match kind {
@@ -325,8 +329,8 @@ impl Key {
             "_id" => return Err(illegal(no_id_column(mapper))),
             _ => {}
         }
-        let constant = mapper.constant(field);
-        let (by, native, kind) = match mapper.holder(field) {
+        let constant = mapper.constant(&key.field);
+        let (by, native, kind) = match mapper.holder(&key.field) {
             Some((mapped, column)) => {
                 let held = Held::of(mapped).filter(|_| mapped.fast);
                 let held = held.ok_or_else(|| no_column(mapper, index, field))?;
@@ -345,8 +349,12 @@ impl Key {
                         "sorting by the field [{field}] of type [{kind}] is not supported yet"
                     )));
                 }
-                let is_key = column != field;
-                (if is_key { By::Key(column.into_owned()) } else { By::Column(held) }, held, mapped.kind)
+                let by = match Computed::of(&key.field, builder.fields(), occasion) {
+                    Some(computed) => By::Computed(computed, held),
+                    None if column != field => By::Key(column.into_owned()),
+                    None => By::Column(held),
+                };
+                (by, held, mapped.kind)
             }
             None if constant.is_some() => {
                 let value = constant.and_then(ConstantField::value);
@@ -373,6 +381,10 @@ impl Key {
                     return Err(illegal(format!(
                         "Field [{name}] of type [dense_vector] doesn't support sort"
                     )));
+                }
+                _ if mapper.special(&key.field).is_some() => {
+                    let kind = mapper.special(&key.field).unwrap_or(Kind::SparseVector);
+                    return Err(illegal(crate::fetch::no_column(kind)));
                 }
                 _ => {
                     return Err(query_shard(format!(
@@ -448,6 +460,9 @@ impl Key {
         if let Some(constant) = mapper.constant(field) {
             return Err(refused(&constant.name, Kind::ConstantKeyword));
         }
+        if let Some(kind) = mapper.special(field) {
+            return Err(refused(field, kind));
+        }
         let Some((mapped, _)) = mapper.holder(field) else {
             return Err(illegal(format!("no mapping found for `{field}` in order to collapse on")));
         };
@@ -457,6 +472,7 @@ impl Key {
                 && !held.is_date()
                 && *held != Held::Boolean
                 && mapped.field_type != FieldType::Text
+                && mapped.runtime.is_none()
                 && mapped.kind != Kind::Flattened
         });
         match held {
@@ -586,7 +602,11 @@ impl Key {
 
     /// Whether a script makes words to order by, which no column has.
     pub(crate) fn is_worded(&self) -> bool {
-        matches!(self.by, By::Script(_)) && !self.held.is_number()
+        match self.by {
+            By::Script(_) => !self.held.is_number(),
+            By::Computed(_, held) => held == Held::Text,
+            _ => false,
+        }
     }
 }
 
@@ -666,6 +686,12 @@ impl Ranking {
             }
         };
         Ok(Self { keys, after, track_scores })
+    }
+
+    /// Whether a script it goes by looks at the score.
+    pub(crate) fn asks_score(&self) -> bool {
+        let asks = |key: &Key| matches!(&key.by, By::Script(ready) if ready.script().uses().score);
+        self.keys.iter().any(asks)
     }
 
     /// Whether hits carry a score.

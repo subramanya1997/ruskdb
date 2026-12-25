@@ -37,6 +37,12 @@ pub(crate) fn accepts<A: Automaton>(pattern: &A, text: &[u8]) -> bool {
     pattern.is_match(&end)
 }
 
+impl From<StrColumn> for Texts {
+    fn from(column: StrColumn) -> Self {
+        Self { column, under: None }
+    }
+}
+
 impl Texts {
     /// Opens the column that `name` [stands for](column_and_key). `None` if
     /// no document of the segment has a value there.

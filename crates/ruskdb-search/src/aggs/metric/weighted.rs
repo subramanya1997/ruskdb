@@ -92,7 +92,7 @@ impl Bound for BoundWeighted {
     }
 
     fn collector(&self, segment: &Segment<'_>, _: Subs) -> Result<Box<dyn Collector>> {
-        let (value, weight) = (self.value.open(segment.reader)?, self.weight.open(segment.reader)?);
+        let (value, weight) = (self.value.open(segment)?, self.weight.open(segment)?);
         let (values, weights, by_place, all) = Default::default();
         let lease = Lease::new(segment.budget);
         Ok(Box::new(WeightedCollector { value, weight, values, weights, by_place, all, lease }))

@@ -7,7 +7,6 @@
 
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
 use crate::api::{self, Bound, Code, Method};
 use crate::context::Globals;
@@ -15,7 +14,7 @@ use crate::docs::Docs;
 use crate::error::{Exception, Result, Thrown, class_cast, illegal_argument, null_pointer, throw};
 use crate::function::Lambda;
 use crate::ir::{Block, Function, Node, Op, Program, St, Two};
-use crate::meter;
+use crate::meter::{self, Stop};
 use crate::ops::{self, Num};
 use crate::text::Out;
 use crate::types::{self, Base, ClassId, LIST, MAP, OBJECT, Ty, ty};
@@ -37,7 +36,7 @@ pub(crate) struct Vm {
     pub docs: Docs,
     /// Functions that were made ready with their first arguments.
     bound: Vec<Option<Rc<dyn Bound>>>,
-    pub cancel: Option<Arc<AtomicBool>>,
+    pub stop: Option<Stop>,
 }
 
 /// How a statement ended.
@@ -68,7 +67,7 @@ impl Vm {
             strings,
             ready,
             globals,
-            cancel: None,
+            stop: None,
         }
     }
 
@@ -114,7 +113,7 @@ impl Vm {
     }
 
     pub fn check(&self) -> Result<()> {
-        meter::check(self.cancel.as_ref())
+        meter::check(self.stop.as_ref())
     }
 
     // Functions as values.
@@ -238,7 +237,7 @@ impl Vm {
             {
                 return Ok(Flow::Next);
             }
-            meter::iteration(self.cancel.as_ref()).map_err(|e| e.at(line))?;
+            meter::iteration(self.stop.as_ref()).map_err(|e| e.at(line))?;
             match self.block(body)? {
                 Flow::Break => return Ok(Flow::Next),
                 Flow::Return(value) => return Ok(Flow::Return(value)),
@@ -260,7 +259,7 @@ impl Vm {
             } else {
                 ops::cast(item, cast, true).map_err(|e| e.at(over.line))?
             };
-            meter::iteration(self.cancel.as_ref()).map_err(|e| e.at(line))?;
+            meter::iteration(self.stop.as_ref()).map_err(|e| e.at(line))?;
             self.store(slot, item);
             match self.block(body)? {
                 Flow::Break => return Ok(Flow::Next),
@@ -521,6 +520,7 @@ impl Vm {
                     pos: Some(node.line),
                     cause: None,
                     explained: None,
+                    inner: None,
                 }))
             }
             Op::Constant(constant) => (constant.value)(),

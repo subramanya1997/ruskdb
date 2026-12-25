@@ -40,7 +40,7 @@ impl FieldMapping {
 mod tests {
     use serde_json::json;
 
-    use crate::Mapping;
+    use crate::{Mapping, NewFields};
 
     fn parse(field: serde_json::Value) -> crate::Result<Mapping> {
         Mapping::from_request(&json!({ "properties": { "c": field } }))
@@ -66,11 +66,12 @@ mod tests {
 
         let mut known = parse(json!({ "type": "constant_keyword" })).unwrap();
         let told = parse(constant(json!("a"))).unwrap();
-        assert!(known.lacks(&told.properties) && !known.differs(&told.properties));
+        let found = |of: &Mapping| NewFields { properties: of.properties.clone(), ..NewFields::default() };
+        assert!(known.lacks(&found(&told)) && !known.differs(&found(&told)));
         known.merge(&told).unwrap();
         assert_eq!(known, told);
         let other = parse(constant(json!("b"))).unwrap();
-        assert!(!known.lacks(&other.properties) && known.differs(&other.properties));
+        assert!(!known.lacks(&found(&other)) && known.differs(&found(&other)));
         for (new, to) in [(constant(json!("b")), "b"), (json!({ "type": "constant_keyword" }), "null")] {
             let error = known.merge(&parse(new).unwrap()).unwrap_err().to_string();
             assert!(

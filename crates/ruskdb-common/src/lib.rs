@@ -4,6 +4,7 @@
 
 mod constant;
 mod error;
+mod features;
 mod glob;
 mod kind;
 mod mapping;
@@ -11,6 +12,7 @@ mod mode;
 pub mod murmur3;
 mod names;
 mod routing;
+mod runtime;
 mod script;
 mod shape;
 mod source;
@@ -25,14 +27,16 @@ use serde_json::{Map, Value};
 
 pub use constant::MOST_CONSTANT_BYTES;
 pub use error::{Cause, Detail, Error, FailedShard, Problem, Result};
+pub use features::{FeatureOptions, Pruning};
 pub use glob::glob;
 pub use kind::{FieldType, Kind, mapping_error};
 pub use mapping::{
-    DOC_COUNT, Dynamic, FieldMapping, Leaf, METADATA, Mapping, Part, TIMESTAMP, arrange, java_text,
+    DOC_COUNT, Dynamic, FieldMapping, Leaf, METADATA, Mapping, NewFields, Part, TIMESTAMP, arrange, java_text,
 };
 pub use mode::{IndexMode, MODE_FIELD};
 pub use names::only_a_name;
 pub use routing::Routing;
+pub use runtime::{is_runtime_type, settle_runtime};
 pub use script::{MetricScripts, ScriptSource, StoredScripts};
 pub use shape::{flag, flag_text, names, parsing, token, unknown_key};
 pub use source::{KeptSource, SourceFilter, check_mode};
@@ -248,11 +252,11 @@ impl IndexConfig {
     /// Adds fields found in documents, unless they have been added in the
     /// meantime. Returns whether that changed anything. It is a conflict if
     /// there is less room for them than when they were found.
-    pub fn discover(&mut self, fields: &BTreeMap<String, FieldMapping>) -> Result<bool> {
-        if fields.contains_key(DOC_COUNT) {
+    pub fn discover(&mut self, fields: &NewFields) -> Result<bool> {
+        if fields.properties.contains_key(DOC_COUNT) {
             // A column that no mapping shows.
-            let others = fields.iter().filter(|(name, _)| *name != DOC_COUNT);
-            let others = others.map(|(name, field)| (name.clone(), field.clone())).collect();
+            let mut others = fields.clone();
+            others.properties.remove(DOC_COUNT);
             let grown = self.discover(&others)?;
             let is_new = !self.field_order.iter().any(|name| name == DOC_COUNT);
             if is_new {

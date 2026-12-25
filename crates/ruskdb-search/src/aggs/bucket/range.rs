@@ -346,7 +346,7 @@ impl Bound for BoundRanges {
     }
 
     fn collector(&self, segment: &Segment<'_>, subs: Subs) -> Result<Box<dyn Collector>> {
-        let column = self.values.open(segment.reader)?;
+        let column = self.values.open(segment)?;
         let mut found = Vec::new();
         for (place, range) in self.ranges.iter().enumerate() {
             let interval = |(from, last)| Interval { from, last, place: place as u32 };

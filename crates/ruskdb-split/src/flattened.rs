@@ -72,6 +72,16 @@ impl Keyed<'_> {
     pub fn column(&self) -> String {
         format!("{}{KEY_END}{}", self.field.stored_as, self.key)
     }
+
+    /// The name of the flattened field.
+    fn holder(&self) -> &str {
+        without_keys(&self.field.stored_as)
+    }
+
+    /// Where documents have the values.
+    pub fn whole_name(&self) -> String {
+        format!("{}.{}", self.holder(), self.key)
+    }
 }
 
 /// All values of a key, as they are indexed, are from the first of these on
@@ -209,23 +219,27 @@ impl DocMapper {
         if self.with_keys.is_empty() || self.mapped(name).is_some() || name.contains(KEY_END) {
             return None;
         }
-        let name = self.own_name(name);
-        name.match_indices('.').find_map(|(at, _)| {
-            let field = self.with_keys.get(self.own_name(&name[..at]))?;
-            Some(Keyed { field, key: &name[at + 1..] })
+        let own = self.given_name(name);
+        own.match_indices('.').find_map(|(at, _)| {
+            let before = &own[..at];
+            // A runtime field of the name has no keys.
+            if own == name && self.is_hidden(before) {
+                return None;
+            }
+            let field = self.with_keys.get(self.given_name(before))?;
+            Some(Keyed { field, key: &own[at + 1..] })
         })
     }
 
     /// The whole name of a field, or of a key of a flattened one, that goes
-    /// by `name`.
+    /// by `name`, unless that is the name of a runtime field.
     pub fn whole_name<'a>(&'a self, name: &'a str) -> Cow<'a, str> {
         if self.others.is_empty() {
             return name.into();
         }
-        match self.keyed(name) {
-            Some(Keyed { field, key }) => format!("{}.{key}", without_keys(&field.stored_as)).into(),
-            None => self.own_name(name).into(),
-        }
+        let Some(keyed) = self.keyed(name) else { return self.own_name(name).into() };
+        let whole = keyed.whole_name();
+        if self.is_hidden(keyed.holder()) || self.is_hidden(&whole) { name.into() } else { whole.into() }
     }
 
     /// What holds the values of `name`, be it a field or a key of a flattened
@@ -246,7 +260,7 @@ impl DocMapper {
         let mapped = self.matching(pattern).chain(self.series_column(pattern));
         let mapped = mapped.map(|field| (field, field.name.as_str()));
         let others = self.other_names().filter(move |(name, _)| glob(pattern, name));
-        let others = others.filter_map(|(name, own)| Some((self.mapped(own)?, name)));
+        let others = others.filter_map(|(name, _)| Some((self.mapped(name)?, name)));
         mapped.chain(others).map(|(field, name)| (field, name, field.name.as_str().into())).chain(keyed)
     }
 }

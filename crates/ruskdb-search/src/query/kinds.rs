@@ -3,23 +3,28 @@
 
 use std::sync::Arc;
 
-use ruskdb_analysis::Piece;
+use ruskdb_analysis::Analyzer;
 use ruskdb_common::{FieldType, Kind, Part, Result};
 use ruskdb_split::MappedField;
+use serde_json::Value;
+use tantivy::Term;
 use tantivy::query::{EmptyQuery, EnableScoring, Query, Scorer, Weight};
+use tantivy::schema::Field;
 use tantivy::{DocId, DocSet, Score, SegmentReader, TERMINATED};
 use tantivy_common::BitSet;
 
 use super::automaton::Matcher;
 use super::constant::{ConstantQuery, no_match};
-use super::full_text::Typed;
+use super::full_text::{Matching, Way};
 use super::options::{failed_to_create, not_yet};
 use super::pattern::{PatternQuery, Rewrite};
+use super::positions::{PositionalQuery, Wanted};
+use super::same_word::SameWordQuery;
 use super::settled::all_if;
-use super::shingles::ShingledPhrase;
-use super::steps::side_by_side;
+use super::shingles::{Made, ShingledQuery};
+use super::typed_shingles::{FILLER, Shingles, Start, starts};
 use super::{Building, QueryBuilder};
-use crate::phrase::PrunedPhraseQuery;
+use crate::knn::refused;
 use crate::texts::accepts;
 
 /// Words that may stand where one was only begun, among others whose places
@@ -51,7 +56,58 @@ pub(super) fn is_searched_by_pattern(field: &MappedField) -> bool {
         && (field.indexed || field.fast)
 }
 
+/// The shingles that the documents of a field and a text looked for in it are
+/// made into, where at least one of them has nothing else.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Shingling {
+    indexed: Option<Made>,
+    /// None for plain words.
+    typed: Option<Made>,
+}
+
+impl Shingling {
+    pub fn between(indexed: Option<Made>, typed: Option<Made>) -> Option<Self> {
+        let only = |made: Option<Made>| made.is_some_and(|made| !made.words);
+        (only(indexed) || only(typed)).then_some(Self { indexed, typed })
+    }
+}
+
+/// The shingles of a text by where they begin.
+struct Places {
+    all: Vec<Start>,
+    /// The last one with a last word that may go on, if it was asked for.
+    begun: Option<Start>,
+}
+
 impl QueryBuilder {
+    /// The shingles that a field's documents have. Older indexes only know
+    /// of them in some clauses.
+    pub(super) fn shingles(&self, name: &str) -> Option<Made> {
+        let made = Made::of(self.mapper.index_expansion(name)).filter(|_| !self.is_old());
+        made.filter(|_| matches!(self.in_dictionary(name), Ok(true)))
+    }
+
+    /// Those of a text that is looked for in the field.
+    pub(super) fn searched_shingles(&self, name: &str) -> Option<Made> {
+        if self.is_old() { None } else { Made::of(self.mapper.search_expansion(name)) }
+    }
+
+    /// Whether a value is no single word of a field, but may be a shingle.
+    pub(super) fn is_shingle(&self, name: &str, value: &Value) -> bool {
+        let several = || value.as_str().is_some_and(|text| text.contains(' '));
+        self.shingles(name).is_some_and(|made| !made.words || several())
+    }
+
+    /// The type of a field as its mapping has it.
+    pub(super) fn kind_name(&self, name: &str) -> &'static str {
+        if self.mapper.constant(name).is_some() {
+            return Kind::ConstantKeyword.name();
+        }
+        let special = || self.mapper.special(name).map(Kind::name);
+        let kind = self.mapped(name).map(|mapped| mapped.reading().kind.name());
+        kind.or_else(special).unwrap_or("keyword")
+    }
+
     pub(super) fn part(&self, name: &str) -> Option<Part> {
         self.mapper.mapped(name).and_then(|field| field.part)
     }
@@ -79,7 +135,16 @@ impl QueryBuilder {
 impl Building<'_> {
     /// Refuses a clause on a field that nothing can be looked up in.
     pub(super) fn searchable(&self, name: &str, clause: &str) -> Result<()> {
+        let features = self.index.mapper().feature_field(name).map(|field| field.options.kind);
         match (self.index.type_of(name)?, clause) {
+            _ if features == Some(Kind::RankFeature) && clause == "term" => {
+                Err(refused("Queries on [rank_feature] fields are not supported"))
+            }
+            _ if features == Some(Kind::RankFeature) || (features.is_some() && clause == "range") => {
+                let kind = self.type_name(name);
+                Err(refused(format!("Field [{name}] of type [{kind}] does not support {clause} queries")))
+            }
+            _ if features.is_some() => Ok(()),
             (FieldType::Binary, "term") => Err(failed_to_create("Binary fields do not support searching")),
             (FieldType::Point, "term") => Err(failed_to_create(format!(
                 "Geometry fields do not support exact searching, use dedicated geometry queries instead: \
@@ -93,8 +158,21 @@ impl Building<'_> {
         }
     }
 
-    /// Refuses a clause that would have to look at several words at once.
-    pub(super) fn whole_words(&self, name: &str, clause: &str) -> Result<()> {
+    /// Refuses a clause that would have to look at several words at once:
+    /// where they are indexed as one, and where `pattern` has several.
+    pub(super) fn whole_words(&self, name: &str, clause: &str, pattern: &str) -> Result<()> {
+        self.no_part(name, clause)?;
+        match self.index.shingles(name) {
+            Some(made) if !made.words || pattern.contains(' ') => {
+                Err(not_yet(format!("[{clause}] for the shingles of the field [{name}]")))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Refuses a clause on a field of beginnings or shingles that comes with
+    /// another one.
+    pub(super) fn no_part(&self, name: &str, clause: &str) -> Result<()> {
         if matches!(clause, "wildcard" | "regexp" | "fuzzy") && self.index.mapper.keyed(name).is_some() {
             return Err(failed_to_create(format!(
                 "[{clause}] queries are not currently supported on keyed [flattened] fields."
@@ -106,16 +184,10 @@ impl Building<'_> {
         }
     }
 
-    /// The words of `text`, written as an index would have them in one term,
-    /// side by side.
+    /// The word `text` of a field that comes with another one.
     pub(super) fn exact_part(&self, name: &str, part: Part, text: &str) -> Result<Box<dyn Query>> {
-        let words: Vec<&str> = text.split(' ').collect();
         match part {
-            Part::Shingles(size) if words.len() == size => {
-                let field = self.index.field(name)?.0;
-                let terms = words.iter().map(|word| tantivy::Term::from_field_text(field, word));
-                Ok(Box::new(PrunedPhraseQuery::new(terms.enumerate().collect())))
-            }
+            Part::Shingles(_) => self.exact_shingle(name, text),
             Part::Beginnings(_) if text.chars().count() <= LONGEST_BEGINNING => {
                 self.beginning_part(name, part, text)
             }
@@ -123,65 +195,163 @@ impl Building<'_> {
         }
     }
 
+    /// `text` as the one word that a field has for a shingle.
+    pub(super) fn exact_shingle(&self, name: &str, text: &str) -> Result<Box<dyn Query>> {
+        let field = self.index.field(name)?.0;
+        if text.split(' ').any(|word| word == FILLER) {
+            return Err(not_yet(format!("a shingle of the field [{name}] with a dropped word")));
+        }
+        let Some(made) = self.index.shingles(name) else { return Ok(Box::new(EmptyQuery)) };
+        let place = Start::written(field, text, made);
+        self.count(place.words.len())?;
+        self.found_shingles(name, field, Some(made), vec![place], 0)
+    }
+
     /// Words that begin with `text`, which may be several words itself.
     pub(super) fn beginning_part(&self, name: &str, part: Part, text: &str) -> Result<Box<dyn Query>> {
         let (Part::Shingles(most) | Part::Beginnings(most)) = part;
-        let words: Vec<String> = text.split(' ').map(str::to_string).collect();
-        if words.len() > most || text.is_empty() {
+        let words: Vec<&str> = text.split(' ').collect();
+        let Some((last, words)) = words.split_last().filter(|(_, words)| words.len() < most) else {
+            return Ok(Box::new(EmptyQuery));
+        };
+        if text.is_empty() {
             return Ok(Box::new(EmptyQuery));
         }
-        self.begun(name, words)
-    }
-
-    /// Words side by side, the last of which may go on. How well they fit
-    /// does not depend on what it turns out to be.
-    pub(super) fn begun(&self, name: &str, mut words: Vec<String>) -> Result<Box<dyn Query>> {
-        if words.len() == 1 {
-            let word = words.pop().expect("length checked");
-            return self.starting_word(name, &word, false, Rewrite::Constant);
-        }
         let field = self.index.field(name)?.0;
-        let word = |(position, text)| Piece::Word { position, text };
-        let pieces = words.into_iter().enumerate().map(word).collect();
-        let typed = self.typed(field, pieces, Some(MOST_BEGUN), false)?;
-        let place = |step: Typed| step.ways.into_iter().flatten().map(move |(_, words)| (step.at, words));
-        let query = self.placed(field, typed.into_iter().flat_map(place).collect(), 0);
-        Ok(ConstantQuery::boxed(query, 1.0))
+        let word = |word: &&str| Wanted::These(vec![Term::from_field_text(field, word)]);
+        let mut way: Way = words.iter().map(word).enumerate().collect();
+        way.push((way.len(), self.beginning_of(field, &[last], MOST_BEGUN)?));
+        Ok(self.begun(field, way))
     }
 
-    /// The typed words on a field that has every `size` of them that stand
-    /// side by side as one. The last may go on if `prefix_last`.
-    pub(super) fn shingles_of(
+    /// Words in their places, the last of which may go on. How well they fit
+    /// does not depend on what it turns out to be.
+    fn begun(&self, field: Field, words: Way) -> Box<dyn Query> {
+        if let [(_, Wanted::Like { matcher, .. })] = &words[..] {
+            return PatternQuery::boxed(field, matcher.clone(), Rewrite::Constant, self.splits());
+        }
+        ConstantQuery::boxed(self.placed(field, words, 0), 1.0)
+    }
+
+    /// The shingles of a text. The last word of the last one may go on if
+    /// `begun`, and then stands for at most so many.
+    fn places_of(
         &self,
         name: &str,
-        steps: &[Vec<Piece>],
-        size: usize,
-        prefix_last: bool,
+        text: &str,
+        analyzer: Option<&Analyzer>,
+        how: Shingling,
+        begun: Option<usize>,
+    ) -> Result<Places> {
+        let field = self.index.field(name)?.0;
+        let pieces = self.pieces_of(name, text, analyzer);
+        let analyzer = analyzer.or(self.index.mapper.search_analyzer(name));
+        let dropped = analyzer.map_or(0, |analyzer| analyzer.dropped_at_end(text));
+        let steps = self.typed(field, pieces.clone(), None, false)?;
+        let end = steps.last().map_or(0, |step| step.at + step.length) + dropped;
+        let all = match (how.typed, how.indexed) {
+            (Some(typed), indexed) => starts(&steps, end, typed, indexed.unwrap_or(typed)),
+            // An analyzer may leave several words as one.
+            (None, Some(indexed)) => steps.iter().map(|step| Start::of_step(field, step, indexed)).collect(),
+            (None, None) => Vec::new(),
+        };
+        self.count(all.iter().map(|place| place.words.len()).sum())?;
+        let begun = match begun.filter(|_| !all.is_empty()) {
+            None => None,
+            // It may be shorter than any in the index, and begin one of them.
+            Some(_) => {
+                let typed = how.typed.unwrap_or(Made::WORDS);
+                starts(&self.typed(field, pieces, begun, false)?, end, typed, typed).pop()
+            }
+        };
+        Ok(Places { all, begun })
+    }
+
+    /// Documents with any of the shingles of a place, or with some of each
+    /// where there are more places.
+    fn found_shingles(
+        &self,
+        name: &str,
+        field: Field,
+        indexed: Option<Made>,
+        mut places: Vec<Start>,
+        slop: u32,
+    ) -> Result<Box<dyn Query>> {
+        if places.iter().any(Start::is_empty) {
+            return Ok(Box::new(EmptyQuery));
+        }
+        let Some(made) = indexed else {
+            // Words of the index that no filter has joined.
+            let words = places.pop().filter(|_| places.is_empty()).map(|place| place.joined(field));
+            return Ok(words.map_or(Box::new(EmptyQuery), SameWordQuery::boxed));
+        };
+        if !self.index.has_positions(field) {
+            let why = format!("the shingles of the field [{name}], which was indexed without position data");
+            return Err(not_yet(why));
+        }
+        Ok(PositionalQuery::boxed(Shingles::new(field, made, places, slop), self.splits()))
+    }
+
+    /// A query for single words of a field, whose documents are longer for
+    /// their shingles.
+    pub(super) fn beside_shingles(&self, name: &str, field: Field, query: Box<dyn Query>) -> Box<dyn Query> {
+        match self.index.shingles(name) {
+            Some(made) => ShingledQuery::boxed(field, made.sizes, query, self.splits()),
+            None => query,
+        }
+    }
+
+    /// The same for a last one that may go on.
+    fn begun_shingles(&self, field: Field, indexed: Option<Made>, place: Start) -> Box<dyn Query> {
+        match indexed.filter(|made| place.size() <= made.sizes.max) {
+            Some(_) => self.begun(field, place.words),
+            None => Box::new(EmptyQuery),
+        }
+    }
+
+    /// One clause for each place where a shingle of the text begins.
+    pub(super) fn match_shingles(
+        &self,
+        name: &str,
+        text: &str,
+        matching: &Matching<'_>,
+        how: Shingling,
     ) -> Result<Vec<Box<dyn Query>>> {
         let field = self.index.field(name)?.0;
-        let complete = if prefix_last { steps.len().saturating_sub(1) } else { steps.len() };
-        let mut each = side_by_side(&steps[..complete], field, (size, size), |words| {
-            ShingledPhrase::single(words, self.splits())
-        });
-        if prefix_last && let Some(first) = steps.len().checked_sub(size) {
-            let mut words = Vec::with_capacity(size);
-            let mut expected = None;
-            for step in &steps[first..] {
-                if let [Piece::Word { position, text }] = &step[..]
-                    && expected.is_none_or(|expected| expected == *position)
-                {
-                    expected = Some(position + 1);
-                    words.push(text.clone());
-                }
-            }
-            if words.len() == size {
-                each.push(self.begun(name, words)?);
-            }
-        }
-        if each.is_empty() {
-            each.push(Box::new(EmptyQuery));
+        let begun = matching.prefix_last.then_some(MOST_BEGUN);
+        let Places { all, begun } = self.places_of(name, text, matching.analyzer.as_ref(), how, begun)?;
+        let each = all.into_iter().map(|place| self.found_shingles(name, field, how.indexed, vec![place], 0));
+        let mut each = each.collect::<Result<Vec<_>>>()?;
+        if let (Some(last), Some(begun)) = (each.last_mut(), begun) {
+            *last = self.begun_shingles(field, how.indexed, begun);
         }
         Ok(each)
+    }
+
+    /// The shingles of a text one after the other, or none if the text has
+    /// not enough words.
+    pub(super) fn phrase_of_shingles(
+        &self,
+        name: &str,
+        text: &str,
+        (slop, begun): (u32, Option<usize>),
+        analyzer: Option<&Analyzer>,
+        how: Shingling,
+    ) -> Result<Option<Box<dyn Query>>> {
+        let field = self.index.field(name)?.0;
+        let Places { mut all, begun } = self.places_of(name, text, analyzer, how, begun)?;
+        if let Some(begun) = begun {
+            let is_whole = how.indexed.is_some_and(|made| made.has(begun.size()));
+            if all.len() == 1 && !is_whole {
+                return Ok(Some(self.begun_shingles(field, how.indexed, begun)));
+            }
+            all.pop();
+            all.extend(is_whole.then_some(begun));
+        }
+        if all.is_empty() {
+            return Ok(None);
+        }
+        self.found_shingles(name, field, how.indexed, all, slop).map(Some)
     }
 
     /// Documents with a word that `matcher` accepts, or with such a value if
@@ -201,8 +371,9 @@ impl Building<'_> {
         }
         // That of a key is in the column with all of them.
         let mapper = &self.index.mapper;
-        let holder = mapper.keyed(name).map_or(mapper.own_name(name), |keyed| &keyed.field.stored_as);
-        let name = holder.to_owned();
+        let holder = mapper.keyed(name).map(|keyed| &keyed.field.stored_as);
+        let holder = holder.or_else(|| Some(&mapper.mapped(name)?.name));
+        let name = holder.map_or(name, String::as_str).to_owned();
         Ok(ConstantQuery::boxed(Box::new(ColumnPattern { name, matcher: matcher.into() }), 1.0))
     }
 }
