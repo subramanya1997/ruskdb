@@ -356,14 +356,14 @@ impl DocMapper {
         Ok(Built { doc: draft.doc, times: draft.times, missing: draft.missing, identity })
     }
 
-    fn read<'a>(&'a self, id: &'a str, raw: &'a str, value: &Value) -> Result<Draft<'a>> {
+    fn read<'a>(&'a self, id: &'a str, raw: &'a str, value: &'a Value) -> Result<Draft<'a>> {
         let Value::Object(object) = value else {
             let reason = "Malformed content, must start with an object";
             return Err(Problem::bad("document_parsing_exception", reason).into());
         };
         let mut draft = Draft {
             id,
-            written: Written::new(raw),
+            written: Written::new(raw, value),
             doc: TantivyDocument::new(),
             times: None,
             counts: vec![0; self.fields.len()],
@@ -437,10 +437,7 @@ impl DocMapper {
         }
         path.push_str(name);
         let done = match rest {
-            Some(rest) if child.flat => {
-                let object = Value::Object(Map::from_iter([(rest.to_string(), value.clone())]));
-                self.found(child, path, &object, draft)
-            }
+            Some(rest) if child.flat => self.flatten(child, path, Some(rest), value, draft),
             Some(rest) if child.children.is_empty() && child.leaf => {
                 self.wrong_shape(child, rest, value, draft)
             }
@@ -467,9 +464,7 @@ impl DocMapper {
                 }
                 Ok(())
             }
-            Value::Object(_) if node.flat => {
-                node.fields.iter().try_for_each(|number| self.flatten(node, *number, path, value, draft))
-            }
+            Value::Object(_) if node.flat => self.flatten(node, path, None, value, draft),
             Value::Object(object) if !node.leaf || !node.children.is_empty() => {
                 self.object(node, path, object, draft)
             }
@@ -506,14 +501,28 @@ impl DocMapper {
         Err(Problem::bad("document_parsing_exception", reason).into())
     }
 
-    /// Adds the values in an object to a flattened field, but those of keys
-    /// with fields of their own to these.
+    /// Adds an object, or what there is at the key `before`, to the flattened
+    /// fields at `path`.
     fn flatten<'a>(
         &'a self,
         node: &'a Node,
-        number: usize,
         path: &mut String,
-        object: &Value,
+        before: Option<&str>,
+        value: &Value,
+        draft: &mut Draft<'a>,
+    ) -> Result<()> {
+        node.fields.iter().try_for_each(|number| self.flatten_into(*number, node, path, before, value, draft))
+    }
+
+    /// Adds the values in an object to a flattened field, but those of keys
+    /// with fields of their own to these.
+    fn flatten_into<'a>(
+        &'a self,
+        number: usize,
+        node: &'a Node,
+        path: &mut String,
+        before: Option<&str>,
+        value: &Value,
         draft: &mut Draft<'a>,
     ) -> Result<()> {
         let field = &self.fields[number];
@@ -521,7 +530,7 @@ impl DocMapper {
             return Ok(());
         };
         let (exact, used) = (self.tree.exact, field.indexed || field.fast);
-        each_value(Some(node), None, object, flat.depth_limit, &mut |key, found, value| {
+        each_value(Some(node), before, value, flat.depth_limit, &mut |key, found, value| {
             let refuse = |why| Err(unreadable(&field.name, field.kind, draft.id, value, why));
             if let Found::Mapped(inner) = found {
                 let outer = path.len();
@@ -578,10 +587,17 @@ impl DocMapper {
     }
 
     fn copy<'a>(&'a self, target: &str, value: &Value, draft: &mut Draft<'a>) -> Result<()> {
-        match self.tree.root.find(target) {
-            Some(node) => node.fields.iter().try_for_each(|number| self.add(*number, value, draft)),
-            None => self.unmapped(self.tree.root.dynamic, "", target, value, draft),
+        let root = &self.tree.root;
+        if let Some(node) = root.find(target) {
+            return node.fields.iter().try_for_each(|number| self.add(*number, value, draft));
         }
+        for (at, _) in target.match_indices('.') {
+            if let Some(node) = root.find(&target[..at]).filter(|node| node.flat) {
+                let (path, key) = (&mut target[..at].to_string(), &target[at + 1..]);
+                return self.flatten(node, path, Some(key), value, draft);
+            }
+        }
+        self.unmapped(root.dynamic, "", target, value, draft)
     }
 
     /// A key the mapping does not have, in the object at `parent`.

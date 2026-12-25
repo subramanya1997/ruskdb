@@ -414,8 +414,8 @@ impl Series {
     /// The hash of the values of the fields that the index routes by, as they
     /// are written in the document.
     pub(crate) fn hash(&self, raw: &str, document: &Value) -> Result<u32> {
-        let mut found =
-            Found { path: &self.settings.routing_path, written: Written::new(raw), pairs: Vec::new() };
+        let written = Written::new(raw, document);
+        let mut found = Found { path: &self.settings.routing_path, written, pairs: Vec::new() };
         found.look(&mut String::new(), document, false).map_err(|what| unroutable(&what))?;
         let mut pairs = found.pairs;
         if pairs.is_empty() {

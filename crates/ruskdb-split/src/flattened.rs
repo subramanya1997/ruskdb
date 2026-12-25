@@ -88,7 +88,8 @@ pub fn column_and_key(name: &str) -> (&str, Option<&str>) {
 pub(crate) enum Found<'n> {
     /// A value that is no list and no object.
     Value,
-    /// Whatever is there for a key with a field of its own.
+    /// What is there for a key with a field of its own, except for objects:
+    /// their values have further keys.
     Mapped(&'n Node),
     /// An object within more of them than there may be.
     TooDeep,
@@ -163,7 +164,12 @@ impl<'n, 'v> Walk<'n, 'v, '_> {
 
     fn value(&mut self, node: Option<&'n Node>, value: &'v Value, depth: usize) -> Result<()> {
         match (node, value) {
-            (Some(node), value) if node.leaf => (self.visit)(&self.key, Found::Mapped(node), value),
+            (Some(node), Value::Array(items)) if node.leaf && has_objects(items) => {
+                self.apart(node, items, depth)
+            }
+            (Some(node), value) if node.leaf && !value.is_object() => {
+                (self.visit)(&self.key, Found::Mapped(node), value)
+            }
             (_, Value::Array(items)) => items.iter().try_for_each(|item| self.value(node, item, depth)),
             (_, Value::Object(object)) if depth < self.depth_limit => self.fields(node, object, depth + 1),
             (_, Value::Object(_)) if depth >= self.depth_limit => {
@@ -172,6 +178,22 @@ impl<'n, 'v> Walk<'n, 'v, '_> {
             (_, value) => (self.visit)(&self.key, Found::Value, value),
         }
     }
+
+    /// The items of a list for a key with a field of its own, one by one.
+    fn apart(&mut self, node: &'n Node, items: &'v [Value], depth: usize) -> Result<()> {
+        items.iter().try_for_each(|item| match item {
+            Value::Array(items) => self.apart(node, items, depth),
+            item => self.value(Some(node), item, depth),
+        })
+    }
+}
+
+/// Whether there are objects in a list or in the lists in it.
+fn has_objects(items: &[Value]) -> bool {
+    items.iter().any(|item| match item {
+        Value::Array(items) => has_objects(items),
+        item => item.is_object(),
+    })
 }
 
 impl DocMapper {

@@ -91,8 +91,10 @@ impl FieldPlan {
             let Some((field, _)) = mapper.holder(name) else { continue };
             let (mut values, mut left_out) = (Vec::new(), Vec::new());
             let is_key = field.name != *name;
-            let sources = std::iter::once(field.source.as_str()).chain(ctx.copied_to(name));
-            let sources = sources.map(|source| if is_key { name.as_str() } else { source });
+            // Copies to a key are found there, but not shown.
+            let own = if is_key { name.as_str() } else { field.source.as_str() };
+            let copied = ctx.copied_to(name).filter(|_| !is_key);
+            let sources = std::iter::once(own).chain(copied);
             for value in sources.flat_map(|source| held.source.values(source)) {
                 if field.kind == Kind::Flattened {
                     match value {

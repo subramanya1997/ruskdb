@@ -287,9 +287,13 @@ impl From<i128> for Sum {
 }
 
 /// Hashes a word or an address so that equal ones meet, whichever segment
-/// they are from. The same on every node, now and later.
+/// they are from. No two of fewer than eight bytes have the same hash. None is
+/// kept or sent anywhere, so this can change.
 pub(crate) fn hash_bytes(bytes: &[u8]) -> u64 {
-    let mut state = 0x243f_6a88_85a3_08d3u64 ^ (bytes.len() as u64);
+    // Multiplied, short lengths differ in the highest byte, where short words
+    // have nothing.
+    let length = (bytes.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let mut state = 0x243f_6a88_85a3_08d3u64 ^ length;
     let (chunks, rest) = bytes.as_chunks::<8>();
     for chunk in chunks {
         state = mix(state ^ u64::from_le_bytes(*chunk)).wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -351,6 +355,19 @@ pub(crate) fn hash_key(key: &Key) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_words_have_hashes_of_their_own() {
+        let mut words = vec![vec![]];
+        for length in 1..8 {
+            let bytes = [0, 1, length, b'a', b'b', 0xff];
+            words.extend(bytes.map(|byte| [vec![byte], vec![0; usize::from(length) - 1]].concat()));
+        }
+        words.sort();
+        words.dedup();
+        let hashes: NumberSet<u64> = words.iter().map(|word| hash_bytes(word)).collect();
+        assert_eq!(hashes.len(), words.len());
+    }
 
     #[test]
     fn numbers_written_like_java() {
