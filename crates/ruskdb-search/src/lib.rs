@@ -42,5 +42,5 @@ pub use request::{Params, SearchRequest, SourceFilter, TrackTotal};
 pub use response::{About, Hit, Responses, SearchResponse, SearchStats, View};
 pub use service::{
     DiskUsage, FieldUsage, FieldsAsked, Given, Returned, Rule, Scope, SearchConfig, SearchService, Snapshot,
-    SuggestResponse, Validated, VectorsAsked, WordFilter,
+    SuggestResponse, Validated, Validation, VectorsAsked, WordFilter,
 };

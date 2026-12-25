@@ -10,8 +10,10 @@ a checkout of github.com/elastic/elasticsearch, tagged with the version of
 the server you compare with. Needs PyYAML.
 
 EVERY INDEX ON THE SERVER IS DELETED before each test, as the official runner
-does, so only loopback addresses are accepted. Several --server values are
-several empty copies of the same server: the tests are shared out among them.
+does, so only loopback addresses are accepted, and a server that has indexes
+when this starts is left alone unless --wipe-first is given: it may be somebody
+else's. Several --server values are several empty copies of the same server:
+the tests are shared out among them.
 
 Behaviour follows the official runner (test/yaml-rest-runner), except:
   - where that picks a path or method at random, this takes a fixed one;
@@ -635,6 +637,11 @@ class Run:
             else:
                 raise Unsupported(f"step [{kind}]")
 
+    def indexes(self):
+        """The names of the indexes that somebody made."""
+        rows = self.server.request("GET", "/_cat/indices?format=json").parsed
+        return sorted(row["index"] for row in rows or [] if not row["index"].startswith("."))
+
     def wipe(self):
         """An empty server for the next test. Only what the last test may
         have touched is looked at, besides indexes."""
@@ -733,6 +740,8 @@ def work(url, specs, options, queue, results):
     run = Run(Server(url, options.timeout), specs, options)
     run.reset()
     try:
+        if not options.wipe_first and (names := run.indexes()):
+            raise Failure(f"has indexes, which would be deleted (--wipe-first allows it): {', '.join(names[:5])}")
         run.wipe()
     except Failure as e:
         results.put(("dead", f"{url}: {e}"))
@@ -755,6 +764,7 @@ def main():
     parser.add_argument("--out", help="write every result to this JSON file")
     parser.add_argument("--ignore-prerequisites", action="store_true")
     parser.add_argument("--strict-header", action="store_true")
+    parser.add_argument("--wipe-first", action="store_true", help="delete the indexes that a server has at the start")
     parser.add_argument("--plain-wipe", action="store_true", help="clean up index by index, for servers that take no DELETE /*")
     parser.add_argument("--assume", default="", help="APIs to answer with an empty success if the server has no route")
     parser.add_argument("--timeout", type=float, default=30)

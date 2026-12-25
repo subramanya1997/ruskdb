@@ -946,7 +946,8 @@ beside tantivy's and named after the segment: `{segment}.vectors`.
 for each field:
   [ the vectors, one after the other, in the order of their documents ]
   [ which documents have one, unless all do ]
-  [ the lengths of the vectors, where the similarity is the cosine ]
+  [ the lengths of the vectors, where the similarity is the cosine or a script
+    could not tell them from numbers rounded to 16 bits ]
 [ header: what is where; read when the split is opened ]
 ```
 
@@ -961,6 +962,10 @@ An index without vectors has no such file, and nothing looks for one.
   document if the mapping does not say. `index_options` are checked, kept and
   returned as given. The kinds of `flat` that do not rescore match every
   document that has a vector, as in Elasticsearch; all others find `k`.
+- **Vectors of documents** can be what is looked for (`lookup`). They are read
+  from the file of vectors, whatever the source has, once for a request before
+  anything else is done. An alias with a filter gives those of the documents
+  that match it.
 - **Sources** leave vectors out unless a request asks for them
   (`index.mapping.exclude_source_vectors`). They are kept as they were
   written, so nothing is lost to rounding when a document is updated or
@@ -1040,8 +1045,10 @@ nothing else.
   counted over all splits before the query runs, in the same step in which the
   nearest vectors are found. Elasticsearch counts within a shard, and an index
   is one shard here.
-- `distance_feature` is no such field: it reads the column of a date and
-  scores every document that has one, as Elasticsearch does.
+- `distance_feature` is no such field: it reads the column of a date or of
+  points and scores every document that has one, as Elasticsearch does. If
+  only the best hits are wanted, the distances of points that are farther away
+  than the worst of these are not worked out.
 
 ### Hybrid search
 
@@ -1072,9 +1079,10 @@ finds the documents of an area in the cheapest of three ways:
    read from the dictionary. The documents of cells inside of it are taken as
    they are; only the points of those across its edge are looked at.
 2. **All points.** Where the dictionary shows that there are too many cells, the
-   column is read from one end to the other, at 1 to 10 ns per document. A map
+   column is read from one end to the other, at 1 to 7 ns per document. A map
    of the area with 64 times 64 fields decides about most points without a
-   distance being worked out. If a lookup by cells turns out dearer than was
+   distance being worked out, and without a branch the processor would have to
+   guess at. If a lookup by cells turns out dearer than was
    thought, it is given up for this, so a bad guess at most doubles the time.
 3. **One by one.** If another clause leaves few documents, only their points are
    looked at, until that would have cost as much as asking the index.

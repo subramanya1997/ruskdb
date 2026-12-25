@@ -56,7 +56,7 @@ use crate::turn;
 pub use capabilities::FieldsAsked;
 pub use disk_usage::{DiskUsage, FieldUsage};
 pub use snapshot::Snapshot;
-pub use validate::Validated;
+pub use validate::{Validated, Validation};
 pub use vectors::{Given, VectorsAsked, WordFilter};
 pub use vocabulary::SuggestResponse;
 

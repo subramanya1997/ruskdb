@@ -60,7 +60,7 @@ impl QueryBuilder {
     fn finds_all(&self, knn: &Knn) -> bool {
         let Some(field) = self.mapper().vector(&knn.field) else { return false };
         let oversample = knn.oversample.or(field.vector.oversample).unwrap_or(0.0);
-        field.vector.flat && oversample == 0.0
+        field.vector.flat && (oversample == 0.0 || !field.vector.quantized)
     }
 }
 

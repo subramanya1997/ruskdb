@@ -95,7 +95,7 @@ impl FieldHeader {
             && fits(self.vectors, space.bytes())
             && self.docs.is_none_or(|docs| fits(docs, 4))
             && self.magnitudes.is_none_or(|magnitudes| fits(magnitudes, 4))
-            && self.magnitudes.is_some() == space.keeps_magnitudes();
+            && (self.magnitudes.is_some() || !space.keeps_magnitudes());
         sound.then_some(space)
     }
 }
@@ -214,6 +214,10 @@ impl Magnitudes {
         let bytes = &bytes[at * 4..at * 4 + 4];
         f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
     }
+
+    pub fn are_kept(&self) -> bool {
+        self.0.is_some()
+    }
 }
 
 /// The documents that have a vector, in order.
@@ -306,10 +310,12 @@ impl VectorsWriter {
         out.write_all(bytes).map_err(index_err)
     }
 
-    /// The vectors that come from here on are of this field.
-    pub fn field(&mut self, name: &str, space: Space) -> FieldWriter<'_> {
-        let start = self.written;
-        FieldWriter { file: self, name: name.into(), space, start, docs: Vec::new(), magnitudes: Vec::new() }
+    /// The vectors that come from here on are of this field. Their lengths
+    /// are kept if comparing them takes that, or `keeps_lengths` says so.
+    pub fn field(&mut self, name: &str, space: Space, keeps_lengths: bool) -> FieldWriter<'_> {
+        let keeps = keeps_lengths || space.keeps_magnitudes();
+        let (start, magnitudes) = (self.written, keeps.then(Vec::new));
+        FieldWriter { file: self, name: name.into(), space, start, docs: Vec::new(), magnitudes }
     }
 
     pub fn finish(mut self) -> Result<()> {
@@ -336,7 +342,7 @@ pub(crate) struct FieldWriter<'a> {
     space: Space,
     start: u64,
     docs: Vec<DocId>,
-    magnitudes: Vec<f32>,
+    magnitudes: Option<Vec<f32>>,
 }
 
 impl FieldWriter<'_> {
@@ -345,9 +351,7 @@ impl FieldWriter<'_> {
             return Err(Error::Internal("a vector out of place".into()));
         }
         self.docs.push(doc);
-        if self.space.keeps_magnitudes() {
-            self.magnitudes.push(magnitude);
-        }
+        self.magnitudes.iter_mut().for_each(|magnitudes| magnitudes.push(magnitude));
         self.file.write(vector)
     }
 
@@ -365,9 +369,8 @@ impl FieldWriter<'_> {
         let count = docs.len();
         let listed = (count < max_doc).then(|| docs.iter().flat_map(|doc| doc.to_le_bytes()).collect());
         let docs = listed.map(&mut section).transpose()?;
-        let magnitudes = space
-            .keeps_magnitudes()
-            .then(|| magnitudes.iter().flat_map(|n| n.to_le_bytes()).collect())
+        let magnitudes = magnitudes
+            .map(|magnitudes| magnitudes.iter().flat_map(|n| n.to_le_bytes()).collect())
             .map(&mut section)
             .transpose()?;
         file.header.fields.push(FieldHeader {
@@ -404,14 +407,15 @@ pub fn join_vectors(
     const CHUNK: usize = 256;
     let mut spaces = BTreeMap::new();
     for field in parts.iter().flat_map(|part| &part.vectors.fields) {
-        let known = spaces.entry(field.header.name.as_str()).or_insert(field.space);
+        let (known, all_keep) = spaces.entry(field.header.name.as_str()).or_insert((field.space, true));
+        *all_keep &= field.header.magnitudes.is_some();
         if *known != field.space {
             return Err(Error::Internal(format!("vectors of [{}] of two kinds", field.header.name)));
         }
     }
     let mut writer = VectorsWriter::new(files, segment, max_doc);
-    for (name, space) in spaces {
-        let mut out = writer.field(name, space);
+    for (name, (space, all_keep)) in spaces {
+        let mut out = writer.field(name, space, all_keep);
         // How many documents have been kept.
         let mut kept: DocId = 0;
         for part in parts {
@@ -460,7 +464,7 @@ mod tests {
     }
 
     /// A segment whose document `n` has the vector `[n, first]` in each field
-    /// that lists it.
+    /// that lists it. All lengths are kept, but not in the segment `b`.
     fn segment(
         files: &ScratchDirectory,
         name: &str,
@@ -470,7 +474,7 @@ mod tests {
     ) {
         let mut writer = VectorsWriter::new(files, name, max_doc);
         for (field, similarity, docs) in fields {
-            let mut out = writer.field(field, space(*similarity));
+            let mut out = writer.field(field, space(*similarity), name != "b");
             for doc in *docs {
                 let numbers = Numbers::Floats(vec![*doc as f32, first]);
                 let vector = space(*similarity).encode(&numbers).unwrap();
@@ -500,8 +504,9 @@ mod tests {
         use Similarity::{Cosine, L2Norm};
         let dir = tempfile::tempdir().unwrap();
         let (scratch, files) = folder(dir.path());
-        segment(&scratch, "a", 4, 7.0, &[("v", Cosine, &[1, 3]), ("w", L2Norm, &[0, 1, 2, 3])]);
-        segment(&scratch, "b", 2, 8.0, &[("v", Cosine, &[0, 1])]);
+        let first = [("v", Cosine, &[1, 3][..]), ("w", L2Norm, &[0, 1, 2, 3]), ("x", L2Norm, &[0])];
+        segment(&scratch, "a", 4, 7.0, &first);
+        segment(&scratch, "b", 2, 8.0, &[("v", Cosine, &[0, 1]), ("x", L2Norm, &[0])]);
         segment(&scratch, "none", 3, 9.0, &[]);
         assert!(!scratch.has(Path::new("none.vectors")));
 
@@ -523,7 +528,8 @@ mod tests {
                 (5, vec![1.0, 8.0], length(1.0, 8.0))
             ]
         );
-        assert_eq!(contents(&joined, "w"), [(0, vec![0.0, 7.0], 1.0), (1, vec![3.0, 7.0], 1.0)]);
+        assert_eq!(contents(&joined, "w"), [(0, vec![0.0, 7.0], 7.0), (1, vec![3.0, 7.0], length(3.0, 7.0))]);
+        assert_eq!(contents(&joined, "x"), [(0, vec![0.0, 7.0], 1.0), (4, vec![0.0, 8.0], 1.0)]);
         assert!(join_vectors(&scratch, "d", 7, &parts).is_err());
 
         let docs = joined.field("v").unwrap().docs().unwrap();

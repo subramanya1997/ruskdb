@@ -29,6 +29,9 @@ pub struct DenseVector {
     pub similarity: Similarity,
     /// Whether a `knn` query compares every vector there is.
     pub flat: bool,
+    /// Whether candidates are compared by less than their vectors at first,
+    /// so that comparing them again can make a difference.
+    pub quantized: bool,
     /// How many times more candidates than results are compared exactly.
     pub oversample: Option<f32>,
 }
@@ -48,10 +51,18 @@ impl DenseVector {
             indexed: field.flag("index", true),
             similarity: field.text("similarity").and_then(Similarity::parse).unwrap_or(default),
             flat: kind == "flat" || kind.ends_with("_flat"),
+            quantized: !matches!(kind, "flat" | "hnsw"),
             oversample: index
                 .and_then(|index| index["rescore_vector"]["oversample"].as_f64())
                 .map(|oversample| oversample as f32),
         })
+    }
+
+    /// Whether the lengths that its vectors had before they were rounded are
+    /// kept for scripts. Those that are found by their direction have theirs
+    /// anyway.
+    pub fn keeps_lengths(&self) -> bool {
+        self.element == Element::Bfloat16 && !self.indexed
     }
 
     /// What its vectors have in common as they are stored. Those that are
