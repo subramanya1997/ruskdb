@@ -8,8 +8,8 @@ use ruskdb_split::{MappedField, Scalar, base64_text, ip_text};
 use serde_json::{Map, Value};
 
 use super::columns::{Format, date_format, parse_date_format, show_date};
-use super::document::Document;
-use crate::request::FieldAsked;
+use super::document::Held;
+use crate::request::{FieldAsked, StoredFields};
 use crate::response::single;
 use crate::service::QueryContext;
 
@@ -68,24 +68,24 @@ impl FieldPlan {
         Ok(plan)
     }
 
+    pub fn shows(&self, name: &str) -> bool {
+        self.mapped.contains_key(name)
+    }
+
     /// Whether the source has to be read.
     pub fn reads_source(&self) -> bool {
         !self.mapped.is_empty() || !self.unmapped.is_empty()
     }
 
     /// The values of the fields, and those that were left out of the index.
-    pub fn read(
-        &self,
-        document: &Document<'_>,
-        ctx: &QueryContext,
-    ) -> (Map<String, Value>, Map<String, Value>) {
+    pub fn read(&self, held: &Held<'_>, ctx: &QueryContext) -> (Map<String, Value>, Map<String, Value>) {
         let mapper = ctx.builder.mapper();
         let (mut found, mut ignored) = (Map::new(), Map::new());
         for (name, format) in &self.mapped {
             let Some(field) = mapper.mapped(name) else { continue };
             let (mut values, mut left_out) = (Vec::new(), Vec::new());
             let sources = std::iter::once(field.source.as_str()).chain(ctx.copied_to(name));
-            for value in sources.flat_map(|source| document.values(source)) {
+            for value in sources.flat_map(|source| held.source.values(source)) {
                 match field.taken(value) {
                     Ok(Some(scalar)) => values.push(shown(field, scalar, format)),
                     Ok(None) => {}
@@ -100,7 +100,7 @@ impl FieldPlan {
             }
         }
         if !self.unmapped.is_empty() {
-            for (key, value) in document.top() {
+            for (key, value) in held.source.top() {
                 self.unmapped(key, value, ctx, &mut found);
             }
         }
@@ -125,6 +125,58 @@ impl FieldPlan {
                 }
             }
             _ => {}
+        }
+    }
+}
+
+/// Which of the fields that are to be stored to return, and how to write
+/// them.
+#[derive(Debug, Default)]
+pub(crate) struct StoredPlan(BTreeMap<String, Format>);
+
+impl StoredPlan {
+    pub fn resolve(asked: Option<&StoredFields>, ctx: &QueryContext) -> Result<Self> {
+        let Some(StoredFields::Named { names, .. }) = asked else { return Ok(Self::default()) };
+        let mut fields = BTreeMap::new();
+        let matching = names.iter().flat_map(|name| ctx.builder.mapper().matching(name));
+        for field in matching.filter(|field| field.stored) {
+            let format = match field.kind {
+                Kind::Date | Kind::DateNanos => Format::Date(date_format(ctx, &field.name, field.kind)?),
+                _ => Format::Plain,
+            };
+            fields.insert(field.name.clone(), format);
+        }
+        Ok(Self(fields))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn shows(&self, name: &str) -> bool {
+        self.0.contains_key(name)
+    }
+
+    /// The values of the fields, as far as `found` does not have them yet.
+    pub fn read(&self, held: &Held<'_>, ctx: &QueryContext, found: &mut Map<String, Value>) {
+        for (name, format) in &self.0 {
+            let field = ctx.builder.mapper().mapped(name);
+            let Some(field) = field.filter(|_| !found.contains_key(name)) else { continue };
+            let given = held.stored(field).unwrap_or_else(|| {
+                let sources = std::iter::once(field.source.as_str()).chain(ctx.copied_to(name));
+                sources.flat_map(|source| held.source.values(source)).collect()
+            });
+            let taken = given.into_iter().filter_map(|value| field.taken(value).ok().flatten());
+            let values: Vec<Value> = taken
+                .map(|scalar| match scalar {
+                    // Clients expect these as text, as they may not fit.
+                    Scalar::UnsignedLong(n) => n.to_string().into(),
+                    scalar => shown(field, scalar, format),
+                })
+                .collect();
+            if !values.is_empty() {
+                found.insert(name.clone(), values.into());
+            }
         }
     }
 }

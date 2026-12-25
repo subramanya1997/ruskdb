@@ -8,6 +8,8 @@ mod kind;
 mod mapping;
 mod routing;
 mod script;
+mod shape;
+mod source;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
@@ -22,6 +24,8 @@ pub use kind::{FieldType, Kind, mapping_error};
 pub use mapping::{Dynamic, FieldMapping, Leaf, METADATA, Mapping, Part, TIMESTAMP, java_text};
 pub use routing::Routing;
 pub use script::{ScriptSource, StoredScripts};
+pub use shape::{names, parsing, token, unknown_key};
+pub use source::{KeptSource, SourceFilter, check_mode};
 
 /// The `analysis` section of index settings, in Elasticsearch's shape. The
 /// definitions are kept as written and built by `ruskdb-analysis`.

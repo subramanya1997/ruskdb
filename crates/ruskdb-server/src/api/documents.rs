@@ -1,7 +1,6 @@
 //! Single documents by `_id`: reading, writing, deleting and updating them.
 
-use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,7 +10,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use futures::StreamExt;
-use ruskdb_common::{Error, FieldMapping, Kind, Problem, Routing, java_text};
+use ruskdb_common::{Error, Problem, Routing, java_text};
 use ruskdb_ingest::{Action, DocInput, ItemResult, MAX_RETURNED_BYTES, Outcome, PRIMARY_TERM, Upsert};
 use ruskdb_search::{Hit, SourceFilter};
 use serde::{Serialize, Serializer};
@@ -180,8 +179,9 @@ impl Reading {
         self.stored.iter().flatten().any(|name| name == metadata)
     }
 
-    fn stored(&self) -> impl Iterator<Item = &str> {
-        self.stored.iter().flatten().map(String::as_str).filter(|name| !name.starts_with('_'))
+    /// The fields that are named. Patterns are none here.
+    fn stored(&self) -> impl Iterator<Item = &String> {
+        self.stored.iter().flatten().filter(|name| !name.starts_with('_') && !name.contains('*'))
     }
 
     /// How much of the document to return.
@@ -192,11 +192,6 @@ impl Reading {
             (None, Some(false)) => Source::Nothing,
             (None, _) => Source::Whole,
         }
-    }
-
-    /// How much of the document is needed for that.
-    fn needs(&self) -> Source {
-        if self.stored().next().is_some() { Source::Whole } else { self.source() }
     }
 }
 
@@ -220,7 +215,7 @@ struct Document<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     found: Option<bool>,
     #[serde(rename = "_source", skip_serializing_if = "Option::is_none")]
-    source: Option<Cow<'a, RawValue>>,
+    source: Option<&'a RawValue>,
     #[serde(skip_serializing_if = "Map::is_empty")]
     fields: Map<String, Value>,
     #[serde(skip_serializing_if = "Option::is_none", serialize_with = "with_root")]
@@ -259,21 +254,9 @@ impl<'a> Document<'a> {
             let uuid = manifest.map(|manifest| manifest.uuid.clone()).unwrap_or_default();
             return Err(ruskdb_ingest::conflict(index, &uuid, id, why));
         }
-        let mut fields = Map::new();
-        let mut source = hit.source.as_deref().map(Cow::Borrowed);
-        if let (Some(raw), true) = (&hit.source, reading.stored().next().is_some()) {
-            let parsed: Value = serde_json::from_str(raw.get()).map_err(Error::internal)?;
-            for name in reading.stored() {
-                let field = manifest.as_ref().and_then(|manifest| manifest.config.mapping.get(name));
-                let Some(field) = field.filter(|field| field.flag("store", false)) else { continue };
-                let mut values = Vec::new();
-                stored_values(&parsed, name, field, &mut values);
-                if !values.is_empty() {
-                    fields.insert(name.to_string(), values.into());
-                }
-            }
-            source = reading.source().of(raw.get().to_string())?.map(Cow::Owned);
-        }
+        // Other readers of the same document may have wanted other fields.
+        let wanted = reading.stored().filter_map(|name| hit.fields.get_key_value(name));
+        let fields = wanted.map(|(name, values)| (name.clone(), values.clone())).collect();
         Ok(Self {
             index: &hit.index,
             id,
@@ -283,29 +266,10 @@ impl<'a> Document<'a> {
             ignored: if reading.names("_ignored") { &about.ignored } else { &[] },
             routing: about.routing.as_deref(),
             found: Some(true),
-            source,
+            source: hit.source.as_deref(),
             fields,
             error: None,
         })
-    }
-}
-
-/// Collects the values a document has for a field, the way they are stored.
-fn stored_values(value: &Value, path: &str, field: &FieldMapping, out: &mut Vec<Value>) {
-    match value {
-        Value::Array(items) => items.iter().for_each(|item| stored_values(item, path, field, out)),
-        Value::Object(object) if !path.is_empty() => {
-            for (key, value) in object {
-                let Some(rest) = path.strip_prefix(key.as_str()) else { continue };
-                if let Some(rest) = rest.strip_prefix('.').or(rest.is_empty().then_some("")) {
-                    stored_values(value, rest, field, out);
-                }
-            }
-        }
-        Value::Null | Value::Object(_) => {}
-        _ if !path.is_empty() => {}
-        value if matches!(field.kind, Kind::Text | Kind::Keyword) => out.push(java_text(value).into()),
-        value => out.push(value.clone()),
     }
 }
 
@@ -316,12 +280,14 @@ async fn read(
     id: &str,
     params: &Params,
     source: Source,
+    stored: Vec<String>,
 ) -> ApiResult<(String, Option<Hit>)> {
     let max_staleness = max_staleness(node, params)?;
     let index = node.metastore.index_to_read(index, node.config.search.manifest_staleness).await?;
     let ids = vec![id.to_string()];
     let doing = node.doing(&index, None);
-    let hit = node.search.documents(&index, ids, source.filter(), max_staleness).await?.remove(id);
+    let found = node.search.documents_with(&index, ids, source.filter(), stored, max_staleness).await;
+    let hit = found?.remove(id);
     match &hit {
         Some(_) => doing.done(Count::Found, Count::FoundMicros, 1),
         None => doing.done(Count::Missing, Count::MissingMicros, 1),
@@ -336,7 +302,8 @@ pub(super) async fn get(
     Query(params): Query<Params>,
 ) -> ApiResult<Response> {
     let reading = Reading::from_params(&params)?;
-    let (index, hit) = read(&node, &index, &id, &params, reading.needs()).await?;
+    let (index, hit) =
+        read(&node, &index, &id, &params, reading.source(), reading.stored().cloned().collect()).await?;
     let document = Document::new(&node, &index, &id, hit.as_ref(), &reading)?;
     let status = if document.found == Some(true) { StatusCode::OK } else { StatusCode::NOT_FOUND };
     Ok((status, Json(document)).into_response())
@@ -352,13 +319,14 @@ pub(super) async fn get_source(
     if !reading.source().is_wanted() {
         return Err(ApiError(validation_failed(&["fetching source can not be disabled".into()])));
     }
-    let (index, hit) = read(&node, &index, &id, &params, reading.source()).await?;
+    let (index, hit) = read(&node, &index, &id, &params, reading.source(), Vec::new()).await?;
     // Not of another version than the caller asked for.
     let document = Document::new(&node, &index, &id, hit.as_ref(), &reading)?;
     match document.source {
         Some(source) => Ok(Json(source).into_response()),
         None => {
-            let reason = format!("Document not found [{index}]/[{id}]");
+            let what = if document.found == Some(true) { "Source" } else { "Document" };
+            let reason = format!("{what} not found [{index}]/[{id}]");
             Err(Error::from(Problem::new(404, "resource_not_found_exception", reason)).into())
         }
     }
@@ -463,6 +431,8 @@ struct Lookup {
     index: Arc<str>,
     source: Source,
     ids: Vec<String>,
+    /// What any of them is asked for.
+    stored: BTreeSet<String>,
 }
 
 async fn get_many(node: &Node, index: Option<&str>, params: &Params, body: &[u8]) -> ApiResult<Response> {
@@ -480,12 +450,13 @@ async fn get_many(node: &Node, index: Option<&str>, params: &Params, body: &[u8]
         }
         let (Some(index), Some(id)) = (index, id) else { continue };
         let reading = reading.or(&all);
-        let source = reading.needs();
+        let source = reading.source();
         let lookup = *known.entry((index.clone(), format!("{source:?}"))).or_insert_with(|| {
-            lookups.push(Lookup { index, source, ids: Vec::new() });
+            lookups.push(Lookup { index, source, ids: Vec::new(), stored: BTreeSet::new() });
             lookups.len() - 1
         });
         lookups[lookup].ids.push(id.clone());
+        lookups[lookup].stored.extend(reading.stored().cloned());
         wanted.push((lookup, id, reading));
     }
     if !problems.is_empty() {
@@ -502,12 +473,13 @@ async fn get_many(node: &Node, index: Option<&str>, params: &Params, body: &[u8]
         ))));
     }
     let indexes: Vec<Arc<str>> = lookups.iter().map(|lookup| lookup.index.clone()).collect();
-    let searches = lookups.into_iter().map(|Lookup { index, source, mut ids }| async move {
+    let searches = lookups.into_iter().map(|Lookup { index, source, mut ids, stored }| async move {
         ids.sort_unstable();
         ids.dedup();
         let index = node.metastore.index_to_read(&index, node.config.search.manifest_staleness).await?;
         let (doing, asked) = (node.doing(&index, None), ids.len());
-        let hits = node.search.documents(&index, ids, source.filter(), max_staleness).await?;
+        let stored = stored.into_iter().collect();
+        let hits = node.search.documents_with(&index, ids, source.filter(), stored, max_staleness).await?;
         doing.done(Count::Found, Count::FoundMicros, hits.len() as u64);
         // Looked for in the same time.
         doing.count(Count::Missing, asked.saturating_sub(hits.len()) as u64);

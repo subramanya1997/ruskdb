@@ -14,6 +14,7 @@ use super::{ApiResult, json_body};
 use crate::Node;
 use crate::manage::Block;
 use crate::streams::Goal;
+use crate::warnings::about_source_mode;
 
 /// To change something there has to be something.
 const CHANGED: Expand = Expand { allow_no_indices: false, ..Expand::INDEXES };
@@ -34,6 +35,7 @@ pub(super) async fn put_mapping(
         return Err(Error::from(Problem::bad("parse_exception", "request body is required")).into());
     }
     let mapping = Mapping::from_request(&body)?;
+    about_source_mode(&body);
     let expand = expand(&params, CHANGED)?;
     let index = match flag(&params, "write_index_only") {
         true => node.index_to_write(&index, Goal::default(), false).await?.index.into_owned(),

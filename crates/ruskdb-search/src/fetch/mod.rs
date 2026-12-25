@@ -6,7 +6,7 @@ mod fields;
 
 use std::sync::Arc;
 
-use ruskdb_common::{Error, Problem, Result};
+use ruskdb_common::{Error, KeptSource, Problem, Result};
 use ruskdb_split::{DocNumbers, SplitNumbers, read_error};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
@@ -26,8 +26,8 @@ use crate::top::Candidate;
 
 use columns::ColumnAsked;
 pub(crate) use columns::{Opened, SystemColumns};
-pub(crate) use document::Document;
-use fields::FieldPlan;
+pub(crate) use document::Held;
+use fields::{FieldPlan, StoredPlan};
 
 /// Fields that may be read from columns, unless the index says otherwise.
 const MAX_COLUMNS: u64 = 100;
@@ -40,6 +40,7 @@ pub(crate) struct Fetcher {
     with_source: bool,
     filter: Option<SourceFilter>,
     fields: FieldPlan,
+    stored: StoredPlan,
     columns: Vec<ColumnAsked>,
     version: bool,
     seq_no: bool,
@@ -80,6 +81,11 @@ impl Fetcher {
             columns.extend(ColumnAsked::resolve(asked, ctx, index)?);
         }
         let builder = &ctx.builder;
+        if request.source_filter.is_some() && *builder.mapper().kept_source() == KeptSource::Nothing {
+            return Err(Error::invalid(format!(
+                "unable to fetch fields from _source field: _source is disabled in the mappings for index [{index}]"
+            )));
+        }
         // Of clauses with the same name the last one counts.
         named.reverse();
         named.sort_by(|a, b| a.0.cmp(&b.0));
@@ -91,6 +97,7 @@ impl Fetcher {
             with_source: request.returns_source(),
             filter: request.source_filter.clone(),
             fields: FieldPlan::resolve(&request.fields, ctx)?,
+            stored: StoredPlan::resolve(request.stored_fields.as_ref(), ctx)?,
             columns,
             version: request.version,
             seq_no: request.seq_no_primary_term,
@@ -156,13 +163,12 @@ impl Fetcher {
             score: candidate.score,
             ..Hit::default()
         };
-        if let Some(raw) = text(mapper.source_field()) {
-            self.read_source(raw, &mut hit)?;
-        }
-        // What `fields` shows is not shown again as `docvalue_fields` would.
+        self.read_source(mapper.source_of(&stored), mapper.held_apart(&stored), &mut hit)?;
+        // What `fields` shows is not shown again as `docvalue_fields` would,
+        // but values that are stored are followed by those.
         let from_source: Vec<String> = match self.columns.is_empty() {
             true => Vec::new(),
-            false => hit.fields.keys().cloned().collect(),
+            false => hit.fields.keys().filter(|name| !self.only_stored(name)).cloned().collect(),
         };
         if mapper.system_fields().is_some() && self.with_id {
             let system = split.system_columns()?;
@@ -197,12 +203,21 @@ impl Fetcher {
         self.timed(Step::Columns, || {
             for column in self.columns.iter().filter(|column| !from_source.contains(&column.name)) {
                 let values = opened.show(segment, column, doc, numbers)?;
-                if !values.is_empty() {
-                    hit.fields.insert(column.name.clone(), values.into());
+                if values.is_empty() {
+                    continue;
+                }
+                match hit.fields.get_mut(&column.name) {
+                    Some(Value::Array(found)) if self.only_stored(&column.name) => found.extend(values),
+                    _ => drop(hit.fields.insert(column.name.clone(), values.into())),
                 }
             }
             Ok(hit)
         })
+    }
+
+    /// Whether the values of a field are shown for being stored.
+    fn only_stored(&self, name: &str) -> bool {
+        self.stored.shows(name) && !self.fields.shows(name)
     }
 
     /// Whether hits tell how they came about, see [`account`](Self::account).
@@ -253,30 +268,29 @@ impl Fetcher {
         Ok(())
     }
 
-    /// Fills in everything that comes from the source.
-    fn read_source(&self, raw: String, hit: &mut Hit) -> Result<()> {
-        let whole = self.with_source && self.filter.is_none();
-        if self.highlighter.is_none() && !self.fields.reads_source() && (whole || !self.with_source) {
-            if whole {
-                hit.source = Some(RawValue::from_string(raw).map_err(Error::internal)?);
-            }
+    /// Fills in everything that comes from the source, or from the values
+    /// that are held `apart` from it.
+    fn read_source(&self, raw: Option<&str>, apart: Option<&str>, hit: &mut Hit) -> Result<()> {
+        if let (true, None, Some(raw)) = (self.with_source, &self.filter, raw) {
+            hit.source = Some(RawValue::from_string(raw.to_string()).map_err(Error::internal)?);
+        }
+        let filter = self.filter.as_ref().filter(|_| self.with_source);
+        let looks_into = self.highlighter.is_some() || self.fields.reads_source() || !self.stored.is_empty();
+        if !looks_into && filter.is_none() {
             return Ok(());
         }
-        let document = self.timed(Step::Source, || Document::new(&raw));
+        let held = self.timed(Step::Source, || Held::new(raw, apart));
         if let Some(highlighter) = &self.highlighter {
             hit.highlight =
-                self.timed(Step::Highlight, || highlighter.highlight(&self.ctx.builder, &document))?;
+                self.timed(Step::Highlight, || highlighter.highlight(&self.ctx.builder, &held))?;
         }
         if self.fields.reads_source() {
             (hit.fields, hit.ignored_values) =
-                self.timed(Step::Fields, || self.fields.read(&document, &self.ctx));
+                self.timed(Step::Fields, || self.fields.read(&held, &self.ctx));
         }
-        if let (true, Some(filter)) = (self.with_source, &self.filter) {
-            hit.source = Some(self.timed(Step::Filter, || filter.pick(&document.fields))?);
-        }
-        drop(document);
-        if whole {
-            hit.source = Some(RawValue::from_string(raw).map_err(Error::internal)?);
+        self.stored.read(&held, &self.ctx, &mut hit.fields);
+        if let (Some(filter), Some(_)) = (filter, raw) {
+            hit.source = Some(self.timed(Step::Filter, || filter.pick(&held.source.fields))?);
         }
         Ok(())
     }
