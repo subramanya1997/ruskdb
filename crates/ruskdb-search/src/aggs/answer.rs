@@ -6,6 +6,8 @@ use ruskdb_common::Result;
 use serde_json::{Map, Value, json};
 
 use super::block::check_buckets;
+use super::bucket::significant::Known;
+use super::compare::Comparison;
 use super::metric::top::Found;
 use super::partial::Partial;
 use super::source::Shape;
@@ -84,12 +86,18 @@ pub(crate) struct Bucket {
 pub(crate) struct Finishing<'a> {
     /// By number of the aggregation.
     pub shapes: &'a [Shape],
+    comparison: &'a Comparison,
     buckets: Cell<usize>,
 }
 
 impl<'a> Finishing<'a> {
-    pub fn new(shapes: &'a [Shape]) -> Self {
-        Self { shapes, buckets: Cell::new(0) }
+    pub fn new(shapes: &'a [Shape], comparison: &'a Comparison) -> Self {
+        Self { shapes, comparison, buckets: Cell::new(0) }
+    }
+
+    /// What an aggregation wanted to know of other documents.
+    pub fn known(&self, agg: &Agg) -> Option<&'a Known> {
+        self.comparison.0.get(&agg.number)
     }
 
     pub fn shape(&self, agg: &Agg) -> &'a Shape {

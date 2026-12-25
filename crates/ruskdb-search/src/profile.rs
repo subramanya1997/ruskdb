@@ -179,8 +179,9 @@ impl Profile {
             let mut shown = timed_query(query, Spent::default(), (*scoring, *window));
             shown["debug"] = json!({ "rescorer": at });
             queries.push(shown);
+            let kind = if query.kind == "ScriptScoreQuery" { "script" } else { "query" };
             rescorers.push(json!({
-                "type": "query", "description": query.text, "time_in_nanos": nanos(*whole), "breakdown": {},
+                "type": kind, "description": query.text, "time_in_nanos": nanos(*whole), "breakdown": {},
                 "debug": { "window_size": window },
             }));
         }

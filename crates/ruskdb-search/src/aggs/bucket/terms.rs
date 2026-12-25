@@ -81,6 +81,11 @@ impl Sizes {
 
 /// Reads options that only say how to go about it.
 pub(crate) fn parse_hints(options: &Options<'_>) -> Result<()> {
+    parse_hint(options)?;
+    parse_mode(options)
+}
+
+pub(crate) fn parse_hint(options: &Options<'_>) -> Result<()> {
     if let Some(hint) = options.text("execution_hint")?
         && !matches!(hint, "map" | "global_ordinals")
     {
@@ -88,7 +93,7 @@ pub(crate) fn parse_hints(options: &Options<'_>) -> Result<()> {
             "Unknown `execution_hint`: [{hint}], expected any of [map, global_ordinals]"
         )));
     }
-    parse_mode(options)
+    Ok(())
 }
 
 pub(crate) fn parse_mode(options: &Options<'_>) -> Result<()> {

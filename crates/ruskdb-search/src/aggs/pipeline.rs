@@ -31,6 +31,8 @@ pub(crate) struct Pipeline {
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Gaps {
     Skip,
+    /// Skip as well, but take the metrics of buckets without documents.
+    Keep,
     Zeros,
 }
 
@@ -150,7 +152,8 @@ pub(crate) fn parse(kind: &str, name: &str, options: &Options<'_>) -> Result<Opt
         return Err(not_yet(format!("Aggregation [{name}] of type [{kind}], which takes a script,")));
     }
     let gaps = match options.text("gap_policy")? {
-        None | Some("skip" | "keep_values") => Gaps::Skip,
+        None | Some("skip") => Gaps::Skip,
+        Some("keep_values") => Gaps::Keep,
         Some("insert_zeros") => Gaps::Zeros,
         Some(other) => {
             return Err(unparsable(format!(
@@ -330,8 +333,7 @@ pub(crate) fn check(level: &Level, parent: Option<&Agg>) -> Result<()> {
         match &pipeline.what.does {
             Does::Beside(_) => {
                 let path = &pipeline.what.paths[0];
-                let first = level.aggs.iter().find(|agg| agg.name == path.steps[0].0);
-                if first.is_none_or(|agg| !agg.what.is_single_bucket() && !agg.what.has_buckets()) {
+                if !leads_to_buckets(level, path) {
                     return Err(invalid(format!(
                         "Unable to find unqualified multi-bucket aggregation in buckets_path. Path must include a \
                          multi-bucket aggregation for aggregation [{name}] found for buckets path: {}",
@@ -364,6 +366,23 @@ pub(crate) fn check(level: &Level, parent: Option<&Agg>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Whether a path goes through an aggregation of which it takes all buckets.
+/// One that ends with a bucket by its key does so as well.
+fn leads_to_buckets(level: &Level, path: &Path) -> bool {
+    let mut level = level;
+    for (at, (name, key)) in path.steps.iter().enumerate() {
+        let Some(agg) = level.aggs.iter().find(|agg| agg.name == *name) else { return false };
+        if agg.what.has_buckets() && (key.is_none() || at + 1 == path.steps.len()) {
+            return true;
+        }
+        if !agg.what.has_buckets() && !agg.what.is_single_bucket() {
+            return false;
+        }
+        level = &agg.subs;
+    }
+    false
 }
 
 fn check_path(level: &Level, path: &Path) -> Result<()> {
@@ -516,10 +535,7 @@ fn resolve(
                     return Ok(None);
                 };
                 if last {
-                    return match property {
-                        None => Ok(Some(found.count as f64)),
-                        property => inside(found, property, path, name),
-                    };
+                    return inside(found, property, path, name);
                 }
                 found
             }
@@ -563,12 +579,16 @@ impl Kind {
         path: &Path,
         parent: &str,
     ) -> Result<Option<f64>> {
-        Ok(match resolve(bucket, steps, path, parent)? {
-            Some(number) if number.is_finite() => Some(number),
-            Some(_) if self.gaps == Gaps::Zeros => Some(0.0),
-            Some(_) => Some(f64::NAN),
-            None => None,
-        })
+        let Some(number) = resolve(bucket, steps, path, parent)? else { return Ok(None) };
+        // A bucket without documents is a gap, whatever its metrics say. Its
+        // count is not.
+        let is_count = matches!(steps, [(name, _)] if name == "_count");
+        let is_gap = !number.is_finite() || (bucket.count == 0 && self.gaps != Gaps::Keep);
+        Ok(Some(match self.gaps {
+            _ if is_count || !is_gap => number,
+            Gaps::Zeros => 0.0,
+            Gaps::Skip | Gaps::Keep => f64::NAN,
+        }))
     }
 }
 
@@ -842,8 +862,9 @@ fn sort(
                     .map(|number| Key::Double(super::value::Real::new(number))),
             });
         }
-        // One that has nothing to sort by is left out.
-        if keys.is_empty() || keys.iter().any(Option::is_some) {
+        // One that has nothing to sort by is left out, unless gaps are to be
+        // filled.
+        if keys.is_empty() || what.gaps == Gaps::Zeros || keys.iter().any(Option::is_some) {
             with.push((bucket, keys));
         }
     }

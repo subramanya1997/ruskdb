@@ -9,7 +9,7 @@ use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde::ser::{SerializeMap, SerializeSeq};
 use serde::{Deserializer, Serialize, Serializer};
 
-use crate::docs::{DocValues, Stored};
+use crate::docs::DocValues;
 use crate::elastic::{Bytes, GeoPoint, Vector};
 use crate::error::{Result, Thrown, illegal_argument, throw, throw_bare};
 use crate::map::{Map, MapKind};
@@ -136,6 +136,12 @@ pub(crate) fn to_json(value: &Value) -> Result<serde_json::Value> {
     serde_json::to_value(Written { value, depth: 0, state: &state }).map_err(|error| state.failure(error))
 }
 
+/// The same, with words in place of what cannot be written.
+pub(crate) fn to_json_or_say_so(value: &Value) -> Result<serde_json::Value> {
+    let state = State { says_so: true, ..State::default() };
+    serde_json::to_value(Written { value, depth: 0, state: &state }).map_err(|error| state.failure(error))
+}
+
 pub(crate) fn write(value: &Value) -> Result<String> {
     let mut bounded = Bounded(Vec::new());
     let state = State::default();
@@ -150,6 +156,8 @@ struct State {
     /// Values so far. One value can stand in many places.
     count: Cell<usize>,
     failed: RefCell<Option<Thrown>>,
+    /// Whether something that cannot be written is no failure.
+    says_so: bool,
 }
 
 impl State {
@@ -228,7 +236,7 @@ impl Serialize for Written<'_> {
                     List::with(list, |items| items.iter().map(|v| v.to_i32() as u8).collect::<Vec<u8>>());
                 to.serialize_str(&base64::engine::general_purpose::STANDARD.encode(bytes))
             }
-            Value::List(list) if matches!(list.kind, ListKind::Array(ty::CHAR)) => Err(self.unknown()),
+            Value::List(list) if matches!(list.kind, ListKind::Array(ty::CHAR)) => self.unknown(to),
             Value::List(list) => self.list(&list.to_vec(), to),
             Value::Map(map) if map.set => {
                 let items: Vec<Value> = map.entries().map(|(key, _)| key).collect();
@@ -251,7 +259,7 @@ impl Serialize for Written<'_> {
             }
             Value::Obj(_) => self.object(to),
             Value::Float(_) | Value::Double(_) => to.serialize_str(&self.value.to_text().unwrap_or_default()),
-            Value::Char(_) => Err(self.unknown()),
+            Value::Char(_) => self.unknown(to),
         }
     }
 }
@@ -261,9 +269,6 @@ impl Written<'_> {
         let value = self.value;
         if let Some(DocValues(field)) = value.as_obj() {
             return self.list(&field.all(), to);
-        }
-        if let Some(Stored(inner)) = value.as_obj() {
-            return self.below(inner).serialize(to);
         }
         if let Some(point) = value.as_obj::<GeoPoint>() {
             let mut out = to.serialize_map(Some(2))?;
@@ -285,14 +290,21 @@ impl Written<'_> {
         }
         match crate::api::text_for_json(value) {
             Some(text) => to.serialize_str(&text),
-            None => Err(self.unknown()),
+            None => self.unknown(to),
         }
     }
 
-    fn unknown<E: serde::ser::Error>(&self) -> E {
+    fn unknown<S: Serializer>(&self, to: S) -> std::result::Result<S::Ok, S::Error> {
         let class = self.value.class_name();
-        self.state
-            .fail(illegal_argument(format!("cannot write xcontent for unknown value of type class {class}")))
+        // Of these the entries are asked for, which they do not tell.
+        if self.value.class().is_some_and(|class| class.is_a(types::MAP)) {
+            return Err(self.state.fail(throw_bare(types::UNSUPPORTED)));
+        }
+        if self.state.says_so {
+            return to.serialize_str("<unserializable>");
+        }
+        let why = format!("cannot write xcontent for unknown value of type class {class}");
+        Err(self.state.fail(illegal_argument(why)))
     }
 }
 

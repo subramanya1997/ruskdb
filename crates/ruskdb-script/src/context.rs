@@ -58,6 +58,8 @@ pub enum Context {
 pub(crate) enum Global {
     Params,
     Doc,
+    /// `params._fields`
+    Stored,
     Score,
     TermStats,
     /// `_value`
@@ -263,9 +265,17 @@ impl Context {
         }
     }
 
-    /// Whether `params` also gives the `_source` of the current document.
-    pub(crate) fn reads_documents(self) -> bool {
-        self.variables().iter().any(|v| v.global == Global::Doc)
+    /// What `params` has besides the parameters: ways to the document.
+    pub(crate) fn lookups(self) -> &'static [&'static str] {
+        use Context::*;
+        match self {
+            Score | Field | NumberSort | StringSort | BytesRefSort | Aggs | AggsMap | TermsSet => {
+                &["doc", "_source", "_fields", "_doc"]
+            }
+            BooleanField | DateField | DoubleField | LongField | KeywordField | IpField | GeoPointField
+            | GeometryField | CompositeField => &["_source", "_fields"],
+            _ => &[],
+        }
     }
 
     /// Classes whose static methods the script can call by their bare names.
@@ -302,6 +312,7 @@ pub(crate) struct Globals {
     pub constants: Box<[Value]>,
     pub params: Value,
     pub doc: Value,
+    pub stored: Value,
     pub term_stats: Value,
     pub value: Value,
     pub subject: Value,
@@ -318,6 +329,7 @@ impl Globals {
         match global {
             Global::Params => self.params.clone(),
             Global::Doc => self.doc.clone(),
+            Global::Stored => self.stored.clone(),
             Global::Score => Value::Double(self.score),
             Global::TermStats => self.term_stats.clone(),
             Global::Value => self.value.clone(),
@@ -334,6 +346,7 @@ impl Globals {
         match global {
             Global::Params => self.params = value,
             Global::Doc => self.doc = value,
+            Global::Stored => self.stored = value,
             Global::Score => self.score = value.to_f64(),
             Global::TermStats => self.term_stats = value,
             Global::Value => self.value = value,
