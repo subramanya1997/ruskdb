@@ -328,8 +328,16 @@ async fn terms_are_taken_from_a_document_of_another_index() {
     assert_eq!(answer["hits"]["max_score"], 6.0);
     assert_eq!(answer["aggregations"]["one"]["doc_count"], 4);
     assert_eq!(answer["aggregations"]["each"]["buckets"]["y"]["doc_count"], 2);
-    // What the list says next time is not known.
+    // Nothing that is kept from one search to the next goes by an old list.
     assert!(ruskdb_search::changes_with_time(&body));
+    let count = async || {
+        let body = json!({ "size": 0, "aggs": { "one": { "filter": brand("1") } } });
+        let answer = cluster.search("shop-*", body).await.unwrap().to_json();
+        answer["aggregations"]["one"]["doc_count"].as_u64().unwrap()
+    };
+    assert_eq!((count().await, count().await), (4, 4));
+    cluster.ingest_docs("lists", &[json!({ "_id": "1", "a": { "brands": "Mueller" } })]).await.unwrap();
+    assert_eq!(count().await, 1);
 
     let missing = json!({ "terms": { "brand": { "index": "none", "id": "1", "path": "a" } } });
     let error = cluster.search("shop-*", json!({ "query": missing })).await.unwrap_err();
