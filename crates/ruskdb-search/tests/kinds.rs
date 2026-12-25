@@ -374,3 +374,59 @@ async fn a_word_may_be_empty() {
         assert!(found.len() == wanted.len() && found.iter().zip(&wanted).all(near), "{query}: {found:?}");
     }
 }
+
+/// The empty values of an array are marked like others. The last one is not
+/// by the unified highlighter.
+#[tokio::test(flavor = "multi_thread")]
+async fn empty_values_are_marked() {
+    let whole = json!({ "type": "text", "analyzer": "keyword" });
+    let kept = json!({ "type": "text", "analyzer": "keyword", "term_vector": "with_positions_offsets" });
+    let values = [
+        json!(["", "quick fox"]),
+        json!(["a", "", "b"]),
+        json!(["a", ""]),
+        json!([""]),
+        json!(["", "", "c"]),
+    ];
+    let docs = values.map(|values| json!({ "k": values, "w": values, "v": values }));
+    let cluster = index(json!({ "k": { "type": "keyword" }, "w": whole, "v": kept }), &docs).await;
+    let (none, end) = ("<em></em>", |word: &str| format!("<em>{word}</em>"));
+    for field in ["k", "w", "v"] {
+        for highlighter in ["unified", "plain", "fvh"] {
+            if highlighter == "fvh" && field != "v" {
+                continue;
+            }
+            for fragments in [0, 5] {
+                let highlight =
+                    json!({ "type": highlighter, "number_of_fragments": fragments, "fields": { field: {} } });
+                let request =
+                    |query: Value| json!({ "query": query, "highlight": highlight, "sort": ["_doc"] });
+                let marked = |answer: ruskdb_search::SearchResponse| -> Vec<Value> {
+                    answer
+                        .hits
+                        .into_iter()
+                        .map(|hit| hit.highlight.map_or(json!([]), |all| all[field].clone()))
+                        .collect()
+                };
+                let all = request(json!({ "wildcard": { field: "*" } }));
+                let empty = request(json!({ "term": { field: "" } }));
+                let all = marked(cluster.search("k", all).await.unwrap());
+                let empty = marked(cluster.search("k", empty).await.unwrap());
+                // Elasticsearch fails with this one, which is no aim.
+                if highlighter == "fvh" {
+                    continue;
+                }
+                let last: &[&str] = if highlighter == "plain" { &[none] } else { &[] };
+                assert_eq!(all[0], json!([none, end("quick fox")]), "{highlighter}");
+                assert_eq!(all[1], json!([end("a"), none, end("b")]), "{highlighter}");
+                assert_eq!(all[2], json!([&[&*end("a")], last].concat()), "{highlighter}");
+                assert_eq!(all[3], json!(last), "{highlighter}");
+                assert_eq!(all[4], json!([none, none, end("c")]), "{highlighter}");
+                assert_eq!(
+                    empty,
+                    [json!([none]), json!([none]), json!(last), json!(last), json!([none, none])]
+                );
+            }
+        }
+    }
+}
