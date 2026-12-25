@@ -21,7 +21,6 @@ mod filters;
 mod folding;
 mod grams;
 mod graph;
-mod html;
 mod minhash;
 mod normalize;
 mod options;
