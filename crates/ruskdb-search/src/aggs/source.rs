@@ -169,7 +169,7 @@ impl Source {
             return self.bind_unmapped(accepts, zone);
         };
         let mapped = mapper.mapped(name);
-        if mapped.is_some_and(|field| !field.fast) || field_type == FieldType::Text {
+        if mapped.map_or(field_type == FieldType::Text, |field| !field.fast) {
             return Err(crate::ranking::no_column(mapper, binding.index, name));
         }
         let kind = mapped.map(|field| field.kind);
@@ -182,6 +182,14 @@ impl Source {
             FieldType::Date if kind == Some(Kind::DateNanos) => Held::DateNanos,
             FieldType::Date => Held::Date,
             FieldType::Ip => Held::Address,
+            FieldType::Binary if matches!(accepts, Accepts::Anything | Accepts::Words) => {
+                return Err(not_yet(format!("[{agg}] of the field [{name}] of type [binary]")));
+            }
+            FieldType::Binary => {
+                return Err(refused(format!(
+                    "Field [{name}] of type [binary] is not supported for aggregation [{agg}]"
+                )));
+            }
         };
         let taken = match accepts {
             Accepts::Quantities => held.is_number(),

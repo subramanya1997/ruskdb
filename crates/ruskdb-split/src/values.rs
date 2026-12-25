@@ -3,6 +3,8 @@
 use std::net::Ipv6Addr;
 use std::ops::Bound;
 
+use base64::Engine;
+use base64::prelude::BASE64_STANDARD;
 use ruskdb_common::{FieldType, Kind, java_text};
 use ruskdb_dates::{DateFormat, to_millis, to_nanos};
 use serde_json::Value;
@@ -46,6 +48,7 @@ pub enum Scalar {
     /// Nanoseconds since the epoch.
     Date(i64),
     Ip(Ipv6Addr),
+    Binary(Vec<u8>),
 }
 
 /// How the values of a field are read.
@@ -98,6 +101,9 @@ impl Reading {
             FieldType::Ip => {
                 let text = value.as_str().ok_or("Expected an IP address as text")?;
                 Scalar::Ip(parse_ip(text).ok_or_else(|| format!("'{text}' is not an IP string literal."))?)
+            }
+            FieldType::Binary => {
+                Scalar::Binary(parse_base64(value.as_str().ok_or("Expected base64 as text")?)?)
             }
         };
         Ok(Some(scalar))
@@ -311,7 +317,7 @@ impl Reading {
         match self.kind {
             Kind::Byte => i8::MIN.into()..=i8::MAX.into(),
             Kind::Short => i16::MIN.into()..=i16::MAX.into(),
-            Kind::Integer => i32::MIN.into()..=i32::MAX.into(),
+            Kind::Integer | Kind::TokenCount => i32::MIN.into()..=i32::MAX.into(),
             Kind::UnsignedLong => 0..=u64::MAX.into(),
             _ => i64::MIN.into()..=i64::MAX.into(),
         }
@@ -331,7 +337,7 @@ impl Reading {
 
     fn java_name(&self) -> &'static str {
         match self.kind {
-            Kind::Integer => "Integer",
+            Kind::Integer | Kind::TokenCount => "Integer",
             Kind::Short => "Short",
             Kind::Byte => "Byte",
             Kind::Double | Kind::ScaledFloat => "Double",
@@ -342,7 +348,7 @@ impl Reading {
 
     fn article_name(&self) -> &'static str {
         match self.kind {
-            Kind::Integer => "an integer",
+            Kind::Integer | Kind::TokenCount => "an integer",
             Kind::Short => "a short",
             Kind::Byte => "a byte",
             Kind::UnsignedLong => "an unsigned long",
@@ -387,6 +393,21 @@ impl Given {
             Self::Float(n) => n,
         }
     }
+}
+
+/// The bytes of a text in base64, which may be broken into lines.
+fn parse_base64(text: &str) -> Result<Vec<u8>, String> {
+    let blank = |byte: &u8| byte.is_ascii_whitespace();
+    let read = match text.bytes().any(|byte| blank(&byte)) {
+        true => BASE64_STANDARD.decode(text.bytes().filter(|byte| !blank(byte)).collect::<Vec<u8>>()),
+        false => BASE64_STANDARD.decode(text),
+    };
+    read.map_err(|why| format!("not base64: {why}"))
+}
+
+/// Bytes as they are shown.
+pub fn base64_text(bytes: &[u8]) -> String {
+    BASE64_STANDARD.encode(bytes)
 }
 
 /// An address as it is held: IPv4 ones inside IPv6.

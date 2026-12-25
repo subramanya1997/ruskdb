@@ -4,9 +4,9 @@ use std::collections::HashMap;
 
 use ruskdb_common::{Kind, Problem, Result};
 use ruskdb_dates::DateFormat;
-use ruskdb_split::{DocNumbers, IGNORED_FIELD, Names, ROUTING_FIELD, ip_text, read_error};
+use ruskdb_split::{DocNumbers, IGNORED_FIELD, Names, ROUTING_FIELD, base64_text, ip_text, read_error};
 use serde_json::Value;
-use tantivy::columnar::{Column, StrColumn};
+use tantivy::columnar::{BytesColumn, Column, StrColumn};
 use tantivy::{DateTime, DocId, SegmentReader};
 
 use crate::decimal::DecimalFormat;
@@ -88,6 +88,7 @@ impl ColumnAsked {
             let format = match asked.format.as_deref().filter(|format| *format != "use_field_mapping") {
                 None if is_date => Format::Date(date_format(ctx, name, field.kind)?),
                 None => Format::Plain,
+                Some(_) if held == Held::Bytes => Format::Plain,
                 Some(pattern) if is_date => Format::Date(parse_date_format(pattern)?),
                 Some(pattern) if held.is_number() && held != Held::Boolean => {
                     Format::Decimal(DecimalFormat::new(pattern).map_err(|why| illegal(why.to_string()))?)
@@ -115,6 +116,7 @@ pub(crate) enum Values {
     Double(Column<f64>),
     Ip(Column<std::net::Ipv6Addr>),
     Text(StrColumn),
+    Bytes(BytesColumn),
 }
 
 impl Values {
@@ -128,6 +130,7 @@ impl Values {
             Held::Double | Held::Float => columns.column_opt(name).map_err(err)?.map(Self::Double),
             Held::Ip => columns.column_opt(name).map_err(err)?.map(Self::Ip),
             Held::Text => columns.str(name).map_err(err)?.map(Self::Text),
+            Held::Bytes => columns.bytes(name).map_err(err)?.map(Self::Bytes),
         }
         .unwrap_or(Self::None))
     }
@@ -183,6 +186,16 @@ impl Values {
                 ips.into_iter().map(|ip| ip_text(ip).into()).collect()
             }
             Self::Text(_) => self.texts(doc)?.into_iter().map(Value::from).collect(),
+            Self::Bytes(column) => {
+                let mut ords = sorted(column.term_ords(doc));
+                ords.dedup();
+                let bytes = |ord| {
+                    let mut bytes = Vec::new();
+                    column.ord_to_bytes(ord, &mut bytes).map_err(read_error)?;
+                    Ok(base64_text(&bytes).into())
+                };
+                ords.into_iter().map(bytes).collect::<Result<_>>()?
+            }
         })
     }
 }
