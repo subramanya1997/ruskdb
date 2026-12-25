@@ -837,3 +837,67 @@ async fn documents_can_stand_for_several() {
     );
     assert_eq!((&aggs["notable"]["doc_count"], &aggs["notable"]["bg_count"]), (&json!(600), &json!(600)));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bounds_and_pages_heed_offsets_and_segments_without_dates() {
+    let cluster = TestCluster::new();
+    cluster.create_index(config("dated")).await;
+    let docs = [
+        vec![
+            json!({ "day": "2020-01-01T00:30:00Z", "count": 0 }),
+            json!({ "day": "2020-01-03T12:00:00Z", "count": 7 }),
+        ],
+        vec![json!({ "count": 20 })],
+        // As far apart as moments can be.
+        vec![json!({ "exact": "2020-01-01", "note": "far", "day": 9_223_372_036_854_775_807_i64 })],
+        vec![json!({ "note": "far", "day": -9_223_372_036_000_000_000_i64 })],
+    ];
+    for docs in docs {
+        cluster.ingest_docs("dated", &docs).await.unwrap();
+    }
+    let near = json!({ "bool": { "must_not": { "exists": { "field": "note" } } } });
+    let counts = async |query: &Value, agg: Value| {
+        let found =
+            aggregate(&cluster, "dated", query.clone(), json!({ "all": agg })).await["all"]["buckets"].take();
+        let one = |bucket: &Value| (bucket["key"].clone(), bucket["doc_count"].as_u64().unwrap());
+        found.as_array().unwrap().iter().map(one).collect::<Vec<_>>()
+    };
+
+    // The offset moves the buckets that are to be there, but not the limits
+    // outside of which there are none.
+    let day = |n: i64| json!((18_262 + n) * 86_400_000 + 3_600_000);
+    let days = |bounds: &str, min: &str, max: &str| {
+        let how = json!({ "field": "day", "calendar_interval": "day", "offset": "1h", bounds: { "min": min, "max": max } });
+        json!({ "date_histogram": how })
+    };
+    let extended = counts(&near, days("extended_bounds", "2020-01-01", "2020-01-04T00:30:00Z")).await;
+    let expected = [(-1, 1), (0, 0), (1, 0), (2, 1), (3, 0)].map(|(n, count)| (day(n), count));
+    assert_eq!(extended, expected);
+    assert_eq!(counts(&near, days("hard_bounds", "2020-01-01", "2020-01-04")).await, [(day(2), 1)]);
+    let numbers = json!({ "field": "count", "interval": 5, "offset": 1, "min_doc_count": 1, "hard_bounds": { "min": -4, "max": 6 } });
+    let numbers = counts(&near, json!({ "histogram": numbers })).await;
+    assert_eq!(numbers, [(json!(-4.0), 1), (json!(6.0), 1)]);
+
+    // Pages go on in segments that have no date at all.
+    for (interval, after, left) in
+        [("1d", 0, 2), ("1d", 1_577_836_800_000_i64, 1), ("1M", 0, 1), ("1y", 1_577_836_800_000, 0)]
+    {
+        let source = json!({ "date_histogram": { "field": "day", "calendar_interval": interval } });
+        let page = json!({ "composite": { "sources": [{ "day": source }], "after": { "day": after } } });
+        assert_eq!(counts(&near, page).await.len(), left, "{interval} after {after}");
+    }
+
+    let far = json!({ "match": { "note": "far" } });
+    for how in [
+        json!({ "calendar_interval": "1d" }),
+        json!({ "calendar_interval": "1y" }),
+        json!({ "fixed_interval": "1000d" }),
+    ] {
+        let mut histogram = json!({ "field": "day", "min_doc_count": 1 });
+        histogram.as_object_mut().unwrap().extend(how.as_object().unwrap().clone());
+        let found = counts(&far, json!({ "date_histogram": histogram })).await;
+        assert_eq!(found.len(), 2, "{how}");
+        assert!(found[0].0.as_i64() < Some(-9_000_000_000_000_000_000), "{how}");
+        assert!(found[1].0.as_i64() > Some(9_000_000_000_000_000_000), "{how}");
+    }
+}
