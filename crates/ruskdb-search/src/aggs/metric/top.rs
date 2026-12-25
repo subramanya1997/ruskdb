@@ -248,7 +248,7 @@ impl Aggregation for TopMetrics {
                 Error::Problem(problem) => *problem,
                 other => Problem::bad("illegal_argument_exception", other.to_string()),
             };
-            let kind = mapper.mapped(name).map_or("keyword", |field| field.kind.name());
+            let kind = mapper.holder(name).map_or("keyword", |(field, _)| field.kind.name());
             Error::from(
                 Problem::bad(
                     "illegal_argument_exception",

@@ -4,8 +4,11 @@
 //! 17 digits not all are left. As the words of a keyword or text field they
 //! count to the letter.
 
+use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::HashMap;
+
+use serde_json::Value;
 
 /// The numbers of one document, looked for once somebody asks.
 pub(crate) struct Written<'a> {
@@ -23,6 +26,23 @@ impl<'a> Written<'a> {
     /// the first.
     pub fn number(&self, number: f64) -> Option<&'a str> {
         self.numbers.get_or_init(|| numbers(self.raw)).get(&number.to_bits()).copied()
+    }
+
+    /// A value as a word, numbers as they are written if `exact`. `None` for
+    /// what cannot be one.
+    pub fn word<'v>(&self, value: &'v Value, exact: bool) -> Option<Cow<'v, str>>
+    where
+        'a: 'v,
+    {
+        match value {
+            Value::String(text) => Some(text.as_str().into()),
+            Value::Number(_) | Value::Bool(_) => {
+                let number = value.as_f64().filter(|_| value.is_f64() && exact);
+                let written = number.and_then(|number| self.number(number));
+                Some(written.map_or_else(|| value.to_string().into(), Cow::Borrowed))
+            }
+            _ => None,
+        }
     }
 }
 
