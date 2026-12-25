@@ -20,6 +20,8 @@ use serde_json::Value;
 use tantivy::index::SegmentId;
 use tantivy::{DocId, Score};
 
+use crate::features::{Ask, Tally};
+
 pub(crate) use parse::{ExactClause, Lookup, asks_lookup, lookups};
 pub(crate) use query::{NearestQuery, VectorQuery};
 pub(crate) use scan::{Best, Found, Unit, VectorReader};
@@ -74,26 +76,43 @@ impl Nearest {
     }
 }
 
-/// What has been found out about the `knn` clauses of a request by the time
-/// its query is built.
+/// What clauses of a request have to know about all of an index before its
+/// query can be built.
+#[derive(Debug, Default)]
+pub(crate) struct Needs {
+    pub nearest: Vec<Knn>,
+    pub tallies: Vec<Ask>,
+}
+
+/// What has been found out about that by the time it is built.
 #[derive(Debug, Default)]
 pub(crate) struct Findings {
     /// How many hits the request wants, which is what clauses go for that do
     /// not say it themselves.
     pub size: usize,
     pub found: Vec<(Knn, Arc<Nearest>)>,
+    pub tallies: Vec<(Ask, Tally)>,
 }
 
 impl Findings {
     pub fn nearest(&self, knn: &Knn) -> Option<&Arc<Nearest>> {
         self.found.iter().find(|(known, _)| known == knn).map(|(_, nearest)| nearest)
     }
+
+    pub fn tally(&self, ask: &Ask) -> Option<&Tally> {
+        self.tallies.iter().find(|(known, _)| known == ask).map(|(_, tally)| tally)
+    }
 }
 
-/// Whether there is a `knn` clause somewhere in a query.
+/// Clauses that may have to know something first.
+const ASKING: &[&str] = &["knn", "rank_feature", "sparse_vector", "weighted_tokens"];
+
+/// Whether there is any of those clauses somewhere in a query.
 pub(crate) fn mentions(dsl: &Value) -> bool {
     match dsl {
-        Value::Object(object) => object.iter().any(|(key, value)| key == "knn" || mentions(value)),
+        Value::Object(object) => {
+            object.iter().any(|(key, value)| ASKING.contains(&key.as_str()) || mentions(value))
+        }
         Value::Array(items) => items.iter().any(mentions),
         _ => false,
     }

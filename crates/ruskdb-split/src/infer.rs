@@ -2,19 +2,20 @@
 
 use std::borrow::Cow;
 use std::collections::btree_map::Entry;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ops::RangeInclusive;
 
 use regex::Regex;
 use ruskdb_common::{
-    Dynamic, Error, FieldMapping, FieldType, IndexConfig, Kind, Mapping, Problem, Result, java_text,
-    mapping_error, name_length, name_too_long,
+    Dynamic, Error, FieldMapping, FieldType, IndexConfig, Kind, Mapping, Problem, Result, is_runtime_type,
+    java_text, mapping_error, name_length, name_too_long, settle_runtime,
 };
 use ruskdb_dates::DateFormat;
 use ruskdb_geo::points_in;
 use serde_json::{Map, Value, json};
 
-use crate::document::{no_object, not_an_object, unreadable};
+use crate::document::{NOT_GIVEN, no_object, not_an_object, unreadable};
+use crate::features::FeatureField;
 use crate::flattened::{Flat, each_value};
 use crate::mapper::{DocMapper, ignores_malformed, reading, takes_anything};
 use crate::values::parse_double;
@@ -43,13 +44,17 @@ pub(crate) struct Inference {
     room: Option<usize>,
     /// The index without its mapping, for what fields leave to it.
     index: IndexConfig,
+    /// The names of its runtime fields. Values found under them are theirs.
+    runtime: HashSet<String>,
 }
 
 /// Finds the fields one document brings.
 pub(crate) struct Finder<'a, 'd> {
     rules: &'a Inference,
     id: &'a str,
-    /// How many fields it has brought so far.
+    /// The runtime fields it has brought so far.
+    runtime: &'a mut Map<String, Value>,
+    /// How many fields it has brought so far, of all kinds.
     brought: &'a mut usize,
     /// Paths of fields that are left out.
     ignored: &'a mut BTreeSet<Cow<'d, str>>,
@@ -62,6 +67,16 @@ struct Template {
     types: Option<Vec<String>>,
     not_types: Vec<String>,
     mapping: Value,
+    /// Whether that is the definition of a runtime field.
+    is_runtime: bool,
+}
+
+/// What a value calls for that nothing is known of.
+enum Found {
+    Field(FieldMapping),
+    Runtime(Map<String, Value>),
+    /// An object that is not in the mapping, though its fields may be.
+    Path,
 }
 
 /// Names to match, and names not to.
@@ -106,21 +121,29 @@ impl Template {
     fn new(rule: &Map<String, Value>) -> Result<Self> {
         let as_regex = rule.get("match_pattern").and_then(Value::as_str) == Some("regex");
         let types = |key: &str| rule.get(key).map(strings);
+        let runtime = rule.get("runtime").filter(|runtime| !runtime.is_null());
         Ok(Self {
             names: Patterns::new(rule, "match", "unmatch", as_regex)?,
             paths: Patterns::new(rule, "path_match", "path_unmatch", as_regex)?,
             types: types("match_mapping_type"),
             not_types: types("unmatch_mapping_type").unwrap_or_default(),
-            mapping: rule.get("mapping").cloned().unwrap_or_else(|| json!({})),
+            mapping: runtime.or(rule.get("mapping")).cloned().unwrap_or_else(|| json!({})),
+            is_runtime: runtime.is_some(),
         })
     }
 
     fn matches(&self, path: &str, name: &str, detected: &str) -> bool {
         let is = |t: &String| t == "*" || t == detected;
-        self.types.as_ref().is_none_or(|types| types.iter().any(is))
+        !(self.is_runtime && detected == "object")
+            && self.types.as_ref().is_none_or(|types| types.iter().any(is))
             && !self.not_types.iter().any(is)
             && self.names.accept(name)
             && self.paths.accept(path)
+    }
+
+    /// The field it makes, which would be of the type `kind` without it.
+    fn field(&self, path: &str, name: &str, kind: &str) -> Result<FieldMapping> {
+        FieldMapping::defined(path, filled(&self.mapping, name, kind))
     }
 }
 
@@ -148,6 +171,14 @@ const DETECTED: &[(&str, &str)] = &[
     ("date", "date"),
     ("binary", "binary"),
 ];
+
+/// Those that runtime fields cannot be made of.
+const NOT_RUNTIME: &[&str] = &["object", "binary"];
+
+/// The type of the runtime field that fits values taken for this.
+fn runtime_type(detected: &str) -> &str {
+    if detected == "string" { "keyword" } else { detected }
+}
 
 /// Everything a dynamic template can say.
 const RULES: &[&str] = &[
@@ -182,11 +213,18 @@ fn check_template(config: &IndexConfig, template: &Value) -> Result<(), Problem>
     if let Some(unknown) = rule.keys().find(|key| !RULES.contains(&key.as_str())) {
         return Err(illegal(format!("Illegal dynamic template parameter: [{unknown}]")));
     }
-    let Some(mapping) = rule.get("mapping") else {
-        return Err(malformed(match rule.contains_key("runtime") {
-            true => format!("template [{name}]: [runtime] is not supported yet"),
-            false => format!("template [{name}] must have either mapping or runtime set"),
-        }));
+    let said = |key: &str| rule.get(key).filter(|value| !value.is_null());
+    let (mapping, is_runtime) = match (said("mapping"), said("runtime")) {
+        (Some(mapping), None) => (mapping, false),
+        (None, Some(runtime)) => (runtime, true),
+        (Some(_), Some(_)) => {
+            return Err(malformed(format!(
+                "mapping and runtime cannot be both specified in the same dynamic template [{name}]"
+            )));
+        }
+        (None, None) => {
+            return Err(malformed(format!("template [{name}] must have either mapping or runtime set")));
+        }
     };
     let all: Vec<&str> = DETECTED.iter().map(|(detected, _)| *detected).collect();
     let mut types = all.clone();
@@ -201,9 +239,17 @@ fn check_template(config: &IndexConfig, template: &Value) -> Result<(), Problem>
                 "No field type matched on [{unknown}], possible values are [{possible}]"
             )));
         }
+        let of_none = given.iter().find(|one| is_runtime && NOT_RUNTIME.contains(&one.as_str()));
+        if let Some(kind) = of_none.filter(|_| key == "match_mapping_type") {
+            return Err(malformed(format!(
+                "Dynamic template [{name}] defines a runtime field but type [{kind}] is not supported as runtime \
+                 field"
+            )));
+        }
         let given = |one: &&str| given.iter().any(|given| given == one);
         types.retain(|one| given(one) == (key == "match_mapping_type"));
     }
+    types.retain(|one| !is_runtime || !NOT_RUNTIME.contains(one));
     if let Some(pattern) = rule.get("match_pattern").map(java_text)
         && !matches!(pattern.as_str(), "simple" | "regex")
     {
@@ -216,12 +262,20 @@ fn check_template(config: &IndexConfig, template: &Value) -> Result<(), Problem>
     }
     let attempt = |detected: &&str| -> Result<(), Problem> {
         let kind = DETECTED.iter().find(|(one, _)| one == detected).map_or("object", |(_, kind)| kind);
+        let path = format!("__dynamic__{name}");
+        if is_runtime {
+            let field = filled(mapping, "", runtime_type(detected));
+            return match field.get("type").and_then(Value::as_str).filter(|kind| !is_runtime_type(kind)) {
+                Some(kind) => Err(illegal(format!("No runtime field found for type [{kind}]"))),
+                None => settle_runtime(&path, &field).map(|_| ()).map_err(as_problem),
+            };
+        }
         let mapping = filled(mapping, "", kind);
         let known = mapping.get("type").and_then(Value::as_str).map(|kind| (kind, Kind::parse(kind)));
         if let Some((kind, None)) = known {
             return Err(illegal(format!("No mapper found for type [{kind}]")));
         }
-        let field = FieldMapping::defined(&format!("__dynamic__{name}"), mapping).map_err(as_problem)?;
+        let field = FieldMapping::defined(&path, mapping).map_err(as_problem)?;
         let alone = IndexConfig {
             name: config.name.clone(),
             format: config.format,
@@ -302,41 +356,83 @@ impl Inference {
                 settings: config.settings.clone(),
                 ..IndexConfig::default()
             },
+            runtime: mapping.runtime().map(|(name, _)| name.clone()).collect(),
         })
     }
 
     /// Looks for new fields of the document `id`, which has already `brought`
-    /// some and had others `ignored`.
+    /// some, `runtime` fields among them, and had others `ignored`.
     pub fn finder<'a, 'd>(
         &'a self,
         id: &'a str,
+        runtime: &'a mut Map<String, Value>,
         brought: &'a mut usize,
         ignored: &'a mut BTreeSet<Cow<'d, str>>,
     ) -> Finder<'a, 'd> {
-        Finder { rules: self, id, brought, ignored }
+        Finder { rules: self, id, runtime, brought, ignored }
     }
 
-    fn templated(&self, path: &str, name: &str, detected: &str, kind: &str) -> Result<Option<FieldMapping>> {
-        let Some(template) = self.templates.iter().find(|t| t.matches(path, name, detected)) else {
-            return Ok(None);
-        };
-        FieldMapping::defined(path, filled(&template.mapping, name, kind)).map(Some)
+    /// Whether values of `key` in the object at `parent` are those of a
+    /// runtime field that is known.
+    pub fn is_runtime(&self, parent: &str, key: &str) -> bool {
+        !key.contains('.') && self.runtime.contains(&full_name(parent, key))
     }
 
-    /// What the field at `path` with this value is to be.
-    fn field(&self, path: &str, name: &str, value: &Value) -> Result<FieldMapping> {
+    /// What the field at `path` with this value is to be, in an object that
+    /// makes new ones runtime fields or not.
+    fn field(&self, path: &str, name: &str, value: &Value, as_runtime: bool) -> Result<Found> {
         let (detected, default) = self.detect(value);
-        let templated = self.templated(path, name, detected, default.kind.name())?;
-        Ok(templated.unwrap_or(default))
+        let runtime = |definition: Value| match definition.get("type").map(java_text) {
+            Some(kind) if !is_runtime_type(&kind) => {
+                Err(mapping_error(format!("failed to find type parsed [{kind}] for [{path}]")))
+            }
+            _ => settle_runtime(path, &definition).map(Found::Runtime),
+        };
+        match self.template(path, name, detected) {
+            Some(template) if template.is_runtime => {
+                runtime(filled(&template.mapping, name, runtime_type(detected)))
+            }
+            Some(template) => template.field(path, name, default.kind.name()).map(Found::Field),
+            None if as_runtime && detected == "object" => Ok(Found::Path),
+            None if as_runtime => runtime(match default.text("format") {
+                Some(format) if detected == "date" => json!({ "type": "date", "format": format }),
+                _ => json!({ "type": runtime_type(detected) }),
+            }),
+            None => Ok(Found::Field(default)),
+        }
+    }
+
+    /// The first template that is for a field with values of this type.
+    fn template(&self, path: &str, name: &str, detected: &str) -> Option<&Template> {
+        self.templates.iter().find(|template| template.matches(path, name, detected))
+    }
+
+    /// What a template makes of objects, if there is one for them.
+    fn kind_of_objects(&self, path: &str, name: &str) -> Result<Option<Kind>> {
+        let template = self.template(path, name, "object").filter(|template| !template.is_runtime);
+        template.map(|template| Ok(template.field(path, name, "object")?.kind)).transpose()
     }
 
     /// The field of vectors that a list is a value of, if it is one: because a
     /// template says so, or because it looks like one.
-    fn vector(&self, path: &str, name: &str, items: &[Value]) -> Result<Option<FieldMapping>> {
+    fn vector(
+        &self,
+        path: &str,
+        name: &str,
+        items: &[Value],
+        as_runtime: bool,
+    ) -> Result<Option<FieldMapping>> {
         let Some(first @ Value::Number(_)) = items.first() else { return Ok(None) };
         let detected = self.detect(first).0;
-        if let Some(field) = self.templated(path, name, detected, detected)? {
+        if let Some(template) = self.template(path, name, detected) {
+            if template.is_runtime {
+                return Ok(None);
+            }
+            let field = template.field(path, name, detected)?;
             return Ok(Some(field).filter(|field| field.kind == Kind::DenseVector));
+        }
+        if as_runtime {
+            return Ok(None);
         }
         let looks_like_one = VECTOR_LENGTHS.contains(&items.len()) && items.iter().all(|item| item.is_f64());
         looks_like_one.then(|| FieldMapping::new(Kind::DenseVector).with_dims(items.len(), path)).transpose()
@@ -377,12 +473,25 @@ impl Inference {
     }
 }
 
+/// The error of a document with a field that its template cannot make.
+fn no_field(why: Error) -> Error {
+    let why = as_problem(why);
+    let reason = format!("failed to parse: {}", why.reason);
+    Problem::bad("document_parsing_exception", reason).because(why).into()
+}
+
+fn full_name(parent: &str, key: &str) -> String {
+    if parent.is_empty() { key.to_string() } else { format!("{parent}.{key}") }
+}
+
 impl Finder<'_, '_> {
     /// Adds to `fields`, which are those of the object at `parent`, what the
-    /// value of `key` calls for.
+    /// value of `key` calls for. The object is as `dynamic` as it says or as
+    /// what is around it, which is to say that it takes new fields.
     pub fn add(
         &mut self,
         fields: &mut BTreeMap<String, FieldMapping>,
+        dynamic: Dynamic,
         parent: &str,
         key: &str,
         value: &Value,
@@ -401,12 +510,12 @@ impl Finder<'_, '_> {
         }
         if let Some((first, rest)) = key.split_once('.') {
             let inner = Map::from_iter([(rest.to_string(), value.clone())]);
-            return self.add(fields, parent, first, &Value::Object(inner));
+            return self.add(fields, dynamic, parent, first, &Value::Object(inner));
         }
         if value.is_null() {
             return Ok(());
         }
-        let path = if parent.is_empty() { key.to_string() } else { format!("{parent}.{key}") };
+        let path = full_name(parent, key);
         if let Some(max) = self.rules.max_name.filter(|max| name_length(key) > *max) {
             if !self.rules.ignores_long_names {
                 return Err(name_too_long(key, max).into());
@@ -416,29 +525,57 @@ impl Finder<'_, '_> {
         }
         let mut vector = None;
         if let Value::Array(items) = value {
-            vector = self.rules.vector(&path, key, items)?;
+            let as_runtime = dynamic == Dynamic::Runtime;
+            vector = self.rules.vector(&path, key, items, as_runtime).map_err(no_field)?;
             // Otherwise only for points it matters what a list is as a whole.
             let kind = match fields.get(key) {
                 Some(known) => Some(known.kind),
-                None => self.rules.templated(&path, key, "object", "object")?.map(|field| field.kind),
+                None => self.rules.kind_of_objects(&path, key).map_err(no_field)?,
             };
             let is_point = kind == Some(Kind::GeoPoint) && !items.is_empty();
             if vector.is_none() && !is_point {
-                return items.iter().try_for_each(|item| self.add(fields, parent, key, item));
+                return items.iter().try_for_each(|item| self.add(fields, dynamic, parent, key, item));
             }
         }
         let field = match fields.entry(key.to_string()) {
             Entry::Occupied(known) => known.into_mut(),
             Entry::Vacant(new) => {
+                if self.rules.runtime.contains(&path) && !value.is_object() {
+                    return Ok(());
+                }
                 let room = self.rules.room.map(|room| room.saturating_sub(*self.brought));
                 // Once left out it stays out, even if another of its values
                 // would make a smaller field.
                 if room.is_some() && self.ignored.contains(path.as_str()) {
                     return Ok(());
                 }
+                let as_runtime = dynamic == Dynamic::Runtime;
+                let takes_no_room = self.runtime.contains_key(&path) || (as_runtime && value.is_object());
                 let found = match room {
-                    Some(0) => None,
-                    _ => Some(vector.map_or_else(|| self.rules.field(&path, key, value), Ok)?),
+                    Some(0) if !takes_no_room => None,
+                    _ if vector.is_some() => vector,
+                    _ => match self.rules.field(&path, key, value, as_runtime).map_err(no_field)? {
+                        Found::Field(field) => Some(field),
+                        Found::Runtime(field) => {
+                            // Of several values the last one counts.
+                            if self.runtime.insert(path, field.into()).is_none() {
+                                *self.brought += 1;
+                            }
+                            return Ok(());
+                        }
+                        Found::Path => {
+                            let mut object = FieldMapping::new(Kind::Object);
+                            for (key, value) in value.as_object().into_iter().flatten() {
+                                self.add(&mut object.properties, dynamic, &path, key, value)?;
+                            }
+                            // Only there if a template has put a field in it.
+                            if !object.properties.is_empty() {
+                                *self.brought += 1;
+                                new.insert(object);
+                            }
+                            return Ok(());
+                        }
+                    },
                 };
                 let fits = |field: &FieldMapping| room.is_none_or(|room| field.num_fields() <= room);
                 let Some(field) = found.filter(fits) else {
@@ -454,11 +591,11 @@ impl Finder<'_, '_> {
             _ if !field.flag("enabled", true) => Ok(()),
             // It is new, so it takes any field unless its template says
             // otherwise.
-            Value::Object(object) => match (field.dynamic(), object.keys().next()) {
-                (None | Some(Dynamic::True), _) => object
+            Value::Object(object) => match (field.dynamic().unwrap_or(dynamic), object.keys().next()) {
+                (dynamic @ (Dynamic::True | Dynamic::Runtime), _) => object
                     .iter()
-                    .try_for_each(|(key, value)| self.add(&mut field.properties, &path, key, value)),
-                (Some(Dynamic::Strict), Some(key)) => Err(not_allowed(&path, key).into()),
+                    .try_for_each(|(key, value)| self.add(&mut field.properties, dynamic, &path, key, value)),
+                (Dynamic::Strict, Some(key)) => Err(not_allowed(&path, key).into()),
                 _ => Ok(()),
             },
             _ => Err(not_an_object(&path)),
@@ -470,6 +607,12 @@ impl Finder<'_, '_> {
     fn check(&self, field: &FieldMapping, path: &str, value: &Value) -> Result<()> {
         if let Some(field) = VectorField::new(path, field) {
             return vectors::take(&field, self.id, value).map(|_| ());
+        }
+        if field.kind.has_features() {
+            return FeatureField::check(path, field, self.id, value);
+        }
+        if field.options.contains_key("script") {
+            return Err(unreadable(path, field.kind, self.id, value, NOT_GIVEN.into()));
         }
         let sure = match (field.kind.field_type(), value) {
             // Refused, but not for the value.
@@ -524,12 +667,58 @@ mod tests {
 
     fn inferred(mapping: Value, document: Value) -> Value {
         let mapping = Mapping::from_request(&mapping).unwrap();
+        let dynamic = mapping.dynamic().unwrap_or_default();
         let rules = Inference::new(&IndexConfig { mapping, ..Default::default() }).unwrap();
-        let (mut fields, mut brought, mut ignored) = (BTreeMap::new(), 0, BTreeSet::new());
+        let (mut fields, mut runtime) = (BTreeMap::new(), Map::new());
+        let (mut brought, mut ignored) = (0, BTreeSet::new());
         for (key, value) in document.as_object().unwrap() {
-            rules.finder("1", &mut brought, &mut ignored).add(&mut fields, "", key, value).unwrap();
+            let mut finder = rules.finder("1", &mut runtime, &mut brought, &mut ignored);
+            finder.add(&mut fields, dynamic, "", key, value).unwrap();
         }
-        serde_json::to_value(&fields).unwrap()
+        let mut fields = serde_json::to_value(&fields).unwrap();
+        if !runtime.is_empty() {
+            fields["runtime"] = runtime.into();
+        }
+        fields
+    }
+
+    #[test]
+    fn runtime_fields_are_made_where_they_are_wanted() {
+        let mapping = json!({
+            "dynamic": "runtime", "dynamic_date_formats": ["yyyy/MM/dd"], "runtime": { "known": { "type": "ip" } },
+            "dynamic_templates": [
+                { "words": { "match": "w_*", "mapping": { "type": "keyword" } } },
+                { "sizes": { "match": "s_*", "runtime": { "type": "double", "script": "emit(1); // {name}" } } },
+                { "plain": { "match": "p_*", "mapping": { "type": "object", "dynamic": true } } },
+            ],
+        });
+        let document = json!({
+            "word": "x", "whole": 1, "part": 1.5, "flag": false, "day": "2020/01/02", "none": null, "no": [],
+            "list": [2, "x"], "in": { "one": { "two": "x" }, "w_a": "x" }, "of.it": [{ "a": 1 }, { "b": 2 }],
+            "s_a": "x", "s_b": { "c": 1 }, "p_a": { "b": 1 }, "known": 5, "w_b": 5,
+        });
+        let long = json!({ "type": "long" });
+        let expected = json!({
+            "in": { "properties": { "w_a": { "type": "keyword" } } },
+            "p_a": { "dynamic": "true", "properties": { "b": long } },
+            "w_b": { "type": "keyword" },
+            "runtime": {
+                "word": { "type": "keyword" }, "whole": long, "part": { "type": "double" },
+                "flag": { "type": "boolean" }, "day": { "type": "date", "format": "yyyy/MM/dd" },
+                "list": { "type": "keyword" }, "in.one.two": { "type": "keyword" }, "of.it.a": long, "of.it.b": long,
+                "s_a": { "type": "double", "script": { "source": "emit(1); // s_a", "lang": "painless" } },
+                "s_b.c": long,
+            },
+        });
+        assert_eq!(inferred(mapping, document), expected);
+        // Else only where a template says so.
+        let mapping =
+            json!({ "dynamic_templates": [{ "t": { "match_mapping_type": "long", "runtime": {} } }] });
+        let expected = json!({
+            "b": { "type": "boolean" }, "o": { "properties": { "b": { "type": "boolean" } } },
+            "runtime": { "a": long, "o.a": long },
+        });
+        assert_eq!(inferred(mapping, json!({ "a": 1, "b": true, "o": { "a": 1, "b": true } })), expected);
     }
 
     #[test]

@@ -3,17 +3,13 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-use parking_lot::RwLock;
 use ruskdb_common::{Problem, Result};
-use ruskdb_split::{SeqNos, SplitNumbers};
+use ruskdb_split::Scalar;
 use serde_json::Value;
-use tantivy::index::SegmentId;
-use tantivy::{DocId, SegmentReader, TantivyError};
+use tantivy::{DocId, SegmentReader};
 
-use super::numbers::{FieldColumn, Numbers};
+use super::numbers::{FieldColumn, From, Numbers};
 use crate::fetch::Values;
 use crate::query::Building;
 use crate::query::options::{Options, failed_to_create, token, unreadable};
@@ -22,43 +18,11 @@ use crate::query::options::{Options, failed_to_create, token, unreadable};
 /// it.
 const MAX_WORDS: usize = 1024;
 
-/// The sequence numbers of the documents that are searched, if a function
-/// goes by them. They are not kept in the segments.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct Numbering(Arc<Splits>);
-
-#[derive(Debug, Default)]
-struct Splits {
-    is_wanted: AtomicBool,
-    by_segment: RwLock<HashMap<SegmentId, Arc<SplitNumbers>>>,
-}
-
-impl Numbering {
-    /// Whether they have to be there before a split is searched.
-    pub fn is_wanted(&self) -> bool {
-        self.0.is_wanted.load(Relaxed)
-    }
-
-    pub fn add(&self, segments: &[SegmentReader], numbers: &Arc<SplitNumbers>) {
-        let mut known = self.0.by_segment.write();
-        known.extend(segments.iter().map(|segment| (segment.segment_id(), numbers.clone())));
-    }
-
-    fn of(&self, segment: &SegmentReader) -> tantivy::Result<SeqNos> {
-        let numbers = self.0.by_segment.read().get(&segment.segment_id()).cloned();
-        let numbers = numbers.ok_or_else(|| {
-            TantivyError::InvalidArgument("[random_score] by [_seq_no] is not supported here yet".into())
-        })?;
-        numbers.seq_nos(segment).map_err(|error| TantivyError::InternalError(error.to_string()))
-    }
-}
-
 /// What tells one document from another.
 #[derive(Debug, Clone)]
 enum By {
     /// Where it is, which changes when splits are merged.
     Place,
-    SeqNo(Numbering),
     Field(FieldColumn),
 }
 
@@ -107,16 +71,15 @@ impl Building<'_> {
         let field = options.text("field")?;
         let by = match (seed, field.as_deref()) {
             (None, _) => By::Place,
-            (Some(_), None | Some("_seq_no")) => {
-                self.occasion.numbering.0.is_wanted.store(true, Relaxed);
-                By::SeqNo(self.occasion.numbering.clone())
+            (Some(_), name) => {
+                let name = name.unwrap_or("_seq_no");
+                By::Field(self.field_column(name)?.ok_or_else(|| {
+                    failed_to_create(format!(
+                        "Field [{name}] is not mapped on [{}] and cannot be used as a source of random numbers.",
+                        self.index.fields.index
+                    ))
+                })?)
             }
-            (Some(_), Some(name)) => By::Field(self.field_column(name)?.ok_or_else(|| {
-                failed_to_create(format!(
-                    "Field [{name}] is not mapped on [{}] and cannot be used as a source of random numbers.",
-                    self.index.fields.index
-                ))
-            })?),
         };
         // Without one it is another time that makes the difference.
         let seed = seed.unwrap_or(self.now as u64);
@@ -129,7 +92,6 @@ impl fmt::Display for Random {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let field = match &self.by {
             By::Place => "null",
-            By::SeqNo(_) => "_seq_no",
             By::Field(field) => &field.name,
         };
         write!(f, "random score function (seed: {}, field: {field})", self.text)
@@ -140,7 +102,6 @@ impl Random {
     pub fn on(&self, segment: &SegmentReader) -> tantivy::Result<RandomHere> {
         let by = match &self.by {
             By::Place => ByHere::Place(hash(segment.segment_id().uuid_string().as_bytes())),
-            By::SeqNo(numbering) => ByHere::SeqNo(numbering.of(segment)?),
             By::Field(field) if field.is_number() => ByHere::Number(Numbers::on(field, segment)?, Vec::new()),
             By::Field(field) => ByHere::Value(field.on(segment)?, HashMap::new()),
         };
@@ -150,9 +111,8 @@ impl Random {
 
 enum ByHere {
     Place(u64),
-    SeqNo(SeqNos),
     Number(Numbers, Vec<f64>),
-    Value(Values, HashMap<u64, u64>),
+    Value(From, HashMap<u64, u64>),
 }
 
 pub(super) struct RandomHere {
@@ -164,15 +124,22 @@ impl RandomHere {
     pub fn value(&mut self, doc: DocId) -> Result<f64, Problem> {
         let own = match &mut self.by {
             ByHere::Place(segment) => *segment ^ u64::from(doc),
-            ByHere::SeqNo(numbers) => numbers.get(doc),
             ByHere::Number(numbers, read) => {
                 numbers.read(doc, read);
                 read.iter().copied().reduce(f64::min).unwrap_or(0.0).to_bits()
             }
-            ByHere::Value(values, known) => {
+            ByHere::Value(From::Column(values), known) => {
                 let unread = |error: String| Problem::new(500, "exception", error);
                 first_hash(values, known, doc).map_err(unread)?
             }
+            ByHere::Value(From::Made(reader), _) => {
+                match reader.values(doc).and_then(|values| values.into_iter().next()) {
+                    Some(Scalar::Text(text)) => hash(text.as_bytes()),
+                    Some(Scalar::Ip(ip)) => hash(&ip.octets()),
+                    _ => 0,
+                }
+            }
+            ByHere::Value(From::Kept(..), _) => 0,
         };
         // As many bits as a score holds exactly.
         Ok((mixed(self.seed ^ mixed(own)) >> 40) as f64 / f64::from(1 << 24))

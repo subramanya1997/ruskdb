@@ -1,6 +1,6 @@
 //! Document mapping: JSON values to typed tantivy fields.
 
-use ruskdb_common::{CURRENT_FORMAT, Error, FieldType, IndexConfig, Mapping};
+use ruskdb_common::{CURRENT_FORMAT, Error, FieldType, IndexConfig, Mapping, NewFields};
 use ruskdb_split::{DocMapper, ID_FIELD, SOURCE_FIELD};
 use ruskdb_testkit::{index_config, logs_config};
 use serde_json::{Value, json};
@@ -139,7 +139,7 @@ fn unknown_fields_are_reported_ignored_or_refused() {
     let doc = json!({ "a": 1, "o": { "b": "x" }, "none": null });
     let missing = |mapping: Value| {
         let mapper = DocMapper::new(&config(mapping)).unwrap();
-        mapper.build("1", "{}", &doc).map(|built| built.missing.into_keys().collect::<Vec<_>>())
+        mapper.build("1", "{}", &doc).map(|built| built.missing.properties.into_keys().collect::<Vec<_>>())
     };
     assert_eq!(missing(json!({})).unwrap(), ["a", "o"]);
     assert_eq!(missing(json!({ "properties": { "a": { "type": "long" } } })).unwrap(), ["o"]);
@@ -202,7 +202,7 @@ fn documents_say_how_many_they_stand_for() {
     assert!(config.discover(&missing).unwrap() && !config.discover(&missing).unwrap());
     assert_eq!(config.mapping, mapping);
     let more = Mapping::from_request(&json!({ "properties": { "a": { "type": "long" } } })).unwrap();
-    assert!(config.discover(&more.properties).unwrap());
+    assert!(config.discover(&NewFields { properties: more.properties, ..NewFields::default() }).unwrap());
 
     let mapper = DocMapper::new(&config).unwrap();
     let names = |mapper: &DocMapper| {

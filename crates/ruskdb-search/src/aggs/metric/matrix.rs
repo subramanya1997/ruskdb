@@ -238,7 +238,7 @@ struct BoundMatrix {
 
 impl Bound for BoundMatrix {
     fn collector(&self, segment: &Segment<'_>, _: Subs) -> Result<Box<dyn Collector>> {
-        let columns = self.values.iter().map(|(_, values)| Ok((values.open(segment.reader)?, Vec::new())));
+        let columns = self.values.iter().map(|(_, values)| Ok((values.open(segment)?, Vec::new())));
         Ok(Box::new(MatrixCollector {
             columns: columns.collect::<Result<_>>()?,
             names: self.values.iter().map(|(name, _)| name.clone()).collect(),

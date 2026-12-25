@@ -16,7 +16,7 @@ use crate::query::mishap::Mishap;
 use crate::query::{Occasion, QueryBuilder, on_shard};
 use crate::request::{Missing, Mode, NumericType, ScriptKind, SortDistance, SortKey, SortScript};
 use crate::response::single;
-use crate::scripts::Ready;
+use crate::scripts::{Computed, Ready};
 use crate::software_version::SoftwareVersion;
 
 /// What a hit is ranked by, for one key. Numbers of documents without a
@@ -227,6 +227,8 @@ pub(crate) enum By {
     Index(String),
     /// What a script says.
     Script(Ready),
+    /// A runtime field and how its values are held.
+    Computed(Computed, Held),
     /// How far away the points of a column are.
     Distance(Measure),
     /// A field this index does not have.
@@ -344,8 +346,12 @@ impl Key {
                         key.field
                     )));
                 }
-                let is_key = column != key.field;
-                (if is_key { By::Key(column.into_owned()) } else { By::Column(held) }, held, field.kind)
+                let by = match Computed::of(&key.field, builder.fields(), occasion) {
+                    Some(field) => By::Computed(field, held),
+                    None if column != key.field => By::Key(column.into_owned()),
+                    None => By::Column(held),
+                };
+                (by, held, field.kind)
             }
             None => match (key.field.as_str(), mapper.system_fields(), &key.unmapped_type) {
                 // Kept beside the splits, not in a column.
@@ -367,6 +373,10 @@ impl Key {
                     return Err(illegal(format!(
                         "Field [{name}] of type [dense_vector] doesn't support sort"
                     )));
+                }
+                _ if mapper.special(&key.field).is_some() => {
+                    let kind = mapper.special(&key.field).unwrap_or(Kind::SparseVector);
+                    return Err(illegal(crate::fetch::no_column(kind)));
                 }
                 _ => {
                     return Err(query_shard(format!(
@@ -435,6 +445,12 @@ impl Key {
 
     /// What documents are grouped by, one of each group being shown.
     pub(crate) fn of_groups(field: &str, mapper: &DocMapper) -> Result<Self> {
+        if let Some(kind) = mapper.special(field) {
+            return Err(illegal(format!(
+                "collapse is not supported for the field [{field}] of the type [{}]",
+                kind.name()
+            )));
+        }
         let Some((mapped, _)) = mapper.holder(field) else {
             return Err(illegal(format!("no mapping found for `{field}` in order to collapse on")));
         };
@@ -444,6 +460,7 @@ impl Key {
                 && !held.is_date()
                 && *held != Held::Boolean
                 && mapped.field_type != FieldType::Text
+                && mapped.runtime.is_none()
                 && mapped.kind != Kind::Flattened
         });
         match held {
@@ -576,7 +593,11 @@ impl Key {
 
     /// Whether a script makes words to order by, which no column has.
     pub(crate) fn is_worded(&self) -> bool {
-        matches!(self.by, By::Script(_)) && !self.held.is_number()
+        match self.by {
+            By::Script(_) => !self.held.is_number(),
+            By::Computed(_, held) => held == Held::Text,
+            _ => false,
+        }
     }
 }
 
@@ -656,6 +677,12 @@ impl Ranking {
             }
         };
         Ok(Self { keys, after, track_scores })
+    }
+
+    /// Whether a script it goes by looks at the score.
+    pub(crate) fn asks_score(&self) -> bool {
+        let asks = |key: &Key| matches!(&key.by, By::Script(ready) if ready.script().uses().score);
+        self.keys.iter().any(asks)
     }
 
     /// Whether hits carry a score.

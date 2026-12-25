@@ -136,7 +136,7 @@ impl Bound for BoundStrings {
     }
 
     fn collector(&self, segment: &Segment<'_>, _: Subs) -> Result<Box<dyn Collector>> {
-        let column = self.values.open(segment.reader)?;
+        let column = self.values.open(segment)?;
         let (seen, fetched) = Default::default();
         Ok(Box::new(StringsCollector { column, seen, fetched, lease: Lease::new(segment.budget) }))
     }
@@ -155,7 +155,7 @@ impl Collector for StringsCollector {
         if self.column.is_empty() {
             return Ok(());
         }
-        self.column.fetch_distinct(block.docs, &mut self.fetched);
+        self.column.fetch_kept(block.docs, &mut self.fetched);
         for (i, &raw) in self.fetched.raws.iter().enumerate() {
             *self.seen.entry((block.owners.of(self.fetched.at(i)), raw)).or_default() += 1;
         }

@@ -1,25 +1,32 @@
 //! Scripts in searches: compiled once for a request and an index, and run in
 //! an environment for each segment.
 
+mod computed;
 mod host;
 mod metric;
+mod numbers;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::mem::ManuallyDrop;
 use std::rc::Rc;
 use std::sync::{Arc, Weak};
 
 use parking_lot::Mutex;
 use ruskdb_common::{Error, Problem, Result as OrError};
-use ruskdb_script::{Asked, Context, Env, Lang, Script, ScriptError};
+use ruskdb_script::{Asked, Context, Env, Lang, Limits, Script, ScriptError};
+use ruskdb_split::FieldScript;
 use tantivy::index::SegmentId;
 use tantivy::{DocId, Searcher, SegmentReader};
 
+use self::computed::Chain;
+pub(crate) use self::computed::{Computed, Reader};
 use self::host::Documents;
 pub(crate) use self::host::Fields;
 pub(crate) use self::metric::MetricReady;
+pub(crate) use self::numbers::{SEQ_NO, VERSION};
 use crate::query::Occasion;
 use crate::query::mishap::Mishap;
 use crate::turn::Pace;
@@ -55,6 +62,10 @@ pub(crate) struct Ready(Arc<Inner>);
 struct Inner {
     asked: Asked,
     script: Script,
+    /// The runtime field it is for.
+    field: Option<Box<str>>,
+    /// Whether its loops may only go on for so long.
+    is_bounded: bool,
     fields: Arc<Fields>,
     splits: Splits,
     mishap: Mishap,
@@ -64,6 +75,14 @@ impl PartialEq for Ready {
     /// Whether they are one and the same.
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for Ready {}
+
+impl Hash for Ready {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        Arc::as_ptr(&self.0).hash(state);
     }
 }
 
@@ -89,13 +108,29 @@ impl Ready {
     ) -> Result<Self, Problem> {
         let script = asked.compile(&occasion.scripts, context)?;
         let (fields, splits, mishap) = (fields.clone(), occasion.splits.clone(), occasion.mishap.clone());
-        mishap.expect_scripts();
-        let ready = Self(Arc::new(Inner { asked, script, fields, splits, mishap }));
+        fields.announce(&script, &mishap);
+        let inner = Inner { asked, script, field: None, is_bounded: false, fields, splits, mishap };
+        let ready = Self(Arc::new(inner));
         if ready.script().lang() == Lang::Expression {
             // Names that mean nothing are found before any document is.
-            ready.env(None).link()?;
+            ready.env(None, Chain::default()).link()?;
         }
         Ok(ready)
+    }
+
+    /// The script of a runtime field, which has been compiled. As in
+    /// Elasticsearch its loops may go on forever only in queries.
+    fn of_field(
+        script: &FieldScript,
+        name: &str,
+        is_bounded: bool,
+        fields: &Arc<Fields>,
+        splits: &Splits,
+        mishap: &Mishap,
+    ) -> Self {
+        let (asked, script, fields) = (script.asked.clone(), script.script.clone(), fields.clone());
+        let (field, splits, mishap) = (Some(name.into()), splits.clone(), mishap.clone());
+        Self(Arc::new(Inner { asked, script, field, is_bounded, fields, splits, mishap }))
     }
 
     pub fn script(&self) -> &Script {
@@ -106,21 +141,39 @@ impl Ready {
         &self.0.mishap
     }
 
-    fn env(&self, segment: Option<SegmentReader>) -> Env {
-        let Inner { asked, script, fields, splits, mishap } = &*self.0;
+    fn env(&self, segment: Option<SegmentReader>, chain: Chain) -> Env {
+        let Inner { asked, script, field, is_bounded, fields, splits, mishap } = &*self.0;
         // Filters are the only ones that are not given it.
         let has_source = script.context() != Context::Filter;
-        let host = Documents::new(fields.clone(), segment, splits.clone(), has_source, mishap.clone());
-        let mut env = script.env(&asked.params).cancelled_by(mishap.flag());
+        let (fields, splits) = (fields.clone(), splits.clone());
+        let host = Documents::new(fields, segment, splits, has_source, mishap.clone(), chain);
+        let stop = mishap.clone();
+        let mut env = script.env(&asked.params).stopped_when(move || stop.is_due());
+        if *is_bounded {
+            env = env.with_limits(Limits::default());
+        }
         env.bind(Rc::new(host));
+        if let Some(name) = field {
+            env.name_field(name);
+        }
         env
     }
 
     /// The script on the documents of a segment.
     pub fn on(&self, segment: &SegmentReader) -> Run {
-        let (ready, segment) = (self.clone(), segment.clone());
-        let only = OF_INTEREST.with_borrow(|docs| docs.as_ref()?.get(&segment.segment_id()).cloned());
-        Run { ready, segment, only, pace: Pace::new(), id: Arc::new(()), place: 0 }
+        self.run(Some(segment), Chain::default())
+    }
+
+    /// The script for what is in no document.
+    pub fn apart(&self) -> Run {
+        self.run(None, Chain::default())
+    }
+
+    fn run(&self, segment: Option<&SegmentReader>, chain: Chain) -> Run {
+        let (ready, segment) = (self.clone(), segment.cloned());
+        let of_interest = |id| OF_INTEREST.with_borrow(|docs| docs.as_ref()?.get(&id).cloned());
+        let only = segment.as_ref().and_then(|segment| of_interest(segment.segment_id()));
+        Run { ready, segment, chain, only, pace: Pace::new(), id: Arc::new(()), place: 0 }
     }
 }
 
@@ -167,7 +220,8 @@ thread_local! {
 /// A script that runs on one document of a segment after the other.
 pub(crate) struct Run {
     ready: Ready,
-    segment: SegmentReader,
+    segment: Option<SegmentReader>,
+    chain: Chain,
     /// The documents somebody wants to know about, if not all of them.
     only: Option<Arc<Vec<DocId>>>,
     pace: Pace,
@@ -184,6 +238,21 @@ impl Run {
         doc: DocId,
         run: impl FnOnce(&mut Env) -> Result<T, Box<ScriptError>>,
     ) -> Option<T> {
+        let result = self.attempt(doc, run);
+        let result = result?.map_err(|error| self.ready.mishap().set(Problem::from(error))).ok();
+        if let (None, Some(segment)) = (&result, &self.segment) {
+            self.ready.mishap().miss(segment.segment_id(), doc);
+        }
+        result
+    }
+
+    /// The same for somebody who does something about an error.
+    #[inline]
+    fn attempt<T>(
+        &mut self,
+        doc: DocId,
+        run: impl FnOnce(&mut Env) -> Result<T, Box<ScriptError>>,
+    ) -> Option<Result<T, Box<ScriptError>>> {
         self.pace.step(self.ready.mishap());
         if self.is_over() || self.only.as_ref().is_some_and(|only| only.binary_search(&doc).is_err()) {
             return None;
@@ -191,12 +260,12 @@ impl Run {
         // Taken out while it runs: a script may lead to another one.
         let mut env = match self.take() {
             Some(env) => env,
-            None => Box::new(self.ready.env(Some(self.segment.clone()))),
+            None => Box::new(self.ready.env(self.segment.clone(), self.chain.clone())),
         };
         env.set_doc(doc);
         let result = run(&mut env);
         self.put(env);
-        result.map_err(|error| self.ready.mishap().set(Problem::from(error))).ok()
+        Some(result)
     }
 
     /// Whether the work on the request has come to an end.

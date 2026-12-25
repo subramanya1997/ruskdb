@@ -1,5 +1,6 @@
 //! Iterators, and what Elasticsearch adds to everything one can iterate.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use super::Builder;
@@ -11,7 +12,7 @@ use crate::text::Out;
 use crate::types::{self, ty};
 use crate::value::{List, ListKind, Value};
 use crate::vm::Vm;
-use crate::walk::{Cursor, Walk};
+use crate::walk::{Cursor, Rest, Walk};
 
 fn cursor(on: &Value) -> Result<&Cursor> {
     on.as_obj::<Cursor>().ok_or_else(|| wrong_class(on, ty::class(types::ITERATOR)))
@@ -100,7 +101,37 @@ pub(super) fn install(b: &mut Builder) {
         }
         Ok(Value::Null)
     });
+    b.class(types::SPLITERATOR)
+        .method("long estimateSize()", rest_size)
+        .method("long getExactSizeIfKnown()", rest_size)
+        .method("void forEachRemaining(Consumer)", |vm, a| {
+            while advance(vm, a)? {}
+            Ok(Value::Null)
+        })
+        .method("boolean tryAdvance(Consumer)", |vm, a| Ok(Value::Bool(advance(vm, a)?)));
     install_additions(b);
+}
+
+pub(super) fn spliterator(vm: &mut Vm, args: &[Value]) -> Result {
+    let items = elements(vm, &args[0])?.into_vec();
+    Ok(Value::obj(Rest(RefCell::new(items.into_iter()))))
+}
+
+fn rest(on: &Value) -> Result<&Rest> {
+    on.as_obj::<Rest>().ok_or_else(|| wrong_class(on, ty::class(types::SPLITERATOR)))
+}
+
+fn rest_size(_: &mut Vm, args: &[Value]) -> Result {
+    Ok(Value::Long(rest(&args[0])?.0.borrow().len() as i64))
+}
+
+/// Passes the next element on, if there is one.
+fn advance(vm: &mut Vm, args: &[Value]) -> Result<bool> {
+    let next = rest(&args[0])?.0.borrow_mut().next();
+    match next {
+        Some(item) => vm.call(&args[1], &[item]).map(|_| true),
+        None => Ok(false),
+    }
 }
 
 /// Works on the place of an iterator in a list. The changes made are its own.
@@ -138,6 +169,7 @@ fn find_result(vm: &mut Vm, on: &Value, function: &Value, default: Value) -> Res
 fn install_additions(b: &mut Builder) {
     b.class(types::ITERABLE)
         .method("Iterator iterator()", |vm, a| Ok(Cursor::value(Walk::over(vm, &a[0])?)))
+        .method("Spliterator spliterator()", spliterator)
         .method("void forEach(Consumer)", |vm, a| {
             let mut walk = Walk::over(vm, &a[0])?;
             while let Some(item) = walk.next()? {

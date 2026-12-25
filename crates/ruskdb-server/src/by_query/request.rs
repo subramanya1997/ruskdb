@@ -257,6 +257,7 @@ pub(super) fn all_found(asked: SearchRequest, wrong: &mut Vec<String>) -> Result
     }
     Ok(SearchRequest {
         query: asked.query,
+        knn: asked.knn,
         post_filter: asked.post_filter,
         min_score: asked.min_score,
         indices_boost: asked.indices_boost,

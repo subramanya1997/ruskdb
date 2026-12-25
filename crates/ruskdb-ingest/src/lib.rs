@@ -11,16 +11,16 @@ mod rehearsal;
 mod scripted;
 mod update;
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use parking_lot::Mutex;
-use ruskdb_common::{Error, Mapping, Problem, Result};
+use ruskdb_common::{Error, NewFields, Problem, Result};
 use ruskdb_metastore::{Access, Manifest, Metastore, SplitMeta};
-use ruskdb_split::{Built, DocMapper, Identity, NewFields, SplitCache};
+use ruskdb_split::{Built, DocMapper, Identity, SplitCache, Tally};
 use ruskdb_storage::Storage;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -305,7 +305,7 @@ pub struct PreparedBatch {
     operations: Vec<indexer::Operation>,
     source_bytes: usize,
     time_range: Option<(i64, i64)>,
-    multi_valued: BTreeSet<String>,
+    tally: Tally,
     /// What the mapping lacks, by the operation that brought it. To be added
     /// before the batch is carried out, which else ignores these fields.
     missing: Vec<(usize, NewFields)>,
@@ -330,14 +330,14 @@ impl PreparedBatch {
             operations: Vec::with_capacity(inputs.len()),
             source_bytes: 0,
             time_range: None,
-            multi_valued: BTreeSet::new(),
+            tally: Tally::default(),
             missing: Vec::new(),
             items: Vec::with_capacity(inputs.len()),
         };
         // Documents often bring the same new fields. It takes one of them to
         // have those added, unless there is no room for all: then each is
         // on its own.
-        let mut found = Mapping::default();
+        let mut found = NewFields::default();
         for (number, input) in inputs.iter().enumerate() {
             // Documents of time series have ids of their own.
             let made_up = || match mapper.series() {
@@ -400,7 +400,7 @@ impl PreparedBatch {
             return Ok(if plain { write } else { indexer::Write::Update }.into());
         }
         let Built { mut doc, vectors, times, missing, identity } =
-            build(&self.mapper, id, &input.raw, &mut self.multi_valued)?;
+            build(&self.mapper, id, &input.raw, &mut self.tally)?;
         // What comes of it depends on the document there is.
         if input.condition.is_some() {
             return Ok(Prepared { missing, identity, ..indexer::Write::Update.into() });
@@ -447,13 +447,13 @@ struct Prepared {
 
 impl From<indexer::Write> for Prepared {
     fn from(write: indexer::Write) -> Self {
-        Self { write, doc: None, missing: NewFields::new(), identity: None }
+        Self { write, doc: None, missing: NewFields::default(), identity: None }
     }
 }
 
 /// What is indexed for a JSON text.
-fn build(mapper: &DocMapper, id: &str, raw: &str, multi_valued: &mut BTreeSet<String>) -> Result<Built> {
-    mapper.build_tracking(id, raw, &parse(raw)?, multi_valued)
+fn build(mapper: &DocMapper, id: &str, raw: &str, tally: &mut Tally) -> Result<Built> {
+    mapper.build_tracking(id, raw, &parse(raw)?, tally)
 }
 
 /// Times documents are prepared for an index that is deleted and recreated
@@ -693,16 +693,8 @@ impl IngestService {
         batch: PreparedBatch,
         together: Option<&Together>,
     ) -> Result<Vec<ItemResult>> {
-        let PreparedBatch {
-            mapper,
-            inputs,
-            operations,
-            source_bytes,
-            time_range,
-            multi_valued,
-            mut items,
-            ..
-        } = batch;
+        let PreparedBatch { mapper, inputs, operations, source_bytes, time_range, tally, mut items, .. } =
+            batch;
         if operations.is_empty() {
             return Ok(items);
         }
@@ -724,7 +716,7 @@ impl IngestService {
             inputs,
             source_bytes,
             time_range,
-            multi_valued,
+            multi_valued: tally.multi_valued,
             together: together.cloned(),
             ack,
         };
@@ -753,7 +745,7 @@ impl IngestService {
                     let why = format!("document already exists (current version [{}])", done.version);
                     // Ids of time series say little to who reads the error.
                     let known_as = given.as_ref().and_then(|(mapper, inputs)| {
-                        let built = build(mapper, &item.id, &inputs[number].raw, &mut BTreeSet::new());
+                        let built = build(mapper, &item.id, &inputs[number].raw, &mut Tally::default());
                         Some(format!("{}][{}", item.id, built.ok()?.identity?.name()))
                     });
                     Some(publish::conflict(index, &uuid, known_as.as_deref().unwrap_or(&item.id), why))

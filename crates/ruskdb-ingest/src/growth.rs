@@ -3,9 +3,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use ruskdb_common::{Error, Problem, Result};
+use ruskdb_common::{Error, NewFields, Problem, Result};
 use ruskdb_metastore::{Access, Manifest, Metastore};
-use ruskdb_split::{DocMapper, NewFields};
+use ruskdb_split::DocMapper;
 
 use crate::publish::recreated;
 
