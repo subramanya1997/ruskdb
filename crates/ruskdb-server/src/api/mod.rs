@@ -1,15 +1,34 @@
 //! The REST API: an Elasticsearch-compatible subset plus a few `/_ruskdb`
 //! endpoints for operations and benchmarking.
 
+mod aliases;
+mod analyze;
+mod asked;
 mod bulk;
+mod cat;
+mod cluster;
+mod conditions;
 mod documents;
 mod error;
 mod index;
 mod keys;
+mod maintain;
+mod manage;
+mod msearch;
+mod nodes;
+mod options;
+mod resolve;
 mod search;
+mod setting_rules;
+pub(crate) mod settings;
+mod shape;
+mod shards;
+mod stats;
+mod templates;
+mod tree;
 
 use axum::extract::DefaultBodyLimit;
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use ruskdb_common::{Error, Result};
 use serde_json::{Value, json};
@@ -25,15 +44,16 @@ const MAX_BODY_BYTES: usize = 512 << 20;
 
 pub fn router(node: Node) -> Router {
     Router::new()
-        .route("/", get(info))
-        .route("/_cluster/health", get(health))
-        .route("/_cat/indices", get(index::cat_indices))
+        .route("/", get(nodes::info))
+        .merge(about_the_cluster())
+        .merge(tables())
+        .route("/_analyze", get(analyze::analyze).post(analyze::analyze))
         .route("/_bulk", post(bulk::bulk).put(bulk::bulk))
         .route("/_mget", get(documents::mget_all).post(documents::mget_all))
         .route("/_search", get(search::search_all).post(search::search_all))
         .route("/_count", get(search::count_all).post(search::count_all))
-        .route("/_msearch", get(search::msearch_all).post(search::msearch_all))
-        .route("/{index}/_msearch", get(search::msearch).post(search::msearch))
+        .route("/_msearch", get(msearch::msearch_all).post(msearch::msearch_all))
+        .route("/{index}/_msearch", get(msearch::msearch).post(msearch::msearch))
         .route("/_ruskdb/stats", get(storage_stats))
         .route("/_ruskdb/cache/clear", post(clear_caches))
         .route("/_ruskdb/cache/warm", post(warm_caches))
@@ -43,6 +63,7 @@ pub fn router(node: Node) -> Router {
         .route("/{index}/_suggest", get(keys::suggest).post(keys::suggest))
         .route("/{index}/_disk_usage", get(keys::disk_usage))
         .route("/{index}", get(index::get_index).put(index::create_index).delete(index::delete_index))
+        .route("/{index}/_analyze", get(analyze::analyze_in).post(analyze::analyze_in))
         .route("/{index}/_bulk", post(bulk::bulk_into).put(bulk::bulk_into))
         .route("/{index}/_doc", post(documents::index))
         .route(
@@ -58,8 +79,82 @@ pub fn router(node: Node) -> Router {
         .route("/{index}/_mget", get(documents::mget).post(documents::mget))
         .route("/{index}/_search", get(search::search).post(search::search))
         .route("/{index}/_count", get(search::count).post(search::count))
-        .route("/{index}/_stats", get(index::index_stats))
-        .route("/{index}/_forcemerge", post(index::force_merge))
+        .route("/_stats", get(stats::all))
+        .route("/_stats/{metrics}", get(stats::all_metrics))
+        .route("/{index}/_stats", get(stats::of_index))
+        .route("/{index}/_stats/{metrics}", get(stats::of_index_metrics))
+        .route("/_segments", get(shards::segments_all))
+        .route("/{index}/_segments", get(shards::segments))
+        .route("/_recovery", get(shards::recovery_all))
+        .route("/{index}/_recovery", get(shards::recovery))
+        .route("/_shard_stores", get(shards::shard_stores_all))
+        .route("/{index}/_shard_stores", get(shards::shard_stores))
+        .route("/_mapping", get(index::get_mapping_all))
+        .route(
+            "/{index}/_mapping",
+            get(index::get_mapping).put(manage::put_mapping).post(manage::put_mapping),
+        )
+        .route("/_mapping/field/{fields}", get(resolve::field_mapping_all))
+        .route("/{index}/_mapping/field/{fields}", get(resolve::field_mapping))
+        .route("/_settings", get(index::get_settings_all).put(manage::put_settings_all))
+        .route("/_settings/{names}", get(index::get_some_settings_all))
+        .route("/{index}/_settings", get(index::get_settings).put(manage::put_settings))
+        .route("/{index}/_settings/{names}", get(index::get_some_settings))
+        .route("/{index}/_open", post(manage::open))
+        .route("/{index}/_close", post(manage::close))
+        .route("/{index}/_block/{block}", put(manage::add_block).delete(manage::remove_block))
+        .route("/_resolve/index/{name}", get(resolve::resolve_index).post(resolve::resolve_index))
+        .route("/_aliases", post(aliases::update_aliases))
+        .route("/_alias", get(aliases::get_all))
+        .route("/_alias/{name}", get(aliases::get_by_name))
+        .route("/{index}/_alias", get(aliases::get_of_index))
+        .route(
+            "/{index}/_alias/{name}",
+            get(aliases::get_of_index_by_name)
+                .put(aliases::put_alias)
+                .post(aliases::put_alias)
+                .delete(aliases::delete_alias),
+        )
+        .route(
+            "/{index}/_aliases/{name}",
+            put(aliases::put_alias).post(aliases::put_alias).delete(aliases::delete_alias),
+        )
+        .route("/_index_template", get(templates::get_index_templates))
+        .route(
+            "/_index_template/{name}",
+            get(templates::get_index_template)
+                .put(templates::put_index_template)
+                .post(templates::put_index_template)
+                .delete(templates::delete_index_template),
+        )
+        .route("/_index_template/_simulate", post(templates::simulate_new_template))
+        .route("/_index_template/_simulate/{name}", post(templates::simulate_template))
+        .route("/_index_template/_simulate_index/{index}", post(templates::simulate_index))
+        .route("/_component_template", get(templates::get_component_templates))
+        .route(
+            "/_component_template/{name}",
+            get(templates::get_component_template)
+                .put(templates::put_component_template)
+                .post(templates::put_component_template)
+                .delete(templates::delete_component_template),
+        )
+        .route("/_template", get(templates::get_legacy_templates))
+        .route(
+            "/_template/{name}",
+            get(templates::get_legacy_template)
+                .put(templates::put_legacy_template)
+                .post(templates::put_legacy_template)
+                .delete(templates::delete_legacy_template),
+        )
+        .route("/_refresh", get(maintain::refresh_all).post(maintain::refresh_all))
+        .route("/{index}/_refresh", get(maintain::refresh).post(maintain::refresh))
+        .route("/_flush", get(maintain::flush_all).post(maintain::flush_all))
+        .route("/{index}/_flush", get(maintain::flush).post(maintain::flush))
+        .route("/_forcemerge", post(maintain::force_merge_all))
+        .route("/{index}/_forcemerge", post(maintain::force_merge))
+        .route("/_cache/clear", post(maintain::clear_cache_all))
+        .route("/{index}/_cache/clear", post(maintain::clear_cache))
+        .layer(axum::middleware::from_fn(shape::shape))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         // Bodies sent with `Content-Encoding: gzip` or `zstd`. JSON shrinks
         // about tenfold, which matters when the client's uplink is the
@@ -72,8 +167,64 @@ pub fn router(node: Node) -> Router {
             tower_http::compression::CompressionLayer::new().quality(tower_http::CompressionLevel::Fastest),
         )
         .layer(axum::middleware::from_fn_with_state(node.clone(), crate::auth::require_key))
+        .layer(axum::middleware::map_response_with_state(node.clone(), name_product))
         .layer(axum::middleware::from_fn(crate::logging::access_log))
         .with_state(node)
+}
+
+fn about_the_cluster() -> Router<Node> {
+    Router::new()
+        .route("/_cluster/health", get(cluster::health))
+        .route("/_cluster/health/{index}", get(cluster::health_of_indexes))
+        .route("/_cluster/settings", get(cluster::get_settings).put(cluster::put_settings))
+        .route("/_cluster/state", get(cluster::state))
+        .route("/_cluster/state/{metrics}", get(cluster::state_metrics))
+        .route("/_cluster/state/{metrics}/{index}", get(cluster::state_of_indexes))
+        .route("/_cluster/stats", get(cluster::stats))
+        .route("/_cluster/pending_tasks", get(cluster::pending_tasks))
+        .route("/_nodes", get(nodes::all))
+        .route("/_nodes/{names}", get(nodes::some))
+        .route("/_nodes/{names}/{parts}", get(nodes::some_parts))
+        .route("/_nodes/stats", get(nodes::stats))
+        .route("/_nodes/stats/{metrics}", get(nodes::stats_metrics))
+        .route("/_nodes/stats/{metrics}/{of_indexes}", get(nodes::stats_index_metrics))
+        .route("/_nodes/{names}/stats", get(nodes::stats_of))
+        .route("/_nodes/{names}/stats/{metrics}", get(nodes::stats_of_metrics))
+        .route("/_nodes/{names}/stats/{metrics}/{of_indexes}", get(nodes::stats_of_index_metrics))
+        .route("/_tasks", get(nodes::tasks))
+        .route("/_tasks/_cancel", post(nodes::cancel_tasks))
+        .route("/_tasks/{id}", get(nodes::task))
+        .route("/_tasks/{id}/_cancel", post(nodes::task))
+}
+
+fn tables() -> Router<Node> {
+    Router::new()
+        .route("/_cat", get(cat::list))
+        .route("/_cat/aliases", get(cat::aliases))
+        .route("/_cat/aliases/{names}", get(cat::aliases_called))
+        .route("/_cat/allocation", get(cat::allocation))
+        .route("/_cat/component_templates", get(cat::component_templates))
+        .route("/_cat/component_templates/{name}", get(cat::component_templates_called))
+        .route("/_cat/count", get(cat::count))
+        .route("/_cat/count/{index}", get(cat::count_of))
+        .route("/_cat/fielddata", get(cat::fielddata))
+        .route("/_cat/health", get(cat::health))
+        .route("/_cat/indices", get(cat::indices))
+        .route("/_cat/indices/{index}", get(cat::indices_of))
+        .route("/_cat/master", get(cat::master))
+        .route("/_cat/nodeattrs", get(cat::node_attributes))
+        .route("/_cat/nodes", get(cat::nodes))
+        .route("/_cat/pending_tasks", get(cat::pending_tasks))
+        .route("/_cat/plugins", get(cat::plugins))
+        .route("/_cat/recovery", get(cat::recovery))
+        .route("/_cat/recovery/{index}", get(cat::recovery_of))
+        .route("/_cat/segments", get(cat::segments))
+        .route("/_cat/segments/{index}", get(cat::segments_of))
+        .route("/_cat/shards", get(cat::shards))
+        .route("/_cat/shards/{index}", get(cat::shards_of))
+        .route("/_cat/tasks", get(cat::tasks))
+        .route("/_cat/templates", get(cat::templates))
+        .route("/_cat/templates/{name}", get(cat::templates_called))
 }
 
 /// Parses a request body that may legitimately be empty.
@@ -84,19 +235,16 @@ pub(crate) fn json_body(body: &[u8]) -> Result<Value> {
     serde_json::from_slice(body).map_err(|e| Error::invalid(format!("malformed JSON body: {e}")))
 }
 
-/// Mirrors the shape of Elasticsearch's root endpoint so clients can probe it.
-async fn info(axum::extract::State(node): axum::extract::State<Node>) -> Json<Value> {
-    Json(json!({
-        "auth_required": node.auth.is_some(),
-        "name": "ruskdb",
-        "cluster_name": "ruskdb",
-        "version": { "number": env!("CARGO_PKG_VERSION"), "build_flavor": "ruskdb" },
-        "tagline": "Search on object storage",
-    }))
-}
-
-async fn health() -> Json<Value> {
-    Json(json!({ "cluster_name": "ruskdb", "status": "green", "number_of_nodes": 1 }))
+/// Clients of Elasticsearch look for its name in every response.
+async fn name_product(
+    axum::extract::State(node): axum::extract::State<Node>,
+    mut response: axum::response::Response,
+) -> axum::response::Response {
+    if node.config.es_compatible_info {
+        let name = axum::http::HeaderValue::from_static("Elasticsearch");
+        response.headers_mut().insert("x-elastic-product", name);
+    }
+    response
 }
 
 /// Object-store request counters since the node started, and what the

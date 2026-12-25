@@ -23,6 +23,8 @@ use tantivy::query::{Bm25Weight, EmptyScorer, EnableScoring, Explanation, Query,
 use tantivy::schema::IndexRecordOption;
 use tantivy::{DocId, DocSet, Score, SegmentReader, TantivyError, Term};
 
+use crate::query::similarity::{FieldStats, with_field_stats};
+
 /// Where a term's postings are in a segment, or that it has none.
 static POSTINGS: LazyLock<moka::sync::Cache<(SegmentId, Term), Option<TermInfo>>> =
     LazyLock::new(|| moka::sync::Cache::builder().max_capacity(2_000_000).build());
@@ -52,10 +54,12 @@ impl Query for CachedTermQuery {
     fn weight(&self, enable_scoring: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
         let (similarity, scoring) = match enable_scoring {
             EnableScoring::Enabled { .. } if !self.always => {
-                return TermQuery::new(self.term.clone(), self.option).weight(enable_scoring);
+                let query = TermQuery::new(self.term.clone(), self.option);
+                return with_field_stats(enable_scoring, self.term.field(), |scoring| query.weight(scoring));
             }
-            EnableScoring::Enabled { statistics_provider, .. } => {
-                (Bm25Weight::for_terms(statistics_provider, std::slice::from_ref(&self.term))?, true)
+            EnableScoring::Enabled { searcher, statistics_provider } => {
+                let stats = FieldStats::new(searcher, statistics_provider, self.term.field())?;
+                (Bm25Weight::for_terms(&stats, std::slice::from_ref(&self.term))?, true)
             }
             // Never read: without scoring only the documents matter.
             EnableScoring::Disabled { .. } => (Bm25Weight::for_one_term_without_explain(1, 1, 1.0), false),

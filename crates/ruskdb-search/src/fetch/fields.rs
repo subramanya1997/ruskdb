@@ -1,0 +1,142 @@
+//! `fields`: values as the source has them, in the form the mapping gives
+//! them.
+
+use ruskdb_common::{Kind, Problem, Result, glob};
+use ruskdb_split::{MappedField, Scalar, ip_text};
+use serde_json::{Map, Value};
+
+use super::columns::{Format, date_format, parse_date_format, show_date};
+use super::document::Document;
+use crate::request::FieldAsked;
+use crate::response::single;
+use crate::service::QueryContext;
+
+/// Which fields to take from the source, and how to write them.
+#[derive(Debug, Default)]
+pub(crate) struct FieldPlan {
+    mapped: Vec<(String, Format)>,
+    /// Metadata, by name.
+    pub system: Vec<String>,
+    /// Patterns for what is not mapped.
+    unmapped: Vec<String>,
+}
+
+/// Metadata that can be asked for like a field.
+const READABLE: &[&str] = &["_id", "_ignored", "_index", "_routing", "_version"];
+const INTERNAL: &[&str] = &["_field_names", "_primary_term", "_seq_no", "_source"];
+
+impl FieldPlan {
+    pub fn resolve(asked: &[FieldAsked], ctx: &QueryContext) -> Result<Self> {
+        let mut plan = Self::default();
+        let fails = |name: &str, why: String| {
+            let cause = Problem::bad("illegal_argument_exception", why.clone());
+            Problem::bad("illegal_argument_exception", format!("error fetching [{name}]: {why}"))
+                .because(cause)
+        };
+        for asked in asked {
+            let name = asked.name.as_str();
+            if INTERNAL.contains(&name) {
+                let why = format!("Cannot fetch values for internal field [{name}].");
+                return Err(fails(name, why).into());
+            }
+            if READABLE.contains(&name) {
+                plan.system.push(name.to_string());
+                continue;
+            }
+            for field in ctx.builder.mapper().matching(name) {
+                let name = &field.name;
+                let is_date = matches!(field.kind, Kind::Date | Kind::DateNanos);
+                let format = match &asked.format {
+                    None if is_date => Format::Date(date_format(ctx, name, field.kind)?),
+                    None => Format::Plain,
+                    Some(pattern) if is_date => Format::Date(parse_date_format(pattern)?),
+                    Some(_) => {
+                        let kind = field.kind.name();
+                        let why = format!("Field [{name}] of type [{kind}] doesn't support formats.");
+                        return Err(fails(&asked.name, why).into());
+                    }
+                };
+                // Of several requests for a field, the last one counts.
+                plan.mapped.retain(|(known, _)| known != name);
+                plan.mapped.push((name.clone(), format));
+            }
+            if asked.include_unmapped {
+                plan.unmapped.push(asked.name.clone());
+            }
+        }
+        Ok(plan)
+    }
+
+    /// Whether the source has to be read.
+    pub fn reads_source(&self) -> bool {
+        !self.mapped.is_empty() || !self.unmapped.is_empty()
+    }
+
+    /// The values of the fields, and those that were left out of the index.
+    pub fn read(
+        &self,
+        document: &Document<'_>,
+        ctx: &QueryContext,
+    ) -> (Map<String, Value>, Map<String, Value>) {
+        let mapper = ctx.builder.mapper();
+        let (mut found, mut ignored) = (Map::new(), Map::new());
+        for (name, format) in &self.mapped {
+            let Some(field) = mapper.mapped(name) else { continue };
+            let (mut values, mut left_out) = (Vec::new(), Vec::new());
+            let sources = std::iter::once(field.source.as_str()).chain(ctx.copied_to(name));
+            for value in sources.flat_map(|source| document.values(source)) {
+                match field.taken(value) {
+                    Ok(Some(scalar)) => values.push(shown(field, scalar, format)),
+                    Ok(None) => {}
+                    Err(_) => left_out.push(value.clone()),
+                }
+            }
+            if !values.is_empty() {
+                found.insert(name.clone(), Value::Array(values));
+            }
+            if !left_out.is_empty() {
+                ignored.insert(name.clone(), Value::Array(left_out));
+            }
+        }
+        if !self.unmapped.is_empty() {
+            for (key, value) in document.top() {
+                self.unmapped(key, value, ctx, &mut found);
+            }
+        }
+        (found, ignored)
+    }
+
+    fn unmapped(&self, path: &str, value: &Value, ctx: &QueryContext, found: &mut Map<String, Value>) {
+        match value {
+            Value::Object(object) => {
+                for (key, value) in object {
+                    self.unmapped(&format!("{path}.{key}"), value, ctx, found);
+                }
+            }
+            Value::Array(items) => items.iter().for_each(|item| self.unmapped(path, item, ctx, found)),
+            Value::Null => {}
+            value if ctx.builder.mapper().mapped(path).is_none() => {
+                if self.unmapped.iter().any(|pattern| glob(pattern, path))
+                    && let Value::Array(values) =
+                        found.entry(path).or_insert_with(|| Value::Array(Vec::new()))
+                {
+                    values.push(value.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn shown(field: &MappedField, scalar: Scalar, format: &Format) -> Value {
+    match scalar {
+        Scalar::Text(text) => text.into(),
+        Scalar::Long(n) => n.into(),
+        Scalar::UnsignedLong(n) => n.into(),
+        Scalar::Double(n) if matches!(field.kind, Kind::Float | Kind::HalfFloat) => single(n as f32),
+        Scalar::Double(n) => n.into(),
+        Scalar::Boolean(b) => b.into(),
+        Scalar::Date(nanos) => show_date(nanos, format),
+        Scalar::Ip(ip) => ip_text(ip).into(),
+    }
+}

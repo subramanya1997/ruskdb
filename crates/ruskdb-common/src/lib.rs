@@ -2,89 +2,24 @@
 //!
 //! Everything other crates need to agree on lives here, and nothing else.
 
-use std::collections::BTreeMap;
+mod error;
+mod glob;
+mod kind;
+mod mapping;
+mod routing;
+
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashSet};
+use std::fmt::Write;
 
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
-pub type Result<T, E = Error> = std::result::Result<T, E>;
-
-#[derive(Clone, Debug, thiserror::Error)]
-pub enum Error {
-    #[error("{0} not found")]
-    NotFound(String),
-    #[error("{0} already exists")]
-    AlreadyExists(String),
-    #[error("{0}")]
-    InvalidRequest(String),
-    /// No valid credentials were presented.
-    #[error("{0}")]
-    Unauthorized(String),
-    /// The credentials are valid but do not allow the action.
-    #[error("{0}")]
-    Forbidden(String),
-    /// The state of the index does not allow it (any more): a document that
-    /// was to be created exists, or a concurrent writer got there first.
-    #[error("{0}")]
-    Conflict(String),
-    /// Nothing is wrong with the request; it may succeed when repeated.
-    #[error("{0}")]
-    Unavailable(String),
-    #[error("storage: {0}")]
-    Storage(String),
-    #[error("index: {0}")]
-    Index(String),
-    #[error("internal: {0}")]
-    Internal(String),
-}
-
-impl Error {
-    pub fn invalid(msg: impl Into<String>) -> Self {
-        Error::InvalidRequest(msg.into())
-    }
-    pub fn internal(msg: impl std::fmt::Display) -> Self {
-        Error::Internal(msg.to_string())
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum FieldType {
-    /// Tokenized, scored full text.
-    Text,
-    /// Exact-match string, usable for sorting and aggregations.
-    Keyword,
-    #[serde(alias = "integer", alias = "short", alias = "byte")]
-    Long,
-    #[serde(alias = "float")]
-    Double,
-    Boolean,
-    /// RFC 3339 string or epoch milliseconds.
-    Date,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct FieldMapping {
-    #[serde(rename = "type")]
-    pub field_type: FieldType,
-    /// For text: the analyzer documents are indexed with, and queries are
-    /// analyzed with unless `search_analyzer` names another.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub analyzer: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub search_analyzer: Option<String>,
-    /// For keyword: applied to values and to query terms.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub normalizer: Option<String>,
-    /// The same value indexed in other ways, queried as `field.name`.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub fields: BTreeMap<String, FieldMapping>,
-}
-
-impl FieldMapping {
-    pub fn new(field_type: FieldType) -> Self {
-        Self { field_type, analyzer: None, search_analyzer: None, normalizer: None, fields: BTreeMap::new() }
-    }
-}
+pub use error::{Error, FailedShard, Problem, Result};
+pub use glob::glob;
+pub use kind::{FieldType, Kind, mapping_error};
+pub use mapping::{Dynamic, FieldMapping, Leaf, METADATA, Mapping, java_text};
+pub use routing::Routing;
 
 /// The `analysis` section of index settings, in Elasticsearch's shape. The
 /// definitions are kept as written and built by `ruskdb-analysis`.
@@ -108,13 +43,6 @@ impl AnalysisConfig {
     }
 }
 
-/// Field name to type, in Elasticsearch's `{"properties": {...}}` shape.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct Mapping {
-    #[serde(default)]
-    pub properties: BTreeMap<String, FieldMapping>,
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct IndexConfig {
     pub name: String,
@@ -125,16 +53,43 @@ pub struct IndexConfig {
     /// How splits are laid out. An index keeps the format it was created
     /// with, since its splits are merged with each other. 1: the original.
     /// 2: documents compressed with zstd in larger blocks, keywords without
-    /// length norms, keyword sub-fields without columns.
+    /// length norms, keyword sub-fields without columns. 3: mappings that
+    /// grow, with fields kept in `field_order`; columns for keyword
+    /// sub-fields; fields for what is known about a document besides its
+    /// source.
     #[serde(default = "original_format")]
     pub format: u32,
     /// Analyzers the mapping may name.
     #[serde(default, skip_serializing_if = "AnalysisConfig::is_empty")]
     pub analysis: AnalysisConfig,
+    /// Every field that holds values in the order they came to the mapping,
+    /// which is their order in a split. New ones go to the end, so an older
+    /// split differs from a newer one only in having fewer. Unused before
+    /// format 3, where they are ordered by name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub field_order: Vec<String>,
+    /// Settings as they were given, by their full name without `index.`.
+    /// `analysis` is not among them.
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub settings: Map<String, Value>,
+    #[serde(default)]
+    pub created_at_ms: u64,
+    /// Neither read nor written until it is opened again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub closed: bool,
 }
 
 /// The format given to new indexes.
-pub const CURRENT_FORMAT: u32 = 2;
+pub const CURRENT_FORMAT: u32 = 3;
+
+/// Fields an index may have unless its settings say otherwise.
+const MAX_FIELDS: u64 = 1000;
+
+/// Objects within objects, unless the index says otherwise.
+const MAX_DEPTH: u64 = 20;
+
+/// Largest the full names of all fields may be together.
+const MAX_NAMES_BYTES: usize = 4 << 20;
 
 fn original_format() -> u32 {
     1
@@ -149,16 +104,9 @@ impl IndexConfig {
             )));
         }
         validate_index_name(&self.name)?;
-        for name in self.mapping.properties.keys() {
-            if name.is_empty() || name.starts_with('_') {
-                return Err(Error::invalid(format!(
-                    "invalid field name [{name}]: must be non-empty and not start with '_'"
-                )));
-            }
-        }
         if let Some(ts) = &self.timestamp_field {
-            match self.mapping.properties.get(ts) {
-                Some(f) if f.field_type == FieldType::Date => {}
+            match self.mapping.get(ts) {
+                Some(f) if f.kind.field_type() == Some(FieldType::Date) => {}
                 _ => {
                     return Err(Error::invalid(format!(
                         "timestamp_field [{ts}] must be a mapped date field"
@@ -168,22 +116,230 @@ impl IndexConfig {
         }
         Ok(())
     }
+
+    /// Whether fields can be added to the mapping.
+    pub fn can_grow(&self) -> bool {
+        self.format >= 3
+    }
+
+    /// What becomes of unmapped fields where the mapping does not say.
+    pub fn dynamic(&self) -> Dynamic {
+        let default = if self.can_grow() { Dynamic::True } else { Dynamic::False };
+        self.mapping.dynamic().unwrap_or(default)
+    }
+
+    /// Gives fields that have no place in the order yet one at its end. To be
+    /// called whenever the mapping has changed.
+    pub fn settle(&mut self) {
+        if !self.can_grow() {
+            return;
+        }
+        let known: HashSet<&str> = self.field_order.iter().map(String::as_str).collect();
+        let new: Vec<String> = self.mapping.leaves().into_iter().map(|leaf| leaf.path).collect();
+        let new: Vec<String> = new.into_iter().filter(|path| !known.contains(path.as_str())).collect();
+        self.field_order.extend(new);
+    }
+
+    /// A setting that is a number, however it was written.
+    fn number(&self, name: &str) -> Option<u64> {
+        let value = self.settings.get(name)?;
+        value.as_u64().or_else(|| value.as_str().and_then(|text| text.parse().ok()))
+    }
+
+    /// Whether a setting that is on or off is on.
+    pub fn is_set(&self, setting: &str) -> bool {
+        match self.settings.get(setting) {
+            Some(Value::String(value)) => value == "true",
+            Some(value) => value == &Value::Bool(true),
+            None => false,
+        }
+    }
+
+    /// Whether patterns pass it over.
+    pub fn is_hidden(&self) -> bool {
+        self.is_set("hidden")
+    }
+
+    pub fn max_fields(&self) -> u64 {
+        self.number("mapping.total_fields.limit").unwrap_or(MAX_FIELDS)
+    }
+
+    /// Objects that may be in the lists of one document.
+    pub fn max_listed_objects(&self) -> u64 {
+        // Indexes from before there was a limit keep taking what they took.
+        let usual = if self.format >= 3 { 50_000 } else { u64::MAX };
+        self.number("mapping.array_objects.limit").unwrap_or(usual)
+    }
+
+    /// Characters that the name of a field may have, if that is limited.
+    pub fn max_name(&self) -> Option<u64> {
+        self.number("mapping.field_name_length.limit")
+    }
+
+    /// Objects within objects that a mapping may have, with the field in the
+    /// innermost.
+    pub fn max_depth(&self) -> u64 {
+        self.number("mapping.depth.limit").unwrap_or(MAX_DEPTH).min(mapping::DEEPEST as u64)
+    }
+
+    /// Refuses a mapping that is too deep or has names that are too long. To
+    /// be called for what is given, not for what there is already: the limits
+    /// may have been others then.
+    pub fn check_shape(&self, mapping: &Mapping) -> Result<()> {
+        fn check(fields: &BTreeMap<String, FieldMapping>, max: u64) -> Result<()> {
+            for (name, field) in fields {
+                if name_length(name) > max {
+                    let problem = name_too_long(name, max);
+                    let reason = format!("Failed to parse mapping: {}", problem.reason);
+                    return Err(Problem::bad("mapper_parsing_exception", reason).because(problem).into());
+                }
+                check(&field.properties, max)?;
+                check(&field.fields, max)?;
+            }
+            Ok(())
+        }
+        if mapping.depth() as u64 > self.max_depth() {
+            return Err(mapping::in_mapping(mapping::too_deep(self.max_depth())));
+        }
+        self.max_name().map_or(Ok(()), |max| check(&mapping.properties, max))
+    }
+
+    /// Whether fields with longer names are left out where they are not
+    /// mapped, rather than refused.
+    pub fn ignores_long_names(&self) -> bool {
+        self.is_set("mapping.field_name_length.ignore_dynamic_beyond_limit")
+    }
+
+    /// Adds `new` to the mapping. Returns whether that changed anything.
+    pub fn grow(&mut self, new: &Mapping) -> Result<bool> {
+        self.check_shape(new)?;
+        let mut mapping = self.mapping.clone();
+        mapping.merge(new)?;
+        if mapping == self.mapping {
+            return Ok(false);
+        }
+        self.replace_mapping(mapping).map(|()| true)
+    }
+
+    /// Adds fields found in documents, unless they have been added in the
+    /// meantime. Returns whether that changed anything.
+    pub fn discover(&mut self, fields: &BTreeMap<String, FieldMapping>) -> Result<bool> {
+        if !self.mapping.lacks(fields) {
+            return Ok(false);
+        }
+        let mut mapping = self.mapping.clone();
+        mapping.add_missing(fields);
+        self.replace_mapping(mapping).map(|()| true)
+    }
+
+    fn replace_mapping(&mut self, mapping: Mapping) -> Result<()> {
+        if !self.can_grow() {
+            return Err(Error::invalid(format!(
+                "index [{}] was created by a version of RuskDB whose mappings cannot change; load its documents \
+                 into a new index",
+                self.name
+            )));
+        }
+        let limit = self.max_fields();
+        if mapping.num_fields() > self.mapping.num_fields() && mapping.num_fields() as u64 > limit {
+            let reason = format!("Limit of total fields [{limit}] has been exceeded");
+            return Err(Problem::bad("illegal_argument_exception", reason).into());
+        }
+        // The mapping is written anew with each commit, and every node holds
+        // it. Elasticsearch has no such limit.
+        let names = |mapping: &Mapping| mapping.leaves().iter().map(|leaf| leaf.path.len()).sum::<usize>();
+        let now = names(&mapping);
+        if now > MAX_NAMES_BYTES && now > names(&self.mapping) {
+            let most = MAX_NAMES_BYTES >> 20;
+            let reason = format!("The names of all fields together are longer than {most} MiB");
+            return Err(Problem::bad("illegal_argument_exception", reason).into());
+        }
+        self.mapping = mapping;
+        self.settle();
+        Ok(())
+    }
+}
+
+/// The length of a name, counted the way Java does.
+pub fn name_length(name: &str) -> u64 {
+    name.encode_utf16().count() as u64
+}
+
+pub fn name_too_long(name: &str, max: u64) -> Problem {
+    let reason = format!("Field name [{name}] is longer than the limit of [{max}] characters");
+    Problem::bad("mapper_parsing_exception", reason)
+}
+
+/// As much as file systems let a folder have.
+const LONGEST_FOLDER: usize = 255;
+
+/// The folder that holds the files of an index, in the bucket and on disk.
+/// Letters, digits, `-`, `_` and `.` stand for themselves and every other
+/// byte is written as `=` and two hexadecimal digits. Two names never get the
+/// same folder, not even where case or Unicode normalization make no
+/// difference.
+pub fn index_folder(name: &str) -> Cow<'_, str> {
+    let is_plain = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.');
+    if name.bytes().all(is_plain) {
+        return Cow::Borrowed(name);
+    }
+    let mut out = String::with_capacity(name.len() * 3);
+    for b in name.bytes() {
+        match is_plain(b) {
+            true => out.push(b.into()),
+            false => {
+                let _ = write!(out, "={b:02x}");
+            }
+        }
+    }
+    Cow::Owned(out)
+}
+
+/// The index whose files are in a folder, if it is one of an index.
+pub fn index_in_folder(folder: &str) -> Option<String> {
+    let mut bytes = Vec::with_capacity(folder.len());
+    let mut parts = folder.split('=');
+    bytes.extend_from_slice(parts.next()?.as_bytes());
+    for part in parts {
+        let digits = part.get(..2)?;
+        bytes.push(u8::from_str_radix(digits, 16).ok()?);
+        bytes.extend_from_slice(&part.as_bytes()[2..]);
+    }
+    let name = String::from_utf8(bytes).ok()?;
+    // Only as it would have been written.
+    (index_folder(&name) == folder && validate_index_name(&name).is_ok()).then_some(name)
 }
 
 pub fn validate_index_name(name: &str) -> Result<()> {
-    let ok = !name.is_empty()
-        && name.len() <= 255
-        && !name.starts_with(['_', '-', '.'])
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.'));
-    if ok {
-        Ok(())
+    const REFUSED: &str = r#" "*,/<>?\|"#;
+    let must = if name.is_empty() {
+        "must not be empty".to_string()
+    } else if name.chars().any(|c| REFUSED.contains(c)) {
+        let refused = REFUSED.chars().map(|c| format!("'{c}'")).collect::<Vec<_>>().join(",");
+        format!("must not contain the following characters [{refused}]")
+    } else if let Some(c) = name.chars().find(|c| matches!(c, '#' | ':')) {
+        format!("must not contain '{c}'")
+    } else if name.starts_with(['_', '-', '+']) {
+        "must not start with '_', '-', or '+'".into()
+    } else if name.len() > 255 {
+        format!("index name is too long, ({} > 255)", name.len())
+    } else if matches!(name, "." | "..") {
+        "must not be '.' or '..'".into()
+    } else if name.chars().any(char::is_uppercase) {
+        "must be lowercase".into()
+    } else if name.starts_with('.') || name.chars().any(char::is_control) {
+        // Stricter than Elasticsearch, where these names belong to the
+        // system.
+        "must not start with '.' or contain control characters".into()
+    } else if index_folder(name).len() > LONGEST_FOLDER {
+        format!("index name is too long, it takes more than {LONGEST_FOLDER} bytes to write in ASCII")
     } else {
-        Err(Error::invalid(format!(
-            "invalid index name [{name}]: use lowercase letters, digits, '-', '_', '.'"
-        )))
-    }
+        return Ok(());
+    };
+    Err(Problem::bad("invalid_index_name_exception", format!("Invalid index name [{name}], {must}"))
+        .with("index_uuid", "_na_")
+        .with("index", name)
+        .into())
 }
 
 #[cfg(test)]
@@ -196,52 +352,75 @@ mod tests {
 
     #[test]
     fn index_names() {
-        for good in ["logs", "logs-2026.11.30", "a", "my_index1"] {
+        for (good, folder) in [
+            ("logs", "logs"),
+            ("logs-2026.11.30", "logs-2026.11.30"),
+            ("my_index1", "my_index1"),
+            ("test-中", "test-=e4=b8=ad"),
+            // The same to a reader and to some file systems.
+            ("\u{e9}", "=c3=a9"),
+            ("e\u{301}", "e=cc=81"),
+            ("a=2fb", "a=3d2fb"),
+            ("%2e%2e", "=252e=252e"),
+        ] {
             assert!(validate_index_name(good).is_ok(), "{good}");
+            assert_eq!(index_folder(good), folder);
+            assert_eq!(index_in_folder(folder).as_deref(), Some(good));
+        }
+        for other in ["", "..", "a=2Fb", "a=2fb", "a=61", "a=", "a=e4", "é", "Logs", "a=2", "a=+f", "=2e=2e"]
+        {
+            assert_eq!(index_in_folder(other), None, "{other}");
         }
         let too_long = "a".repeat(256);
-        for bad in ["", "Logs", "_logs", "-logs", ".logs", "lo gs", "logs/x", "logs*", too_long.as_str()] {
-            assert!(matches!(validate_index_name(bad), Err(Error::InvalidRequest(_))), "{bad}");
+        let too_long_in_ascii = "中".repeat(29);
+        for bad in [
+            "",
+            "Logs",
+            "É",
+            "_logs",
+            "-logs",
+            ".logs",
+            "..",
+            "lo gs",
+            "logs/x",
+            "logs*",
+            "lo\0gs",
+            "a:b",
+            &too_long,
+            &too_long_in_ascii,
+        ] {
+            assert!(
+                validate_index_name(bad).unwrap_err().to_string().starts_with("Invalid index name"),
+                "{bad}"
+            );
         }
     }
 
     #[test]
-    fn mapping_uses_elasticsearch_shape_and_aliases() {
-        let mapping: Mapping = serde_json::from_value(serde_json::json!({
-            "properties": {
-                "title": { "type": "text" },
-                "tag": { "type": "keyword" },
-                "n": { "type": "integer" },
-                "score": { "type": "float" },
-                "ok": { "type": "boolean" },
-                "at": { "type": "date" },
-            }
-        }))
-        .unwrap();
-        let ty = |name: &str| mapping.properties[name].field_type;
-        assert_eq!(ty("title"), FieldType::Text);
-        assert_eq!(ty("tag"), FieldType::Keyword);
-        assert_eq!(ty("n"), FieldType::Long);
-        assert_eq!(ty("score"), FieldType::Double);
-        assert_eq!(ty("ok"), FieldType::Boolean);
-        assert_eq!(ty("at"), FieldType::Date);
+    fn a_growing_mapping_keeps_the_order_of_its_fields() {
+        let mut index = config(serde_json::json!({
+            "name": "parts", "format": 3,
+            "mapping": { "properties": { "b": { "type": "keyword" }, "d": { "type": "long" } } },
+        }));
+        index.settle();
+        assert_eq!(index.field_order, ["b", "d"]);
+        let more = |json| Mapping::from_request(&serde_json::json!({ "properties": json })).unwrap();
+        assert!(index.grow(&more(serde_json::json!({ "a": { "type": "date" } }))).unwrap());
+        assert!(
+            index
+                .grow(&more(serde_json::json!({ "c.x": { "type": "ip" }, "b": { "type": "keyword" } })))
+                .unwrap()
+        );
+        assert!(!index.grow(&more(serde_json::json!({ "a": { "type": "date" } }))).unwrap());
+        assert_eq!(index.field_order, ["b", "d", "a", "c.x"]);
+        index.settings.insert("mapping.total_fields.limit".into(), "6".into());
+        assert!(index.grow(&more(serde_json::json!({ "z": { "type": "date" } }))).unwrap());
+        let error = index.grow(&more(serde_json::json!({ "y": { "type": "date" } }))).unwrap_err();
+        assert!(error.to_string().contains("Limit of total fields [6]"), "{error}");
 
-        // Aliases normalise on the way out.
-        let out = serde_json::to_value(&mapping).unwrap();
-        assert_eq!(out["properties"]["n"]["type"], "long");
-        assert_eq!(serde_json::from_value::<Mapping>(out).unwrap(), mapping);
-    }
-
-    #[test]
-    fn unknown_field_type_is_rejected() {
-        let result: Result<Mapping, _> =
-            serde_json::from_value(serde_json::json!({ "properties": { "v": { "type": "dense_vector" } } }));
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn empty_mapping_defaults() {
-        assert!(serde_json::from_str::<Mapping>("{}").unwrap().properties.is_empty());
+        let mut old = config(serde_json::json!({ "name": "old", "mapping": {}, "format": 2 }));
+        assert_eq!(old.dynamic(), Dynamic::False);
+        assert!(old.grow(&more(serde_json::json!({ "a": { "type": "date" } }))).is_err());
     }
 
     #[test]
@@ -263,12 +442,6 @@ mod tests {
             "timestamp_field": "ts",
         }));
         assert!(wrong_type.validate().is_err());
-
-        let reserved = config(serde_json::json!({
-            "name": "logs",
-            "mapping": { "properties": { "_id": { "type": "keyword" } } },
-        }));
-        assert!(reserved.validate().is_err());
 
         let bad_name = config(serde_json::json!({ "name": "LOGS", "mapping": {} }));
         assert!(bad_name.validate().is_err());

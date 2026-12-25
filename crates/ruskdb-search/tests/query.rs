@@ -2,7 +2,7 @@
 //! bounds used for split pruning.
 
 use ruskdb_common::Error;
-use ruskdb_search::{QueryBuilder, time_bounds};
+use ruskdb_search::QueryBuilder;
 use ruskdb_split::DocMapper;
 use ruskdb_testkit::logs_config;
 use serde_json::{Value, json};
@@ -11,13 +11,22 @@ fn builder() -> QueryBuilder {
     QueryBuilder::new(DocMapper::new(&logs_config("logs")).unwrap())
 }
 
-fn rejects(dsl: Value, needle: &str) {
-    match builder().build(&dsl) {
-        Err(Error::InvalidRequest(message)) => {
-            assert!(message.contains(needle), "expected [{needle}] in [{message}] for {dsl}")
-        }
-        Err(other) => panic!("expected InvalidRequest for {dsl}, got {other:?}"),
-        Ok(_) => panic!("expected {dsl} to be rejected"),
+/// No document has a value in a field that is not mapped, and nothing is
+/// wrong with looking for one.
+#[test]
+fn unmapped_fields_match_nothing() {
+    let b = builder();
+    for dsl in [
+        json!({ "match": { "nope": "x" } }),
+        json!({ "match_phrase": { "nope": "x y" } }),
+        json!({ "term": { "nope": 1 } }),
+        json!({ "terms": { "nope": [1, 2] } }),
+        json!({ "range": { "nope": { "gte": 1 } } }),
+        json!({ "exists": { "field": "nope" } }),
+        json!({ "query_string": { "query": "a", "fields": ["nope"] } }),
+    ] {
+        let query = b.build(&dsl).unwrap_or_else(|e| panic!("{dsl}: {e}"));
+        assert!(query.is::<tantivy::query::EmptyQuery>(), "{dsl}: {query:?}");
     }
 }
 
@@ -48,7 +57,9 @@ fn accepts_every_supported_clause() {
         json!({ "range": { "latency_ms": { "gt": 1.5 } } }),
         json!({ "range": { "ts": { "gte": "2026-01-01T00:00:00Z", "lte": 1_767_225_600_000i64 } } }),
         json!({ "range": { "level": { "gte": "a", "lte": "f" } } }),
+        json!({ "range": { "message": { "gte": "a", "lt": "b" } } }),
         json!({ "exists": { "field": "status" } }),
+        json!({ "exists": { "field": "message" } }),
         json!({ "bool": {} }),
         json!({ "bool": { "must": { "match_all": {} } } }),
         json!({ "bool": {
@@ -60,6 +71,13 @@ fn accepts_every_supported_clause() {
         } }),
         json!({ "query_string": { "query": "hello AND world" } }),
         json!({ "query_string": { "query": "level:error", "default_field": "message" } }),
+        json!({ "constant_score": { "filter": { "match_all": {} }, "boost": 2, "_name": "all" } }),
+        json!({ "boosting": {
+            "positive": { "match_all": {} }, "negative": { "term": { "ok": true } }, "negative_boost": 0.5,
+        } }),
+        json!({ "regexp": { "level": { "value": "e.*|~w", "flags": "COMPLEMENT", "case_insensitive": true } } }),
+        json!({ "wildcard": { "level": { "wildcard": "e*r?", "rewrite": "top_terms_5" } } }),
+        json!({ "terms": { "ts": ["2026-01-01", 1_767_225_600_000i64], "boost": 2 } }),
         json!({ "simple_query_string": { "query": "hello", "fields": ["message"], "default_operator": "and" } }),
     ] {
         if let Err(error) = b.build(&dsl) {
@@ -70,51 +88,112 @@ fn accepts_every_supported_clause() {
 
 #[test]
 fn rejects_malformed_clauses_with_useful_messages() {
-    rejects(json!({ "span_near": { "message": "x" } }), "unsupported query type [span_near]");
-    rejects(json!({ "fuzzy": { "message": { "value": "x", "fuzziness": 9 } } }), "fuzziness must be");
-    rejects(json!({ "match": { "message": { "query": "x", "boost": -1 } } }), "[boost]");
-    rejects(json!({ "multi_match": { "fields": ["message"] } }), "requires [query]");
-    rejects(json!({ "dis_max": {} }), "[queries] array");
-    rejects(json!({}), "exactly one key");
-    rejects(json!({ "match_all": {}, "term": {} }), "exactly one key");
-    rejects(json!("match_all"), "exactly one key");
-    rejects(json!({ "match": { "nope": "x" } }), "no mapping found for field [nope]");
-    rejects(json!({ "match": { "message": { "operator": "and" } } }), "requires [query]");
-    rejects(json!({ "match": { "message": { "query": "x", "operator": "xor" } } }), "operator");
-    rejects(json!({ "match": { "message": ["a"] } }), "scalar");
-    rejects(json!({ "term": { "status": "abc" } }), "not valid for field [status]");
-    rejects(json!({ "term": { "ok": "maybe" } }), "not valid for field [ok]");
-    rejects(json!({ "term": { "ts": "yesterday" } }), "not valid for field [ts]");
-    rejects(json!({ "terms": { "level": "error" } }), "requires an array");
-    rejects(json!({ "ids": { "values": "a" } }), "[values] array");
-    rejects(json!({ "range": { "message": { "gte": "a" } } }), "not supported on text field");
-    rejects(json!({ "range": { "status": { "from": 1 } } }), "does not support [from]");
-    rejects(json!({ "range": { "status": 5 } }), "object of bounds");
-    rejects(json!({ "exists": { "field": "message" } }), "not supported on text field");
-    rejects(json!({ "exists": {} }), "[field] string");
-    rejects(json!({ "bool": { "musts": [] } }), "does not support [musts]");
-    rejects(json!({ "bool": { "must": [{ "nope": {} }] } }), "unsupported query type [nope]");
-    rejects(
-        json!({ "bool": { "should": [{ "match_all": {} }], "minimum_should_match": "most" } }),
-        "minimum_should_match",
-    );
-    rejects(json!({ "query_string": {} }), "[query] string");
-    rejects(json!({ "query_string": { "query": "a", "fields": ["nope"] } }), "no mapping found");
-    rejects(json!({ "query_string": { "query": "message:(unclosed" } }), "failed to parse");
+    for (dsl, needle) in [
+        (json!({}), "empty clause found"),
+        (json!({ "match_all": {}, "term": {} }), "[match_all] malformed query, expected [END_OBJECT]"),
+        (json!("match_all"), "must start with start_object"),
+        (json!({ "mtch": { "message": "x" } }), "unknown query [mtch] did you mean [match]?"),
+        (json!({ "nested": { "path": "x" } }), "[nested] is not supported yet"),
+        (json!({ "match_all": { "x": 1 } }), "[match_all] query does not support [x]"),
+        (json!({ "fuzzy": { "message": { "value": "x", "fuzziness": 9 } } }), "Valid edit distances are"),
+        (json!({ "match": {} }), "No text specified for text query"),
+        (json!({ "match": { "message": { "query": "x", "boost": -1 } } }), "negative [boost]"),
+        (json!({ "match": { "message": { "query": "x", "cutoff_frequency": 1 } } }), "[cutoff_frequency]"),
+        (json!({ "match": { "message": { "query": "x", "analyzer": "no" } } }), "analyzer [no] not found"),
+        (json!({ "match": { "message": { "operator": "and" } } }), "No text specified for text query"),
+        (json!({ "match": { "message": { "query": "x", "operator": "xor" } } }), "operator"),
+        (json!({ "match": { "message": ["a"] } }), "[match] unknown token [START_ARRAY] after [query]"),
+        (json!({ "match": { "level": "a", "message": "b" } }), "found [level] and [message]"),
+        (json!({ "multi_match": { "fields": ["message"] } }), "No text specified for multi_match query"),
+        (json!({ "multi_match": { "query": "a", "type": "best" } }), "query type [best]"),
+        (json!({ "dis_max": {} }), "'queries' field with at least one clause"),
+        (json!({ "boosting": { "positive": { "match_all": {} } } }), "'negative' query to be set"),
+        (json!({ "term": { "status": "abc" } }), "For input string: \"abc\""),
+        (json!({ "term": { "ok": "maybe" } }), "[maybe]"),
+        (json!({ "term": { "ts": "yesterday" } }), "failed to parse date field [yesterday]"),
+        (json!({ "term": { "level": ["a"] } }), "[term] query does not support array of values"),
+        (json!({ "terms": { "level": "error" } }), "[terms] query does not support [level]"),
+        (json!({ "ids": { "value": "a" } }), "[ids] unknown field [value]"),
+        (json!({ "range": { "status": { "from": 1 } } }), "[range] query does not support [from]"),
+        (json!({ "range": { "ts": { "gte": "now-1x" } } }), "now-1x"),
+        (json!({ "range": { "ts": { "gte": 1, "time_zone": "Mars" } } }), "Mars"),
+        (json!({ "range": { "_seq_no": { "gte": 1 } } }), "[_seq_no] is not supported yet"),
+        (json!({ "exists": { "field": "_seq_no" } }), "[_seq_no] is not supported yet"),
+        (json!({ "exists": {} }), "must be provided with a [field]"),
+        (json!({ "prefix": { "status": "1" } }), "Can only use prefix queries on"),
+        (json!({ "regexp": { "level": "a(" } }), "unexpected end-of-string"),
+        (json!({ "regexp": { "level": "a".repeat(1001) } }), "The length of regex [1001]"),
+        (json!({ "bool": { "musts": [] } }), "[bool] unknown field [musts]"),
+        (json!({ "bool": { "must": [{ "nope": {} }] } }), "[bool] failed to parse field [must]"),
+        (json!({ "bool": { "should": [{ "match_all": {} }], "minimum_should_match": "most" } }), "\"most\""),
+        (json!({ "query_string": {} }), "must be provided with a [query]"),
+        (json!({ "query_string": { "query": "message:(unclosed" } }), "failed to parse"),
+    ] {
+        rejects(dsl, needle);
+    }
+}
+
+/// What went wrong on a shard in Elasticsearch is wrapped once more.
+fn rejects(dsl: Value, needle: &str) {
+    match builder().build(&dsl) {
+        Err(error @ (Error::InvalidRequest(_) | Error::Problem(_))) => {
+            let message = match &error {
+                Error::Problem(problem) if problem.kind == "search_phase_execution_exception" => {
+                    problem.cause.as_ref().expect("says why").reason.clone()
+                }
+                other => other.to_string(),
+            };
+            assert!(message.contains(needle), "expected [{needle}] in [{message}] for {dsl}")
+        }
+        Err(other) => panic!("expected InvalidRequest for {dsl}, got {other:?}"),
+        Ok(_) => panic!("expected {dsl} to be rejected"),
+    }
+}
+
+/// Whatever is nested or repeated is refused before it costs much.
+#[test]
+fn sizes_are_bounded() {
+    let nested =
+        |levels| (0..levels).fold(json!({ "match_all": {} }), |q, _| json!({ "bool": { "must": q } }));
+    assert!(builder().build(&nested(20)).is_ok());
+    for levels in [30, 100] {
+        rejects_with(&nested(levels), "max_nested_depth");
+    }
+    let wide = |clauses| json!({ "bool": { "should": vec![json!({ "term": { "level": "a" } }); clauses] } });
+    assert!(builder().build(&wide(5000)).is_ok());
+    rejects_with(&wide(20_000), "too many nested clauses");
+    rejects_with(&json!({ "terms": { "level": vec!["a"; 65_537] } }), "The number of terms [65537]");
+}
+
+fn rejects_with(dsl: &Value, needle: &str) {
+    let mut error = match builder().build(dsl) {
+        Err(Error::Problem(problem)) => problem,
+        other => panic!("{:?}", other.map(|_| ())),
+    };
+    while let Some(cause) = error.cause {
+        error = cause;
+    }
+    assert!(error.reason.contains(needle), "{}", error.reason);
 }
 
 #[test]
 fn time_bounds_from_range_clauses() {
     let ms = |t: i64| t * 1000;
-    let bounds = |dsl: Value| time_bounds(&dsl, "ts");
+    let now = 1_767_225_600_000_000_000;
+    let bounds = |dsl: Value| builder().time_bounds(&dsl, "ts", now);
 
     assert_eq!(bounds(json!({ "match_all": {} })), (None, None));
     assert_eq!(
         bounds(json!({ "range": { "ts": { "gte": 100, "lte": 200 } } })),
         (Some(ms(100)), Some(ms(200)))
     );
-    assert_eq!(bounds(json!({ "range": { "ts": { "gt": 100 } } })), (Some(ms(100)), None));
-    assert_eq!(bounds(json!({ "range": { "ts": { "lt": 200 } } })), (None, Some(ms(200))));
+    assert_eq!(bounds(json!({ "range": { "ts": { "gt": 100 } } })), (Some(ms(101)), None));
+    assert_eq!(bounds(json!({ "range": { "ts": { "lt": 200 } } })), (None, Some(ms(199))));
+    let day = 86_400_000;
+    assert_eq!(
+        bounds(json!({ "range": { "ts": { "gte": "now-1d/d", "lte": "1970-01-02" } } })),
+        (Some(ms(now as i64 / 1_000_000 - day)), Some(ms(2 * day - 1)))
+    );
     // A range on some other field says nothing about time.
     assert_eq!(bounds(json!({ "range": { "status": { "gte": 100 } } })), (None, None));
 
@@ -138,8 +217,11 @@ fn time_bounds_never_narrow_on_optional_or_negated_clauses() {
         json!({ "bool": { "must_not": [range.clone()] } }),
         json!({ "bool": { "should": [range.clone(), { "match_all": {} }] } }),
     ] {
-        assert_eq!(time_bounds(&dsl, "ts"), (None, None), "{dsl}");
+        assert_eq!(builder().time_bounds(&dsl, "ts", 0), (None, None), "{dsl}");
     }
     // An unparseable bound is ignored rather than guessed.
-    assert_eq!(time_bounds(&json!({ "range": { "ts": { "gte": "soon" } } }), "ts"), (None, None));
+    assert_eq!(
+        builder().time_bounds(&json!({ "range": { "ts": { "gte": "soon" } } }), "ts", 0),
+        (None, None)
+    );
 }

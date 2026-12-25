@@ -1,17 +1,23 @@
 //! One process-worth of RuskDB: storage, manifest, ingest and search.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use ruskdb_common::{Error, IndexConfig, Result};
-use ruskdb_ingest::{IngestConfig, IngestService};
-use ruskdb_metastore::{Manifest, Metastore};
+use ruskdb_ingest::{Action, DocInput, IngestConfig, IngestService, ItemResult, Upsert};
+use ruskdb_metastore::{Access, Alias, Manifest, Metastore};
 use ruskdb_search::{SearchConfig, SearchService};
 use ruskdb_split::SplitCache;
 use ruskdb_storage::{Storage, StorageOptions};
 
+use crate::api::settings;
 use crate::auth::KeyStore;
+use crate::cluster::Transient;
+use crate::counters::AllCounters;
+use crate::identity::Identity;
+use crate::templates::Content;
 
 #[derive(Debug, Clone)]
 pub struct NodeConfig {
@@ -33,6 +39,12 @@ pub struct NodeConfig {
     /// Memory for whole search responses, reused while the indexes they
     /// came from have not changed. Zero disables it.
     pub result_cache_bytes: u64,
+    /// What the node calls itself.
+    pub name: String,
+    /// Where clients reach it, as `host:port`. Only told to those who ask.
+    pub http_address: Option<String>,
+    /// Says that it is Elasticsearch, for clients that insist on that.
+    pub es_compatible_info: bool,
 }
 
 impl NodeConfig {
@@ -47,6 +59,9 @@ impl NodeConfig {
             split_cache_bytes: 0,
             split_cache_dir: None,
             result_cache_bytes: 0,
+            name: "ruskdb".into(),
+            http_address: None,
+            es_compatible_info: false,
         }
     }
 
@@ -67,6 +82,10 @@ pub struct Node {
     /// `None` when the node runs without authentication.
     pub auth: Option<Arc<KeyStore>>,
     pub config: Arc<NodeConfig>,
+    pub identity: Arc<Identity>,
+    pub(crate) counters: AllCounters,
+    /// Settings of the cluster that are forgotten when the node stops.
+    pub(crate) transient: Transient,
     /// Finished search responses by (indexes, their versions, request).
     pub results: Option<ResultCache>,
 }
@@ -106,17 +125,83 @@ impl Node {
                 })
                 .build()
         });
-        Ok(Self { storage, metastore, ingest, search, auth, config: Arc::new(config), results })
+        let identity = Arc::new(Identity::new(&config.name, config.http_address.clone()));
+        Ok(Self {
+            storage,
+            metastore,
+            ingest,
+            search,
+            auth,
+            config: Arc::new(config),
+            identity,
+            counters: AllCounters::default(),
+            transient: Transient::default(),
+            results,
+        })
     }
 
     pub async fn create_index(&self, config: IndexConfig) -> Result<Arc<Manifest>> {
-        // Builds every analyzer, so a bad definition is refused now rather
-        // than when the first document arrives.
-        ruskdb_split::DocMapper::new(&config)?;
+        self.create_index_with(config, BTreeMap::new()).await
+    }
+
+    /// Creates an index that has these aliases from the start.
+    pub async fn create_index_with(
+        &self,
+        config: IndexConfig,
+        aliases: BTreeMap<String, Alias>,
+    ) -> Result<Arc<Manifest>> {
+        if config.name == "console" {
+            // Where the web console is served, which would hide the index.
+            return Err(Error::invalid("index name [console] is taken by the web console"));
+        }
+        // A bad definition is refused now rather than when the first
+        // document arrives.
+        settings::check_analysis(&config)?;
+        ruskdb_split::DocMapper::check(&config)?;
+        self.check_aliases(&config, &aliases)?;
         let manifest = self.metastore.create_index(config).await?;
-        self.search.names_changed();
+        self.settle_aliases(&manifest, &aliases).await?;
         tracing::info!(index = %manifest.config.name, "index created");
         Ok(manifest)
+    }
+
+    /// The index that documents written under a name go to: the name may be
+    /// an alias, and with `require_alias` has to be.
+    pub async fn index_to_write(&self, name: &str, require_alias: bool) -> Result<String> {
+        let staleness = self.config.search.manifest_staleness;
+        let index = self.metastore.index_to_write(name, require_alias, staleness).await?;
+        if self.metastore.cached(&index).is_some_and(|manifest| !manifest.deleted) {
+            return Ok(index.into_owned());
+        }
+        // About to be created, unless it has become an alias elsewhere.
+        Ok(self.metastore.index_to_write(name, require_alias, Duration::ZERO).await?.into_owned())
+    }
+
+    /// Writes documents. An index that does not exist is created, if there is
+    /// something to put into it and `may_create` says so.
+    pub async fn write(&self, index: &str, docs: Vec<DocInput>, may_create: bool) -> Result<Vec<ItemResult>> {
+        let brings_document = |doc: &DocInput| match &doc.action {
+            Action::Index | Action::Create => true,
+            Action::Update(update) => update.upsert != Upsert::No,
+            Action::Delete => false,
+        };
+        let known = self.metastore.cached(index).is_some_and(|manifest| !manifest.deleted);
+        if !known && may_create && docs.iter().any(brings_document) {
+            self.ensure_index(index).await?;
+        }
+        self.write_counted(index, docs).await
+    }
+
+    async fn ensure_index(&self, index: &str) -> Result<()> {
+        match self.manifest(index).await {
+            Err(Error::NotFound(_)) => {}
+            result => return result.map(|_| ()),
+        }
+        match self.create_from(index, &Content::default(), true).await {
+            // Someone else has just done it.
+            Err(Error::AlreadyExists(_)) => Ok(()),
+            result => result.map(|_| ()),
+        }
     }
 
     /// Deletes an index and its data. Once started this is seen through even
@@ -131,19 +216,29 @@ impl Node {
         // Nothing below should see a name that cannot be an index. One whose
         // manifest is damaged can still be deleted.
         match self.metastore.refresh(index).await {
-            Ok(_) | Err(Error::Internal(_)) => {}
+            Ok(manifest) => manifest.check(Access::Delete)?,
+            Err(Error::Internal(_)) => {}
             Err(e) => return Err(e),
         }
         // Let writes that have arrived finish, so none of them fails.
         self.ingest.close_index(index).await;
         self.metastore.delete_index(index).await?;
         self.search.forget_index(index);
+        if let Err(error) = self.forget_aliases(index).await {
+            tracing::warn!(index, %error, "could not remove the aliases of a deleted index");
+        }
         tracing::info!(index, "index deleted");
         Ok(())
     }
 
-    /// Removes from the bucket what deleted indexes have left behind.
+    /// Removes from the bucket what deleted indexes have left behind, and what
+    /// the registry no longer needs.
     pub async fn sweep(&self) -> Result<()> {
+        if let Err(error) = self.metastore.registry().purge(SWEEP_GRACE).await {
+            tracing::warn!(%error, "could not remove old versions of the registry");
+        }
+        let is_there = |name: &str| self.metastore.cached(name).is_some_and(|manifest| !manifest.deleted);
+        self.counters.retain(is_there);
         for name in self.metastore.list_names().await? {
             let removed = match self.metastore.manifest(&name, Duration::MAX).await {
                 Ok(_) => Ok(0),

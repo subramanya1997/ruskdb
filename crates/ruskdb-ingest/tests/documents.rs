@@ -22,7 +22,7 @@ fn body(id: &str, status: i64) -> String {
 }
 
 fn input(id: &str, raw: impl Into<String>, action: Action) -> DocInput {
-    DocInput { id: Some(id.into()), raw: raw.into(), action }
+    DocInput { id: Some(id.into()), raw: raw.into(), action, ..Default::default() }
 }
 
 fn delete(id: &str) -> DocInput {
@@ -40,6 +40,11 @@ fn patch(id: &str, changes: Value, update: Update) -> DocInput {
 
 async fn run(cluster: &TestCluster, inputs: Vec<DocInput>) -> Vec<ItemResult> {
     cluster.ingest.write("logs", inputs).await.unwrap()
+}
+
+/// Empty if there is none.
+fn error_of(item: &ItemResult) -> String {
+    item.error.as_ref().map(ToString::to_string).unwrap_or_default()
 }
 
 fn outcomes(items: &[ItemResult]) -> Vec<Outcome> {
@@ -118,7 +123,7 @@ async fn what_changes_nothing_writes_nothing() {
         run(&cluster, vec![delete("x"), same.clone(), update("y", 1, Upsert::No), same.clone()]).await;
     use Outcome::{Missing, Unchanged};
     assert_eq!(outcomes(&items), [Missing, Unchanged, Missing, Unchanged]);
-    assert_eq!(items[2].error.as_deref(), Some("[y]: document missing"));
+    assert_eq!(error_of(&items[2]), "[y]: document missing");
     assert_eq!(version(&cluster).await, before);
     assert_eq!(cluster.storage.list("indexes/logs/splits", None).await.unwrap().len(), 1);
     // Unless that is asked for.
@@ -150,7 +155,7 @@ async fn updates_change_only_what_they_name() {
     // What does not fit the mapping leaves the document as it is.
     let items = run(&cluster, vec![patch("a", json!({ "status": "many" }), wanted())]).await;
     assert_eq!(outcomes(&items), [Outcome::Invalid]);
-    assert!(items[0].error.as_ref().unwrap().contains("status"), "{items:?}");
+    assert!(error_of(&items[0]).contains("status"), "{items:?}");
     let items = run(&cluster, vec![input("a", "[1]", Action::Update(wanted()))]).await;
     assert_eq!(outcomes(&items), [Outcome::Invalid]);
     // Only a new document can do without an id.
@@ -663,8 +668,9 @@ async fn waiting_updates_become_one_commit() {
     for request in requests {
         request.await.unwrap();
     }
+    // One alone would take two each: for its fields and for its document.
     let commits = version(&near).await - before;
-    assert!(commits < 20, "{commits} commits");
+    assert!(commits < 40, "{commits} commits");
     let x = read(&near, "x").await.unwrap();
     assert!((0..20).all(|i| x[format!("own{i}")] == i), "{x}");
     assert_eq!(near.search.count("logs", None).await.unwrap(), 22);
@@ -684,7 +690,7 @@ async fn only_so_much_is_returned() {
     let items = run(&cluster, inputs).await;
     assert!(items[..fits].iter().all(|item| item.outcome == Outcome::Unchanged && item.source.is_some()));
     assert_eq!(outcomes(&items[fits..]), [Outcome::Invalid, Outcome::Updated]);
-    assert!(items[fits].error.as_ref().unwrap().contains("128 MiB"), "{:?}", items[fits].error);
+    assert!(error_of(&items[fits]).contains("128 MiB"), "{:?}", items[fits].error);
     let source = read(&cluster, "big").await.unwrap();
     assert_eq!((&source["status"], &source["level"]), (&json!(1), &json!("x")));
 }

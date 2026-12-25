@@ -1,0 +1,26 @@
+These lists of stop words are those of Apache Lucene's language analyzers
+(https://lucene.apache.org), which is licensed under the Apache License,
+Version 2.0:
+
+    Apache Lucene
+    Copyright 2001-2025 The Apache Software Foundation
+
+    This product includes software developed at
+    The Apache Software Foundation (http://www.apache.org/).
+
+Some of them were made elsewhere, and are licensed under a BSD license
+(https://opensource.org/licenses/bsd-license.php):
+
+- arabic, bengali, bulgarian, hindi, persian and romanian: created by Jacques
+  Savoy. See http://members.unine.ch/jacques.savoy/clef/index.html.
+- danish, dutch, finnish, french, german, hungarian, irish, italian,
+  norwegian, portuguese, russian, spanish and swedish: from the Snowball
+  project, Copyright (c) 2001 Dr Martin Porter, Copyright (c) 2002 Richard
+  Boulton. See https://snowballstem.org/license.html.
+
+THE BSD LICENSED LISTS ARE PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
+THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED.
+
+The comments on single words and repeated words were removed.

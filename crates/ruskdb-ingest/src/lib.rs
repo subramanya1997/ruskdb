@@ -1,6 +1,7 @@
 //! The write path: group commit, split building, publishing, compaction.
 
 mod compactor;
+mod growth;
 mod ids;
 mod indexer;
 mod merge_policy;
@@ -14,9 +15,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use parking_lot::Mutex;
-use ruskdb_common::{Error, Result};
-use ruskdb_metastore::{Metastore, SplitMeta};
-use ruskdb_split::{DocMapper, SplitCache};
+use ruskdb_common::{Error, Mapping, Problem, Result};
+use ruskdb_metastore::{Access, Manifest, Metastore, SplitMeta};
+use ruskdb_split::{Built, DocMapper, NewFields, SplitCache};
 use ruskdb_storage::Storage;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -25,6 +26,7 @@ pub use compactor::{MergeOptions, MergeReport, collect_garbage, merge_splits};
 pub use ids::SplitLookup;
 pub use indexer::CommitReport;
 pub use merge_policy::MergePolicy;
+pub use publish::conflict;
 
 #[derive(Debug, Clone)]
 pub struct IngestConfig {
@@ -87,7 +89,29 @@ pub struct DocInput {
     /// The JSON of the document, or for an update of the fields to change.
     pub raw: String,
     pub action: Action,
+    /// What has to be so for it to be carried out.
+    pub condition: Option<Condition>,
+    /// Kept with the document. It has no bearing on where that is.
+    pub routing: Option<String>,
 }
+
+/// What has to be so for an operation to be carried out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Condition {
+    /// The document there is has these numbers.
+    SeqNo { seq_no: u64, primary_term: u64 },
+    /// The document there is, or its deletion if that was a moment ago, has a
+    /// lower version than this one, which the new one is to have.
+    External {
+        version: u64,
+        /// The same version is fine as well.
+        or_equal: bool,
+    },
+}
+
+/// The primary term of every document. It would go up with each change of
+/// the node that decides on the order of writes, and there is none.
+pub const PRIMARY_TERM: u64 = 1;
 
 /// What to do with a document.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -156,9 +180,13 @@ pub struct ItemResult {
     pub id: String,
     pub outcome: Outcome,
     /// Why nothing was written. Deleting what is not there is no error.
-    pub error: Option<String>,
+    pub error: Option<Error>,
     /// The document an update left, if that was asked for.
     pub source: Option<String>,
+    /// The version and the sequence number of what the operation left, unless
+    /// there is an error.
+    pub version: u64,
+    pub seq_no: u64,
 }
 
 /// Parsed, validated operations. Building this is the CPU-heavy part of
@@ -171,11 +199,23 @@ pub struct PreparedBatch {
     source_bytes: usize,
     time_range: Option<(i64, i64)>,
     multi_valued: BTreeSet<String>,
+    /// What the mapping lacks, by the operation that brought it. To be added
+    /// before the batch is carried out, which else ignores these fields.
+    missing: Vec<(usize, NewFields)>,
     pub items: Vec<ItemResult>,
 }
 
 impl PreparedBatch {
     pub fn new(mapper: &Arc<DocMapper>, inputs: impl Into<Arc<Vec<DocInput>>>) -> Self {
+        Self::without(mapper, inputs, &HashMap::new())
+    }
+
+    /// Leaves out what has been `refused` already.
+    fn without(
+        mapper: &Arc<DocMapper>,
+        inputs: impl Into<Arc<Vec<DocInput>>>,
+        refused: &HashMap<usize, Error>,
+    ) -> Self {
         let inputs = inputs.into();
         let mut batch = PreparedBatch {
             mapper: mapper.clone(),
@@ -184,19 +224,31 @@ impl PreparedBatch {
             source_bytes: 0,
             time_range: None,
             multi_valued: BTreeSet::new(),
+            missing: Vec::new(),
             items: Vec::with_capacity(inputs.len()),
         };
+        // Documents often bring the same new fields. It takes one of them to
+        // have those added, unless there is no room for all: then each is
+        // on its own.
+        let mut found = Mapping::default();
         for (number, input) in inputs.iter().enumerate() {
             let id = input.id.clone().unwrap_or_else(|| ulid::Ulid::new().to_string().to_lowercase());
-            let (outcome, error) = match batch.prepare(&id, input) {
-                Ok((write, doc)) => {
+            let prepared = match refused.get(&number) {
+                Some(error) => Err(error.clone()),
+                None => batch.prepare(&id, input),
+            };
+            let (outcome, error) = match prepared {
+                Ok((write, doc, missing)) => {
+                    if !missing.is_empty() && (found.add_missing(&missing) || !refused.is_empty()) {
+                        batch.missing.push((number, missing));
+                    }
                     batch.source_bytes += input.raw.len();
                     batch.operations.push(indexer::Operation { id: id.clone(), write, input: number, doc });
                     (Outcome::Created, None)
                 }
-                Err(e) => (Outcome::Invalid, Some(e.to_string())),
+                Err(e) => (Outcome::Invalid, Some(e)),
             };
-            batch.items.push(ItemResult { id, outcome, error, source: None });
+            batch.items.push(ItemResult { id, outcome, error, source: None, version: 0, seq_no: 0 });
         }
         batch
     }
@@ -205,23 +257,44 @@ impl PreparedBatch {
         &mut self,
         id: &str,
         input: &DocInput,
-    ) -> Result<(indexer::Write, Option<tantivy::TantivyDocument>)> {
+    ) -> Result<(indexer::Write, Option<tantivy::TantivyDocument>, NewFields)> {
+        let mapper = self.mapper.clone();
+        mapper.routing().check(id, input.routing.as_deref())?;
         let write = match (&input.action, &input.id) {
             (Action::Index | Action::Create, None) => indexer::Write::New,
             (Action::Index, Some(_)) => indexer::Write::Replace,
             (Action::Create, Some(_)) => indexer::Write::Create,
-            (Action::Delete, Some(_)) => return Ok((indexer::Write::Delete, None)),
+            (Action::Delete, Some(_)) => indexer::Write::Delete,
             (Action::Update(_), Some(_)) => {
                 patch::check(&input.raw)?;
-                return Ok((indexer::Write::Update, None));
+                // Which fields that brings is seen when it is applied.
+                return Ok((indexer::Write::Update, None, NewFields::new()));
             }
             (Action::Delete | Action::Update(_), None) => {
                 return Err(Error::invalid("an _id is required to delete or update a document"));
             }
         };
-        let (doc, timestamp) = build(&self.mapper, id, &input.raw, &mut self.multi_valued)?;
-        self.time_range = indexer::merge_time_range(self.time_range, timestamp.map(|t| (t, t)));
-        Ok((write, Some(doc)))
+        let external = matches!(input.condition, Some(Condition::External { .. }));
+        if external && self.mapper.system_fields().is_none() {
+            let reason = "an index created by an earlier version of RuskDB does not keep versions: it has to be \
+                          created again for them to be given";
+            return Err(Error::invalid(reason));
+        }
+        if write == indexer::Write::Delete {
+            // It may take a look at the document.
+            let plain = input.condition.is_none() && !mapper.routing().matters();
+            return Ok((if plain { write } else { indexer::Write::Update }, None, NewFields::new()));
+        }
+        let Built { mut doc, times, missing } = build(&self.mapper, id, &input.raw, &mut self.multi_valued)?;
+        // What comes of it depends on the document there is.
+        if input.condition.is_some() {
+            return Ok((indexer::Write::Update, None, missing));
+        }
+        if let Some(routing) = &input.routing {
+            self.mapper.set_routing(&mut doc, routing);
+        }
+        self.time_range = indexer::merge_time_range(self.time_range, times);
+        Ok((write, Some(doc), missing))
     }
 
     /// Operations left after refusing those that cannot be carried out.
@@ -230,14 +303,13 @@ impl PreparedBatch {
     }
 }
 
-/// The document tantivy gets for a JSON text, and its time.
-fn build(
-    mapper: &DocMapper,
-    id: &str,
-    raw: &str,
-    multi_valued: &mut BTreeSet<String>,
-) -> Result<(tantivy::TantivyDocument, Option<i64>)> {
-    let value = serde_json::from_str(raw).map_err(|e| Error::invalid(format!("malformed JSON: {e}")))?;
+/// What is indexed for a JSON text.
+fn build(mapper: &DocMapper, id: &str, raw: &str, multi_valued: &mut BTreeSet<String>) -> Result<Built> {
+    let value = serde_json::from_str(raw).map_err(|e| {
+        let cause = Problem::bad("x_content_parse_exception", format!("malformed JSON: {e}"));
+        Problem::bad("document_parsing_exception", format!("failed to parse: malformed JSON: {e}"))
+            .because(cause)
+    })?;
     mapper.build_tracking(id, raw, &value, multi_valued)
 }
 
@@ -251,7 +323,7 @@ const MAX_MERGE_CONFLICTS: usize = 5;
 struct IndexerHandle {
     /// Which index of this name it writes to.
     uuid: String,
-    mapper: Arc<DocMapper>,
+    mappers: Arc<indexer::Mappers>,
     tx: mpsc::Sender<indexer::Batch>,
     task: JoinHandle<()>,
 }
@@ -312,21 +384,21 @@ impl IngestService {
 
     /// The document mapper for `index`. Use it to build a [`PreparedBatch`].
     pub async fn mapper(&self, index: &str) -> Result<Arc<DocMapper>> {
-        Ok(self.indexer(index).await?.mapper.clone())
+        Ok(self.indexer(index).await?.mappers.now())
     }
 
     /// Writes, deletes and updates documents, in any number, and returns what
     /// became of each once that is durable and visible to search.
     pub async fn write(&self, index: &str, docs: Vec<DocInput>) -> Result<Vec<ItemResult>> {
+        // Looked up afresh before saying no: it may be allowed again.
+        if let Some(known) = self.inner.metastore.cached(index).filter(|known| !known.deleted)
+            && known.check(Access::Write).is_err()
+        {
+            self.inner.metastore.refresh(index).await?.check(Access::Write)?;
+        }
         let docs = Arc::new(docs);
         for last in (0..MAX_PREPARATIONS).rev().map(|left| left == 0) {
-            let mapper = self.mapper(index).await?;
-            // Parsing and analysis are CPU-bound; keep them off the reactor.
-            let batch = {
-                let (mapper, docs) = (mapper.clone(), docs.clone());
-                let prepare = move || PreparedBatch::new(&mapper, docs);
-                tokio::task::spawn_blocking(prepare).await.map_err(Error::internal)?
-            };
+            let (mapper, batch) = self.prepare(index, &docs).await?;
             // Refused by the mapping, which may be that of an index deleted
             // and recreated through another node a moment ago.
             if !last && batch.num_valid() < docs.len() {
@@ -343,10 +415,53 @@ impl IngestService {
         Err(publish::recreated(index))
     }
 
+    /// Prepares documents, after adding to the mapping what they bring that
+    /// is new.
+    async fn prepare(
+        &self,
+        index: &str,
+        docs: &Arc<Vec<DocInput>>,
+    ) -> Result<(Arc<DocMapper>, PreparedBatch)> {
+        let mut refused = Arc::new(HashMap::new());
+        for growths in 0.. {
+            let handle = self.indexer(index).await?;
+            let (uuid, mapper) = (handle.uuid.clone(), handle.mappers.now());
+            drop(handle);
+            // Parsing and analysis are CPU-bound; keep them off the reactor.
+            let batch = {
+                let (mapper, docs, refused) = (mapper.clone(), docs.clone(), refused.clone());
+                let prepare = move || PreparedBatch::without(&mapper, docs, &refused);
+                tokio::task::spawn_blocking(prepare).await.map_err(Error::internal)?
+            };
+            if batch.missing.is_empty() {
+                return Ok((mapper, batch));
+            }
+            let mut more = HashMap::new();
+            if growths < growth::MAX_GROWTHS {
+                let last_rounds = growths >= growth::MAX_GROWTHS / 2;
+                let grown =
+                    growth::grow(&self.inner.metastore, index, &uuid, &batch.missing, last_rounds).await?;
+                more = grown.refused;
+            } else {
+                more.extend(batch.missing.iter().map(|(number, _)| (*number, growth::never_settled())));
+            }
+            Arc::make_mut(&mut refused).extend(more);
+        }
+        unreachable!("there are only so many documents to refuse")
+    }
+
     /// Carries out a batch and returns once that is durable and searchable.
     pub async fn ingest(&self, index: &str, batch: PreparedBatch) -> Result<Vec<ItemResult>> {
-        let PreparedBatch { mapper, inputs, operations, source_bytes, time_range, multi_valued, mut items } =
-            batch;
+        let PreparedBatch {
+            mapper,
+            inputs,
+            operations,
+            source_bytes,
+            time_range,
+            multi_valued,
+            mut items,
+            ..
+        } = batch;
         if operations.is_empty() {
             return Ok(items);
         }
@@ -356,12 +471,12 @@ impl IngestService {
         // its commit must not keep the indexer from being shut down, since
         // shutting down is what flushes it.
         let handle = self.indexer(index).await?;
-        if !Arc::ptr_eq(&handle.mapper, &mapper) {
+        if !handle.mappers.include(&mapper) {
             return Err(publish::recreated(index));
         }
-        let tx = handle.tx.clone();
+        let (tx, uuid) = (handle.tx.clone(), handle.uuid.clone());
         drop(handle);
-        tx.send(indexer::Batch { operations, inputs, source_bytes, time_range, multi_valued, ack })
+        tx.send(indexer::Batch { mapper, operations, inputs, source_bytes, time_range, multi_valued, ack })
             .await
             .map_err(|_| Error::Internal(format!("indexer for [{index}] has stopped")))?;
         drop(tx);
@@ -376,13 +491,18 @@ impl IngestService {
         let valid = items.iter_mut().filter(|item| item.error.is_none());
         for (item, done) in valid.zip(done) {
             let done = done.unwrap_or_else(|error| indexer::Done {
-                error: Some(error.to_string()),
+                error: Some((*error).clone()),
                 ..Outcome::Failed.into()
             });
             item.outcome = done.outcome;
             item.source = done.source;
+            item.version = done.version;
+            item.seq_no = done.seq_no.after(0);
             item.error = match done.outcome {
-                Outcome::Exists => Some(format!("[{}]: version conflict, document already exists", item.id)),
+                Outcome::Exists => {
+                    let why = format!("document already exists (current version [{}])", done.version);
+                    Some(publish::conflict(index, &uuid, &item.id, why))
+                }
                 _ => done.error,
             };
         }
@@ -393,34 +513,42 @@ impl IngestService {
         // An indexer outlives its index when documents arrive while it is
         // being deleted, here or on another node. It is only good for the
         // index it was started for, not for a later one of the same name.
-        if let (Some(handle), Some(manifest)) =
-            (self.inner.indexers.lock().get(index), self.inner.metastore.cached(index))
-            && !manifest.deleted
-            && manifest.uuid == handle.uuid
+        let known = |manifest: &Manifest| {
+            let indexers = self.inner.indexers.lock();
+            indexers.get(index).filter(|handle| handle.uuid == manifest.uuid).cloned()
+        };
+        if let Some(manifest) = self.inner.metastore.cached(index).filter(|manifest| !manifest.deleted)
+            && let Some(handle) = known(&manifest)
         {
-            return Ok(handle.clone());
+            handle.mappers.follow(&manifest)?;
+            return Ok(handle);
         }
         let manifest = self.inner.metastore.manifest(index, Duration::from_secs(1)).await?;
-        let mapper = Arc::new(DocMapper::new(&manifest.config)?);
+        let mappers = Arc::new(indexer::Mappers::new(&manifest)?);
         let mut indexers = self.inner.indexers.lock();
         if let Some(handle) = indexers.get(index)
             && handle.uuid == manifest.uuid
         {
+            handle.mappers.follow(&manifest)?;
             return Ok(handle.clone());
         }
         let (tx, rx) = mpsc::channel(64);
         let ctx = indexer::IndexerContext {
             index: index.to_string(),
             uuid: manifest.uuid.clone(),
-            mapper: mapper.clone(),
+            mappers: mappers.clone(),
             lookup: self.inner.lookup.clone(),
             storage: self.inner.storage.clone(),
             metastore: self.inner.metastore.clone(),
             config: self.inner.config.clone(),
             on_commit: self.inner.commits.clone(),
         };
-        let task = tokio::spawn(indexer::run(ctx, rx));
-        let handle = Arc::new(IndexerHandle { uuid: manifest.uuid.clone(), mapper, tx, task });
+        let handle = Arc::new(IndexerHandle {
+            uuid: manifest.uuid.clone(),
+            mappers,
+            tx,
+            task: tokio::spawn(indexer::run(ctx, rx)),
+        });
         indexers.insert(index.to_string(), handle.clone());
         Ok(handle)
     }

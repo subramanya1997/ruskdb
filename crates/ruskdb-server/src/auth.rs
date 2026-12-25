@@ -165,23 +165,39 @@ pub fn required_role(method: &Method, path: &str) -> Option<Role> {
     if path.starts_with("/_ruskdb/keys") || path.starts_with("/_ruskdb/cache/") {
         return Some(Role::Admin);
     }
-    // `/{index}/_doc/{id}`, where the id may look like anything.
-    match path.split('/').nth(2) {
-        Some("_doc" | "_source") if matches!(*method, Method::GET | Method::HEAD) => {
-            return Some(Role::Read);
+    let reading_or = |other| match *method {
+        Method::GET | Method::HEAD => Role::Read,
+        _ => other,
+    };
+    // What follows these is a name, which may look like anything.
+    let mut parts = path.split('/').skip(1);
+    match (parts.next(), parts.next()) {
+        (Some("_index_template"), Some("_simulate" | "_simulate_index")) => return Some(Role::Read),
+        (Some("_resolve"), _) => return Some(Role::Read),
+        (Some("_index_template" | "_component_template" | "_template" | "_alias" | "_aliases"), _) => {
+            return Some(reading_or(Role::Admin));
         }
-        Some("_doc" | "_source" | "_create" | "_update") => return Some(Role::Write),
+        _ => {}
+    }
+    // `/{index}/_doc/{id}`: likewise.
+    match path.split('/').nth(2) {
+        Some("_doc" | "_source") => return Some(reading_or(Role::Write)),
+        Some("_create" | "_update") => return Some(Role::Write),
+        Some("_alias" | "_aliases" | "_block" | "_mapping" | "_settings") => {
+            return Some(reading_or(Role::Admin));
+        }
         _ => {}
     }
     let last = path.rsplit('/').next().unwrap_or("");
     if last == "_forcemerge" {
         return Some(Role::Admin);
     }
-    if last == "_bulk" {
+    // Refreshing changes nothing, but it is for those who write.
+    if matches!(last, "_bulk" | "_refresh" | "_flush") {
         return Some(Role::Write);
     }
     // Searching is a read even though clients send it as POST.
-    if matches!(last, "_search" | "_msearch" | "_mget" | "_count" | "_suggest")
+    if matches!(last, "_search" | "_msearch" | "_mget" | "_count" | "_suggest" | "_analyze")
         || matches!(*method, Method::GET | Method::HEAD)
     {
         return Some(Role::Read);
@@ -196,9 +212,49 @@ fn presented_key(request: &Request) -> Option<&str> {
     (scheme.eq_ignore_ascii_case("bearer") || scheme.eq_ignore_ascii_case("apikey")).then(|| key.trim())
 }
 
-pub async fn require_key(State(node): State<Node>, request: Request, next: Next) -> Response {
+/// Whether whoever sent a request may create indexes. Writing to one that
+/// does not exist creates it, but only then: a key for writing is no key for
+/// everything there might be.
+#[derive(Clone, Copy)]
+pub struct MayCreate(pub bool);
+
+impl<S: Send + Sync> axum::extract::FromRequestParts<S> for MayCreate {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _: &S,
+    ) -> Result<Self, Self::Rejection> {
+        // Not set where nobody has to show a key.
+        Ok(parts.extensions.get::<MayCreate>().copied().unwrap_or(MayCreate(true)))
+    }
+}
+
+/// Whether whoever sent a request has shown a key, where one is needed. For
+/// what is open to anyone but tells some more than others.
+#[derive(Clone, Copy)]
+pub struct Known(pub bool);
+
+impl<S: Send + Sync> axum::extract::FromRequestParts<S> for Known {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _: &S,
+    ) -> Result<Self, Self::Rejection> {
+        Ok(parts.extensions.get::<Known>().copied().unwrap_or(Known(true)))
+    }
+}
+
+pub async fn require_key(State(node): State<Node>, mut request: Request, next: Next) -> Response {
     let Some(keys) = &node.auth else { return next.run(request).await };
     let Some(needed) = required_role(request.method(), request.uri().path()) else {
+        let known = match presented_key(&request) {
+            // Probes must get their answer even when keys cannot be read.
+            Some(key) => matches!(keys.authenticate(key).await, Ok(Some(_))),
+            None => false,
+        };
+        request.extensions_mut().insert(Known(known));
         return next.run(request).await;
     };
     let granted = match presented_key(&request) {
@@ -214,7 +270,10 @@ pub async fn require_key(State(node): State<Node>, request: Request, next: Next)
         None => None,
     };
     match granted {
-        Some(role) if role >= needed => next.run(request).await,
+        Some(role) if role >= needed => {
+            request.extensions_mut().insert(MayCreate(role >= Role::Admin));
+            next.run(request).await
+        }
         Some(_) => {
             ApiError(Error::Forbidden(format!("this key cannot do that; it needs the {needed:?} role")))
                 .into_response()
@@ -249,6 +308,15 @@ mod tests {
             (Method::HEAD, "/logs"),
             (Method::GET, "/logs/_stats"),
             (Method::GET, "/_cat/indices"),
+            (Method::GET, "/_cat/aliases/a"),
+            (Method::GET, "/_stats/docs"),
+            (Method::GET, "/logs/_stats/docs"),
+            (Method::GET, "/logs/_segments"),
+            (Method::GET, "/_cluster/health/logs"),
+            (Method::GET, "/_cluster/settings"),
+            (Method::GET, "/_cluster/state/metadata"),
+            (Method::GET, "/_nodes/stats"),
+            (Method::GET, "/_tasks"),
             (Method::GET, "/_ruskdb/stats"),
             (Method::POST, "/_ui/_msearch"),
             (Method::GET, "/_ui/anything"),
@@ -260,6 +328,18 @@ mod tests {
             (Method::GET, "/_mget"),
             (Method::POST, "/_mget"),
             (Method::POST, "/logs/_mget"),
+            (Method::GET, "/_analyze"),
+            (Method::POST, "/_analyze"),
+            (Method::GET, "/logs/_analyze"),
+            (Method::POST, "/logs/_analyze"),
+            (Method::GET, "/_alias"),
+            (Method::GET, "/logs/_alias/a"),
+            (Method::HEAD, "/_alias/a"),
+            (Method::GET, "/_index_template/a"),
+            (Method::GET, "/logs/_mapping/field/a"),
+            (Method::POST, "/_resolve/index/logs"),
+            (Method::POST, "/_index_template/_simulate/a"),
+            (Method::POST, "/_index_template/_simulate_index/a"),
         ] {
             assert_eq!(role(method.clone(), path), Some(Role::Read), "{method} {path}");
         }
@@ -278,12 +358,15 @@ mod tests {
             (Method::POST, "/logs/_update/7"),
             (Method::POST, "/logs/_update/_search"),
             (Method::POST, "/logs/_update/_mget"),
+            (Method::POST, "/logs/_doc/_analyze"),
             (Method::GET, "/logs/_update/7"),
         ] {
             assert_eq!(role(method.clone(), path), Some(Role::Write), "{method} {path}");
         }
         for (method, path) in [
             (Method::PUT, "/logs"),
+            (Method::PUT, "/_cluster/settings"),
+            (Method::POST, "/_tasks/_cancel"),
             (Method::DELETE, "/logs"),
             (Method::POST, "/logs/_forcemerge"),
             (Method::POST, "/_ruskdb/cache/clear"),
@@ -293,6 +376,18 @@ mod tests {
             (Method::POST, "/_ruskdb/keys"),
             (Method::DELETE, "/_ruskdb/keys/abc"),
             (Method::POST, "/logs/_unknown"),
+            (Method::POST, "/_aliases"),
+            (Method::PUT, "/_settings"),
+            (Method::PUT, "/logs/_settings"),
+            (Method::PUT, "/logs/_block/_bulk"),
+            (Method::POST, "/logs/_close"),
+            (Method::POST, "/_cache/clear"),
+            (Method::PUT, "/_index_template/a"),
+            (Method::PUT, "/_component_template/_bulk"),
+            (Method::DELETE, "/_template/_search"),
+            (Method::PUT, "/logs/_alias/a"),
+            (Method::PUT, "/logs/_alias/_search"),
+            (Method::DELETE, "/logs/_aliases/_bulk"),
         ] {
             assert_eq!(role(method.clone(), path), Some(Role::Admin), "{method} {path}");
         }

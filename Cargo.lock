@@ -2131,6 +2131,10 @@ name = "ruskdb-analysis"
 version = "0.0.1"
 dependencies = [
  "fancy-regex",
+ "frostem",
+ "icu_properties",
+ "regex",
+ "regex-automata",
  "ruskdb-common",
  "rust-stemmers",
  "serde_json",
@@ -2166,6 +2170,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ruskdb-dates"
+version = "0.0.1"
+dependencies = [
+ "jiff",
+ "serde_json",
+ "time",
+]
+
+[[package]]
 name = "ruskdb-ingest"
 version = "0.0.1"
 dependencies = [
@@ -2197,6 +2210,7 @@ dependencies = [
  "moka",
  "parking_lot",
  "ruskdb-common",
+ "ruskdb-dates",
  "ruskdb-storage",
  "serde",
  "serde_json",
@@ -2231,9 +2245,9 @@ dependencies = [
  "moka",
  "parking_lot",
  "rayon",
- "regex-syntax",
  "ruskdb-analysis",
  "ruskdb-common",
+ "ruskdb-dates",
  "ruskdb-ingest",
  "ruskdb-metastore",
  "ruskdb-split",
@@ -2242,6 +2256,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tantivy",
+ "tantivy-fst",
  "tempfile",
  "tokio",
  "tracing",
@@ -2260,7 +2275,9 @@ dependencies = [
  "moka",
  "parking_lot",
  "rand 0.9.5",
+ "ruskdb-analysis",
  "ruskdb-common",
+ "ruskdb-dates",
  "ruskdb-ingest",
  "ruskdb-metastore",
  "ruskdb-search",
@@ -2270,6 +2287,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "strsim",
  "tempfile",
  "tokio",
  "tower",
@@ -2286,8 +2304,10 @@ dependencies = [
  "bytes",
  "memmap2",
  "parking_lot",
+ "regex",
  "ruskdb-analysis",
  "ruskdb-common",
+ "ruskdb-dates",
  "ruskdb-storage",
  "ruskdb-testkit",
  "serde",
@@ -2296,7 +2316,6 @@ dependencies = [
  "tantivy",
  "tantivy-common",
  "tempfile",
- "time",
  "tokio",
 ]
 

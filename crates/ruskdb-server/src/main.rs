@@ -106,6 +106,12 @@ struct ServeArgs {
     #[arg(long, default_value_t = 2000)]
     refresh_interval_ms: u64,
 
+    /// Tell clients that this is Elasticsearch 9: in the version and tagline
+    /// at `/` and in the header `X-Elastic-Product`. Its official clients
+    /// refuse to work without. The real version is always told as well.
+    #[arg(long, env = "RUSKDB_ES_COMPATIBLE_INFO")]
+    es_compatible_info: bool,
+
     #[arg(long, env = "RUSKDB_LOG_FORMAT", value_enum, default_value = "text")]
     log_format: LogFormat,
 }
@@ -137,6 +143,10 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
     }
     config.ingest.single_segment_splits = !args.multi_segment_splits;
     config.slow_query = Duration::from_millis(args.slow_query_ms);
+    // Listening on every address says nothing about how to get here.
+    config.http_address = (!args.listen.ip().is_unspecified()).then(|| args.listen.to_string());
+
+    config.es_compatible_info = args.es_compatible_info;
 
     config.admin_key = args.admin_key.filter(|key| !key.is_empty());
     if let Some(key) = &config.admin_key

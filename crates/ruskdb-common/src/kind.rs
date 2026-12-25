@@ -1,0 +1,277 @@
+//! The field types a mapping can declare.
+
+use crate::{Error, Problem, Result};
+
+/// How values are held in the index. Several declared types share one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FieldType {
+    /// Tokenized, scored full text.
+    Text,
+    /// Exact-match string, usable for sorting and aggregations.
+    Keyword,
+    Long,
+    UnsignedLong,
+    Double,
+    Boolean,
+    /// Nanoseconds since the epoch.
+    Date,
+    Ip,
+}
+
+macro_rules! kinds {
+    ($($variant:ident $name:literal,)*) => {
+        /// A field type as a mapping names it.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+        pub enum Kind { $($variant,)* }
+
+        impl Kind {
+            pub fn name(self) -> &'static str {
+                match self { $(Kind::$variant => $name,)* }
+            }
+
+            pub fn parse(name: &str) -> Option<Self> {
+                match name { $($name => Some(Kind::$variant),)* _ => None }
+            }
+        }
+    };
+}
+
+kinds! {
+    Object "object",
+    Nested "nested",
+    Text "text",
+    MatchOnlyText "match_only_text",
+    SearchAsYouType "search_as_you_type",
+    AnnotatedText "annotated_text",
+    SemanticText "semantic_text",
+    Keyword "keyword",
+    ConstantKeyword "constant_keyword",
+    CountedKeyword "counted_keyword",
+    Wildcard "wildcard",
+    Version "version",
+    Long "long",
+    Integer "integer",
+    Short "short",
+    Byte "byte",
+    UnsignedLong "unsigned_long",
+    Double "double",
+    Float "float",
+    HalfFloat "half_float",
+    ScaledFloat "scaled_float",
+    Boolean "boolean",
+    Date "date",
+    DateNanos "date_nanos",
+    Ip "ip",
+    Binary "binary",
+    TokenCount "token_count",
+    Murmur3 "murmur3",
+    LongRange "long_range",
+    IntegerRange "integer_range",
+    DoubleRange "double_range",
+    FloatRange "float_range",
+    DateRange "date_range",
+    IpRange "ip_range",
+    Flattened "flattened",
+    Alias "alias",
+    Passthrough "passthrough",
+    Join "join",
+    Percolator "percolator",
+    Completion "completion",
+    DenseVector "dense_vector",
+    SparseVector "sparse_vector",
+    RankFeature "rank_feature",
+    RankFeatures "rank_features",
+    RankVectors "rank_vectors",
+    GeoPoint "geo_point",
+    GeoShape "geo_shape",
+    Point "point",
+    Shape "shape",
+    Histogram "histogram",
+    ExponentialHistogram "exponential_histogram",
+    AggregateMetricDouble "aggregate_metric_double",
+}
+
+impl Kind {
+    /// How its values are indexed, for those held as one simple value each.
+    pub fn field_type(self) -> Option<FieldType> {
+        Some(match self {
+            Kind::Text => FieldType::Text,
+            Kind::Keyword => FieldType::Keyword,
+            Kind::Long | Kind::Integer | Kind::Short | Kind::Byte => FieldType::Long,
+            Kind::UnsignedLong => FieldType::UnsignedLong,
+            Kind::Double | Kind::Float | Kind::HalfFloat | Kind::ScaledFloat => FieldType::Double,
+            Kind::Boolean => FieldType::Boolean,
+            Kind::Date | Kind::DateNanos => FieldType::Date,
+            Kind::Ip => FieldType::Ip,
+            _ => return None,
+        })
+    }
+
+    /// Whether it holds other fields.
+    pub fn is_object(self) -> bool {
+        matches!(self, Kind::Object | Kind::Nested | Kind::Passthrough)
+    }
+
+    pub fn is_numeric(self) -> bool {
+        matches!(self.field_type(), Some(FieldType::Long | FieldType::UnsignedLong | FieldType::Double))
+    }
+
+    /// The options it may be declared with, besides `type`.
+    fn options(self) -> &'static [&'static str] {
+        const TEXT: &[&str] = &[
+            "analyzer",
+            "boost",
+            "copy_to",
+            "eager_global_ordinals",
+            "fielddata",
+            "fielddata_frequency_filter",
+            "fields",
+            "index",
+            "index_options",
+            "index_phrases",
+            "index_prefixes",
+            "meta",
+            "norms",
+            "position_increment_gap",
+            "search_analyzer",
+            "search_quote_analyzer",
+            "similarity",
+            "store",
+            "synthetic_source_keep",
+            "term_vector",
+        ];
+        const KEYWORD: &[&str] = &[
+            "boost",
+            "copy_to",
+            "doc_values",
+            "eager_global_ordinals",
+            "fields",
+            "ignore_above",
+            "index",
+            "index_options",
+            "meta",
+            "normalizer",
+            "norms",
+            "null_value",
+            "on_script_error",
+            "script",
+            "similarity",
+            "split_queries_on_whitespace",
+            "store",
+            "synthetic_source_keep",
+            "time_series_dimension",
+        ];
+        const NUMBER: &[&str] = &[
+            "boost",
+            "coerce",
+            "copy_to",
+            "doc_values",
+            "fields",
+            "ignore_malformed",
+            "index",
+            "meta",
+            "null_value",
+            "on_script_error",
+            "script",
+            "store",
+            "synthetic_source_keep",
+            "time_series_dimension",
+            "time_series_metric",
+            "scaling_factor",
+        ];
+        const DATE: &[&str] = &[
+            "boost",
+            "copy_to",
+            "doc_values",
+            "fields",
+            "format",
+            "ignore_malformed",
+            "index",
+            "locale",
+            "meta",
+            "null_value",
+            "on_script_error",
+            "script",
+            "store",
+            "synthetic_source_keep",
+        ];
+        const SIMPLE: &[&str] = &[
+            "boost",
+            "copy_to",
+            "doc_values",
+            "fields",
+            "ignore_malformed",
+            "index",
+            "meta",
+            "null_value",
+            "on_script_error",
+            "script",
+            "store",
+            "synthetic_source_keep",
+            "time_series_dimension",
+        ];
+        match self {
+            Kind::Object | Kind::Passthrough => &[
+                "dynamic",
+                "enabled",
+                "priority",
+                "properties",
+                "subobjects",
+                "synthetic_source_keep",
+                "time_series_dimension",
+            ],
+            Kind::Nested => &[
+                "dynamic",
+                "enabled",
+                "include_in_parent",
+                "include_in_root",
+                "properties",
+                "synthetic_source_keep",
+            ],
+            Kind::Text => TEXT,
+            Kind::Keyword => KEYWORD,
+            Kind::Date | Kind::DateNanos => DATE,
+            Kind::Boolean | Kind::Ip => SIMPLE,
+            Kind::Binary => &["copy_to", "doc_values", "meta", "store", "synthetic_source_keep"],
+            kind if kind.is_numeric() => NUMBER,
+            // What the others take is up to those who implement them.
+            _ => &[],
+        }
+    }
+
+    pub(crate) fn check_option(self, field: &str, option: &str) -> Result<()> {
+        if self.field_type().is_none() && !self.is_object() && self != Kind::Binary {
+            return Ok(());
+        }
+        let known =
+            self.options().contains(&option) && (option != "scaling_factor" || self == Kind::ScaledFloat);
+        if known {
+            return Ok(());
+        }
+        Err(mapping_error(format!(
+            "unknown parameter [{option}] on mapper [{field}] of type [{}]",
+            self.name()
+        )))
+    }
+}
+
+impl From<FieldType> for Kind {
+    /// The type that is held like this and nothing more.
+    fn from(field_type: FieldType) -> Self {
+        match field_type {
+            FieldType::Text => Kind::Text,
+            FieldType::Keyword => Kind::Keyword,
+            FieldType::Long => Kind::Long,
+            FieldType::UnsignedLong => Kind::UnsignedLong,
+            FieldType::Double => Kind::Double,
+            FieldType::Boolean => Kind::Boolean,
+            FieldType::Date => Kind::Date,
+            FieldType::Ip => Kind::Ip,
+        }
+    }
+}
+
+/// A mapping that makes no sense.
+pub fn mapping_error(reason: impl Into<String>) -> Error {
+    Problem::bad("mapper_parsing_exception", reason).into()
+}

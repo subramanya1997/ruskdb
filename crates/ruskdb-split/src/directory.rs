@@ -16,6 +16,7 @@ use tantivy::Directory;
 use tantivy::HasLen;
 use tantivy::directory::error::{DeleteError, LockError, OpenReadError, OpenWriteError};
 use tantivy::directory::{DirectoryLock, FileHandle, Lock, OwnedBytes, WatchCallback, WatchHandle, WritePtr};
+use tantivy::schema::Schema;
 
 use crate::bundle::Footer;
 use crate::deletes::DeletedDocs;
@@ -141,7 +142,20 @@ impl SplitDirectory {
         let files = deleted.overlay(&meta)?;
         let mut inner =
             Arc::try_unwrap(self.inner).map_err(|_| crate::index_err("split is already in use"))?;
-        inner.overlay = files.into_iter().map(|(path, data)| (path, Bytes::from(data))).collect();
+        inner.overlay.extend(files.into_iter().map(|(path, data)| (path, Bytes::from(data))));
+        Ok(Self { inner: Arc::new(inner) })
+    }
+
+    /// The same split seen with a `schema` that may have come to have more
+    /// fields since it was written. None of its documents has those. Call
+    /// like [`with_deletes`](Self::with_deletes), and after it.
+    pub fn with_schema(self, schema: &Schema) -> Result<Self> {
+        let path = Path::new("meta.json");
+        let meta = self.atomic_read(path).map_err(crate::index_err)?;
+        let Some(meta) = widen(&meta, schema)? else { return Ok(self) };
+        let mut inner =
+            Arc::try_unwrap(self.inner).map_err(|_| crate::index_err("split is already in use"))?;
+        inner.overlay.insert(path.to_path_buf(), Bytes::from(meta));
         Ok(Self { inner: Arc::new(inner) })
     }
 
@@ -161,6 +175,22 @@ impl SplitDirectory {
     fn file(&self, path: &Path) -> Result<&Arc<SplitFile>, OpenReadError> {
         self.inner.files.get(path).ok_or_else(|| OpenReadError::FileDoesNotExist(path.to_path_buf()))
     }
+}
+
+/// The `meta.json` of an index with `schema` for its own, unless that has as
+/// many fields already.
+fn widen(meta: &[u8], schema: &Schema) -> Result<Option<Vec<u8>>> {
+    let mut meta: serde_json::Value = serde_json::from_slice(meta).map_err(crate::index_err)?;
+    if num_fields(&meta) >= schema.num_fields() {
+        return Ok(None);
+    }
+    meta["schema"] = serde_json::to_value(schema).map_err(crate::index_err)?;
+    serde_json::to_vec(&meta).map(Some).map_err(crate::index_err)
+}
+
+/// How many fields the index of a `meta.json` has.
+pub(crate) fn num_fields(meta: &serde_json::Value) -> usize {
+    meta["schema"].as_array().map_or(0, Vec::len)
 }
 
 #[derive(Debug)]

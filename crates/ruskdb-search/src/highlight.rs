@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use ruskdb_common::{Error, FieldType, Result};
 use serde_json::{Map, Value};
 
+use crate::fetch::Document;
 use crate::query::{Fuzziness, QueryBuilder, field_and_body, scalar_text, single_entry};
 
 const DEFAULT_FRAGMENT_SIZE: usize = 100;
@@ -67,7 +68,8 @@ impl HighlightSpec {
             Some(Value::Object(fields)) => fields.iter().collect(),
             // The array form: [{"title": {}}, {"body": {}}].
             Some(Value::Array(items)) => items.iter().filter_map(Value::as_object).flatten().collect(),
-            _ => return Err(bad("[highlight] requires [fields]")),
+            None => Vec::new(),
+            _ => return Err(bad("[highlight] fields must be an object or a list")),
         };
         let mut fields = Vec::new();
         for (name, field_options) in entries {
@@ -123,7 +125,7 @@ pub(crate) struct Highlighter {
 }
 
 impl Highlighter {
-    pub(crate) fn new(builder: &QueryBuilder, spec: &HighlightSpec, query: Option<&Value>) -> Self {
+    pub(crate) fn new(builder: &QueryBuilder, spec: &HighlightSpec, query: Option<&Value>) -> Result<Self> {
         let mut wanted: HashMap<String, Vec<Matcher>> = HashMap::new();
         if let Some(query) = query {
             collect(builder, query, &mut wanted);
@@ -138,28 +140,18 @@ impl Highlighter {
             }
             wanted = spec.fields.iter().map(|(name, _)| (name.clone(), all.clone())).collect();
         }
-        Self { spec: spec.clone(), wanted }
-    }
-
-    /// The document keys whose values highlighting reads.
-    pub(crate) fn source_keys(&self, builder: &QueryBuilder) -> Vec<String> {
-        let keys = self.spec.fields.iter().filter(|(name, _)| self.wanted.contains_key(name));
-        keys.map(|(name, _)| builder.mapper().source_key(name).unwrap_or(name).to_string()).collect()
+        Ok(Self { spec: spec.clone(), wanted })
     }
 
     /// `{"field": ["fragment", ...]}` for the fields of `source` that matched.
-    pub(crate) fn highlight(&self, builder: &QueryBuilder, source: &Value) -> Option<Value> {
+    pub(crate) fn highlight(&self, builder: &QueryBuilder, source: &Document<'_>) -> Result<Option<Value>> {
         let mut out = Map::new();
         for (name, options) in &self.spec.fields {
             // A sub-field shows its parent's value.
             let key = builder.mapper().source_key(name).unwrap_or(name);
-            let (Some(matchers), Some(value)) = (self.wanted.get(name), source.get(key)) else { continue };
+            let Some(matchers) = self.wanted.get(name) else { continue };
             let is_text = builder.mapper().field(name).is_some_and(|(_, t)| t == FieldType::Text);
-            let values: Vec<&str> = match value {
-                Value::String(text) => vec![text.as_str()],
-                Value::Array(items) => items.iter().filter_map(Value::as_str).collect(),
-                _ => continue,
-            };
+            let values = source.values(key).into_iter().filter_map(Value::as_str);
             let mut fragments: Vec<Value> = Vec::new();
             for text in values {
                 let limit = match options.fragments {
@@ -183,7 +175,7 @@ impl Highlighter {
                 out.insert(name.clone(), Value::Array(fragments));
             }
         }
-        (!out.is_empty()).then_some(Value::Object(out))
+        Ok((!out.is_empty()).then_some(Value::Object(out)))
     }
 
     fn fragments(
@@ -299,7 +291,7 @@ fn collect(builder: &QueryBuilder, dsl: &Value, wanted: &mut HashMap<String, Vec
         .and_then(|o| o.get("fuzziness"))
     {
         None => default,
-        some => Fuzziness::parse(some, "highlight").unwrap_or(Fuzziness::Exact),
+        some => Fuzziness::parse(some).unwrap_or(Fuzziness::Exact),
     };
     match kind {
         "match" | "match_bool_prefix" | "match_phrase" | "match_phrase_prefix" => {
@@ -326,7 +318,7 @@ fn collect(builder: &QueryBuilder, dsl: &Value, wanted: &mut HashMap<String, Vec
             let matcher = match kind {
                 "prefix" => Matcher::Prefix(text),
                 "fuzzy" => {
-                    let edits = fuzziness_of(options, Fuzziness::Auto).edits(&text);
+                    let edits = fuzziness_of(options, Fuzziness::AUTO).edits(&text);
                     Matcher::Fuzzy(text, edits)
                 }
                 _ => Matcher::Exact(text),
@@ -374,6 +366,6 @@ mod tests {
         assert_eq!(spec.fields.len(), 2);
         let body = spec.fields.iter().find(|(n, _)| n == "body").unwrap().1;
         assert_eq!((body.fragment_size, body.fragments), (50, 0));
-        assert!(HighlightSpec::from_json(&serde_json::json!({})).is_err());
+        assert!(HighlightSpec::from_json(&serde_json::json!({ "fields": 1 })).is_err());
     }
 }

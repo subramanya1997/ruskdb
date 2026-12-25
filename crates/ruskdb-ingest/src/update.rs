@@ -1,8 +1,8 @@
-//! Partial updates: working out what a document becomes, and publishing it
-//! only if nobody changed the document meanwhile.
+//! Partial updates and conditional writes: working out what a document
+//! becomes, and publishing it only if nobody changed the document meanwhile.
 //!
-//! What an update leads to depends on the document there is, which is only
-//! known when its batch is committed. So for each id an update names, a
+//! What they lead to depends on the document there is, which is only known
+//! when their batch is committed. So for each id an update names, a
 //! commit takes everything the batch does with that id, in order, applies it
 //! to the live document, and publishes the result on the condition that the
 //! same document is still the live one. If it is not, another commit got in
@@ -18,16 +18,20 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use parking_lot::Mutex;
-use ruskdb_common::{Error, Result};
-use ruskdb_split::{DocMapper, read_error};
+use ruskdb_common::{Error, Mapping, Problem, Result};
+use ruskdb_split::{Built, DocMapper, DocNumbers, Names, NewFields, ROUTING_FIELD, read_error};
 use tantivy::schema::Value as _;
-use tantivy::{DocAddress, Searcher, TantivyDocument};
+use tantivy::{DocAddress, TantivyDocument};
 use tokio::sync::{Semaphore, oneshot};
 
-use crate::indexer::{self, Done, Draft, IndexerContext, merge_time_range};
+use crate::growth::{MAX_GROWTHS, grow, never_settled};
+use crate::ids::Opened;
+use crate::indexer::{self, Done, Draft, IndexerContext, SeqNo, merge_time_range};
 use crate::patch::merge;
-use crate::publish::{KNOWN_FOR, Place, WrittenIds, live_places, recreated};
-use crate::{Action, DocInput, MAX_RETURNED_BYTES, Outcome, Upsert, build};
+use crate::publish::{
+    Change, Expected, KNOWN_FOR, NewVersion, Place, WrittenIds, conflict, in_index, live_places, recreated,
+};
+use crate::{Action, Condition, DocInput, MAX_RETURNED_BYTES, Outcome, PRIMARY_TERM, Upsert, build};
 
 /// How often the documents may turn out to have changed before the updates
 /// are reported as conflicts.
@@ -57,10 +61,26 @@ pub(crate) struct Chain {
 /// What a chain comes to, given the documents that were live.
 struct Worked {
     done: Vec<Done>,
-    /// Where those documents were.
-    places: Vec<Place>,
-    /// Whether they stay as they are.
-    kept: bool,
+    /// What it leaves. `None` if everything stays as it is.
+    change: Option<Change>,
+    /// Fields that have to be added to the mapping before.
+    missing: NewFields,
+}
+
+/// What came of a round.
+enum Round {
+    Published {
+        /// The chains, in their order.
+        worked: Vec<Worked>,
+        /// The ids whose documents had changed by then, for which nothing was
+        /// done.
+        refused: HashSet<String>,
+        first_seq_no: u64,
+    },
+    /// Nothing: the documents had changed before they could be read.
+    Outrun,
+    /// Nothing, for want of these fields. With the numbers of the chains.
+    Lacking(Vec<(usize, NewFields)>),
 }
 
 /// What came of each step: the waiter, the place among its documents, and
@@ -152,24 +172,42 @@ async fn commit(ctx: &Arc<IndexerContext>, mut chains: Vec<Chain>) -> Results {
     // Lookups want them sorted.
     chains.sort_unstable_by(|a, b| a.id.cmp(&b.id));
     let mut chains: Vec<Arc<Chain>> = chains.into_iter().map(Arc::new).collect();
+    let (mut growths, mut unmapped) = (0, Arc::new(HashMap::new()));
     for round in 0..MAX_ROUNDS {
         if chains.is_empty() {
             break;
         }
         let returned = Returned::so_far(&chains, &results);
-        match run_round(ctx, chains.clone(), returned, round > 0).await {
-            Ok(Some((worked, refused))) => {
+        let mut ran = run_round(ctx, chains.clone(), returned, unmapped.clone(), round > 0).await;
+        if let Ok(Round::Lacking(missing)) = &ran {
+            growths += 1;
+            match map_fields(ctx, missing, growths).await {
+                Ok(refused) => Arc::make_mut(&mut unmapped)
+                    .extend(refused.into_iter().map(|(number, why)| (chains[number].id.clone(), why))),
+                Err(error) => ran = Err(error),
+            }
+        }
+        match ran {
+            Ok(Round::Published { worked, refused, first_seq_no }) => {
                 let mut left = Vec::new();
                 for (chain, worked) in chains.into_iter().zip(worked) {
                     if refused.contains(&chain.id) {
                         left.push(chain);
                     } else {
-                        tell(&mut results, &chain, worked.done.into_iter().map(Ok).collect());
+                        let known = |done: Done| Done {
+                            seq_no: SeqNo::Known(done.seq_no.after(first_seq_no)),
+                            ..done
+                        };
+                        tell(
+                            &mut results,
+                            &chain,
+                            worked.done.into_iter().map(|done| Ok(known(done))).collect(),
+                        );
                     }
                 }
                 chains = left;
             }
-            Ok(None) => {}
+            Ok(Round::Outrun | Round::Lacking(_)) => {}
             Err(error) => {
                 let error = Arc::new(error);
                 for chain in chains {
@@ -183,22 +221,44 @@ async fn commit(ctx: &Arc<IndexerContext>, mut chains: Vec<Chain>) -> Results {
         }
     }
     for chain in chains {
-        let error = format!("[{}]: version conflict, others kept changing the document", chain.id);
+        let error = conflict(&ctx.index, &ctx.uuid, &chain.id, "others kept changing the document");
         let conflict = || Done { error: Some(error.clone()), ..Outcome::Conflict.into() };
         tell(&mut results, &chain, chain.steps.iter().map(|_| Ok(conflict())).collect());
     }
     results
 }
 
-/// Works out the chains and publishes what comes of them. Returns that, and
-/// the ids whose documents had changed by then, for which nothing was done.
-/// `None` if the documents could not even be read before they changed.
+/// Adds what chains lack to the mapping. Returns those, by their number, for
+/// which that is not possible, and why.
+async fn map_fields(
+    ctx: &IndexerContext,
+    missing: &[(usize, NewFields)],
+    growths: usize,
+) -> Result<HashMap<usize, Error>> {
+    if growths > MAX_GROWTHS {
+        return Ok(missing.iter().map(|(number, _)| (*number, never_settled())).collect());
+    }
+    let last_rounds = growths > MAX_GROWTHS / 2;
+    let grown = grow(&ctx.metastore, &ctx.index, &ctx.uuid, missing, last_rounds).await?;
+    let manifest = match grown.manifest {
+        Some(manifest) => manifest,
+        None => ctx.metastore.manifest(&ctx.index, KNOWN_FOR).await?,
+    };
+    if manifest.uuid == ctx.uuid {
+        ctx.mappers.follow(&manifest)?;
+    }
+    Ok(grown.refused)
+}
+
+/// Works out the chains and publishes what comes of them. The fields of those
+/// that are `unmapped` cannot be added.
 async fn run_round(
     ctx: &Arc<IndexerContext>,
     chains: Vec<Arc<Chain>>,
     returned: Returned,
+    unmapped: Arc<HashMap<String, Error>>,
     look_again: bool,
-) -> Result<Option<(Vec<Worked>, HashSet<String>)>> {
+) -> Result<Round> {
     // An old manifest will do for a start: using one is noticed.
     let max_age = if look_again { Duration::ZERO } else { KNOWN_FOR };
     let base = ctx.metastore.manifest(&ctx.index, max_age).await?;
@@ -209,11 +269,26 @@ async fn run_round(
     let ids: Arc<Vec<String>> = Arc::new(chains.iter().map(|chain| chain.id.clone()).collect());
     let mut found = HashMap::new();
     publisher.look_up(&base, &ids, &mut found).await?;
-    let Some(deleted) = publisher.deleted_of(&base, &found).await? else { return Ok(None) };
+    let Some(deleted) = publisher.deleted_of(&base, &found).await? else { return Ok(Round::Outrun) };
     let mut live = live_places(&found, &deleted, |_| true);
     let places: Vec<Vec<Place>> =
         chains.iter().map(|chain| live.remove(chain.id.as_str()).unwrap_or_default()).collect();
     drop(live);
+    let deleted_versions: Vec<Option<u64>> = match base.tombstones.is_empty() {
+        true => vec![None; chains.len()],
+        false => chains.iter().map(|chain| base.deleted_version(&chain.id)).collect(),
+    };
+    let expected = places
+        .iter()
+        .zip(&deleted_versions)
+        .map(|(places, version)| Expected { places: places.clone(), deleted_version: Some(*version) });
+    let expected: HashMap<String, Expected> = ids.iter().cloned().zip(expected).collect();
+    let mut operations = 0;
+    let mut first_places = Vec::with_capacity(chains.len());
+    for chain in &chains {
+        first_places.push(operations);
+        operations += chain.steps.len() as u64;
+    }
 
     let waiters: HashSet<usize> = chains.iter().flat_map(|c| &c.steps).map(|step| step.waiter).collect();
     let at_once = ctx.config.writer_threads.max(1);
@@ -222,12 +297,23 @@ async fn run_round(
         false => at_once.max(READS_AT_ONCE),
     };
     let working = async {
-        let mut searchers = HashMap::new();
+        let mut splits = HashMap::new();
         for (split, _) in &deleted {
-            searchers.insert(split.id.clone(), ctx.lookup.searcher(&ctx.index, split).await?);
+            splits.insert(split.id.clone(), ctx.lookup.opened(&ctx.index, split).await?);
         }
         let (ctx, draft) = (ctx.clone(), Mutex::default());
-        let worker = Arc::new(Worker { ctx, chains, places, searchers, returned, draft });
+        let worker = Arc::new(Worker {
+            mapper: ctx.mappers.now(),
+            ctx,
+            chains,
+            places,
+            deleted_versions,
+            first_places,
+            splits,
+            returned,
+            unmapped,
+            draft,
+        });
         let chunks =
             (0..worker.chains.len()).step_by(CHUNK).map(|start| {
                 let worker = worker.clone();
@@ -242,19 +328,21 @@ async fn run_round(
         let draft = worker.draft.lock().take();
         Ok::<_, Error>((chunks.into_iter().flatten().collect::<Vec<_>>(), draft))
     };
-    let (worked, draft) = match working.await {
+    let (mut worked, draft): (Vec<Worked>, _) = match working.await {
         Ok(done) => done,
         // The splits may have been removed, by a merge or with the index.
-        Err(_) if publisher.is_outdated(&base).await? => return Ok(None),
+        Err(_) if publisher.is_outdated(&base).await? => return Ok(Round::Outrun),
         Err(e) => return Err(e),
     };
-    let written = WrittenIds {
-        expected: ids.iter().cloned().zip(worked.iter().map(|worked| worked.places.clone())).collect(),
-        kept: ids.iter().zip(&worked).filter(|(_, w)| w.kept).map(|(id, _)| id.clone()).collect(),
-        ids,
-    };
+    let missing = worked.iter_mut().map(|worked| std::mem::take(&mut worked.missing)).enumerate();
+    let missing: Vec<_> = missing.filter(|(_, missing)| !missing.is_empty()).collect();
+    if !missing.is_empty() {
+        return Ok(Round::Lacking(missing));
+    }
+    let changes = ids.iter().zip(&worked).filter_map(|(id, worked)| Some((id.clone(), worked.change?)));
+    let written = WrittenIds { expected, changes: changes.collect(), ids, operations };
     let published = indexer::publish(ctx, draft, &written, found, waiters.len()).await?;
-    Ok(Some((worked, published.refused)))
+    Ok(Round::Published { worked, refused: published.refused, first_seq_no: published.first_seq_no })
 }
 
 /// The bytes of documents that each caller gets back, by its number. One
@@ -291,11 +379,19 @@ impl Returned {
 /// The part of a round that keeps cores busy.
 struct Worker {
     ctx: Arc<IndexerContext>,
+    mapper: Arc<DocMapper>,
     chains: Vec<Arc<Chain>>,
     /// Where the live documents of each chain's id are.
     places: Vec<Vec<Place>>,
-    searchers: HashMap<String, Searcher>,
+    /// The versions of the deletions that are remembered of each.
+    deleted_versions: Vec<Option<u64>>,
+    /// The place of each chain's first step among the operations of the
+    /// commit.
+    first_places: Vec<u64>,
+    splits: HashMap<String, Opened>,
     returned: Returned,
+    /// Ids of documents with fields that cannot be added to the mapping.
+    unmapped: Arc<HashMap<String, Error>>,
     /// The new documents. `None` as long as there are none.
     draft: Mutex<Option<Draft>>,
 }
@@ -306,25 +402,51 @@ impl Worker {
         let end = (start + CHUNK).min(self.chains.len());
         let mut out = Vec::with_capacity(end - start);
         let (mut multi_valued, mut time_range, mut source_bytes) = (BTreeSet::new(), None, 0);
-        for (chain, places) in self.chains[start..end].iter().zip(&self.places[start..end]) {
+        for number in start..end {
+            let chain = &self.chains[number];
+            // Only updates look at what a document says.
+            let updates = |step: &Step| matches!(step.inputs[step.input].action, Action::Update(_));
+            let read = chain.steps.iter().any(updates);
             // An index from before ids were unique may hold several. The
             // newest counts; writing deletes them all.
-            let source = places.last().map(|place| self.source(place)).transpose()?;
-            let (done, end) = work_out(&self.ctx.mapper, chain, source, &self.returned, &mut multi_valued);
-            let kept = matches!(end, End::Kept);
-            if let End::Written { doc, timestamp, bytes } = end {
+            let live = self.places[number].last().map(|place| self.live(place, read)).transpose()?;
+            let there = There { live, deleted_version: self.deleted_versions[number] };
+            let context = Context {
+                index: &self.ctx.index,
+                uuid: &self.ctx.uuid,
+                mapper: &self.mapper,
+                returned: &self.returned,
+                unmapped: self.unmapped.get(&chain.id),
+                first_place: self.first_places[number],
+            };
+            let mut missing = Mapping::default();
+            let (done, end) = work_out(&context, chain, there, &mut multi_valued, &mut missing);
+            let missing = missing.properties;
+            let change = match &end {
+                End::Kept => None,
+                End::Removed(change) | End::Written { change, .. } => Some(*change),
+            };
+            if let End::Written { mut doc, times, bytes, routing, change } = end
+                && missing.is_empty()
+            {
+                if let Some(place) = change.place {
+                    self.mapper.set_place(&mut doc, place);
+                }
+                if let Some(routing) = &routing {
+                    self.mapper.set_routing(&mut doc, routing);
+                }
                 source_bytes += bytes;
-                time_range = merge_time_range(time_range, timestamp.map(|t| (t, t)));
+                time_range = merge_time_range(time_range, times);
                 let writer = {
                     let mut draft = self.draft.lock();
                     if draft.is_none() {
-                        *draft = Some(indexer::open(&self.ctx)?);
+                        *draft = Some(indexer::open(&self.ctx, &self.mapper)?);
                     }
                     draft.as_ref().expect("opened above").writer.clone()
                 };
                 writer.add_document(doc).map_err(|e| Error::Index(e.to_string()))?;
             }
-            out.push(Worked { done, places: places.clone(), kept });
+            out.push(Worked { done, change, missing });
         }
         if let Some(draft) = &mut *self.draft.lock() {
             draft.source_bytes += source_bytes;
@@ -334,18 +456,79 @@ impl Worker {
         Ok(out)
     }
 
-    /// The JSON of a stored document.
-    fn source(&self, place: &Place) -> Result<String> {
+    /// The document at a place, with its JSON and its routing value if those
+    /// are to be `read`.
+    fn live(&self, place: &Place, read: bool) -> Result<Now<'static>> {
         let gone = || Error::Index(format!("split {} has no segment {}", place.split, place.segment));
-        let searcher = self.searchers.get(&place.split).ok_or_else(gone)?;
-        let mut segments = searcher.segment_readers().iter();
+        let Opened { searcher, numbers } = self.splits.get(&place.split).ok_or_else(gone)?;
+        let segments = searcher.segment_readers();
         let ordinal =
-            segments.position(|s| s.segment_id().uuid_string() == place.segment).ok_or_else(gone)?;
-        let address = DocAddress::new(ordinal as u32, place.doc);
-        let doc: TantivyDocument = searcher.doc(address).map_err(read_error)?;
-        let source =
-            doc.get_first(self.ctx.mapper.source_field()).and_then(|v| v.as_str().map(str::to_owned));
-        source.ok_or_else(|| Error::Index("a document without its source".into()))
+            segments.iter().position(|s| s.segment_id().uuid_string() == place.segment).ok_or_else(gone)?;
+        let segment = &segments[ordinal];
+        let DocNumbers { version, seq_no } = numbers.of(segment)?.get(place.doc);
+        let mut now = Now { raw: Cow::Borrowed(""), version, seq_no: SeqNo::Known(seq_no), routing: None };
+        if read {
+            let address = DocAddress::new(ordinal as u32, place.doc);
+            let doc: TantivyDocument = searcher.doc(address).map_err(read_error)?;
+            let source =
+                doc.get_first(self.mapper.source_field()).and_then(|v| v.as_str().map(str::to_owned));
+            now.raw = source.ok_or_else(|| Error::Index("a document without its source".into()))?.into();
+        }
+        if read || self.mapper.routing().matters() {
+            now.routing = Names::open(segment, ROUTING_FIELD)?.of(place.doc)?.pop();
+        }
+        Ok(now)
+    }
+}
+
+/// A document as it is after some of the steps of a chain.
+struct Now<'a> {
+    /// Its JSON. Empty if no step looks at it.
+    raw: Cow<'a, str>,
+    version: u64,
+    seq_no: SeqNo,
+    routing: Option<String>,
+}
+
+/// What there is of an id before a chain.
+struct There {
+    live: Option<Now<'static>>,
+    deleted_version: Option<u64>,
+}
+
+struct Context<'a> {
+    index: &'a str,
+    uuid: &'a str,
+    mapper: &'a DocMapper,
+    returned: &'a Returned,
+    /// Why the fields it brings cannot be added to the mapping.
+    unmapped: Option<&'a Error>,
+    first_place: u64,
+}
+
+/// Why something may not be done under a `condition`, given the document
+/// there is or else the version of its deletion.
+fn violated(condition: Condition, now: Option<&Now<'_>>, deleted_version: Option<u64>) -> Option<String> {
+    match condition {
+        Condition::SeqNo { seq_no, primary_term } => {
+            let required = format!("required seqNo [{seq_no}], primary term [{primary_term}].");
+            match now.map(|now| now.seq_no) {
+                None => Some(format!("{required} but no document was found")),
+                Some(SeqNo::Known(current)) if (current, PRIMARY_TERM) == (seq_no, primary_term) => None,
+                Some(SeqNo::Known(current)) => Some(format!(
+                    "{required} current document has seqNo [{current}] and primary term [{PRIMARY_TERM}]"
+                )),
+                Some(SeqNo::Place(_)) => {
+                    Some(format!("{required} current document has been written by the same request"))
+                }
+            }
+        }
+        Condition::External { version, or_equal } => {
+            let current = now.map(|now| now.version).or(deleted_version)?;
+            let how = if or_equal { "higher than" } else { "higher or equal to" };
+            let too_high = current > version || current == version && !or_equal;
+            too_high.then(|| format!("current version [{current}] is {how} the one provided [{version}]"))
+        }
     }
 }
 
@@ -353,54 +536,113 @@ impl Worker {
 enum End {
     /// The document that was there, or none if none was.
     Kept,
-    /// Nothing, where there was a document.
-    Removed,
+    /// Nothing, but the deletion is to be remembered.
+    Removed(Change),
     Written {
         doc: TantivyDocument,
-        timestamp: Option<i64>,
+        times: Option<(i64, i64)>,
         bytes: usize,
+        routing: Option<String>,
+        change: Change,
     },
 }
 
-/// Applies the steps of a chain to the live document, given as `source`.
+/// Applies the steps of a chain to what is `there`. If fields turn out to be
+/// `missing` from the mapping, it is to be done again once they are there.
 fn work_out(
-    mapper: &DocMapper,
+    context: &Context<'_>,
     chain: &Chain,
-    source: Option<String>,
-    returned: &Returned,
+    there: There,
     multi_valued: &mut BTreeSet<String>,
+    missing_fields: &mut Mapping,
 ) -> (Vec<Done>, End) {
-    let mut build = |raw: &str| build(mapper, &chain.id, raw, multi_valued);
-    let existed = source.is_some();
-    let mut now: Option<Cow<'_, str>> = source.map(Cow::Owned);
+    let Context { index, uuid, mapper, returned, unmapped, first_place } = *context;
+    // An index from before versions were kept has only first ones.
+    let versioned = mapper.system_fields().is_some();
+    let mut build = |raw: &str| {
+        let built = build(mapper, &chain.id, raw, multi_valued)?;
+        match unmapped {
+            Some(why) if !built.missing.is_empty() => Err(why.clone()),
+            _ => {
+                missing_fields.add_missing(&built.missing);
+                Ok(built)
+            }
+        }
+    };
+    let (mut now, mut deleted_version) = (there.live, there.deleted_version);
     // The document made of `now`, if that has been necessary already.
     let mut built = None;
     let mut touched = false;
+    let missing = |context: &Context<'_>| {
+        let reason = format!("[{}]: document missing", chain.id);
+        let problem = Problem::new(404, "document_missing_exception", reason);
+        let error = in_index(problem, context.index, context.uuid);
+        Done { error: Some(error), ..Outcome::Missing.into() }
+    };
     let mut done = Vec::with_capacity(chain.steps.len());
-    for step in &chain.steps {
+    for (place, step) in (first_place..).zip(&chain.steps) {
         let input = &step.inputs[step.input];
+        // A document routed elsewhere is not there for whoever wants to do
+        // something to it. Written again, it is replaced all the same: there
+        // is only one with an id.
+        let is_hidden = |now: &Now<'_>| {
+            matches!(input.action, Action::Update(_) | Action::Delete)
+                && !mapper.routing().leads_to(&chain.id, now.routing.as_deref(), input.routing.as_deref())
+        };
+        if now.as_ref().is_some_and(is_hidden) {
+            done.push(match input.action {
+                Action::Delete => Done { version: 1, seq_no: SeqNo::Place(place), ..Outcome::Missing.into() },
+                _ => missing(context),
+            });
+            continue;
+        }
+        let refused = input.condition.and_then(|condition| {
+            // An update looks for the document first.
+            let missing = now.is_none() && matches!(input.action, Action::Update(_));
+            if missing { None } else { violated(condition, now.as_ref(), deleted_version) }
+        });
+        if let Some(why) = refused {
+            let error = Some(conflict(index, uuid, &chain.id, why));
+            done.push(Done { error, ..Outcome::Conflict.into() });
+            continue;
+        }
+        let last = now.as_ref().map(|now| now.version).or(deleted_version).unwrap_or(0);
+        let version = match input.condition {
+            Some(Condition::External { version, .. }) => version,
+            _ if versioned => last.saturating_add(1),
+            _ => 1,
+        };
+        let seq_no = SeqNo::Place(place);
+        let as_new = |outcome: Outcome| Done { version, seq_no, ..outcome.into() };
         done.push(match &input.action {
-            Action::Create if now.is_some() => Outcome::Exists.into(),
+            Action::Create if now.is_some() => Done { version: last, ..Outcome::Exists.into() },
             Action::Create | Action::Index => {
                 (built, touched) = (None, true);
-                match now.replace(Cow::Borrowed(&input.raw)) {
-                    Some(_) => Outcome::Updated.into(),
-                    None => Outcome::Created.into(),
+                let routing = input.routing.clone();
+                match now.replace(Now { raw: Cow::Borrowed(&input.raw), version, seq_no, routing }) {
+                    Some(_) => as_new(Outcome::Updated),
+                    None => as_new(Outcome::Created),
                 }
             }
-            Action::Delete => match now.take() {
-                Some(_) => {
-                    (built, touched) = (None, true);
-                    Outcome::Deleted.into()
+            Action::Delete => {
+                deleted_version = Some(version);
+                match now.take() {
+                    Some(_) => {
+                        (built, touched) = (None, true);
+                        as_new(Outcome::Deleted)
+                    }
+                    None => {
+                        touched |= matches!(input.condition, Some(Condition::External { .. }));
+                        as_new(Outcome::Missing)
+                    }
                 }
-                None => Outcome::Missing.into(),
-            },
+            }
             Action::Update(update) => {
                 let next = match (&now, &update.upsert) {
                     (None, Upsert::No) => Ok(None),
                     (None, Upsert::Changes) => Ok(Some((input.raw.clone(), Outcome::Created))),
                     (None, Upsert::Document(raw)) => Ok(Some((raw.clone(), Outcome::Created))),
-                    (Some(before), _) => merge(before, &input.raw).map(|(merged, changed)| {
+                    (Some(before), _) => merge(&before.raw, &input.raw).map(|(merged, changed)| {
                         let outcome = match changed || !update.detect_noop {
                             true => Outcome::Updated,
                             false => Outcome::Unchanged,
@@ -410,7 +652,7 @@ fn work_out(
                 };
                 let next = next.and_then(|next| {
                     let left = match &next {
-                        Some((_, Outcome::Unchanged)) => now.as_deref(),
+                        Some((_, Outcome::Unchanged)) => now.as_ref().map(|now| &*now.raw),
                         Some((raw, _)) => Some(raw.as_str()),
                         None => None,
                     };
@@ -422,36 +664,45 @@ fn work_out(
                 let next = next.and_then(|next| match next {
                     Some((raw, outcome)) if outcome != Outcome::Unchanged => {
                         built = Some(build(&raw)?);
-                        (now, touched) = (Some(Cow::Owned(raw)), true);
+                        touched = true;
+                        let routing = now.take().and_then(|now| now.routing).or(input.routing.clone());
+                        now = Some(Now { raw: Cow::Owned(raw), version, seq_no, routing });
                         Ok(outcome)
                     }
                     Some((_, outcome)) => Ok(outcome),
                     None => Ok(Outcome::Missing),
                 });
-                match next {
-                    Ok(Outcome::Missing) => Done {
-                        error: Some(format!("[{}]: document missing", chain.id)),
-                        ..Outcome::Missing.into()
-                    },
-                    Ok(outcome) => {
-                        let source = now.as_deref().filter(|_| update.return_source).map(str::to_owned);
-                        Done { source, ..outcome.into() }
+                match (next, &now) {
+                    (Ok(outcome), Some(now)) if outcome != Outcome::Missing => {
+                        let source = update.return_source.then(|| now.raw.to_string());
+                        Done { source, version: now.version, seq_no: now.seq_no, ..outcome.into() }
                     }
-                    Err(e) => Done { error: Some(e.to_string()), ..Outcome::Invalid.into() },
+                    (Ok(_), _) => missing(context),
+                    (Err(e), _) => Done { error: Some(e), ..Outcome::Invalid.into() },
                 }
             }
         });
     }
     let end = match (touched, now) {
         (false, _) => End::Kept,
-        (true, None) if existed => End::Removed,
-        (true, None) => End::Kept,
-        (true, Some(raw)) => match built.map_or_else(|| build(&raw), Ok) {
-            Ok((doc, timestamp)) => End::Written { doc, timestamp, bytes: raw.len() },
+        (true, None) => {
+            let version = NewVersion::Exactly(deleted_version.unwrap_or(1));
+            End::Removed(Change { place: None, version, remember: true })
+        }
+        (true, Some(now)) => match built.map_or_else(|| build(&now.raw), Ok) {
+            Ok(Built { doc, times, .. }) => {
+                let place = match now.seq_no {
+                    SeqNo::Place(place) => Some(place),
+                    SeqNo::Known(_) => None,
+                };
+                let version = NewVersion::Exactly(now.version);
+                let change = Change { place, version, remember: false };
+                End::Written { doc, times, bytes: now.raw.len(), routing: now.routing, change }
+            }
             // Checked before it got here. If it fails all the same, none of
             // it has happened.
             Err(e) => {
-                let failed = || Done { error: Some(e.to_string()), ..Outcome::Invalid.into() };
+                let failed = || Done { error: Some(e.clone()), ..Outcome::Invalid.into() };
                 done.iter_mut().for_each(|done| *done = failed());
                 End::Kept
             }

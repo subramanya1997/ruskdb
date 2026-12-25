@@ -105,19 +105,22 @@ Goal: relevance features a search product needs, all changeable without reindexi
 - [x] `ruskdb-analysis`: analyzers declared in index settings; standard, whitespace, keyword, letter, ngram, edge-ngram and path tokenizers
 - [x] Character filters (`mapping`, `pattern_replace`) with offsets kept for highlighting
 - [x] Filters: lowercase, ASCII folding, stop words, stemming, length, unique, shingle, ngram, edge-ngram, word delimiter, trim, reverse
+- [x] The other tokenizers, filters, character filters, normalizers and built-in analyzers of Elasticsearch 9.6, compared token by token with a real server; definitions that cannot work are refused when an index is created
+- [x] `_analyze`, with `explain`, `attributes`, definitions in the request, and the analyzer of a field
+- [ ] Refused so far: the `thai` tokenizer and analyzer, `hunspell`, `hyphenation_decompounder`, lists in files, most of what a script can say
 - [x] `search_analyzer`, `normalizer` and multi-fields
 - [x] Query-time synonym expansion from the analyzer's synonym filter, including multi-word synonyms as phrases
 - [x] Tokens at one position (a word and its shingles or prefixes) scored as one word
 - [x] A real catalogue's Elasticsearch mapping (61 fields, 90 sub-fields, 24 analyzers) imports unchanged
 - [ ] Synonym sets stored in the bucket with a `_synonyms` API, so they change without recreating the index
 - [x] The English stemmers Elasticsearch has (`light_english`, `minimal_english`, `possessive_english`, `porter2`), word for word the same; an index with a stemmed field built before this has to be loaded again
-- [ ] Light stemmers of other languages (refused); other stop-word sets than English
+- [x] Light stemmers and stop words of the other languages (not `dutch_kp`, `kp` and `lovins`, which are refused)
 - [x] Sub-fields that index the same words share storage; shingle and edge n-gram filters answered from positions at query time (no extra tokens indexed, so field length is not inflated either)
 - [x] Index format 2 for new indexes: documents compressed with zstd, keywords without norms, keyword sub-fields without columns, whole-value text without positions
 - [x] `_disk_usage`: bytes per field and kind of data
 - [ ] Infix `ngram` filters are still indexed as written
 - [ ] Share storage between analyzers that differ only by a filter that changes little (ASCII folding)
-- [ ] Index-time synonyms; an `_analyze` endpoint
+- [ ] Index-time synonyms
 - [x] `fuzzy` and `fuzziness`, `match_phrase` with slop, `match_phrase_prefix`, `multi_match`, `dis_max`, `constant_score`
 - [x] Fuzzy matches scored like the words they expand to, with blended frequencies, cached per segment
 - [x] Words within reach of a typo found from memory (a word never looked up before: 18.7 to 2.8 ms for a part number across four fields)
@@ -168,11 +171,14 @@ Goal: filtered approximate nearest-neighbour search with a cold query in single-
 - [x] Compressed request bodies (gzip, zstd)
 - [x] `_msearch`; search and count across several indexes (lists, `*` patterns, `_all`, exclusions)
 - [x] Compressed responses (gzip, zstd)
-- [ ] Index templates, dynamic mapping, aliases
+- [x] Index templates, dynamic mapping, aliases, index expressions
+- [x] Index settings that change, blocks, open and close
+- [x] `_stats`, `_segments`, `_recovery`, `_cat`, `_cluster`, `_nodes`
+- [ ] Data streams, index lifecycles; names of indexes that start with a dot
 - [x] Run Elasticsearch's own REST test suite (`scripts/es-conformance.py`)
 - [x] Get, delete and update by id
 - [ ] What stops most of that suite's tests now: field types and mapping options that are not supported (about 1,500 of 4,751), creating an index on the first write to it (350), `_refresh` (230), ingest pipelines (190), index templates (180)
-- [ ] `X-Elastic-Product` header, which the official clients insist on
+- [x] `X-Elastic-Product` header, which the official clients insist on, with `--es-compatible-info`
 
 ## M8: Distribution
 

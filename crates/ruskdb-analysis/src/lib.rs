@@ -9,21 +9,41 @@
 //! Synonyms are expanded when a query is analyzed, never when a document is
 //! indexed, so editing a synonym list does not require rewriting splits.
 
+mod addresses;
+mod analyze;
+mod builtin;
 mod chars;
+mod classic;
+mod compounds;
+mod delimiter;
 mod english;
 mod filters;
+mod folding;
+mod grams;
+mod graph;
+mod html;
+mod minhash;
+mod normalize;
+mod options;
+mod patterns;
+mod registry;
+mod script;
+mod stem;
+mod stopwords;
 mod synonyms;
 mod tantivy_adapter;
 mod tokenizers;
+mod unicode;
+mod words;
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use ruskdb_common::{AnalysisConfig, Error, Result};
-use serde_json::Value;
+use ruskdb_common::{Error, Problem};
 
-use crate::chars::CharFilter;
+pub use crate::analyze::{Analysis, Limits, Shown, Stage};
 use crate::filters::Filter;
+use crate::registry::Parts;
+pub use crate::registry::{Custom, GramLimits, Registry};
 pub use crate::synonyms::{Phrase, Piece, SynonymMap};
 pub use crate::tantivy_adapter::TantivyAnalyzer;
 use crate::tokenizers::Tokenizer;
@@ -41,62 +61,115 @@ pub struct Token {
     /// Byte range in the original text.
     pub start: usize,
     pub end: usize,
+    /// How many positions the token takes up: a phrase stands for several.
+    length: u32,
+    kind: Kind,
+    /// Stemmers leave such a token alone.
+    keyword: bool,
+    /// Bytes some filters attach. Only `_analyze` shows them.
+    payload: Option<Box<[u8]>>,
+}
+
+impl Token {
+    pub(crate) fn new(text: String, position: usize, start: usize, end: usize, kind: Kind) -> Self {
+        Self { text, position, start, end, length: 1, kind, keyword: false, payload: None }
+    }
+
+    /// Another text at the same place.
+    pub(crate) fn with_text(&self, text: impl Into<String>) -> Self {
+        Self { text: text.into(), payload: self.payload.clone(), ..*self }
+    }
+}
+
+/// What sort of token it is, as `_analyze` names it. Some filters go by it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Word,
+    AlphaNum,
+    Num,
+    SoutheastAsian,
+    Ideographic,
+    Hiragana,
+    Katakana,
+    Hangul,
+    Emoji,
+    Url,
+    Email,
+    Apostrophe,
+    Acronym,
+    Company,
+    Host,
+    Cj,
+    Single,
+    Double,
+    Shingle,
+    Gram,
+    Synonym,
+    Fingerprint,
+    MinHash,
+}
+
+impl Kind {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Kind::Word => "word",
+            Kind::AlphaNum => "<ALPHANUM>",
+            Kind::Num => "<NUM>",
+            Kind::SoutheastAsian => "<SOUTHEAST_ASIAN>",
+            Kind::Ideographic => "<IDEOGRAPHIC>",
+            Kind::Hiragana => "<HIRAGANA>",
+            Kind::Katakana => "<KATAKANA>",
+            Kind::Hangul => "<HANGUL>",
+            Kind::Emoji => "<EMOJI>",
+            Kind::Url => "<URL>",
+            Kind::Email => "<EMAIL>",
+            Kind::Apostrophe => "<APOSTROPHE>",
+            Kind::Acronym => "<ACRONYM>",
+            Kind::Company => "<COMPANY>",
+            Kind::Host => "<HOST>",
+            Kind::Cj => "<CJ>",
+            Kind::Single => "<SINGLE>",
+            Kind::Double => "<DOUBLE>",
+            Kind::Shingle => "shingle",
+            Kind::Gram => "gram",
+            Kind::Synonym => "SYNONYM",
+            Kind::Fingerprint => "fingerprint",
+            Kind::MinHash => "MIN_HASH",
+        }
+    }
+}
+
+/// The tokens of one text.
+#[derive(Default)]
+pub(crate) struct Tokens {
+    pub(crate) list: Vec<Token>,
+    /// Number of positions, with those of words dropped from the end.
+    pub(crate) end: usize,
+    /// Length of the text they are from, in bytes.
+    pub(crate) size: usize,
+    /// Something a filter could not make sense of. An index goes on without
+    /// it, as it only concerns what an index does not store.
+    pub(crate) problem: Option<String>,
+    /// For each byte of the text, its place in the text before the character
+    /// filters, in UTF-16 units. Only there if a filter asks for it.
+    pub(crate) offsets: Option<Arc<Vec<usize>>>,
 }
 
 fn bad(msg: impl Into<String>) -> Error {
     Error::InvalidRequest(msg.into())
 }
 
-/// A setting that may be written as a number or as a numeric string, the
-/// way Elasticsearch returns it.
-fn number(def: &Value, key: &str, default: usize) -> Result<usize> {
-    match def.get(key) {
-        None | Some(Value::Null) => Ok(default),
-        Some(v) => v
-            .as_u64()
-            .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
-            .map(|n| n as usize)
-            .ok_or_else(|| bad(format!("analysis setting [{key}] must be a number, got {v}"))),
-    }
+/// An error of a rule, given as the number of its line.
+fn bad_rule(filter: &str, line: usize, cause: impl std::fmt::Display) -> Error {
+    let cause = Problem::bad("illegal_argument_exception", cause.to_string());
+    let rule = Problem::bad("parse_exception", format!("Invalid synonym rule at line {line}")).because(cause);
+    let reason = format!("failed to build synonyms from ['{filter}' analyzer settings]");
+    Problem::bad("illegal_argument_exception", reason).because(rule).into()
 }
 
-fn flag(def: &Value, key: &str, default: bool) -> Result<bool> {
-    match def.get(key) {
-        None | Some(Value::Null) => Ok(default),
-        Some(v) => v
-            .as_bool()
-            .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
-            .ok_or_else(|| bad(format!("analysis setting [{key}] must be true or false, got {v}"))),
-    }
-}
-
-fn strings(def: &Value, key: &str) -> Result<Vec<String>> {
-    match def.get(key) {
-        None | Some(Value::Null) => Ok(Vec::new()),
-        Some(Value::String(one)) => Ok(vec![one.clone()]),
-        Some(Value::Array(items)) => items
-            .iter()
-            .map(|v| {
-                v.as_str().map(str::to_owned).ok_or_else(|| bad(format!("[{key}] entries must be strings")))
-            })
-            .collect(),
-        Some(other) => Err(bad(format!("analysis setting [{key}] must be a list of strings, got {other}"))),
-    }
-}
-
-/// The entries of a list of filters: names, or definitions given in place.
-fn named_or_inline(def: &Value, key: &str) -> Result<Vec<(String, Option<Value>)>> {
-    match def.get(key) {
-        Some(Value::Array(items)) if items.iter().any(Value::is_object) => items
-            .iter()
-            .map(|item| match (item, item.get("type")) {
-                (Value::String(name), _) => Ok((name.clone(), None)),
-                (_, Some(Value::String(kind))) => Ok((kind.clone(), Some(item.clone()))),
-                _ => Err(bad(format!("[{key}] entries must be names or definitions with a [type]"))),
-            })
-            .collect(),
-        _ => Ok(strings(def, key)?.into_iter().map(|name| (name, None)).collect()),
-    }
+/// No such part. The caller knows where the name stands, and says so.
+fn not_found(what: &str) -> Error {
+    Error::NotFound(what.to_string())
 }
 
 /// What an analyzer's last filter adds to each word. An index does not
@@ -111,15 +184,27 @@ pub enum Expansion {
     Prefix { min: usize, max: usize },
 }
 
+/// A part of an analyzer and the name it goes by.
+pub(crate) struct Named<T> {
+    pub(crate) name: String,
+    pub(crate) part: T,
+}
+
 struct Inner {
-    char_filters: Vec<CharFilter>,
-    tokenizer: Tokenizer,
-    /// Every filter but a final shingle or edge n-gram one.
-    filters: Vec<Filter>,
-    expansion: Option<(Expansion, Filter)>,
+    parts: Parts,
+    /// The filters an index runs: neither the synonyms nor a final shingle
+    /// or edge n-gram filter.
+    indexed: Vec<Arc<Filter>>,
+    expansion: Option<(Expansion, Arc<Filter>)>,
     synonyms: Option<SynonymMap>,
     /// Two analyzers with the same identity give the same words.
     identity: String,
+    /// Positions left between the values of an array.
+    value_gap: usize,
+    /// See `Tokens::offsets`.
+    reads_offsets: bool,
+    /// Whether an index or a request put it together itself.
+    custom: bool,
 }
 
 /// A built analyzer. Cheap to clone.
@@ -133,16 +218,6 @@ impl std::fmt::Debug for Analyzer {
 }
 
 impl Analyzer {
-    /// Every token the analyzer defines for `text`, as Elasticsearch would
-    /// give them, without synonym expansion.
-    pub fn analyze(&self, text: &str) -> Vec<Token> {
-        let tokens = self.words(text);
-        match &self.0.expansion {
-            Some((_, filter)) => filter.apply(tokens),
-            None => tokens,
-        }
-    }
-
     /// The words of `text`: its tokens before a final shingle or edge
     /// n-gram filter. This is what an index stores.
     pub fn words(&self, text: &str) -> Vec<Token> {
@@ -156,7 +231,8 @@ impl Analyzer {
     }
 
     fn run(&self, text: &str, original_ranges: bool) -> Vec<Token> {
-        let (mut tokens, origin) = self.all_words(text, original_ranges);
+        let (tokens, origin) = self.all_words(text, original_ranges);
+        let mut tokens = tokens.list;
         tokens.retain(|t| !t.text.is_empty() && t.text.len() <= MAX_TOKEN_BYTES);
         if let Some(origin) = origin {
             for token in &mut tokens {
@@ -175,11 +251,14 @@ impl Analyzer {
 
     /// The words of `text`, however long. `origin[i]` is the byte of `text`
     /// that byte `i` came from after the character filters.
-    fn all_words(&self, text: &str, original_ranges: bool) -> (Vec<Token>, Option<Vec<usize>>) {
+    fn all_words(&self, text: &str, original_ranges: bool) -> (Tokens, Option<Vec<usize>>) {
         let inner = &self.0;
-        let (filtered, origin) = chars::apply(&inner.char_filters, text, original_ranges);
-        let mut tokens = inner.tokenizer.tokenize(&filtered);
-        for filter in &inner.filters {
+        let (filtered, origin) = chars::apply(&inner.parts.char_filters, text, original_ranges);
+        let mut tokens = inner.parts.tokenizer.part.tokenize(&filtered);
+        if inner.reads_offsets {
+            tokens.offsets = Some(analyze::original_offsets(&inner.parts.char_filters, text));
+        }
+        for filter in &inner.indexed {
             tokens = filter.apply(tokens);
         }
         (tokens, origin)
@@ -189,13 +268,27 @@ impl Analyzer {
     /// value, or pieces of it. Such a field has no phrases to find and no
     /// length worth recording.
     pub fn single_position(&self) -> bool {
-        matches!(self.0.tokenizer, Tokenizer::Keyword)
+        matches!(self.0.parts.tokenizer.part, Tokenizer::Keyword)
+            && self.0.indexed.iter().all(|filter| filter.keeps_positions())
     }
 
     /// What the final filter adds to the words, if it is one an index
     /// leaves out.
     pub fn expansion(&self) -> Option<Expansion> {
         self.0.expansion.as_ref().map(|(expansion, _)| *expansion)
+    }
+
+    /// Whether an index or a request put it together from parts, rather
+    /// than using one that comes with us.
+    pub fn is_custom(&self) -> bool {
+        self.0.custom
+    }
+
+    fn built_in(mut self) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.0) {
+            inner.custom = false;
+        }
+        self
     }
 
     /// Equal for analyzers that give the same words.
@@ -217,131 +310,18 @@ impl Analyzer {
     /// left of a longer value.
     pub fn normalize(&self, text: &str) -> String {
         let (words, _) = self.all_words(text, false);
-        words.into_iter().next().map(|t| t.text).unwrap_or_default()
-    }
-}
-
-/// The analyzers and normalizers of one index.
-pub struct Registry {
-    config: AnalysisConfig,
-    built: BTreeMap<String, Analyzer>,
-    normalizers: BTreeMap<String, Analyzer>,
-}
-
-impl Registry {
-    /// Builds every analyzer and normalizer the settings define, so a
-    /// mistake is reported when the index is created.
-    pub fn new(config: &AnalysisConfig) -> Result<Self> {
-        let mut registry =
-            Self { config: config.clone(), built: BTreeMap::new(), normalizers: BTreeMap::new() };
-        for (name, def) in &config.analyzer {
-            let analyzer = registry.build(name, def, false)?;
-            registry.built.insert(name.clone(), analyzer);
-        }
-        for (name, def) in &config.normalizer {
-            let normalizer = registry.build(name, def, true)?;
-            registry.normalizers.insert(name.clone(), normalizer);
-        }
-        Ok(registry)
+        words.list.into_iter().next().map(|t| t.text).unwrap_or_default()
     }
 
-    /// A defined analyzer, or one of the built-in ones.
-    pub fn analyzer(&self, name: &str) -> Result<Analyzer> {
-        if let Some(analyzer) = self.built.get(name) {
-            return Ok(analyzer.clone());
-        }
-        let def = match name {
-            "standard" => serde_json::json!({ "tokenizer": "standard", "filter": ["lowercase"] }),
-            "simple" => serde_json::json!({ "tokenizer": "letter", "filter": ["lowercase"] }),
-            "whitespace" => serde_json::json!({ "tokenizer": "whitespace" }),
-            "keyword" => serde_json::json!({ "tokenizer": "keyword" }),
-            "stop" => serde_json::json!({ "tokenizer": "letter", "filter": ["lowercase", "stop"] }),
-            "english" => {
-                serde_json::json!({
-                    "tokenizer": "standard",
-                    "filter": [{ "type": "stemmer", "language": "possessive_english" }, "lowercase", "stop", "stemmer"]
-                })
-            }
-            _ => return Err(bad(format!("analyzer [{name}] is not defined"))),
-        };
-        self.build(name, &def, false)
-    }
-
-    pub fn normalizer(&self, name: &str) -> Result<Analyzer> {
-        match (self.normalizers.get(name), name) {
-            (Some(normalizer), _) => Ok(normalizer.clone()),
-            (None, "lowercase") => self.build(name, &serde_json::json!({ "filter": ["lowercase"] }), true),
-            _ => Err(bad(format!("normalizer [{name}] is not defined"))),
-        }
-    }
-
-    fn build(&self, name: &str, def: &Value, normalizer: bool) -> Result<Analyzer> {
-        let what = if normalizer { "normalizer" } else { "analyzer" };
-        let context = |e: Error| bad(format!("{what} [{name}]: {e}"));
-        match def.get("type").and_then(Value::as_str) {
-            None | Some("custom") => {}
-            // A built-in analyzer under another name; its options are not supported.
-            Some(builtin) if !normalizer && !self.config.analyzer.contains_key(builtin) => {
-                return self.analyzer(builtin).map_err(context);
-            }
-            Some(other) => return Err(bad(format!("{what} [{name}]: type [{other}] is not supported"))),
-        }
-        let tokenizer = match (normalizer, def.get("tokenizer").and_then(Value::as_str)) {
-            (true, _) => Tokenizer::Keyword,
-            (false, Some(tokenizer)) => {
-                Tokenizer::build(tokenizer, self.config.tokenizer.get(tokenizer)).map_err(context)?
-            }
-            (false, None) => return Err(bad(format!("analyzer [{name}] requires a [tokenizer]"))),
-        };
-        let mut char_filters = Vec::new();
-        // What the words depend on, for `identity`.
-        let mut steps: Vec<Value> = vec![def.get("tokenizer").cloned().unwrap_or(Value::Null)];
-        steps.extend(
-            def.get("tokenizer").and_then(Value::as_str).and_then(|t| self.config.tokenizer.get(t)).cloned(),
-        );
-        for filter in strings(def, "char_filter").map_err(context)? {
-            let filter_def = self.config.char_filter.get(&filter);
-            steps.push(serde_json::json!(["char_filter", filter, filter_def]));
-            char_filters.push(CharFilter::build(&filter, filter_def).map_err(context)?);
-        }
-        let mut filters = Vec::new();
-        let mut synonym_rules: Vec<String> = Vec::new();
-        for (filter, inline) in named_or_inline(def, "filter").map_err(context)? {
-            let filter_def = inline.as_ref().or_else(|| self.config.filter.get(&filter));
-            let kind = filter_def.and_then(|d| d.get("type")).and_then(Value::as_str).unwrap_or(&filter);
-            if matches!(kind, "synonym" | "synonym_graph") {
-                let def = filter_def
-                    .ok_or_else(|| bad(format!("{what} [{name}]: filter [{filter}] is not defined")))?;
-                synonym_rules.extend(strings(def, "synonyms").map_err(context)?);
-            } else {
-                steps.push(serde_json::json!(["filter", filter, filter_def]));
-                filters.push(Filter::build(&filter, filter_def).map_err(context)?);
-            }
-        }
-        let expansion = match filters.last().and_then(Filter::expansion) {
-            Some(expansion) => {
-                steps.pop();
-                filters.pop().map(|filter| (expansion, filter))
-            }
-            None => None,
-        };
-        let identity = Value::Array(steps).to_string();
-        // Synonym rules are analyzed by the same steps as the text they
-        // will be compared with.
-        let plain = Analyzer(Arc::new(Inner {
-            char_filters,
-            tokenizer,
-            filters,
-            expansion,
-            synonyms: None,
-            identity,
-        }));
-        if synonym_rules.is_empty() {
-            return Ok(plain);
-        }
-        let synonyms = Some(SynonymMap::parse(&synonym_rules, &plain));
-        let inner = Arc::try_unwrap(plain.0).unwrap_or_else(|_| unreachable!("the analyzer was not shared"));
-        Ok(Analyzer(Arc::new(Inner { synonyms, ..inner })))
+    /// A part of a word the way it is written in the index: in the same
+    /// case and with the same letters, but neither split nor stemmed.
+    pub fn fold(&self, part: &str) -> String {
+        let parts = &self.0.parts;
+        let (text, _) = chars::apply(parts.char_filters.iter().filter(|f| f.part.normalizes()), part, false);
+        let whole = Tokenizer::Keyword.tokenize(&text);
+        let folds = parts.filters.iter().filter(|filter| filter.part.normalizes());
+        let folded = folds.fold(whole, |tokens, filter| filter.part.apply(tokens));
+        folded.list.into_iter().next().map(|token| token.text).unwrap_or_default()
     }
 }
 

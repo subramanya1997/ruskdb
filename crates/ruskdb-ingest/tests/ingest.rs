@@ -15,10 +15,10 @@ fn mapper() -> DocMapper {
 #[test]
 fn prepared_batch_keeps_input_order_and_reports_bad_documents() {
     let inputs = vec![
-        DocInput { id: Some("a".into()), raw: r#"{"message":"ok","ts":1000}"#.into(), ..Default::default() },
+        DocInput { id: Some("a".into()), raw: r#"{"message":"ok","ts":10000}"#.into(), ..Default::default() },
         DocInput { id: Some("b".into()), raw: r#"{"status":"not a number"}"#.into(), ..Default::default() },
         DocInput { id: None, raw: "{ not json".into(), ..Default::default() },
-        DocInput { id: None, raw: r#"{"message":"ok","ts":3000}"#.into(), ..Default::default() },
+        DocInput { id: None, raw: r#"{"message":"ok","ts":30000}"#.into(), ..Default::default() },
         DocInput { id: Some("e".into()), raw: "[1,2]".into(), ..Default::default() },
     ];
     let batch = PreparedBatch::new(&std::sync::Arc::new(mapper()), inputs);
@@ -26,8 +26,8 @@ fn prepared_batch_keeps_input_order_and_reports_bad_documents() {
     assert_eq!(batch.items.len(), 5);
     assert_eq!(batch.items[0].id, "a");
     assert!(batch.items[0].error.is_none());
-    assert!(batch.items[1].error.as_deref().unwrap().contains("status"));
-    assert!(batch.items[2].error.as_deref().unwrap().contains("malformed JSON"));
+    assert!(batch.items[1].error.as_ref().unwrap().to_string().contains("status"));
+    assert!(batch.items[2].error.as_ref().unwrap().to_string().contains("malformed JSON"));
     assert!(batch.items[3].error.is_none());
     assert!(batch.items[4].error.is_some());
     // Generated ids are unique and non-empty.
@@ -120,9 +120,9 @@ async fn invalid_documents_do_not_block_valid_ones() {
         .ingest_docs(
             "logs",
             &[
-                json!({ "_id": "good-1", "message": "fine", "ts": 1000 }),
+                json!({ "_id": "good-1", "message": "fine", "ts": 10_000 }),
                 json!({ "_id": "bad", "status": "oops" }),
-                json!({ "_id": "good-2", "message": "also fine", "ts": 2000 }),
+                json!({ "_id": "good-2", "message": "also fine", "ts": 20_000 }),
             ],
         )
         .await

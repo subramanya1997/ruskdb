@@ -8,6 +8,7 @@
 Environment: ES_URL, ES_API_KEY for export; RUSKDB_URL (default
 http://127.0.0.1:9200) and optional RUSKDB_KEY for load. LOAD_PLAIN=1 loads
 with field types only, leaving out analyzers and sub-fields.
+LOAD_SUBFIELD_COLUMNS=1 also makes keyword sub-fields sortable.
 
 The mapping keeps what RuskDB has: text, keyword, long, double, boolean and
 date fields, with their analyzers, normalizers and sub-fields, and the
@@ -171,7 +172,15 @@ def load(out_dir, index):
     if os.environ.get("LOAD_PLAIN") == "1":
         # Field types only: no analyzers, normalizers or sub-fields.
         saved = {"properties": {name: {"type": field["type"]} for name, field in saved["properties"].items()}}
-    rusk("PUT", f"/{index}", {"mappings": {"properties": saved["properties"]},
+    # Keyword sub-fields are copies to match in other ways. Being able to sort
+    # and aggregate on them as well takes a tenth more space.
+    if os.environ.get("LOAD_SUBFIELD_COLUMNS") != "1":
+        for field in saved["properties"].values():
+            for copy in field.get("fields", {}).values():
+                if copy["type"] == "keyword":
+                    copy.setdefault("doc_values", False)
+    # Only the fields the export describes: new ones are not to be indexed.
+    rusk("PUT", f"/{index}", {"mappings": {"dynamic": False, "properties": saved["properties"]},
                               "settings": {"analysis": saved.get("analysis", {})}})
     lock, slots = Lock(), BoundedSemaphore(workers * 2)
     state = {"sent": 0, "failed": 0, "first_error": None}

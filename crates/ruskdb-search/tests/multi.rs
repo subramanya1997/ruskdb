@@ -57,8 +57,12 @@ async fn shop() -> TestCluster {
     cluster
 }
 
+async fn names(search: &ruskdb_search::SearchService, expression: &str) -> Vec<String> {
+    search.resolve(expression).await.unwrap().into_iter().map(|target| target.index).collect()
+}
+
 async fn hits(cluster: &TestCluster, indexes: &str, body: Value) -> Vec<(String, String)> {
-    let response = cluster.search(indexes, body).await.unwrap().to_json(indexes);
+    let response = cluster.search(indexes, body).await.unwrap().to_json();
     let hits = response["hits"]["hits"].as_array().unwrap();
     hits.iter()
         .map(|h| (h["_index"].as_str().unwrap().to_string(), h["_id"].as_str().unwrap().to_string()))
@@ -102,7 +106,7 @@ async fn hits_are_ranked_counted_and_paged_together() {
     let found: Vec<(&str, &str)> = response.hits.iter().map(|h| (h.index.as_str(), h.id.as_str())).collect();
     assert!(found.contains(&("shop-products", "p1")) && found.contains(&("shop-orders", "o1")), "{found:?}");
     // Each hit comes back with its own index's document.
-    let json = response.to_json("shop-*");
+    let json = response.to_json();
     let o1 = json["hits"]["hits"].as_array().unwrap().iter().find(|h| h["_id"] == "o1").unwrap();
     assert_eq!(
         (o1["_index"].as_str(), o1["_source"]["customer"].as_str()),
@@ -114,7 +118,7 @@ async fn hits_are_ranked_counted_and_paged_together() {
         .search("shop-*", json!({ "query": query, "_source": ["name", "customer"], "size": 20 }))
         .await
         .unwrap()
-        .to_json("shop-*");
+        .to_json();
     for hit in slim["hits"]["hits"].as_array().unwrap() {
         let source = hit["_source"].as_object().unwrap();
         assert!(source.contains_key("name") && !source.contains_key("amount"), "{source:?}");
@@ -140,7 +144,8 @@ async fn sorting_aggregating_and_highlighting_across_indexes() {
     assert_eq!(ids_in_order(&by_amount), ["o1", "o2", "p1", "o3"]);
     // The same field as a number in one index and a keyword in another.
     let mixed = c.search("shop-products,notes", json!({ "sort": [{ "amount": "desc" }] })).await;
-    assert!(matches!(mixed, Err(Error::InvalidRequest(m)) if m.contains("different types")));
+    let Err(Error::Problem(problem)) = mixed else { panic!("{mixed:?}") };
+    assert!(problem.cause.unwrap().reason.contains("incompatible sort types"));
 
     let response = c
         .search(
@@ -150,7 +155,7 @@ async fn sorting_aggregating_and_highlighting_across_indexes() {
         )
         .await
         .unwrap()
-        .to_json("shop-*");
+        .to_json();
     let buckets = response["aggregations"]["brands"]["buckets"].as_array().unwrap();
     let apollo = buckets.iter().find(|b| b["key"] == "Apollo").unwrap();
     assert_eq!(apollo["doc_count"], 3);
@@ -161,7 +166,7 @@ async fn sorting_aggregating_and_highlighting_across_indexes() {
         .search("shop-*", json!({ "size": 0, "aggs": { "brands": { "terms": { "field": "brand" } } } }))
         .await
         .unwrap()
-        .to_json("shop-*");
+        .to_json();
     let buckets = everything["aggregations"]["brands"]["buckets"].as_array().unwrap();
     assert_eq!(buckets.iter().find(|b| b["key"] == "Apollo").unwrap()["doc_count"], 3);
 
@@ -172,7 +177,7 @@ async fn sorting_aggregating_and_highlighting_across_indexes() {
         )
         .await
         .unwrap()
-        .to_json("shop-*");
+        .to_json();
     let fragments: Vec<&str> = marked["hits"]["hits"]
         .as_array()
         .unwrap()
@@ -183,13 +188,11 @@ async fn sorting_aggregating_and_highlighting_across_indexes() {
         fragments.contains(&"ball valve <em>repair</em> kit") && fragments.contains(&"copper <em>elbow</em>")
     );
 
-    // A filter on a field only one index has is an error, as a query on an
-    // unmapped field is for a single index.
-    assert!(c.search("shop-*", json!({ "query": { "term": { "customer": "acme" } } })).await.is_err());
-    assert_eq!(
-        ids(hits(&c, "shop-orders", json!({ "query": { "term": { "customer": "acme" } } })).await),
-        ["o1", "o2"]
-    );
+    // A filter on a field that only one index has finds nothing in others.
+    for index in ["shop-*", "shop-orders"] {
+        let found = hits(&c, index, json!({ "query": { "term": { "customer": "acme" } } })).await;
+        assert_eq!(ids(found), ["o1", "o2"], "{index}");
+    }
 }
 
 fn ids_in_order(found: &[(String, String)]) -> Vec<&str> {
@@ -244,7 +247,7 @@ async fn searches_whose_splits_are_gone_look_again() {
     // Deleted by another node.
     let (metastore, search) = trusting(&cluster);
     metastore.refresh("orders").await.unwrap();
-    assert_eq!(search.resolve("*").await.unwrap(), ["orders", "products"]);
+    assert_eq!(names(&search, "*").await, ["orders", "products"]);
     cluster.metastore.delete_index("orders").await.unwrap();
     assert_eq!(search.search("*", &query).await.unwrap().total, 3, "what is left of the pattern");
     let (metastore, search) = trusting(&cluster);
@@ -280,12 +283,11 @@ async fn a_list_finds_an_index_newer_than_the_listing() {
     let cluster = TestCluster::new();
     cluster.create_index(logs_config("orders")).await;
     let (_, search) = trusting(&cluster);
-    assert_eq!(search.resolve("*").await.unwrap(), ["orders"]);
+    assert_eq!(names(&search, "*").await, ["orders"]);
     cluster.create_index(logs_config("products")).await;
     cluster.ingest_docs("products", &[json!({ "_id": "1", "message": "hello" })]).await.unwrap();
     assert_eq!(search.count("orders,products", None).await.unwrap(), 1);
-    assert_eq!(search.resolve("products,-orders").await.unwrap(), ["products"]);
-    for missing in ["orders,nothing", "orders,-nothing"] {
-        assert!(matches!(search.resolve(missing).await, Err(Error::NotFound(_))), "{missing}");
-    }
+    assert_eq!(names(&search, "products,-orders").await, ["products"]);
+    assert_eq!(names(&search, "orders,-nothing").await, ["orders"]);
+    assert!(matches!(search.resolve("orders,nothing").await, Err(Error::NotFound(_))));
 }

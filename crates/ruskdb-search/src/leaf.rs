@@ -8,109 +8,30 @@
 //!   visits matching documents.
 //! - **Top hits by score** run alone, which lets tantivy skip blocks of
 //!   postings that cannot reach the current k-th score.
-//! - **Top hits by a numeric or date field** visit segments best-first and
-//!   skip any segment whose value range cannot beat the current k-th value.
+//! - **Top hits by anything else** are found in [`crate::top`].
 //!
 //! All of it fans out across the split's segments on a shared thread pool.
 
-use std::cmp::{Ordering, Reverse};
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::HashMap;
+use std::ops::Range;
+use std::sync::{Arc, OnceLock};
 
 use rayon::prelude::*;
-use ruskdb_common::{Error, FieldType, Result};
+use ruskdb_common::{Error, Result};
 use ruskdb_split::{TokenCounts, read_error};
 use tantivy::aggregation::agg_req::Aggregations;
 use tantivy::aggregation::intermediate_agg_result::IntermediateAggregationResults;
 use tantivy::aggregation::{AggContextParams, AggregationLimitsGuard, DistributedAggregationCollector};
 use tantivy::collector::{Count, TopDocs};
-use tantivy::columnar::Column;
 use tantivy::query::{Bm25StatisticsProvider, EnableScoring, Query, Weight};
-use tantivy::schema::Field;
-use tantivy::schema::IndexRecordOption;
+use tantivy::schema::{Field, IndexRecordOption};
 use tantivy::tokenizer::TokenizerManager;
-use tantivy::{DateTime, DocAddress, DocId, DocSet, Order, Searcher, SegmentReader, TERMINATED, Term};
+use tantivy::{DocId, DocSet, Searcher, SegmentReader, TERMINATED, Term};
 
-/// A hit's rank key. All keys in one search are the same variant.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) enum SortValue {
-    Score(f32),
-    Long(Option<i64>),
-    Double(Option<f64>),
-    /// Microseconds since the epoch.
-    Date(Option<i64>),
-    Keyword(Option<String>),
-}
-
-impl SortValue {
-    /// Ascending order among present values.
-    fn cmp_present(&self, other: &Self) -> Ordering {
-        fn opt<T: PartialOrd>(a: &Option<T>, b: &Option<T>) -> Option<Ordering> {
-            match (a, b) {
-                (Some(a), Some(b)) => a.partial_cmp(b),
-                _ => None,
-            }
-        }
-        let ordering = match (self, other) {
-            (SortValue::Score(a), SortValue::Score(b)) => a.partial_cmp(b),
-            (SortValue::Long(a), SortValue::Long(b)) | (SortValue::Date(a), SortValue::Date(b)) => opt(a, b),
-            (SortValue::Double(a), SortValue::Double(b)) => opt(a, b),
-            (SortValue::Keyword(a), SortValue::Keyword(b)) => opt(a, b),
-            _ => None,
-        };
-        ordering.unwrap_or(Ordering::Equal)
-    }
-
-    fn is_missing(&self) -> bool {
-        matches!(
-            self,
-            SortValue::Long(None)
-                | SortValue::Double(None)
-                | SortValue::Date(None)
-                | SortValue::Keyword(None)
-        )
-    }
-
-    /// Orders so that the best hit comes first. Missing values always sort
-    /// last, whichever the direction.
-    pub(crate) fn rank(&self, other: &Self, descending: bool) -> Ordering {
-        match (self.is_missing(), other.is_missing()) {
-            (true, true) => Ordering::Equal,
-            (true, false) => Ordering::Greater,
-            (false, true) => Ordering::Less,
-            (false, false) => {
-                let ordering = self.cmp_present(other);
-                if descending { ordering.reverse() } else { ordering }
-            }
-        }
-    }
-
-    pub(crate) fn to_json(&self) -> serde_json::Value {
-        match self {
-            SortValue::Score(s) => (*s).into(),
-            SortValue::Long(v) => (*v).into(),
-            SortValue::Double(v) => (*v).into(),
-            // Elasticsearch reports date sort values in epoch milliseconds.
-            SortValue::Date(v) => v.map(|micros| micros.div_euclid(1000)).into(),
-            SortValue::Keyword(v) => v.clone().into(),
-        }
-    }
-}
-
-/// How to rank hits, resolved against the mapping.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) enum Ranking {
-    Score,
-    Field { name: String, field_type: FieldType, descending: bool },
-}
-
-impl Ranking {
-    pub(crate) fn descending(&self) -> bool {
-        match self {
-            Ranking::Score => true,
-            Ranking::Field { descending, .. } => *descending,
-        }
-    }
-}
+use crate::fetch::SystemColumns;
+use crate::ranking::{Key, Ranking};
+use crate::restrict::{Ranges, Restricted};
+use crate::top::{Candidate, Top, Wanted, top};
 
 /// Term statistics remembered per term.
 const MAX_CACHED_TERMS: usize = 100_000;
@@ -129,17 +50,34 @@ pub(crate) struct SplitStats {
     tokens: parking_lot::RwLock<HashMap<Field, u64>>,
     counts: TokenCounts,
     has_deletes: bool,
+    system: OnceLock<SystemColumns>,
 }
 
 impl SplitStats {
     pub(crate) fn new(searcher: Searcher) -> Result<Self> {
         let counts = TokenCounts::of_index(searcher.index())?;
         let has_deletes = searcher.segment_readers().iter().any(SegmentReader::has_deletes);
-        Ok(Self { searcher, doc_freqs: Default::default(), tokens: Default::default(), counts, has_deletes })
+        Ok(Self {
+            searcher,
+            doc_freqs: Default::default(),
+            tokens: Default::default(),
+            counts,
+            has_deletes,
+            system: OnceLock::new(),
+        })
     }
 
     pub(crate) fn searcher(&self) -> &Searcher {
         &self.searcher
+    }
+
+    /// Only opened once somebody looks at a hit.
+    pub(crate) fn system_columns(&self) -> Result<&SystemColumns> {
+        if let Some(columns) = self.system.get() {
+            return Ok(columns);
+        }
+        let columns = SystemColumns::open(self.searcher.segment_readers())?;
+        Ok(self.system.get_or_init(|| columns))
     }
 
     fn run<C: tantivy::collector::Collector>(&self, query: &dyn Query, collector: &C) -> Result<C::Fruit> {
@@ -213,9 +151,15 @@ pub(crate) enum Separate {
 
 pub(crate) struct LeafRequest {
     pub query: Box<dyn Query>,
+    /// The query with everything hits have to match besides, where that is
+    /// more: aggregations do without it.
+    pub hits_query: Option<Box<dyn Query>>,
+    pub limits: Limits,
     /// How many top hits to return; zero skips hit collection.
     pub top_k: usize,
     pub ranking: Ranking,
+    /// Return one hit for each value of this.
+    pub collapse: Option<Key>,
     pub aggs: Option<Aggregations>,
     pub tokenizers: TokenizerManager,
     pub count: CountPlan,
@@ -228,15 +172,108 @@ pub(crate) struct LeafRequest {
     pub counted: std::sync::atomic::AtomicU64,
 }
 
-/// Ranked hits of one split.
-pub(crate) type Hits = Vec<(SortValue, DocAddress)>;
+/// Which matches do not count.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Limits {
+    /// Those outside these places in the index.
+    pub places: Option<Range<u64>>,
+    pub min_score: Option<f32>,
+    /// All but the first so many of each split.
+    pub first: Option<u64>,
+}
 
+/// What is known about a split from the manifest.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Known {
+    /// How many documents the index has before those of this split.
+    pub base: u64,
+    /// It holds at most one value per document in the field of a
+    /// [`CountPlan::TermSum`].
+    pub single_valued: bool,
+}
+
+#[derive(Default)]
 pub(crate) struct LeafResponse {
     pub total: u64,
     /// Counting stopped at the limit: there are at least `total` matches.
     pub total_capped: bool,
-    pub hits: Vec<(SortValue, DocAddress)>,
+    pub hits: Vec<Candidate>,
+    /// The best score of any match, where that takes no extra work.
+    pub max_score: Option<f32>,
     pub aggs: Option<IntermediateAggregationResults>,
+    /// There were more matches than [`Limits::first`].
+    pub cut_short: bool,
+}
+
+/// The queries to run where some matches do not count.
+struct Limited {
+    query: Box<dyn Query>,
+    hits_query: Option<Box<dyn Query>>,
+    cut_short: bool,
+}
+
+impl Limits {
+    pub fn is_none(&self) -> bool {
+        self.places.is_none() && self.min_score.is_none() && self.first.is_none()
+    }
+
+    fn apply(&self, split: &Arc<SplitStats>, request: &LeafRequest, base: u64) -> Result<Limited> {
+        let segments = split.searcher().segment_readers();
+        let wrap = |wrapper: &dyn Fn(Box<dyn Query>) -> Box<dyn Query>, limited: &mut Limited| {
+            limited.query = wrapper(limited.query.box_clone());
+            limited.hits_query = limited.hits_query.take().map(wrapper);
+        };
+        let mut limited = Limited {
+            query: request.query.box_clone(),
+            hits_query: request.hits_query.as_ref().map(|query| query.box_clone()),
+            cut_short: false,
+        };
+        if let Some(places) = &self.places {
+            let mut start = base;
+            let mut ranges = Ranges::new();
+            for segment in segments {
+                let within =
+                    |place: u64| place.saturating_sub(start).min(u64::from(segment.max_doc())) as DocId;
+                ranges.insert(segment.segment_id(), within(places.start)..within(places.end));
+                start += u64::from(segment.max_doc());
+            }
+            wrap(&|query| Box::new(Restricted::to_docs(query, ranges.clone())), &mut limited);
+        }
+        if let Some(least) = self.min_score {
+            wrap(&|query| Box::new(Restricted::to_scores(query, least, split.clone())), &mut limited);
+        }
+        if let Some(first) = self.first {
+            let query = limited.hits_query.as_ref().unwrap_or(&limited.query);
+            let (ranges, cut_short) = first_matches(split, &**query, first)?;
+            limited.cut_short = cut_short;
+            wrap(&|query| Box::new(Restricted::to_docs(query, ranges.clone())), &mut limited);
+        }
+        Ok(limited)
+    }
+}
+
+/// Where in each segment the first `n` matches of a split end, and whether
+/// there are more.
+fn first_matches(split: &SplitStats, query: &dyn Query, n: u64) -> Result<(Ranges, bool)> {
+    let weight = weight(split.searcher(), query)?;
+    let mut ranges = Ranges::new();
+    let mut left = n;
+    for segment in split.searcher().segment_readers() {
+        let mut scorer = weight.scorer(segment, 1.0).map_err(err)?;
+        let mut doc = scorer.doc();
+        while doc != TERMINATED {
+            if segment.alive_bitset().is_none_or(|alive| alive.is_alive(doc)) {
+                if left == 0 {
+                    ranges.insert(segment.segment_id(), 0..doc);
+                    return Ok((ranges, true));
+                }
+                left -= 1;
+            }
+            doc = scorer.advance();
+        }
+        ranges.insert(segment.segment_id(), 0..segment.max_doc());
+    }
+    Ok((ranges, false))
 }
 
 pub(crate) fn agg_limits() -> AggregationLimitsGuard {
@@ -244,7 +281,7 @@ pub(crate) fn agg_limits() -> AggregationLimitsGuard {
     AggregationLimitsGuard::new(Some(500 << 20), Some(65_535))
 }
 
-fn err(e: tantivy::TantivyError) -> Error {
+pub(crate) fn err(e: tantivy::TantivyError) -> Error {
     match e {
         tantivy::TantivyError::InvalidArgument(msg) | tantivy::TantivyError::SchemaError(msg) => {
             Error::InvalidRequest(msg)
@@ -311,94 +348,123 @@ pub(crate) fn warm_up(
     });
 }
 
-/// `single_valued` says the split is known to hold at most one value per
-/// document in the field of a [`CountPlan::TermSum`].
 pub(crate) fn search(
-    split: &SplitStats,
+    split: &Arc<SplitStats>,
     request: &LeafRequest,
     pool: &rayon::ThreadPool,
-    single_valued: bool,
+    known: Known,
 ) -> Result<LeafResponse> {
+    let limited = match request.limits.is_none() {
+        true => None,
+        false => Some(request.limits.apply(split, request, known.base)?),
+    };
+    let (query, hits_query, cut_short) = match &limited {
+        Some(limited) => (&*limited.query, limited.hits_query.as_deref(), limited.cut_short),
+        None => (&*request.query, request.hits_query.as_deref(), false),
+    };
+    let work = Work { split, request, query: hits_query.unwrap_or(query), pool, known };
     let single_pass = match request.count {
         CountPlan::Query { separate: Separate::Never } => true,
         CountPlan::Query { separate: Separate::WhenCapped } => request.count_limit.is_none(),
         _ => false,
     };
-    let top = TopDocs::with_limit(request.top_k.max(1));
 
     // Aggregations visit every matching document anyway, so the count rides
     // along with them.
+    let mut found = LeafResponse { cut_short, ..LeafResponse::default() };
+    let mut counted = None;
     if let Some(aggs) = &request.aggs {
         let context = AggContextParams::new(agg_limits(), request.tokenizers.clone());
         let collector = (Count, DistributedAggregationCollector::from_aggs(aggs.clone(), context));
-        let (count, aggs) = split.run(&*request.query, &collector)?;
-        let hits = match request.top_k {
-            0 => Vec::new(),
-            _ => top_hits(split, request, top, pool, false)?.0,
-        };
-        return Ok(LeafResponse { total: count as u64, total_capped: false, hits, aggs: Some(aggs) });
+        let (count, aggs) = split.run(query, &collector)?;
+        found.aggs = Some(aggs);
+        counted = hits_query.is_none().then_some(count as u64);
     }
-    if request.top_k == 0 {
-        let (total, total_capped) = count(split, request, pool, single_valued)?;
-        return Ok(LeafResponse { total, total_capped, hits: Vec::new(), aggs: None });
+    if request.top_k > 0 {
+        let top = work.top_hits(single_pass && counted.is_none())?;
+        found.hits = top.hits;
+        found.max_score = top.max_score;
+        counted = counted.or(top.matched);
     }
-    let (hits, counted) = top_hits(split, request, top, pool, single_pass)?;
-    let (total, total_capped) = match counted {
-        Some(total) => (total, false),
-        None => count(split, request, pool, single_valued)?,
-    };
-    Ok(LeafResponse { total, total_capped, hits, aggs: None })
+    match counted {
+        Some(total) => found.total = total,
+        None => (found.total, found.total_capped) = work.count()?,
+    }
+    Ok(found)
 }
 
-/// The top hits, plus the total match count when `also_count` is set and
-/// the ranking can produce it in the same pass.
-fn top_hits(
-    split: &SplitStats,
-    request: &LeafRequest,
-    top: TopDocs,
-    pool: &rayon::ThreadPool,
-    also_count: bool,
-) -> Result<(Hits, Option<u64>)> {
-    let searcher = split.searcher();
-    let scored = |hits: Vec<(f32, DocAddress)>| {
-        hits.into_iter().map(|(score, doc)| (SortValue::Score(score), doc)).collect()
-    };
-    match &request.ranking {
-        Ranking::Score if also_count => {
-            let (hits, count) = split.run(&*request.query, &(top.order_by_score(), Count))?;
-            Ok((scored(hits), Some(count as u64)))
-        }
-        // Collected alone, so tantivy can prune with block-max scores.
-        Ranking::Score => Ok((scored(split.run(&*request.query, &top.order_by_score())?), None)),
-        Ranking::Field { name, field_type, descending } => {
-            let kind = match field_type {
-                FieldType::Long => KeyKind::Long,
-                FieldType::Date => KeyKind::Date,
-                FieldType::Double => KeyKind::Double,
-                FieldType::Keyword => {
-                    let order = if *descending { Order::Desc } else { Order::Asc };
-                    let hits = split
-                        .run(&*request.query, &top.order_by_string_fast_field(name, order))?
-                        .into_iter()
-                        .map(|(value, doc)| (SortValue::Keyword(value), doc))
-                        .collect();
-                    return Ok((hits, None));
-                }
-                FieldType::Boolean | FieldType::Text => {
-                    return Err(Error::InvalidRequest(format!(
-                        "cannot sort on field [{name}] of type {field_type:?}"
-                    )));
-                }
+/// What to find in a split.
+struct Work<'a> {
+    split: &'a SplitStats,
+    request: &'a LeafRequest,
+    query: &'a dyn Query,
+    pool: &'a rayon::ThreadPool,
+    known: Known,
+}
+
+impl Work<'_> {
+    /// The top hits, and how many documents matched if `also_count` is set
+    /// or it came to light anyway.
+    fn top_hits(&self, also_count: bool) -> Result<Top> {
+        let request = self.request;
+        let ranking = &request.ranking;
+        if !ranking.keys.is_empty() || request.collapse.is_some() {
+            let wanted = Wanted {
+                ranking,
+                collapse: request.collapse.as_ref(),
+                k: request.top_k,
+                base: self.known.base,
             };
-            top_by_field(searcher, request, name, kind, *descending, pool, also_count)
+            return top(self.split, self.query, &wanted, self.pool, also_count);
         }
+        let best = TopDocs::with_limit(request.top_k).order_by_score();
+        let (hits, matched) = match also_count {
+            true => {
+                let (hits, count) = self.split.run(self.query, &(best, Count))?;
+                (hits, Some(count as u64))
+            }
+            // Collected alone, so tantivy can prune with block-max scores.
+            false => (self.split.run(self.query, &best)?, None),
+        };
+        let hit = |(score, doc)| Candidate { keys: Vec::new(), score: Some(score), doc, group: None };
+        Ok(Top { hits: hits.into_iter().map(hit).collect(), matched, max_score: None })
+    }
+
+    /// The number of matches, and whether counting stopped at the limit.
+    fn count(&self) -> Result<(u64, bool)> {
+        let Self { split, request, .. } = self;
+        let searcher = split.searcher();
+        match &request.count {
+            CountPlan::Skip => return Ok((0, false)),
+            CountPlan::Term(term) if !split.has_deletes => {
+                return Ok((split.doc_freq(term).map_err(err)?, false));
+            }
+            _ => {}
+        }
+        let weight = weight(searcher, self.query)?;
+        // Only a count that is work of its own is worth cutting short.
+        if let (Some(limit), CountPlan::Query { .. }) = (request.count_limit, &request.count)
+            && !split.has_deletes
+        {
+            return count_up_to(&*weight, searcher.segment_readers(), limit, &request.counted);
+        }
+        let per_segment = |segment: &SegmentReader| -> Result<u64> {
+            if let CountPlan::TermSum { terms, .. } = &request.count
+                && self.known.single_valued
+                && let Some(sum) = term_sum(segment, terms)?
+            {
+                return Ok(sum);
+            }
+            Ok(u64::from(weight.count(segment).map_err(err)?))
+        };
+        Ok((for_all(self.pool, searcher.segment_readers(), per_segment)?.into_iter().sum(), false))
     }
 }
 
 /// Runs `work` for every item, on the pool when there is more than one.
 /// A hop onto the pool costs tens of microseconds, which is most of the
 /// time a selective query takes on a single-segment split.
-fn for_all<T: Sync, R: Send>(
+pub(crate) fn for_all<T: Sync, R: Send>(
     pool: &rayon::ThreadPool,
     items: &[T],
     work: impl Fn(&T) -> Result<R> + Sync + Send,
@@ -411,40 +477,6 @@ fn for_all<T: Sync, R: Send>(
 
 fn weight(searcher: &Searcher, query: &dyn Query) -> Result<Box<dyn Weight>> {
     query.weight(EnableScoring::disabled_from_searcher(searcher)).map_err(err)
-}
-
-/// The number of matches, and whether counting stopped at the limit.
-fn count(
-    split: &SplitStats,
-    request: &LeafRequest,
-    pool: &rayon::ThreadPool,
-    single_valued: bool,
-) -> Result<(u64, bool)> {
-    let searcher = split.searcher();
-    match &request.count {
-        CountPlan::Skip => return Ok((0, false)),
-        CountPlan::Term(term) if !split.has_deletes => {
-            return Ok((split.doc_freq(term).map_err(err)?, false));
-        }
-        _ => {}
-    }
-    let weight = weight(searcher, &*request.query)?;
-    // Only a count that is work of its own is worth cutting short.
-    if let (Some(limit), CountPlan::Query { .. }) = (request.count_limit, &request.count)
-        && !split.has_deletes
-    {
-        return count_up_to(&*weight, searcher.segment_readers(), limit, &request.counted);
-    }
-    let per_segment = |segment: &SegmentReader| -> Result<u64> {
-        if let CountPlan::TermSum { terms, .. } = &request.count
-            && single_valued
-            && let Some(sum) = term_sum(segment, terms)?
-        {
-            return Ok(sum);
-        }
-        Ok(u64::from(weight.count(segment).map_err(err)?))
-    };
-    Ok((for_all(pool, searcher.segment_readers(), per_segment)?.into_iter().sum(), false))
 }
 
 /// Counts matches segment by segment, stopping once the request as a whole
@@ -497,211 +529,6 @@ fn term_sum(segment: &SegmentReader, terms: &[Term]) -> Result<Option<u64>> {
         sum += u64::from(inverted.doc_freq(term).map_err(read_error)?);
     }
     Ok(Some(sum))
-}
-
-#[derive(Debug, Clone, Copy)]
-enum KeyKind {
-    Long,
-    Date,
-    Double,
-}
-
-/// Maps a float to an integer with the same ordering (and back).
-fn f64_key(value: f64) -> i64 {
-    let bits = value.to_bits() as i64;
-    bits ^ (((bits >> 63) as u64) >> 1) as i64
-}
-
-fn key_f64(key: i64) -> f64 {
-    f64::from_bits((key ^ (((key >> 63) as u64) >> 1) as i64) as u64)
-}
-
-/// A sort column whose values are exposed as order-preserving integers.
-enum KeyColumn {
-    Long(Column<i64>),
-    Date(Column<DateTime>),
-    Double(Column<f64>),
-}
-
-impl KeyColumn {
-    fn open(segment: &SegmentReader, name: &str, kind: KeyKind) -> Result<Self> {
-        let fields = segment.fast_fields();
-        Ok(match kind {
-            KeyKind::Long => KeyColumn::Long(fields.i64(name).map_err(err)?),
-            KeyKind::Date => KeyColumn::Date(fields.date(name).map_err(err)?),
-            KeyKind::Double => KeyColumn::Double(fields.f64(name).map_err(err)?),
-        })
-    }
-
-    /// Smallest and largest key in the segment.
-    fn bounds(&self) -> (i64, i64) {
-        match self {
-            KeyColumn::Long(c) => (c.min_value(), c.max_value()),
-            KeyColumn::Date(c) => {
-                (c.min_value().into_timestamp_micros(), c.max_value().into_timestamp_micros())
-            }
-            KeyColumn::Double(c) => (f64_key(c.min_value()), f64_key(c.max_value())),
-        }
-    }
-
-    fn key(&self, doc: DocId) -> Option<i64> {
-        match self {
-            KeyColumn::Long(c) => c.first(doc),
-            KeyColumn::Date(c) => c.first(doc).map(DateTime::into_timestamp_micros),
-            KeyColumn::Double(c) => c.first(doc).map(f64_key),
-        }
-    }
-}
-
-/// What one segment contributes to a sorted top-k.
-struct SegmentTop {
-    /// `(rank, doc)`, where a larger rank is a better hit.
-    valued: Vec<(i64, DocId)>,
-    /// Matching documents without a value, in doc order, at most k.
-    missing: Vec<DocId>,
-    /// Every matching document in the segment, whether kept or not.
-    matched: u64,
-}
-
-fn scan_segment(
-    weight: &dyn Weight,
-    segment: &SegmentReader,
-    column: &KeyColumn,
-    descending: bool,
-    k: usize,
-    threshold: Option<i64>,
-    want_missing: bool,
-) -> Result<SegmentTop> {
-    // Min-heap on (rank, earlier doc wins), holding the best k so far.
-    let mut heap: BinaryHeap<Reverse<(i64, Reverse<DocId>)>> = BinaryHeap::with_capacity(k + 1);
-    let mut missing = Vec::new();
-    let mut matched = 0u64;
-    let alive = segment.alive_bitset();
-    weight
-        .for_each_no_score(segment, &mut |docs: &[DocId]| {
-            for &doc in docs {
-                if alive.is_some_and(|alive| alive.is_deleted(doc)) {
-                    continue;
-                }
-                matched += 1;
-                let Some(key) = column.key(doc) else {
-                    if want_missing && missing.len() < k {
-                        missing.push(doc);
-                    }
-                    continue;
-                };
-                let rank = if descending { key } else { !key };
-                if threshold.is_some_and(|t| rank < t) {
-                    continue;
-                }
-                if heap.len() < k {
-                    heap.push(Reverse((rank, Reverse(doc))));
-                } else if heap.peek().is_some_and(|Reverse((worst, _))| rank > *worst) {
-                    // Docs arrive in increasing order, so on equal rank the
-                    // one already held is the earlier doc and stays.
-                    heap.pop();
-                    heap.push(Reverse((rank, Reverse(doc))));
-                }
-            }
-        })
-        .map_err(err)?;
-    let valued = heap.into_iter().map(|Reverse((rank, Reverse(doc)))| (rank, doc)).collect();
-    Ok(SegmentTop { valued, missing, matched })
-}
-
-/// Top `k` matching documents ordered by a numeric or date field.
-///
-/// Segments are visited best-first in waves. Once k hits are held, a segment
-/// whose best possible value is worse than the k-th is never opened. On
-/// data that arrives in time order this turns "newest N" from a scan of
-/// everything into a scan of the newest segment.
-fn top_by_field(
-    searcher: &Searcher,
-    request: &LeafRequest,
-    name: &str,
-    kind: KeyKind,
-    descending: bool,
-    pool: &rayon::ThreadPool,
-    also_count: bool,
-) -> Result<(Hits, Option<u64>)> {
-    let k = request.top_k;
-    let weight = weight(searcher, &*request.query)?;
-    let rank_of = |key: i64| if descending { key } else { !key };
-
-    let mut segments = Vec::with_capacity(searcher.segment_readers().len());
-    for (ord, segment) in searcher.segment_readers().iter().enumerate() {
-        let column = KeyColumn::open(segment, name, kind)?;
-        let (min, max) = column.bounds();
-        let best = rank_of(if descending { max } else { min });
-        segments.push((best, ord as u32, segment, column));
-    }
-    segments.sort_by_key(|(best, ord, ..)| (Reverse(*best), *ord));
-
-    let mut top: Vec<(i64, u32, DocId)> = Vec::new();
-    let mut missing: Vec<(u32, DocId)> = Vec::new();
-    let mut matched = 0u64;
-    // Segments never scanned, which still have to be counted.
-    let mut skipped: Vec<&SegmentReader> = Vec::new();
-    let wave = pool.current_num_threads().max(1);
-    let mut done = false;
-    for chunk in segments.chunks(wave) {
-        let threshold = (top.len() >= k).then(|| top[k - 1].0);
-        // Strictly worse only: an equal value could still win its tie-break.
-        let (candidates, passed): (Vec<_>, Vec<_>) =
-            chunk.iter().partition(|(best, ..)| !done && threshold.is_none_or(|t| *best >= t));
-        skipped.extend(passed.into_iter().map(|(_, _, segment, _)| *segment));
-        if candidates.is_empty() {
-            // Segments are sorted best-first, so none after this qualifies.
-            done = true;
-            continue;
-        }
-        let want_missing = top.len() < k;
-        let scanned = for_all(pool, &candidates, |(_, ord, segment, column)| {
-            scan_segment(&*weight, segment, column, descending, k, threshold, want_missing)
-                .map(|found| (*ord, found))
-        })?;
-        for (ord, found) in scanned {
-            matched += found.matched;
-            top.extend(found.valued.into_iter().map(|(rank, doc)| (rank, ord, doc)));
-            missing.extend(found.missing.into_iter().map(|doc| (ord, doc)));
-        }
-        top.sort_by_key(|&(rank, ord, doc)| (Reverse(rank), ord, doc));
-        top.truncate(k);
-    }
-    // The scan saw every match in the segments it visited; the rest are
-    // counted without reading their values.
-    let total = match also_count {
-        true => {
-            let counts =
-                for_all(pool, &skipped, |segment| Ok(u64::from(weight.count(segment).map_err(err)?)))?;
-            Some(matched + counts.into_iter().sum::<u64>())
-        }
-        false => None,
-    };
-
-    let value = |rank: i64| {
-        let key = if descending { rank } else { !rank };
-        match kind {
-            KeyKind::Long => SortValue::Long(Some(key)),
-            KeyKind::Date => SortValue::Date(Some(key)),
-            KeyKind::Double => SortValue::Double(Some(key_f64(key))),
-        }
-    };
-    let absent = match kind {
-        KeyKind::Long => SortValue::Long(None),
-        KeyKind::Date => SortValue::Date(None),
-        KeyKind::Double => SortValue::Double(None),
-    };
-    let mut hits: Vec<(SortValue, DocAddress)> =
-        top.into_iter().map(|(rank, ord, doc)| (value(rank), DocAddress::new(ord, doc))).collect();
-    if hits.len() < k {
-        missing.sort();
-        let room = k - hits.len();
-        hits.extend(
-            missing.into_iter().take(room).map(|(ord, doc)| (absent.clone(), DocAddress::new(ord, doc))),
-        );
-    }
-    Ok((hits, total))
 }
 
 /// Document counts per term of a text or keyword field, read from the term
@@ -782,44 +609,4 @@ fn terms_of_deleted(
         by_term.insert(term, count);
     }
     Ok(by_term)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn float_keys_preserve_order_and_round_trip() {
-        let values = [
-            f64::NEG_INFINITY,
-            -1e300,
-            -2.5,
-            -1.0,
-            -f64::MIN_POSITIVE,
-            -0.0,
-            0.0,
-            1e-300,
-            1.0,
-            2.5,
-            f64::INFINITY,
-        ];
-        for pair in values.windows(2) {
-            assert!(f64_key(pair[0]) <= f64_key(pair[1]), "{} vs {}", pair[0], pair[1]);
-        }
-        for value in values {
-            assert_eq!(key_f64(f64_key(value)).to_bits(), value.to_bits());
-        }
-        assert!(f64_key(-1.0) < f64_key(1.0));
-    }
-
-    #[test]
-    fn missing_values_rank_last_in_both_directions() {
-        let (present, missing) = (SortValue::Long(Some(5)), SortValue::Long(None));
-        for descending in [true, false] {
-            assert_eq!(present.rank(&missing, descending), Ordering::Less);
-            assert_eq!(missing.rank(&present, descending), Ordering::Greater);
-        }
-        assert_eq!(SortValue::Long(Some(9)).rank(&SortValue::Long(Some(1)), true), Ordering::Less);
-        assert_eq!(SortValue::Long(Some(9)).rank(&SortValue::Long(Some(1)), false), Ordering::Greater);
-    }
 }

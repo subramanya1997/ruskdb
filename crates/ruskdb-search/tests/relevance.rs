@@ -206,7 +206,7 @@ async fn highlighting_marks_what_matched() {
     let c = catalogue().await;
     let search = |body: Value| {
         let c = &c;
-        async move { c.search("products", body).await.unwrap().to_json("products") }
+        async move { c.search("products", body).await.unwrap().to_json() }
     };
     let highlight_of = |response: &Value, id: &str| -> Value {
         let hits = response["hits"]["hits"].as_array().unwrap();
@@ -429,7 +429,7 @@ async fn analyzers_decide_what_matches() {
         .search("parts", json!({ "size": 0, "aggs": { "brands": { "terms": { "field": "brand" } } } }))
         .await
         .unwrap()
-        .to_json("parts");
+        .to_json();
     let keys: Vec<&str> = facets["aggregations"]["brands"]["buckets"]
         .as_array()
         .unwrap()
@@ -447,7 +447,7 @@ async fn analyzers_decide_what_matches() {
         )
         .await
         .unwrap()
-        .to_json("parts");
+        .to_json();
     let hits = response["hits"]["hits"].as_array().unwrap();
     let ball = hits.iter().find(|h| h["_id"] == "ball").unwrap();
     assert_eq!(ball["highlight"]["name"][0], "Brass ball <em>valves</em>, <em>1-1/2\"</em> full port");
@@ -498,21 +498,29 @@ fn fields_indexed_the_same_way_share_storage() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn bad_analysis_settings_are_refused() {
-    let refuse = |config: Value| {
-        let config: ruskdb_common::IndexConfig = serde_json::from_value(config).unwrap();
-        ruskdb_split::DocMapper::new(&config).err().map(|e| e.to_string()).unwrap_or_default()
+    let refuse = |field: Value| {
+        let mapping = json!({ "properties": { "f": field } });
+        let mapper = ruskdb_common::Mapping::from_request(&mapping).and_then(|mapping| {
+            let config = ruskdb_common::IndexConfig { name: "x".into(), mapping, ..Default::default() };
+            ruskdb_split::DocMapper::new(&config)
+        });
+        mapper.err().map(|e| e.to_string()).unwrap_or_default()
     };
-    let field = |mapping: Value| json!({ "name": "x", "mapping": { "properties": { "f": mapping } } });
     assert!(
-        refuse(field(json!({ "type": "text", "analyzer": "nope" })))
-            .contains("analyzer [nope] is not defined")
+        refuse(json!({ "type": "text", "analyzer": "nope" }))
+            .contains("analyzer [nope] has not been configured in mappings")
     );
-    assert!(refuse(field(json!({ "type": "keyword", "analyzer": "standard" }))).contains("only for text"));
-    assert!(refuse(field(json!({ "type": "text", "normalizer": "lowercase" }))).contains("only for keyword"));
     assert!(
-        refuse(field(json!({ "type": "text", "fields": { "a.b": { "type": "keyword" } } })))
-            .contains("plain name")
+        refuse(json!({ "type": "keyword", "analyzer": "standard" })).contains("unknown parameter [analyzer]")
+    );
+    assert!(
+        refuse(json!({ "type": "text", "normalizer": "lowercase" }))
+            .contains("unknown parameter [normalizer]")
+    );
+    assert!(
+        refuse(json!({ "type": "text", "fields": { "a.b": { "type": "keyword" } } }))
+            .contains("cannot contain '.'")
     );
     // Built-in analyzers need no settings.
-    assert_eq!(refuse(field(json!({ "type": "text", "analyzer": "english" }))), "");
+    assert_eq!(refuse(json!({ "type": "text", "analyzer": "english" })), "");
 }

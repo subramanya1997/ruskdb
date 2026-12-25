@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use ruskdb_common::{IndexConfig, Result};
-use ruskdb_ingest::{DocInput, IngestConfig, IngestService, ItemResult, PreparedBatch};
+use ruskdb_ingest::{DocInput, IngestConfig, IngestService, ItemResult};
 use ruskdb_metastore::Metastore;
 use ruskdb_search::{SearchConfig, SearchRequest, SearchResponse, SearchService};
 use ruskdb_storage::{Storage, StorageOptions};
@@ -77,16 +77,14 @@ impl TestCluster {
 
     /// Ingests raw JSON lines as one batch, producing one split.
     pub async fn ingest_lines(&self, index: &str, lines: Vec<String>) -> Result<Vec<ItemResult>> {
-        let mapper = self.ingest.mapper(index).await?;
         let inputs: Vec<DocInput> =
             lines.into_iter().map(|raw| DocInput { raw, ..Default::default() }).collect();
-        self.ingest.ingest(index, PreparedBatch::new(&mapper, inputs)).await
+        self.ingest.write(index, inputs).await
     }
 
     /// Ingests documents as one batch. A document's `_id` key, if present,
     /// becomes its id and is removed from the stored source.
     pub async fn ingest_docs(&self, index: &str, docs: &[Value]) -> Result<Vec<ItemResult>> {
-        let mapper = self.ingest.mapper(index).await?;
         let inputs: Vec<DocInput> = docs
             .iter()
             .map(|doc| {
@@ -98,7 +96,7 @@ impl TestCluster {
                 DocInput { id, raw: doc.to_string(), ..Default::default() }
             })
             .collect();
-        self.ingest.ingest(index, PreparedBatch::new(&mapper, inputs)).await
+        self.ingest.write(index, inputs).await
     }
 
     pub async fn search(&self, index: &str, body: Value) -> Result<SearchResponse> {

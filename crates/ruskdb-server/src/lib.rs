@@ -2,9 +2,18 @@
 //! REST API. The binary in `main.rs` is a thin wrapper, so tests and
 //! benchmarks can run the same node in-process.
 
+mod aliases;
 pub mod api;
 pub mod auth;
+mod cluster;
+mod counters;
+mod identity;
 pub mod logging;
+mod machine;
+mod manage;
 mod node;
+pub mod templates;
+mod units;
 
+pub use aliases::{AliasAction, AliasOutcome};
 pub use node::{Node, NodeConfig};

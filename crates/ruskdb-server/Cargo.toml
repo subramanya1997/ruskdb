@@ -14,8 +14,11 @@ name = "ruskdb"
 path = "src/main.rs"
 
 [dependencies]
+strsim = "0.11"
 tower-http = { version = "0.6", features = ["decompression-gzip", "decompression-zstd", "compression-gzip", "compression-zstd"] }
+ruskdb-analysis.workspace = true
 ruskdb-common.workspace = true
+ruskdb-dates.workspace = true
 ruskdb-ingest.workspace = true
 ruskdb-metastore.workspace = true
 ruskdb-search.workspace = true

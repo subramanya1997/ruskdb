@@ -640,16 +640,16 @@ class Run:
         have touched is looked at, besides indexes."""
         ask, used = self.server.request, " ".join(self.apis)
         if self.options.plain_wipe:
-            for row in ask("GET", "/_cat/indices").parsed or []:
+            for row in ask("GET", "/_cat/indices?format=json&expand_wildcards=all").parsed or []:
                 ask("DELETE", "/" + urllib.parse.quote(row["index"], safe=""))
-            return
-        if "snapshot" in used or "searchable" in used:
-            for name in ask("GET", "/_snapshot/_all").parsed or {}:
-                for snapshot in (ask("GET", f"/_snapshot/{name}/_all").parsed or {}).get("snapshots", []):
-                    ask("DELETE", f"/_snapshot/{name}/{snapshot['snapshot']}")
-                ask("DELETE", f"/_snapshot/{name}")
-        ask("DELETE", "/_data_stream/*?expand_wildcards=all")
-        ask("DELETE", "/*,-.ds-ilm-history-*?expand_wildcards=open,closed,hidden")
+        else:
+            if "snapshot" in used or "searchable" in used:
+                for name in ask("GET", "/_snapshot/_all").parsed or {}:
+                    for snapshot in (ask("GET", f"/_snapshot/{name}/_all").parsed or {}).get("snapshots", []):
+                        ask("DELETE", f"/_snapshot/{name}/{snapshot['snapshot']}")
+                    ask("DELETE", f"/_snapshot/{name}")
+            ask("DELETE", "/_data_stream/*?expand_wildcards=all")
+            ask("DELETE", "/*,-.ds-ilm-history-*?expand_wildcards=open,closed,hidden")
         if "template" in used or "data_stream" in used or "indices.create" not in used:
             for kind, key in (("_index_template", "index_templates"), ("_component_template", "component_templates")):
                 for row in (ask("GET", f"/{kind}").parsed or {}).get(key, []):
@@ -659,8 +659,12 @@ class Run:
             for name in ask("GET", "/_template").parsed or {}:
                 if not name.startswith("."):
                     ask("DELETE", "/_template/" + urllib.parse.quote(name, safe=""))
-        if "put_settings" in used:
-            reset = json.dumps({"persistent": {"*": None}, "transient": {"*": None}})
+        if "put_settings" in used or not used:
+            persistent = {"*": None}
+            if self.options.plain_wipe:
+                # As the test clusters of Elasticsearch are started.
+                persistent["action.destructive_requires_name"] = False
+            reset = json.dumps({"persistent": persistent, "transient": {"*": None}})
             ask("PUT", "/_cluster/settings", reset, {"Content-Type": "application/json"})
         if "synonym" in used:
             for row in (ask("GET", "/_synonyms?size=1000").parsed or {}).get("results", []):

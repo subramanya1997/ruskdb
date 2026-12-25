@@ -204,7 +204,7 @@ document.querySelectorAll("nav button").forEach((b) => b.onclick = () => {
 
 async function loadIndexes() {
   try {
-    const rows = await api("GET", "/_cat/indices");
+    const rows = await api("GET", "/_cat/indices?format=json&bytes=b&s=index&h=index,docs.count,store.size,splits");
     $("noindexes").hidden = rows.length > 0;
     $("indexrows").innerHTML = rows.map((r) => `<tr><td class="mono">${esc(r.index)}</td><td class="num">${Number(r["docs.count"]).toLocaleString()}</td><td class="num">${bytes(r["store.size"])}</td><td class="num">${esc(r.splits)}</td><td><button class="plain danger" data-del="${esc(r.index)}">Delete</button></td></tr>`).join("");
     document.querySelectorAll("[data-del]").forEach((b) => b.onclick = async () => {

@@ -1,19 +1,28 @@
 //! The read path: Elasticsearch query DSL parsing, split pruning, concurrent
 //! fan-out across splits, and merging of hits and aggregations.
 
+mod decimal;
+mod fetch;
 mod fuzzy;
 mod highlight;
 mod leaf;
 mod limits;
 mod phrase;
 mod query;
-mod request;
+mod ranking;
+pub mod request;
+mod rescore;
+mod response;
+mod restrict;
 mod service;
 pub mod suggest;
+mod suggesters;
 mod term;
+mod top;
 mod words;
 
 pub use highlight::HighlightSpec;
-pub use query::{QueryBuilder, time_bounds};
-pub use request::{Hit, SearchRequest, SearchResponse, SearchStats, SortSpec, SourceFilter, TrackTotal};
-pub use service::{SearchConfig, SearchService, SuggestResponse};
+pub use query::{Built, QueryBuilder, changes_with_time};
+pub use request::{Params, SearchRequest, SourceFilter, TrackTotal};
+pub use response::{About, Hit, Responses, SearchResponse, SearchStats, View};
+pub use service::{Scope, SearchConfig, SearchService, SuggestResponse};
