@@ -4,9 +4,9 @@ use crate::civil::ISO_WEEKS;
 use crate::iso::{Iso, Part, Zone};
 use crate::named::{self, Read};
 use crate::parse;
-use crate::pattern::{self, Field, Item};
+use crate::pattern::{self, Item};
 use crate::print::{self, Shown};
-use crate::resolve::{Overflow, PATTERN_WEEKS, Refusal, Rules, Traits, resolve};
+use crate::resolve::{Overflow, PATTERN_WEEKS, Refusal, Rules, Traits, resolve, resolve_in};
 use crate::zone::TimeZone;
 use crate::{DateError, epoch};
 
@@ -82,38 +82,17 @@ impl DateFormat {
         &self.pattern
     }
 
-    /// Whether every pattern has a year, a month and a day of the month, so
-    /// that a text says which ones.
-    pub fn says_date(&self) -> [bool; 3] {
-        use Field::*;
-        let years = [YearOfEra, Year, WeekYear, JulianDay];
-        let months = [Quarter, Month, DayOfYear, JulianDay, Week];
-        let days = [Day, DayOfYear, JulianDay, AlignedWeek, Week, WeekOfMonth];
-        let says = |fields: &[Field]| {
-            let says = |item: &Item| match item {
-                Item::Number { field, .. } | Item::Text { field, .. } => fields.contains(field),
-                Item::ShortYear { field, .. } => fields.contains(field),
-                _ => false,
-            };
-            self.all_items(|items| has(items, &says))
-        };
-        [says(&years), says(&months), says(&days)]
-    }
-
-    /// Whether it has names of months, days or parts of the day, which
+    /// Whether it reads names of months, days or parts of the day, which
     /// depend on the language.
     pub fn says_names(&self) -> bool {
         let says = |item: &Item| matches!(item, Item::Text { .. } | Item::DayPeriod(_));
-        !self.all_items(|items| !has(items, &says))
+        self.readers.iter().any(|reader| matches!(reader, Reader::Pattern { items, .. } if has(items, &says)))
     }
 
-    fn all_items(&self, holds: impl Fn(&[Item]) -> bool) -> bool {
-        self.readers.iter().all(|reader| match reader {
-            Reader::Pattern { items, .. } => holds(items),
-            // They start with the year, may leave out the rest and have no
-            // names.
-            _ => holds(&[Item::ShortYear { field: Field::Year, reserved: 0 }]),
-        })
+    /// Whether it writes full names of time zones.
+    pub fn writes_zone_names(&self) -> bool {
+        let says = |item: &Item| matches!(item, Item::ZoneName { full: true, .. });
+        matches!(&self.writer, Writer::Pattern { items, .. } if has(items, &says))
     }
 
     /// The moment `text` stands for, in nanoseconds since the epoch. If the
@@ -142,11 +121,38 @@ impl DateFormat {
         zone: Option<&TimeZone>,
         round_up: bool,
     ) -> Result<i128, DateError> {
+        self.first_fit(text, |reader| reader.read(text, zone, round_up, self.locale))
+    }
+
+    /// Like `parse`, but a text that says nothing of the year is of `year`.
+    /// Of such a text only the month, the day and the time count: it is in
+    /// `zone`, whatever it says itself, and the 30th of February is the
+    /// last day of the month.
+    pub fn parse_in(&self, text: &str, zone: Option<&TimeZone>, year: i64) -> Result<i128, DateError> {
+        self.first_fit(text, |reader| match reader {
+            Reader::Pattern { items, rules, any_case, .. } => {
+                let fields = parse::parse(items, text, self.locale, *any_case).ok_or(Refusal::Mismatch)?;
+                let local = match fields.has_year() {
+                    true => resolve(fields, *rules, None),
+                    false => resolve_in(year, fields, *rules),
+                };
+                local.map(|local| local.instant(zone))
+            }
+            other => other.read(text, zone, false, self.locale),
+        })
+    }
+
+    #[inline]
+    fn first_fit(
+        &self,
+        text: &str,
+        read: impl Fn(&Reader) -> Result<i128, Refusal>,
+    ) -> Result<i128, DateError> {
         if text.is_empty() {
             return Err(DateError::new("cannot parse empty datetime"));
         }
         for reader in &self.readers {
-            match reader.read(text, zone, round_up, self.locale) {
+            match read(reader) {
                 Ok(nanos) => return Ok(nanos),
                 Err(Refusal::Mismatch) => {}
                 Err(Refusal::Invalid(reason)) => return Err(DateError::new(reason)),

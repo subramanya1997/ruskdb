@@ -110,10 +110,17 @@ impl Names {
 }
 
 /// The name of a zone at a moment, or with `generic` one that does not
-/// depend on it.
-pub(crate) fn name(zone: &TimeZone, seconds: i64, full: bool, generic: bool) -> String {
+/// depend on it. Outside of English it is the offset.
+pub(crate) fn name(zone: &TimeZone, seconds: i64, full: bool, generic: bool, locale: Locale) -> String {
     let Some(region) = zone.region() else { return zone.to_string() };
     let (abbreviation, offset, summer) = region.abbreviation_at(seconds);
+    let by_offset = || {
+        let offset = if generic { region.standard_offset } else { offset };
+        TimeZone::fixed("GMT", offset).to_string()
+    };
+    if locale == Locale::Root {
+        return if region.abbreviation == "UTC" { "UTC".to_owned() } else { by_offset() };
+    }
     let find = |abbreviation: &str, offset: i32, summer: bool| {
         let winter_offset = if summer { offset - 3600 } else { offset };
         NAMES.iter().find(|names| {
@@ -130,10 +137,7 @@ pub(crate) fn name(zone: &TimeZone, seconds: i64, full: bool, generic: bool) -> 
     match names.filter(|names| !names.short[which].is_empty()) {
         Some(names) if full => names.long()[which].clone(),
         Some(names) => names.short[which].to_owned(),
-        None => {
-            let offset = if generic { region.standard_offset } else { offset };
-            TimeZone::fixed("GMT", offset).to_string()
-        }
+        None => by_offset(),
     }
 }
 
