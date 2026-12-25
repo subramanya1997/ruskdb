@@ -27,15 +27,6 @@ pub(super) fn strict_flag(params: &Params, name: &str) -> Result<Option<bool>> {
     }
 }
 
-/// For what cannot be undone, or stops an index from being used: it is too
-/// easily done to more indexes than was meant.
-pub(super) fn refuse_patterns(expression: &str) -> Result<()> {
-    match expression.is_empty() || expression == "_all" || expression.contains('*') {
-        true => Err(Error::invalid("Wildcard expressions or all indices are not allowed")),
-        false => Ok(()),
-    }
-}
-
 /// What patterns match and what may be missing, where the request says so,
 /// and otherwise as in `usual`.
 pub(super) fn expand(params: &Params, usual: Expand) -> Result<Expand> {

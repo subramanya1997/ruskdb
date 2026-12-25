@@ -5,7 +5,9 @@
 mod aliases;
 pub mod api;
 pub mod auth;
+mod cluster;
 pub mod logging;
+mod manage;
 mod node;
 pub mod templates;
 

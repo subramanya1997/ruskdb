@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ruskdb_common::{Error, IndexConfig, Mapping, Result};
+use ruskdb_common::{Error, IndexConfig, Result};
 use ruskdb_ingest::{Action, DocInput, IngestConfig, IngestService, ItemResult, Upsert};
 use ruskdb_metastore::{Access, Alias, Manifest, Metastore};
 use ruskdb_search::{SearchConfig, SearchService};
@@ -13,6 +13,7 @@ use ruskdb_split::SplitCache;
 use ruskdb_storage::{Storage, StorageOptions};
 
 use crate::auth::KeyStore;
+use crate::cluster::Transient;
 use crate::templates::Content;
 
 #[derive(Debug, Clone)]
@@ -69,6 +70,8 @@ pub struct Node {
     /// `None` when the node runs without authentication.
     pub auth: Option<Arc<KeyStore>>,
     pub config: Arc<NodeConfig>,
+    /// Settings of the cluster that are forgotten when the node stops.
+    pub(crate) transient: Transient,
     /// Finished search responses by (indexes, their versions, request).
     pub results: Option<ResultCache>,
 }
@@ -108,7 +111,8 @@ impl Node {
                 })
                 .build()
         });
-        Ok(Self { storage, metastore, ingest, search, auth, config: Arc::new(config), results })
+        let transient = Transient::default();
+        Ok(Self { storage, metastore, ingest, search, auth, config: Arc::new(config), transient, results })
     }
 
     pub async fn create_index(&self, config: IndexConfig) -> Result<Arc<Manifest>> {
@@ -170,23 +174,6 @@ impl Node {
         match self.create_from(index, &Content::default(), true).await {
             // Someone else has just done it.
             Err(Error::AlreadyExists(_)) => Ok(()),
-            result => result.map(|_| ()),
-        }
-    }
-
-    /// Adds to the mapping of an index what `new` says.
-    pub async fn grow_mapping(&self, index: &str, new: &Mapping) -> Result<()> {
-        let mut changed = false;
-        let committed = self.metastore.commit(index, |manifest| {
-            changed = manifest.config.grow(new)?;
-            if !changed {
-                return Err(Error::Conflict(String::new()));
-            }
-            // Refused before it is there to stay.
-            ruskdb_split::DocMapper::new(&manifest.config).map(|_| ())
-        });
-        match committed.await {
-            Err(Error::Conflict(_)) if !changed => Ok(()),
             result => result.map(|_| ()),
         }
     }

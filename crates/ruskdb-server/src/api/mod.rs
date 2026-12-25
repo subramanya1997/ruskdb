@@ -8,8 +8,12 @@ mod documents;
 mod error;
 mod index;
 mod keys;
+mod maintain;
+mod manage;
 mod options;
+mod resolve;
 mod search;
+mod setting_rules;
 pub(crate) mod settings;
 mod templates;
 
@@ -65,9 +69,20 @@ pub fn router(node: Node) -> Router {
         .route("/{index}/_count", get(search::count).post(search::count))
         .route("/{index}/_stats", get(index::index_stats))
         .route("/_mapping", get(index::get_mapping_all))
-        .route("/{index}/_mapping", get(index::get_mapping).put(index::put_mapping).post(index::put_mapping))
-        .route("/_settings", get(index::get_settings_all))
-        .route("/{index}/_settings", get(index::get_settings))
+        .route(
+            "/{index}/_mapping",
+            get(index::get_mapping).put(manage::put_mapping).post(manage::put_mapping),
+        )
+        .route("/_mapping/field/{fields}", get(resolve::field_mapping_all))
+        .route("/{index}/_mapping/field/{fields}", get(resolve::field_mapping))
+        .route("/_settings", get(index::get_settings_all).put(manage::put_settings_all))
+        .route("/_settings/{names}", get(index::get_some_settings_all))
+        .route("/{index}/_settings", get(index::get_settings).put(manage::put_settings))
+        .route("/{index}/_settings/{names}", get(index::get_some_settings))
+        .route("/{index}/_open", post(manage::open))
+        .route("/{index}/_close", post(manage::close))
+        .route("/{index}/_block/{block}", put(manage::add_block).delete(manage::remove_block))
+        .route("/_resolve/index/{name}", get(resolve::resolve_index).post(resolve::resolve_index))
         .route("/_aliases", post(aliases::update_aliases))
         .route("/_alias", get(aliases::get_all))
         .route("/_alias/{name}", get(aliases::get_by_name))
@@ -110,11 +125,14 @@ pub fn router(node: Node) -> Router {
                 .post(templates::put_legacy_template)
                 .delete(templates::delete_legacy_template),
         )
-        .route("/_refresh", get(index::refresh_all).post(index::refresh_all))
-        .route("/{index}/_refresh", get(index::refresh).post(index::refresh))
-        .route("/_flush", get(index::refresh_all).post(index::refresh_all))
-        .route("/{index}/_flush", get(index::refresh).post(index::refresh))
-        .route("/{index}/_forcemerge", post(index::force_merge))
+        .route("/_refresh", get(maintain::refresh_all).post(maintain::refresh_all))
+        .route("/{index}/_refresh", get(maintain::refresh).post(maintain::refresh))
+        .route("/_flush", get(maintain::flush_all).post(maintain::flush_all))
+        .route("/{index}/_flush", get(maintain::flush).post(maintain::flush))
+        .route("/_forcemerge", post(maintain::force_merge_all))
+        .route("/{index}/_forcemerge", post(maintain::force_merge))
+        .route("/_cache/clear", post(maintain::clear_cache_all))
+        .route("/{index}/_cache/clear", post(maintain::clear_cache))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         // Bodies sent with `Content-Encoding: gzip` or `zstd`. JSON shrinks
         // about tenfold, which matters when the client's uplink is the

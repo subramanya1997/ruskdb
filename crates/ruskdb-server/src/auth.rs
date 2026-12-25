@@ -173,6 +173,7 @@ pub fn required_role(method: &Method, path: &str) -> Option<Role> {
     let mut parts = path.split('/').skip(1);
     match (parts.next(), parts.next()) {
         (Some("_index_template"), Some("_simulate" | "_simulate_index")) => return Some(Role::Read),
+        (Some("_resolve"), _) => return Some(Role::Read),
         (Some("_index_template" | "_component_template" | "_template" | "_alias" | "_aliases"), _) => {
             return Some(reading_or(Role::Admin));
         }
@@ -182,7 +183,9 @@ pub fn required_role(method: &Method, path: &str) -> Option<Role> {
     match path.split('/').nth(2) {
         Some("_doc" | "_source") => return Some(reading_or(Role::Write)),
         Some("_create" | "_update") => return Some(Role::Write),
-        Some("_alias" | "_aliases") => return Some(reading_or(Role::Admin)),
+        Some("_alias" | "_aliases" | "_block" | "_mapping" | "_settings") => {
+            return Some(reading_or(Role::Admin));
+        }
         _ => {}
     }
     let last = path.rsplit('/').next().unwrap_or("");
@@ -298,6 +301,8 @@ mod tests {
             (Method::GET, "/logs/_alias/a"),
             (Method::HEAD, "/_alias/a"),
             (Method::GET, "/_index_template/a"),
+            (Method::GET, "/logs/_mapping/field/a"),
+            (Method::POST, "/_resolve/index/logs"),
             (Method::POST, "/_index_template/_simulate/a"),
             (Method::POST, "/_index_template/_simulate_index/a"),
         ] {
@@ -334,6 +339,11 @@ mod tests {
             (Method::DELETE, "/_ruskdb/keys/abc"),
             (Method::POST, "/logs/_unknown"),
             (Method::POST, "/_aliases"),
+            (Method::PUT, "/_settings"),
+            (Method::PUT, "/logs/_settings"),
+            (Method::PUT, "/logs/_block/_bulk"),
+            (Method::POST, "/logs/_close"),
+            (Method::POST, "/_cache/clear"),
             (Method::PUT, "/_index_template/a"),
             (Method::PUT, "/_component_template/_bulk"),
             (Method::DELETE, "/_template/_search"),

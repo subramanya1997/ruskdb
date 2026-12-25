@@ -8,7 +8,6 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use ruskdb_common::{Error, Mapping, Problem, Result};
-use ruskdb_dates::DateFormat;
 use ruskdb_metastore::names::matches;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -245,12 +244,9 @@ impl Style {
             *settings = settings::by_full_name(settings);
         }
         if self.human {
-            let format = DateFormat::parse_pattern("strict_date_time").map_err(Error::internal)?;
             for name in ["created_date", "modified_date"] {
                 if let Some(millis) = out[format!("{name}_millis")].as_u64() {
-                    let text =
-                        format.format(i128::from(millis) * 1_000_000, None).map_err(Error::internal)?;
-                    out[name] = text.into();
+                    out[name] = settings::date_text(millis)?.into();
                 }
             }
         }

@@ -1,9 +1,15 @@
 //! Index settings: what a request says, what is kept, what is returned.
 
+use std::sync::Arc;
+
 use ruskdb_common::{AnalysisConfig, Error, IndexConfig, Problem, Result};
-use ruskdb_metastore::Manifest;
+use ruskdb_dates::DateFormat;
+use ruskdb_metastore::names::matches;
+use ruskdb_metastore::{Access, Manifest};
 use serde_json::{Map, Value, json};
 
+use super::options::{Params, flag};
+use super::setting_rules::{self, Change};
 use crate::templates::overlay_values;
 
 /// Settings by their full name without `index.`. One that ends with a dot
@@ -11,7 +17,11 @@ use crate::templates::overlay_values;
 const KNOWN: &[&str] = &[
     "allocation.",
     "auto_expand_replicas",
-    "blocks.",
+    "blocks.metadata",
+    "blocks.read",
+    "blocks.read_only",
+    "blocks.read_only_allow_delete",
+    "blocks.write",
     "codec",
     "compound_format",
     "creation_date",
@@ -87,7 +97,6 @@ const KNOWN: &[&str] = &[
 /// Settings that change what is stored or found in ways not built yet. An
 /// index that quietly behaved otherwise would be worse than none.
 const NOT_YET: &[&str] = &[
-    "blocks.",
     "default_pipeline",
     "final_pipeline",
     "mapping.source.mode",
@@ -176,6 +185,10 @@ pub(crate) fn apply(config: &mut IndexConfig, settings: &Value) -> Result<()> {
         if name == "analysis" || name.starts_with("analysis.") {
             continue;
         }
+        if value.is_null() && name.contains('*') {
+            config.settings.retain(|known, _| !matches(&name, known));
+            continue;
+        }
         if !is_among(KNOWN, &name) {
             return Err(Error::invalid(format!(
                 "unknown setting [index.{name}] please check that any required plugins are installed, or check \
@@ -213,18 +226,101 @@ pub(crate) fn apply(config: &mut IndexConfig, settings: &Value) -> Result<()> {
             name if is_among(NOT_YET, name) && text != "false" => {
                 return Err(Error::invalid(format!("setting [index.{name}] is not supported yet")));
             }
-            "number_of_shards" if !text.parse::<u32>().is_ok_and(|n| (1..=1024).contains(&n)) => {
+            "number_of_shards" if text.parse::<u32>().is_ok_and(|n| n > 1024) => {
                 return Err(Error::invalid(format!(
-                    "Failed to parse value [{text}] for setting [index.number_of_shards] must be >= 1"
+                    "Failed to parse value [{text}] for setting [index.number_of_shards] must be <= 1024"
                 )));
             }
-            _ => {}
+            name => setting_rules::check(name, &text)?,
         }
         // Lists stay lists; everything else is kept the way it is returned.
         let value = if value.is_array() { value } else { text.into() };
         config.settings.insert(name, value);
     }
     Ok(())
+}
+
+/// Settings to change in indexes that are there already.
+pub(crate) struct Update {
+    settings: Value,
+    /// By their full names.
+    named: Map<String, Value>,
+}
+
+impl Update {
+    /// Reads the body of a request: the settings, or an object that holds
+    /// them as `settings`.
+    pub(super) fn from_request(body: &Value) -> Result<Self> {
+        let settings = match body.as_object() {
+            None if body.is_null() => {
+                return Err(Problem::bad("parse_exception", "request body is required").into());
+            }
+            None => return Err(Problem::bad("parse_exception", "settings must be an object").into()),
+            Some(object) => match (object.len(), object.get("settings")) {
+                (1, Some(inner @ Value::Object(_))) => inner,
+                _ => body,
+            },
+        };
+        let mut named = Map::new();
+        flatten(settings, "", &mut named);
+        if named.is_empty() {
+            let reason = "Validation Failed: 1: no settings to update;";
+            return Err(Problem::bad("action_request_validation_exception", reason).into());
+        }
+        Ok(Self { settings: settings.clone(), named })
+    }
+
+    /// The names of the settings of which this holds.
+    fn that(&self, change: Change) -> Vec<String> {
+        let those = self.named.keys().filter(|name| setting_rules::change_of(name) == change);
+        those.map(|name| format!("[index.{name}]")).collect()
+    }
+
+    /// Refuses what these indexes do not let change.
+    pub(crate) fn check(&self, indexes: &[Arc<Manifest>], reopen: bool) -> Result<()> {
+        // What is wrong with the values is said first.
+        apply(&mut IndexConfig::default(), &self.settings)?;
+        let refuse = |names: Vec<String>, indexes: &[&Arc<Manifest>], hint: &str| {
+            let names = names.join(", ");
+            let indexes: Vec<String> =
+                indexes.iter().map(|index| format!("[{}/{}]", index.config.name, index.uuid)).collect();
+            Err(Error::invalid(format!(
+                "Can't update non dynamic setting(s) [{names}] for open indices [{}]. {hint}",
+                indexes.join(", ")
+            )))
+        };
+        let fixed = self.that(Change::Never);
+        if !fixed.is_empty() && !indexes.is_empty() {
+            let all: Vec<&Arc<Manifest>> = indexes.iter().collect();
+            return refuse(fixed, &all, "They are fixed when the index is created");
+        }
+        let open: Vec<&Arc<Manifest>> = indexes.iter().filter(|index| !index.config.closed).collect();
+        let needs_closing = self.that(Change::WhenClosed);
+        if !needs_closing.is_empty() && !open.is_empty() && !reopen {
+            return refuse(needs_closing, &open, "Close the indices first, or add `?reopen=true`");
+        }
+        // Whoever forbids changes must be able to allow them again.
+        let lifts_block = self.named.len() == 1
+            && ["blocks.metadata", "blocks.read_only", "blocks.read_only_allow_delete"]
+                .iter()
+                .any(|name| self.named.contains_key(*name));
+        if !lifts_block {
+            indexes.iter().try_for_each(|index| index.check(Access::ChangeMetadata))?;
+        }
+        Ok(())
+    }
+
+    /// Changes the settings; with `preserve` only those that say nothing yet.
+    pub(crate) fn make(&self, config: &mut IndexConfig, preserve: bool) -> Result<()> {
+        if !preserve {
+            return apply(config, &self.settings);
+        }
+        let before = config.clone();
+        apply(config, &self.settings)?;
+        config.settings.extend(before.settings);
+        merge_analysis(&mut config.analysis, before.analysis);
+        Ok(())
+    }
 }
 
 /// How many copies an index is said to have besides the first.
@@ -268,8 +364,8 @@ fn nest(flat: Map<String, Value>) -> Value {
     out
 }
 
-/// The settings of an index as they are returned.
-pub(super) fn describe(manifest: &Manifest, flat: bool) -> Value {
+/// The settings of an index by their full names.
+fn all_of(manifest: &Manifest) -> Map<String, Value> {
     let config = &manifest.config;
     let mut settings = given(config);
     for (name, default) in USUAL {
@@ -279,10 +375,72 @@ pub(super) fn describe(manifest: &Manifest, flat: bool) -> Value {
         ("uuid", manifest.uuid.clone()),
         ("provided_name", config.name.clone()),
         ("creation_date", config.created_at_ms.to_string()),
+        // The layout of its files; the closest there is to a version.
+        ("version.created", config.format.to_string()),
     ] {
         settings.insert(format!("index.{name}"), value.into());
     }
-    shape(settings, &config.analysis, flat)
+    settings
+}
+
+/// How settings are to be shown.
+#[derive(Default)]
+pub(super) struct View {
+    pub flat: bool,
+    /// Also as text what is a number for machines.
+    pub human: bool,
+    /// Also those nobody has set.
+    pub defaults: bool,
+    /// Only these, by names that may be patterns.
+    pub only: Option<Vec<String>>,
+}
+
+impl View {
+    pub(super) fn of(params: &Params) -> Self {
+        Self {
+            flat: flag(params, "flat_settings"),
+            human: flag(params, "human"),
+            defaults: flag(params, "include_defaults"),
+            only: None,
+        }
+    }
+
+    fn shows(&self, name: &str) -> bool {
+        self.only.iter().flatten().any(|pattern| pattern == "_all" || matches(pattern, name))
+            || self.only.is_none()
+    }
+
+    /// The settings of an index, and the defaults if asked for.
+    pub(super) fn show(&self, manifest: &Manifest) -> Result<(Value, Option<Value>)> {
+        let mut settings = all_of(manifest);
+        if self.human {
+            let created = date_text(manifest.config.created_at_ms)?;
+            settings.insert("index.creation_date_string".into(), created.into());
+            let format = format!("format {}", manifest.config.format);
+            settings.insert("index.version.created_string".into(), format.into());
+        }
+        let defaults = self.defaults.then(|| {
+            let missing =
+                setting_rules::RULES.iter().map(|rule| (format!("index.{}", rule.name), rule.default));
+            let missing = missing.filter(|(name, _)| !settings.contains_key(name) && self.shows(name));
+            let missing = missing.map(|(name, default)| (name, default.into())).collect();
+            if self.flat { Value::Object(missing) } else { nest(missing) }
+        });
+        if self.only.is_none() {
+            return Ok((shape(settings, &manifest.config.analysis, self.flat), defaults));
+        }
+        let Value::Object(mut settings) = shape(settings, &manifest.config.analysis, true) else {
+            return Err(Error::internal("settings are not an object"));
+        };
+        settings.retain(|name, _| self.shows(name));
+        Ok((if self.flat { Value::Object(settings) } else { nest(settings) }, defaults))
+    }
+}
+
+/// A moment in the usual format.
+pub(super) fn date_text(millis: u64) -> Result<String> {
+    let format = DateFormat::parse_pattern("strict_date_time").map_err(Error::internal)?;
+    format.format(i128::from(millis) * 1_000_000, None).map_err(Error::internal)
 }
 
 /// The settings of an index that is yet to be created.

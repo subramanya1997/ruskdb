@@ -547,3 +547,172 @@ async fn legacy_templates_fill_in_what_others_leave_open() {
     assert_eq!(shown["second"]["settings"], json!({ "index.priority": "2" }));
     assert_eq!(shown.as_object().unwrap().len(), 2);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn settings_change_as_far_as_they_can() {
+    let api = two_indexes().await;
+    let mine = |answer: Value| answer["a"]["settings"].clone();
+    api.ok("PUT", "/a/_settings", json!({ "index": { "priority": 4, "refresh_interval": "7s" } })).await;
+    api.ok("PUT", "/a/_settings", json!({ "settings": { "index.refresh_interval": null } })).await;
+    api.ok("PUT", "/a/_settings?preserve_existing=true", json!({ "priority": 9, "max_ngram_diff": 7 })).await;
+    let shown =
+        mine(api.get("/a/_settings/index.pr*,index.max*,index.refresh_interval?flat_settings=true").await);
+    assert_eq!(
+        shown,
+        json!({ "index.max_ngram_diff": "7", "index.priority": "4", "index.provided_name": "a" })
+    );
+    assert_eq!(api.get("/_all/_settings/index.nope").await, json!({}));
+    let defaults = api.get("/a?include_defaults=true&features=settings").await["a"]["defaults"].clone();
+    assert_eq!(
+        (&defaults["index"]["hidden"], &defaults["index"]["priority"]),
+        (&json!("false"), &Value::Null)
+    );
+
+    for (bad, reason) in [
+        (json!({ "colour": 1 }), "unknown setting [index.colour]"),
+        (json!({ "priority": "x" }), "Failed to parse value [x] for setting [index.priority]"),
+        (json!({ "refresh_interval": "5" }), "failed to parse setting [index.refresh_interval]"),
+        (
+            json!({ "number_of_shards": 2, "priority": 1 }),
+            "Can't update non dynamic setting(s) [[index.number_of_shards]]",
+        ),
+        (
+            json!({ "codec": "x", "priority": 1 }),
+            "Can't update non dynamic setting(s) [[index.codec]] for open",
+        ),
+        (json!({ "timestamp_field": "n" }), "Can't update non dynamic setting(s) [[index.timestamp_field]]"),
+        (json!({}), "Validation Failed: 1: no settings to update;"),
+    ] {
+        let refused = api.refused("PUT", "/a,b/_settings", bad.clone()).await;
+        assert!(refused.0 == 400 && refused.2.starts_with(reason), "{bad}: {refused:?}");
+    }
+    assert_eq!(mine(api.get("/a/_settings").await)["index"]["priority"], "4", "nothing of it was done");
+
+    // A new analyzer needs the index to be closed, or treated as if it were.
+    // Documents written from then on go through it.
+    let analysis = json!({ "analysis": { "analyzer": { "x": { "type": "keyword" } } } });
+    assert_eq!(api.refused("PUT", "/a/_settings", analysis.clone()).await.0, 400);
+    api.ok("PUT", "/a/_settings?reopen=true", analysis).await;
+    api.ok("PUT", "/a/_mapping", json!({ "properties": { "t": { "type": "text", "analyzer": "x" } } })).await;
+    api.ok("PUT", "/a/_doc/3", json!({ "t": "Red Fox" })).await;
+    let search = json!({ "query": { "term": { "t": "Red Fox" } } });
+    assert_eq!(api.ok("POST", "/a/_search", search).await["hits"]["total"]["value"], 1);
+
+    // Mappings of several indexes, all or none.
+    let new = json!({ "properties": { "t": { "type": "text" }, "m": { "type": "long" } } });
+    assert_eq!(api.refused("PUT", "/*/_mapping", new).await.0, 400);
+    api.ok("PUT", "/*/_mapping", json!({ "properties": { "o.m": { "type": "long" } } })).await;
+    let fields = api.get("/_all/_mapping/field/*m,_i*,nope").await;
+    let m = json!({ "full_name": "o.m", "mapping": { "m": { "type": "long" } } });
+    assert_eq!((&fields["a"]["mappings"]["o.m"], &fields["b"]["mappings"]["o.m"]), (&m, &m));
+    assert_eq!(fields["a"]["mappings"]["_id"]["full_name"], "_id");
+    assert_eq!(api.refused("PUT", "/gone*/_mapping", json!({ "properties": {} })).await.0, 404);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn closed_and_blocked_indexes() {
+    let api = two_indexes().await;
+    api.ok("PUT", "/a/_alias/x", Value::Null).await;
+    let closed = api.ok("POST", "/x/_close", Value::Null).await;
+    assert_eq!(closed["indices"], json!({ "a": { "closed": true } }));
+    assert_eq!(api.ok("POST", "/a/_close", Value::Null).await["indices"], json!({}));
+    for (method, path) in [
+        ("POST", "/a/_search"),
+        ("GET", "/a/_doc/1"),
+        ("PUT", "/a/_doc/1"),
+        ("POST", "/x/_count"),
+        ("POST", "/a/_refresh"),
+    ] {
+        let body = if method == "PUT" { json!({}) } else { Value::Null };
+        let refused = api.refused(method, path, body).await;
+        assert_eq!((refused.0, refused.1.as_str()), (400, "index_closed_exception"), "{path}");
+    }
+    assert_eq!(api.found("/_all/_search").await, ["b/1", "b/2"]);
+    assert_eq!(api.found("/a,b/_search?ignore_unavailable=true").await, ["b/1", "b/2"]);
+    let resolved = api.get("/_resolve/index/*?expand_wildcards=all").await;
+    let a = json!({ "name": "a", "aliases": ["x"], "attributes": ["closed"], "mode": "standard" });
+    assert_eq!(
+        (&resolved["indices"][0], &resolved["aliases"][0]),
+        (&a, &json!({ "name": "x", "indices": ["a"] }))
+    );
+    assert_eq!(api.get("/_resolve/index/*,-x").await["indices"][0]["name"], "b");
+    api.ok("PUT", "/a/_settings", json!({ "codec": "best_compression" })).await;
+    api.ok("POST", "/a/_open", Value::Null).await;
+    assert_eq!(api.found("/a/_search").await, ["a/1", "a/2"]);
+
+    let blocked = api.ok("PUT", "/a/_block/write", Value::Null).await;
+    assert_eq!(blocked["indices"], json!([{ "name": "a", "blocked": true }]));
+    let refused = api.refused("PUT", "/a/_doc/3", json!({})).await;
+    assert_eq!((refused.0, refused.1.as_str()), (403, "cluster_block_exception"));
+    assert_eq!(api.found("/a/_search").await.len(), 2);
+    api.ok("DELETE", "/a/_block/write", Value::Null).await;
+    api.ok("PUT", "/a/_doc/3", json!({ "n": 3 })).await;
+
+    // Whoever may not change anything can still lift that.
+    api.ok("PUT", "/a/_settings", json!({ "index.blocks.read_only": true })).await;
+    for (method, path) in [("PUT", "/a/_settings"), ("DELETE", "/a")] {
+        assert_eq!(api.refused(method, path, json!({ "priority": 1 })).await.0, 403, "{method} {path}");
+    }
+    api.ok("PUT", "/a/_settings", json!({ "index.blocks.read_only": null })).await;
+    for (path, status) in [("nope", 400), ("read_only_allow_delete", 400)] {
+        assert_eq!(api.refused("PUT", &format!("/a/_block/{path}"), Value::Null).await.0, status, "{path}");
+    }
+    assert_eq!(api.refused("POST", "/*/_close", Value::Null).await.0, 400);
+}
+
+/// Writers are at it on two nodes when one of them blocks the index: what
+/// has been acknowledged before is there, and nothing comes after.
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_gets_past_a_block() {
+    let bucket = tempfile::tempdir().unwrap();
+    let uri = bucket.path().to_str().unwrap();
+    let a = node_on(uri, |_| {});
+    let b = node_on(uri, |config| config.search.manifest_staleness = Duration::from_secs(60));
+    a.ok("PUT", "/logs/_doc/first", json!({ "n": 0 })).await;
+    assert_eq!(b.found("/logs/_search").await.len(), 1);
+    // Writes until it is refused, and says how often that went well.
+    let both_write = tokio::sync::Barrier::new(3);
+    let writing = async |node: &Api, name: &str| {
+        let mut written = 0;
+        loop {
+            let path = format!("/logs/_doc/{name}{written}");
+            let (status, answer) = node.call("PUT", &path, json!({ "n": 1 })).await;
+            if status != 201 {
+                assert_eq!((status, &answer["error"]["type"]), (403, &json!("cluster_block_exception")));
+                return written;
+            }
+            written += 1;
+            if written == 3 {
+                both_write.wait().await;
+            }
+        }
+    };
+    let blocking = async {
+        both_write.wait().await;
+        a.ok("PUT", "/logs/_block/write", Value::Null).await
+    };
+    let count = async |node: &Api| node.get("/logs/_count").await["count"].as_u64().unwrap();
+    let (by_a, by_b, _) = tokio::join!(writing(&a, "a"), writing(&b, "b"), blocking);
+    assert_eq!(count(&a).await, 1 + by_a + by_b);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn names_in_any_script() {
+    let bucket = tempfile::tempdir().unwrap();
+    let api = node_on(bucket.path().to_str().unwrap(), |_| {});
+    let path = "/test-weird-index-%E4%B8%AD%E6%96%87";
+    api.ok("PUT", &format!("{path}/_doc/1"), json!({ "n": 1 })).await;
+    api.ok("PUT", "/caf%C3%A9", Value::Null).await;
+    assert_eq!(api.found(&format!("{path}/_search")).await, ["test-weird-index-中文/1"]);
+    assert_eq!(api.found("/test-*/_search").await, ["test-weird-index-中文/1"]);
+    assert_eq!(api.get(&format!("{path}/_doc/1")).await["_index"], "test-weird-index-中文");
+    // The same to a reader, but another name.
+    assert_eq!(api.call("HEAD", "/cafe%CC%81", Value::Null).await.0, 404);
+    for bad in ["/..%2Fx", "/%2E%2E", "/a%00", "/a%0Ab", "/%C3%89", "/a%5Cb"] {
+        assert_eq!(api.refused("PUT", bad, Value::Null).await.0, 400, "{bad}");
+    }
+    let mut folders: Vec<_> = std::fs::read_dir(bucket.path().join("indexes")).unwrap().flatten().collect();
+    folders.sort_by_key(std::fs::DirEntry::file_name);
+    let folders: Vec<_> = folders.iter().map(std::fs::DirEntry::file_name).collect();
+    assert_eq!(folders, ["caf=c3=a9", "test-weird-index-=e4=b8=ad=e6=96=87"]);
+}

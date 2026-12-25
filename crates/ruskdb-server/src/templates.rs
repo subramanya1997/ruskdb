@@ -523,13 +523,15 @@ impl Node {
         automatic: bool,
     ) -> Result<Arc<Manifest>> {
         let templates = self.templates().await?;
-        if automatic
-            && let Some((_, template)) = templates.matching(index, false)
-            && template.allow_auto_create == Some(false)
-        {
-            let patterns = template.index_patterns.join(", ");
-            let what = format!("composable template [{patterns}] forbids index auto creation");
-            return Err(Error::NotFound(format!("index [{what}]")));
+        if automatic {
+            let template = templates.matching(index, false).map(|(_, template)| template);
+            let allowed = template.and_then(|template| template.allow_auto_create);
+            if let (Some(template), Some(false)) = (template, allowed) {
+                let patterns = template.index_patterns.join(", ");
+                let what = format!("composable template [{patterns}] forbids index auto creation");
+                return Err(Error::NotFound(format!("index [{what}]")));
+            }
+            self.require_creation(index, allowed).await?;
         }
         let design = templates.design(index, request)?;
         self.create_index_with(design.config, design.aliases).await

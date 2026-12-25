@@ -266,6 +266,7 @@ impl Metastore {
                     // While one takes the place of an index there are both.
                     match self.manifest(&name, max_staleness).await {
                         Ok(_) => chosen.entry(&name).itself(true),
+                        Err(Error::NotFound(_)) if expand.ignore_unavailable => {}
                         Err(Error::NotFound(_)) if self.exists(&name, aliases, max_staleness).await? => {
                             return Err(is_an_alias(&name));
                         }
