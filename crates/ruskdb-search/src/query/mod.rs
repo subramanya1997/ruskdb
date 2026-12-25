@@ -289,7 +289,7 @@ impl QueryBuilder {
     }
 
     /// This one and all for nested objects further in.
-    pub(crate) fn each<'a>(self: &'a Arc<Self>) -> impl Iterator<Item = &'a Arc<Self>> {
+    pub(crate) fn each(self: &Arc<Self>) -> impl Iterator<Item = &Arc<Self>> {
         std::iter::once(self).chain(self.inside.values())
     }
 
