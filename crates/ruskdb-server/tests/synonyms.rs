@@ -460,6 +460,23 @@ async fn documents_are_not_indexed_with_what_may_change() {
 }
 
 #[tokio::test]
+async fn words_may_be_counted_with_what_may_change() {
+    let api = Api::new();
+    api.ok("PUT", "/_synonyms/s", set(&[("1", "car, auto")])).await;
+    let counted = json!({ "type": "token_count", "analyzer": "search" });
+    let mut body = index_with(json!("s"), Value::Null);
+    body["mappings"]["properties"]["t"]["fields"] = json!({ "n": counted });
+    let template = json!({ "index_patterns": ["a*"], "template": body });
+    api.ok("PUT", "/_index_template/a", template).await;
+    api.ok("PUT", "/a", Value::Null).await;
+    api.ok("PUT", "/a/_mapping", json!({ "properties": { "m": counted } })).await;
+    api.ok("PUT", "/a/_doc/1?refresh=true", json!({ "t": "a red car", "m": "bike" })).await;
+    let answer = api.ok("POST", "/a/_search", json!({ "docvalue_fields": ["t.n", "m"] })).await;
+    // The other name of the car counts too.
+    assert_eq!(answer["hits"]["hits"][0]["fields"], json!({ "t.n": [4], "m": [1] }));
+}
+
+#[tokio::test]
 async fn sets_have_a_limit() {
     let api = Api::new();
     let limit = |most: Value| json!({ "persistent": { "synonyms.max_synonym_rules": most } });

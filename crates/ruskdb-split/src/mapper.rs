@@ -1036,7 +1036,9 @@ impl DocMapper {
         if let Some(reason) = refused("default", "all") {
             return Err(Problem::bad("mapper_exception", reason).into());
         }
-        let leaves = config.mapping.leaves().into_iter();
+        // Of a count of words nothing is looked for in the words.
+        let is_text = |leaf: &Leaf<'_>| leaf.field.kind != Kind::TokenCount;
+        let leaves = config.mapping.leaves().into_iter().filter(is_text);
         let mut named = leaves.filter_map(|leaf| leaf.field.text("analyzer"));
         match named.find_map(|name| refused(name, "index time")) {
             Some(reason) => {
