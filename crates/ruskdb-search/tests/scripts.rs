@@ -336,7 +336,8 @@ async fn what_scripts_of_aggregations_say_has_to_fit() {
         (
             json!({ "sum": { "script": "doc['name'].value" } }),
             "illegal_argument_exception",
-            "Unsupported script value [Alma], expected a number, date, or boolean",
+            // Which of the splits is asked first is not known.
+            "], expected a number, date, or boolean",
         ),
         (
             json!({ "histogram": { "field": "name", "interval": 1, "script": "_value" } }),
