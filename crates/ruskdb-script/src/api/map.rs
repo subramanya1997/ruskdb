@@ -90,10 +90,10 @@ pub(crate) fn take_out(vm: &mut Vm, map: &Rc<Map>, key: &Value) -> Result<Option
     Ok(search(vm, map, key)?.ok().and_then(|at| map.remove_slot(at)))
 }
 
-pub(crate) fn empty(map: &Rc<Map>) -> Result<()> {
+pub(crate) fn empty(vm: &Vm, map: &Rc<Map>) -> Result<()> {
     may_change(map)?;
     if map.kind == MapKind::Context {
-        return Err(crate::ctx::may_not_clear());
+        return Err(crate::ctx::may_not_clear(vm.program.context, map));
     }
     map.clear();
     Ok(())
@@ -175,7 +175,7 @@ fn store(vm: &mut Vm, map: &Rc<Map>, key: &Value, value: Value) -> Result {
 
 pub(super) fn install(b: &mut Builder) {
     b.class(types::MAP)
-        .method("void clear()", |_, a| empty(map_of(&a[0])?).map(|()| Value::Null))
+        .method("void clear()", |vm, a| empty(vm, map_of(&a[0])?).map(|()| Value::Null))
         .method("def compute(def, BiFunction)", |vm, a| {
             let map = map_of(&a[0])?;
             let old = find(vm, map, &a[1])?.unwrap_or_default();

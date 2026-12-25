@@ -182,6 +182,17 @@ impl Context {
     }
 
     /// What the script as a whole returns.
+    /// How many values are handed to a script as such, not through methods.
+    pub(crate) fn arguments(self) -> usize {
+        match self {
+            Context::Score | Context::Analysis | Context::Interval | Context::ScriptHeuristic => 1,
+            Context::MovingFunction => 2,
+            Context::SimilarityWeight => 3,
+            Context::Similarity => 5,
+            _ => 0,
+        }
+    }
+
     pub(crate) fn returns(self) -> Ty {
         use Context::*;
         match self {
