@@ -11,10 +11,11 @@ use std::mem::ManuallyDrop;
 use std::rc::Rc;
 use std::sync::{Arc, Weak};
 
-use ruskdb_common::Problem;
+use parking_lot::Mutex;
+use ruskdb_common::{Error, Problem, Result as OrError};
 use ruskdb_script::{Asked, Context, Env, Lang, Script, ScriptError};
 use tantivy::index::SegmentId;
-use tantivy::{DocId, SegmentReader};
+use tantivy::{DocId, Searcher, SegmentReader};
 
 use self::host::Documents;
 pub(crate) use self::host::Fields;
@@ -22,6 +23,29 @@ pub(crate) use self::metric::MetricReady;
 use crate::query::Occasion;
 use crate::query::mishap::Mishap;
 use crate::turn::Pace;
+
+/// The splits a request has opened, by the segments in them: a segment does
+/// not say where the files next to it are.
+#[derive(Clone, Default)]
+pub(crate) struct Splits(Arc<Mutex<HashMap<SegmentId, Searcher>>>);
+
+impl Splits {
+    pub fn add(&self, searcher: &Searcher) {
+        let segments = searcher.segment_readers().iter().map(SegmentReader::segment_id);
+        self.0.lock().extend(segments.map(|id| (id, searcher.clone())));
+    }
+
+    fn with(&self, segment: SegmentId) -> OrError<Searcher> {
+        let found = self.0.lock().get(&segment).cloned();
+        found.ok_or_else(|| Error::internal("a script runs on a split that has not been opened for it"))
+    }
+}
+
+impl fmt::Debug for Splits {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} segments", self.0.lock().len())
+    }
+}
 
 /// A script with its parameters, ready to be run on the documents of an
 /// index.
@@ -32,6 +56,7 @@ struct Inner {
     asked: Asked,
     script: Script,
     fields: Arc<Fields>,
+    splits: Splits,
     mishap: Mishap,
 }
 
@@ -63,9 +88,9 @@ impl Ready {
         occasion: &Occasion,
     ) -> Result<Self, Problem> {
         let script = asked.compile(&occasion.scripts, context)?;
-        let (fields, mishap) = (fields.clone(), occasion.mishap.clone());
+        let (fields, splits, mishap) = (fields.clone(), occasion.splits.clone(), occasion.mishap.clone());
         mishap.expect_scripts();
-        let ready = Self(Arc::new(Inner { asked, script, fields, mishap }));
+        let ready = Self(Arc::new(Inner { asked, script, fields, splits, mishap }));
         if ready.script().lang() == Lang::Expression {
             // Names that mean nothing are found before any document is.
             ready.env(None).link()?;
@@ -82,10 +107,10 @@ impl Ready {
     }
 
     fn env(&self, segment: Option<SegmentReader>) -> Env {
-        let Inner { asked, script, fields, mishap } = &*self.0;
+        let Inner { asked, script, fields, splits, mishap } = &*self.0;
         // Filters are the only ones that are not given it.
         let has_source = script.context() != Context::Filter;
-        let host = Documents::new(fields.clone(), segment, has_source, mishap.clone());
+        let host = Documents::new(fields.clone(), segment, splits.clone(), has_source, mishap.clone());
         let mut env = script.env(&asked.params).cancelled_by(mishap.flag());
         env.bind(Rc::new(host));
         env

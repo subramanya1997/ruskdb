@@ -3,7 +3,7 @@
 use std::ops::{Bound, RangeBounds};
 
 use ruskdb_common::{Error, FieldType, Kind, Part, Problem, Result};
-use ruskdb_split::{ID_FIELD, Scalar, ip_text, parse_ip, value_range};
+use ruskdb_split::{ID_FIELD, MappedField, Scalar, ip_text, parse_ip, value_range};
 use serde_json::{Map, Value};
 use tantivy::query::{
     AllQuery, BooleanQuery, EmptyQuery, ExistsQuery, InvertedIndexRangeQuery, Query, RangeQuery, TermSetQuery,
@@ -29,19 +29,26 @@ use crate::term::CachedTermQuery;
 /// More words near a typed one than anybody would want to look at.
 const MOST_EXPANSIONS: usize = 1024;
 
-pub(super) fn scalar_term(field: Field, scalar: Scalar) -> Term {
+pub(super) fn scalar_term(field: Field, mapped: &MappedField, scalar: Scalar) -> Term {
     match scalar {
         Scalar::Text(text) => Term::from_field_text(field, &text),
         Scalar::Long(n) => Term::from_field_i64(field, n),
         Scalar::UnsignedLong(n) => Term::from_field_u64(field, n),
         Scalar::Double(n) => Term::from_field_f64(field, n),
         Scalar::Boolean(b) => Term::from_field_bool(field, b),
-        Scalar::Date(nanos) => Term::from_field_date(field, DateTime::from_timestamp_nanos(nanos)),
+        Scalar::Date(nanos) => date_term(field, mapped.reading().date_count(nanos)),
         Scalar::Ip(ip) => Term::from_field_ip_addr(field, ip),
         Scalar::Binary(bytes) => Term::from_field_bytes(field, &bytes),
         // Ranges are looked up in their columns, see `ranges`.
         Scalar::Range(span) => Term::from_field_i64(field, span.from as i64),
+        // As are points, see `searchable`.
+        Scalar::Point(point) => Term::from_field_i64(field, point.held()),
     }
+}
+
+/// A date by the number the column has for it.
+fn date_term(field: Field, count: i64) -> Term {
+    Term::from_field_date(field, DateTime::from_timestamp_nanos(count))
 }
 
 /// The first and last address of a network such as `10.0.0.0/8`.
@@ -79,7 +86,7 @@ impl QueryBuilder {
         }
         let mapped = self.mapper.mapped(name).expect("others than keywords are mapped");
         let wanted = mapped.wanted(value).map_err(|why| cannot_have(name, why))?;
-        Ok(wanted.map(|scalar| scalar_term(field, scalar)))
+        Ok(wanted.map(|scalar| scalar_term(field, mapped, scalar)))
     }
 
     /// Whether the values of a field can be looked up. If not, they are found
@@ -145,6 +152,15 @@ impl QueryBuilder {
                 }
             });
         }
+        if let Some(system) = self.mapper.system_fields() {
+            let inside = |field: &str| {
+                field.strip_prefix(name).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+            };
+            for field in self.mapper.vectors().iter().filter(|field| inside(&field.name)) {
+                let listed = Term::from_field_text(system.field_names, &field.name);
+                each.push(CachedTermQuery::boxed(listed, IndexRecordOption::Basic));
+            }
+        }
         Ok(match each.len() {
             0 => Box::new(EmptyQuery),
             1 => self.unweighed(each.pop().expect("length checked")),
@@ -167,7 +183,12 @@ impl Building<'_> {
     }
 
     pub(super) fn term_clause(&self, body: &Value) -> Result<Box<dyn Query>> {
-        let (name, value, options) = field_clause("term", body, "value", &["case_insensitive"])?;
+        // The value goes by two names.
+        let key = match one_field("term", body)?.1 {
+            Value::Object(map) if !map.contains_key("value") && map.contains_key("term") => "term",
+            _ => "value",
+        };
+        let (name, value, options) = field_clause("term", body, key, &["case_insensitive"])?;
         let any_case = options.flag("case_insensitive", false)?;
         let query = self.lenient_field(name, || {
             if any_case { self.any_case(name, value) } else { self.exact(name, value) }
@@ -208,13 +229,13 @@ impl Building<'_> {
         let term = match (field_type, self.index.mapper.mapped(name)) {
             (FieldType::Date, Some(mapped)) if !self.index.is_old() => {
                 let (first, last) = dates::period(mapped, value, self.now)?;
-                let term = |nanos| Term::from_field_date(field, DateTime::from_timestamp_nanos(nanos));
-                let within = RangeQuery::new(Bound::Included(term(first)), Bound::Included(term(last)));
+                let (first, last) = (date_term(field, first), date_term(field, last));
+                let within = RangeQuery::new(Bound::Included(first), Bound::Included(last));
                 return Ok(ConstantQuery::boxed(Box::new(within), 1.0));
             }
             (FieldType::Date, Some(mapped)) => {
                 let moment = dates::moment(mapped, value, self.now)?;
-                moment.map(|nanos| Term::from_field_date(field, DateTime::from_timestamp_nanos(nanos)))
+                moment.map(|count| date_term(field, count))
             }
             _ => self.index.term(name, value)?,
         };
@@ -293,7 +314,7 @@ impl Building<'_> {
                 ) => {
                     let bound = mapped.bound(value, inclusive, is_upper);
                     let bound = bound.map_err(|why| cannot_have(name, why))?;
-                    return Ok(bound.map(|bound| bound.map(|scalar| scalar_term(field, scalar))));
+                    return Ok(bound.map(|bound| bound.map(|scalar| scalar_term(field, mapped, scalar))));
                 }
                 _ => self.index.term(name, value)?,
             };
@@ -342,7 +363,7 @@ impl Building<'_> {
             if (&lower, &upper) == (&Bound::Unbounded, &Bound::Unbounded) {
                 return self.index.exists(name);
             }
-            let term = |nanos| Term::from_field_date(field, DateTime::from_timestamp_nanos(nanos));
+            let term = |count| date_term(field, count);
             return Ok(self.index.unweighed(Box::new(RangeQuery::new(lower.map(term), upper.map(term)))));
         }
         let lower = match (options.get("gte"), options.get("gt")) {
@@ -665,22 +686,20 @@ impl Building<'_> {
             self.whole_words(name, "fuzzy")?;
             let text = self.as_indexed(name, scalar_text(value)?)?;
             let reach = Reach { same, expansions, swaps, ..Reach::edits(fuzziness.edits(&text)) };
-            let near = ScoredFuzzyQuery::new(Term::from_field_text(field, &text), reach);
+            let near =
+                |reach| ScoredFuzzyQuery::new(Term::from_field_text(field, &text), reach, self.splits());
             Ok(match rewrite {
                 Some(Rewrite::Constant | Rewrite::ConstantFew | Rewrite::TopConstant(_)) => {
-                    ConstantQuery::boxed(Box::new(near), 1.0)
+                    ConstantQuery::boxed(Box::new(near(reach)), 1.0)
                 }
                 Some(Rewrite::Top(_) | Rewrite::Scored) => {
                     return Err(super::not_yet("[fuzzy] with a [rewrite] that scores every word on its own"));
                 }
                 Some(Rewrite::TopBlended(most)) => {
                     let expansions = expansions.min(most);
-                    Box::new(ScoredFuzzyQuery::new(
-                        Term::from_field_text(field, &text),
-                        Reach { expansions, ..reach },
-                    ))
+                    Box::new(near(Reach { expansions, ..reach }))
                 }
-                None => self.index.scored(name, Box::new(near)),
+                None => self.index.scored(name, Box::new(near(reach))),
             })
         })?;
         self.finish(&options, query)

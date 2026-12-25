@@ -4,11 +4,13 @@
 use std::collections::BTreeMap;
 
 use ruskdb_common::{DOC_COUNT, Kind, Problem, Result, glob};
+use ruskdb_geo::Point;
 use ruskdb_split::{MappedField, Scalar, base64_text, ip_text};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
-use super::columns::{Format, date_format, parse_date_format, show_date};
+use super::columns::{Format, date_format, parse_date_format, point_text, show_date};
 use super::document::Held;
+use crate::aggs::java_double;
 use crate::request::{FieldAsked, StoredFields};
 use crate::response::single;
 use crate::service::QueryContext;
@@ -47,10 +49,23 @@ impl FieldPlan {
             }
             for (field, name, _) in ctx.builder.mapper().holders(name) {
                 let is_date = matches!(field.kind, Kind::Date | Kind::DateNanos | Kind::DateRange);
+                let is_point = field.kind == Kind::GeoPoint;
                 let format = match &asked.format {
                     None if is_date => Format::Date(date_format(ctx, name, field.kind)?),
                     None => Format::Plain,
                     Some(pattern) if is_date => Format::Date(parse_date_format(pattern)?),
+                    Some(form) if is_point => match form.as_str() {
+                        "geojson" => Format::Plain,
+                        "wkt" => Format::Wkt,
+                        form if form.starts_with("mvt") => {
+                            let why = format!("the format [mvt] of the field [{name}] is not supported yet");
+                            return Err(fails(&asked.name, why).into());
+                        }
+                        _ => {
+                            let why = format!("Unrecognized geometry format [{form}].");
+                            return Err(fails(&asked.name, why).into());
+                        }
+                    },
                     Some(_) => {
                         let kind = field.kind.name();
                         let why = format!("Field [{name}] of type [{kind}] doesn't support formats.");
@@ -86,7 +101,7 @@ impl FieldPlan {
             let is_key = field.name != *name;
             let sources = std::iter::once(field.source.as_str()).chain(ctx.copied_to(name));
             let sources = sources.map(|source| if is_key { name.as_str() } else { source });
-            for value in sources.flat_map(|source| held.source.values(source)) {
+            for value in sources.flat_map(|source| held.source.given(field, source)) {
                 if field.kind == Kind::Flattened {
                     match value {
                         Value::Null => {}
@@ -106,7 +121,11 @@ impl FieldPlan {
                     }
                     continue;
                 }
+                let is_point = field.kind == Kind::GeoPoint;
                 match field.taken(value) {
+                    // Of points nothing is told but what was given and read.
+                    _ if is_point && value.is_null() => {}
+                    Err(_) if is_point => {}
                     Ok(Some(scalar)) => values.push(shown(field, scalar, format)),
                     Ok(None) => {}
                     Err(_) => left_out.push(value.clone()),
@@ -186,7 +205,7 @@ impl StoredPlan {
             let Some(field) = field.filter(|_| !found.contains_key(name)) else { continue };
             let given = held.stored(field).unwrap_or_else(|| {
                 let sources = std::iter::once(field.source.as_str()).chain(ctx.copied_to(name));
-                sources.flat_map(|source| held.source.values(source)).collect()
+                sources.flat_map(|source| held.source.given(field, source)).collect()
             });
             if let Some(ends) = field.reading().ends.as_deref() {
                 let shown = given.into_iter().filter_map(|value| ends.show_stored(value).ok());
@@ -230,6 +249,7 @@ fn as_stored(field: &MappedField, given: Vec<&Value>, format: &Format) -> Vec<Va
     let shown = taken.map(|scalar| match scalar {
         // Clients expect these as text, as they may not fit.
         Scalar::UnsignedLong(n) => n.to_string().into(),
+        Scalar::Point(point) => point_text(point).into(),
         scalar => shown(field, scalar, format),
     });
     shown.collect()
@@ -246,7 +266,7 @@ pub(crate) fn stored_values(field: &MappedField, held: &Held<'_>) -> Vec<Value> 
 }
 
 fn given<'a>(field: &MappedField, held: &'a Held<'_>) -> Vec<&'a Value> {
-    held.stored(field).unwrap_or_else(|| held.source.values(&field.source))
+    held.stored(field).unwrap_or_else(|| held.source.given(field, &field.source))
 }
 
 fn shown(field: &MappedField, scalar: Scalar, format: &Format) -> Value {
@@ -261,5 +281,9 @@ fn shown(field: &MappedField, scalar: Scalar, format: &Format) -> Value {
         Scalar::Ip(ip) => ip_text(ip).into(),
         Scalar::Binary(bytes) => base64_text(&bytes).into(),
         Scalar::Range(span) => format.show_span(span),
+        Scalar::Point(Point { lat, lon }) => match format {
+            Format::Wkt => format!("POINT ({} {})", java_double(lon), java_double(lat)).into(),
+            _ => json!({ "type": "Point", "coordinates": [lon, lat] }),
+        },
     }
 }

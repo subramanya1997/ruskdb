@@ -294,7 +294,7 @@ async fn hits_tell_how_they_came_about() {
                 { "wildcard": { "t": { "value": "x*", "_name": "x" } } },
             ],
         } },
-        "rescore": { "window_size": 4, "query": {
+        "rescore": { "window_size": 7, "query": {
             "rescore_query": { "range": { "n": { "gte": 5 } } },
             "query_weight": 0.5, "rescore_query_weight": 3,
         } },
@@ -310,9 +310,10 @@ async fn hits_tell_how_they_came_about() {
         let (score, told) = (hit["_score"].as_f64().unwrap(), hit["_explanation"]["value"].as_f64().unwrap());
         assert!((score - told).abs() < 1e-5, "{n}: {score} {told}");
     }
-    // Only as many as the window has room for got the bonus.
+    // Only as many as the window has room for got the bonus, after the four
+    // that the query itself puts first.
     let raised = scores(&answer).into_iter().filter(|score| *score >= 3.0).count();
-    assert!((1..=4).contains(&raised), "{raised}");
+    assert!((2..=3).contains(&raised), "{raised}");
 }
 
 #[tokio::test]

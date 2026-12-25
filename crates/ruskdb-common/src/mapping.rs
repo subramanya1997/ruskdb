@@ -3,12 +3,13 @@
 
 use std::collections::BTreeMap;
 
+use ruskdb_geo::{Rules, read_point};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use crate::kind::mapping_error;
 use crate::source::{merge_source, settle_source};
-use crate::{Error, FieldType, Kind, Problem, Result};
+use crate::{Error, FieldType, Kind, Problem, Result, vectors};
 
 /// What happens to a field of a document that the mapping does not know.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -174,7 +175,7 @@ impl FieldMapping {
                 )));
             }
             self.kind.check_option(path, option)?;
-            if value.is_null() && option != "null_value" {
+            if value.is_null() && !self.kind.takes_null(option) {
                 return Err(mapping_error(format!(
                     "[{option}] on mapper [{path}] of type [{}] must not have a [null] value",
                     self.kind.name()
@@ -204,8 +205,13 @@ impl FieldMapping {
         }
         check_keep(&self.options)?;
         let kind = self.kind;
-        self.options.retain(|option, value| !is_default(kind, option, value));
+        if kind == Kind::DenseVector {
+            vectors::settle(self, path)?;
+        } else {
+            self.options.retain(|option, value| !is_default(kind, option, value));
+        }
         self.settle_text(path)?;
+        self.settle_point()?;
         for (name, field) in &mut self.fields {
             if name.is_empty() || name.contains('.') {
                 return Err(mapping_error(format!(
@@ -216,6 +222,11 @@ impl FieldMapping {
                 return Err(mapping_error(format!(
                     "Type [{}] cannot be used in multi field",
                     field.kind.name()
+                )));
+            }
+            if field.kind == Kind::DenseVector {
+                return Err(mapping_error(format!(
+                    "Field [{name}] of type [dense_vector] can't be used in multifields"
                 )));
             }
             if !field.fields.is_empty() {
@@ -334,6 +345,27 @@ impl FieldMapping {
         }
     }
 
+    /// What only makes sense for points.
+    fn settle_point(&mut self) -> Result<()> {
+        if self.kind != Kind::GeoPoint {
+            return Ok(());
+        }
+        if self.options.contains_key("time_series_dimension") {
+            return Err(mapping_error("Parameter [time_series_dimension] cannot be set to geo_point"));
+        }
+        if let Some(metric) = self.text("time_series_metric").filter(|metric| *metric != "position") {
+            return Err(mapping_error(format!(
+                "Unknown value [{metric}] for field [time_series_metric] - accepted values are [position]"
+            )));
+        }
+        // It may be given in any form, and is shown in one.
+        if let Some(value) = self.options.get_mut("null_value") {
+            let point = read_point(value, Rules::default()).map_err(mapping_error)?;
+            *value = json!({ "lat": point.lat, "lon": point.lon });
+        }
+        Ok(())
+    }
+
     /// The fields that a `search_as_you_type` field brings along, by name.
     pub fn parts(&self) -> impl Iterator<Item = (String, Part)> + use<> {
         let size = self.options.get("max_shingle_size").and_then(Value::as_u64).unwrap_or(3) as usize;
@@ -379,16 +411,25 @@ impl FieldMapping {
             }
             return merge_fields(&mut self.properties, &new.properties, path);
         }
+        if self.kind == Kind::DenseVector {
+            vectors::merge(self, new, path)?;
+            return merge_fields(&mut self.fields, &new.fields, path);
+        }
         let mut fixed = self.options.keys().chain(new.options.keys());
         let changeable = |option: &str| match (self.kind, option) {
-            (Kind::Flattened, "null_value") => false,
+            (Kind::Flattened | Kind::GeoPoint, "null_value") => false,
             (Kind::Flattened, "depth_limit") => true,
             _ => CHANGEABLE.contains(&option),
         };
         let changed =
             fixed.find(|option| !changeable(option) && self.options.get(*option) != new.options.get(*option));
         if let Some(option) = changed {
-            let said = |options: &Map<String, Value>| options.get(option).map_or("default".into(), java_text);
+            let is_point = (self.kind, option.as_str()) == (Kind::GeoPoint, "null_value");
+            let said = |options: &Map<String, Value>| match options.get(option) {
+                Some(point) if is_point => format!("{}, {}", point["lat"], point["lon"]),
+                None if is_point => "null".into(),
+                value => value.map_or("default".into(), java_text),
+            };
             return Err(conflict(format!(
                 "Mapper for [{path}] conflicts with existing mapper:\n\tCannot update parameter [{option}] \
                  from [{}] to [{}]",
@@ -411,6 +452,7 @@ const CHANGEABLE: &[&str] = &[
     "fielddata_frequency_filter",
     "ignore_above",
     "ignore_malformed",
+    "ignore_z_value",
     "meta",
     "normalizer_skip_store_original_value",
     "null_value",
@@ -430,6 +472,7 @@ const FLAGS: &[&str] = &[
     "enabled",
     "fielddata",
     "ignore_malformed",
+    "ignore_z_value",
     "include_in_parent",
     "include_in_root",
     "index",
@@ -531,6 +574,10 @@ fn add_missing(fields: &mut BTreeMap<String, FieldMapping>, new: &BTreeMap<Strin
         match fields.get_mut(name) {
             Some(known) if known.kind.is_object() => {
                 added |= add_missing(&mut known.properties, &field.properties);
+            }
+            Some(known) if known.is_completed_by(field) => {
+                known.options = field.options.clone();
+                added = true;
             }
             Some(_) => {}
             None => {
@@ -818,7 +865,7 @@ impl Mapping {
                 Some(known) if known.kind.is_object() && field.kind.is_object() => {
                     differ(&known.properties, &field.properties)
                 }
-                Some(known) => known != field,
+                Some(known) => known != field && !known.is_completed_by(field),
                 None => false,
             })
         }
@@ -829,7 +876,8 @@ impl Mapping {
     pub fn lacks(&self, new: &BTreeMap<String, FieldMapping>) -> bool {
         fn lack(fields: &BTreeMap<String, FieldMapping>, new: &BTreeMap<String, FieldMapping>) -> bool {
             new.iter().any(|(name, field)| match fields.get(name) {
-                Some(known) => known.kind.is_object() && lack(&known.properties, &field.properties),
+                Some(known) if known.kind.is_object() => lack(&known.properties, &field.properties),
+                Some(known) => known.is_completed_by(field),
                 None => true,
             })
         }
@@ -933,8 +981,10 @@ pub struct Leaf<'a> {
 
 pub(crate) fn in_mapping(error: Error) -> Error {
     match error {
-        Error::Problem(cause) if cause.kind == "mapper_parsing_exception" => {
+        Error::Problem(mut cause) if cause.kind == "mapper_parsing_exception" => {
             let reason = format!("Failed to parse mapping: {}", cause.reason);
+            // The one that has another cause is there only for its reason.
+            let cause = cause.cause.take().unwrap_or(cause);
             Problem::bad("mapper_parsing_exception", reason).because(*cause).into()
         }
         other => other,
@@ -1042,5 +1092,30 @@ mod tests {
         assert!(reason(put(json!({ "o": { "type": "long" } }))).contains("object mapping"));
         let paths: Vec<String> = known.leaves().into_iter().map(|leaf| leaf.path).collect();
         assert_eq!(paths, ["a", "a.t", "b", "o.x", "o.y"]);
+    }
+
+    #[test]
+    fn points_have_options_of_their_own() {
+        let of = |options: Value| {
+            let mut field = json!({ "type": "geo_point" });
+            field.as_object_mut().unwrap().extend(options.as_object().unwrap().clone());
+            Mapping::from_request(&json!({ "properties": { "p": field } }))
+        };
+        for form in [json!("4,3"), json!([3, 4]), json!("POINT (3 4)"), json!({ "lat": 4, "lon": 3 })] {
+            let shown = serde_json::to_value(of(json!({ "null_value": form })).unwrap()).unwrap();
+            assert_eq!(shown["properties"]["p"]["null_value"], json!({ "lat": 4.0, "lon": 3.0 }), "{form}");
+        }
+        assert!(of(json!({ "null_value": "91,0" })).is_err());
+        assert!(reason(of(json!({ "analyzer": "standard" }))).contains("unknown parameter [analyzer]"));
+        assert!(reason(of(json!({ "time_series_dimension": true }))).contains("cannot be set to geo_point"));
+
+        let mut known = of(json!({ "null_value": "4,3" })).unwrap();
+        known.merge(&of(json!({ "null_value": [3, 4], "ignore_z_value": false })).unwrap()).unwrap();
+        let told = reason(known.merge(&of(json!({ "null_value": "4,4" })).unwrap()));
+        assert!(told.contains("Cannot update parameter [null_value]"), "{told}");
+        assert!(
+            reason(known.merge(&of(json!({ "null_value": "4,3", "index": false })).unwrap()))
+                .contains("[index]")
+        );
     }
 }

@@ -280,6 +280,17 @@ impl Context {
         }
     }
 
+    /// What `metadata()` returns, where there is that.
+    pub(crate) fn metadata(self) -> Option<ClassId> {
+        match self {
+            Context::Update => Some(types::METADATA),
+            Context::UpdateByQuery => Some(types::BY_QUERY_METADATA),
+            Context::Reindex => Some(types::REINDEX_METADATA),
+            Context::Ingest => Some(types::INGEST_METADATA),
+            _ => None,
+        }
+    }
+
     /// Classes whose static methods the script can call by their bare names.
     pub(crate) fn functions(self) -> &'static [ClassId] {
         use Context::*;

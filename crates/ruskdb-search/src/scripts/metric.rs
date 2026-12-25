@@ -9,7 +9,7 @@ use serde_json::Value;
 use tantivy::SegmentReader;
 
 use super::host::Documents;
-use super::{Fields, Ready};
+use super::{Fields, Inner, Ready};
 use crate::query::Occasion;
 use crate::query::mishap::Mishap;
 
@@ -53,8 +53,9 @@ impl MetricReady {
 
     /// The scripts on the documents of a segment, all on one thread.
     pub fn on(&self, segment: &SegmentReader) -> Metric {
-        let fields = self.map.0.fields.clone();
-        let host = Documents::new(fields, Some(segment.clone()), true, self.mishap().clone());
+        let Inner { fields, splits, mishap, .. } = &*self.map.0;
+        let host =
+            Documents::new(fields.clone(), Some(segment.clone()), splits.clone(), true, mishap.clone());
         let host: Rc<dyn Host> = Rc::new(host);
         Metric::new(
             self.init.as_ref().map(given),

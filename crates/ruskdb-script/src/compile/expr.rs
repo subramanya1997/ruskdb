@@ -70,7 +70,7 @@ impl<'a> Compiler<'a> {
             ExprKind::Assign(op, target, value) => self.assignment(*op, target, value, pos),
             ExprKind::Step { target, by, old } => self.step(target, *by, *old, pos),
             ExprKind::Cast(name, inner) => {
-                let Some(ty) = Ty::named(&name.name, name.dims) else {
+                let Some(ty) = self.ty_named(&name.name, name.dims) else {
                     return invalid(pos, format!("cannot resolve type [{}]", name.name));
                 };
                 let node = self.value(inner, ty, How::Explicit)?;
@@ -152,7 +152,7 @@ impl<'a> Compiler<'a> {
     }
 
     fn unresolved<T>(&self, path: &str, pos: u32) -> Compiled<T> {
-        match Ty::named(path, 0) {
+        match self.ty_named(path, 0) {
             Some(ty) => invalid(pos, format!("value required: instead found unexpected type [{ty}]")),
             None => invalid(pos, format!("cannot resolve symbol [{path}]")),
         }
@@ -179,7 +179,7 @@ impl<'a> Compiler<'a> {
         let pos = expr.pos;
         if let Some(path) = self.path(expr) {
             let Some(class) = self.class_named(on) else { return self.unresolved(&path, pos) };
-            if Ty::named(&path, 0).is_some() {
+            if self.ty_named(&path, 0).is_some() {
                 return self.unresolved(&path, pos);
             }
             let Some(constant) = class.class().and_then(|id| api::constant(id, name)) else {

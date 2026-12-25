@@ -11,7 +11,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
-use ruskdb_common::{Error, Problem, Result};
+use ruskdb_common::{DenseVector, Error, FieldMapping, Problem, Result};
 use ruskdb_metastore::names::aliases_of;
 use ruskdb_metastore::{Expand, Manifest, now_ms};
 use serde_json::{Map, Value, json};
@@ -472,6 +472,34 @@ fn field_types<'a>(types: impl Iterator<Item = (usize, &'a str)>) -> Vec<Value> 
     all.into_iter().map(describe).collect()
 }
 
+/// What fields of vectors have in common, for their entry among the types.
+fn describe_vectors(entry: &mut Value, fields: &[&FieldMapping]) {
+    let vectors: Vec<(&FieldMapping, DenseVector)> =
+        fields.iter().filter_map(|field| Some((*field, DenseVector::of(field)?))).collect();
+    let indexed = || vectors.iter().filter(|(_, vector)| vector.indexed);
+    let count = |names: &mut dyn Iterator<Item = String>| {
+        let mut all: BTreeMap<String, u64> = BTreeMap::new();
+        names.for_each(|name| *all.entry(name).or_default() += 1);
+        all
+    };
+    let ways = &mut vectors.iter().map(|(field, vector)| match field.options.get("index_options") {
+        _ if !vector.indexed => "not_indexed".to_string(),
+        Some(index) => index["type"].as_str().unwrap_or("hnsw").to_string(),
+        None => "hnsw".to_string(),
+    });
+    // -1 as long as no document has told any.
+    let dims = || indexed().filter_map(|(_, vector)| vector.dims);
+    let or_none = |dims: Option<usize>| dims.map_or(json!(-1), |dims| json!(dims));
+    entry["indexed_vector_count"] = json!(indexed().count());
+    entry["indexed_vector_dim_min"] = or_none(dims().min());
+    entry["indexed_vector_dim_max"] = or_none(dims().max());
+    entry["vector_index_type_count"] = json!(count(ways));
+    entry["vector_similarity_type_count"] =
+        json!(count(&mut indexed().map(|(_, vector)| vector.similarity.name().to_string())));
+    entry["vector_element_type_count"] =
+        json!(count(&mut vectors.iter().map(|(_, vector)| vector.element.name().to_string())));
+}
+
 /// `GET /_cluster/stats`.
 pub(super) async fn stats(State(node): State<Node>, Query(params): Query<Params>) -> ApiResult {
     let (found, damaged) = node.survey("*", &Expand::EVERYTHING).await?;
@@ -487,20 +515,23 @@ pub(super) async fn stats(State(node): State<Node>, Query(params): Query<Params>
     } else {
         shards = json!({});
     }
-    let leaves: Vec<(usize, &str)> = found
+    let leaves: Vec<(usize, &FieldMapping)> = found
         .iter()
         .enumerate()
         .flat_map(|(i, manifest)| {
-            let leaves = manifest.config.mapping.leaves();
-            leaves.into_iter().map(move |leaf| (i, leaf.field.kind.name()))
+            manifest.config.mapping.leaves().into_iter().map(move |leaf| (i, leaf.field))
         })
         .collect();
+    let mut types = field_types(leaves.iter().map(|(i, field)| (*i, field.kind.name())));
+    if let Some(entry) = types.iter_mut().find(|entry| entry["name"] == "dense_vector") {
+        describe_vectors(entry, &leaves.iter().map(|(_, field)| *field).collect::<Vec<_>>());
+    }
     let mut indices = json!({
         "count": count,
         "shards": shards,
         "mappings": {
             "total_field_count": leaves.len(),
-            "field_types": field_types(leaves.iter().copied()),
+            "field_types": types,
         },
     });
     let every = Wanted::everything().describe(&all);
@@ -563,6 +594,29 @@ mod tests {
                 { "name": "long", "count": 1, "index_count": 1 },
                 { "name": "text", "count": 3, "index_count": 2 },
             ])
+        );
+    }
+
+    #[test]
+    fn vectors_are_counted_by_what_they_are() {
+        let field = |body: Value| serde_json::from_value::<FieldMapping>(body).unwrap();
+        let fields = [
+            field(json!({ "type": "dense_vector", "index": false, "dims": 900, "element_type": "byte" })),
+            field(json!({ "type": "dense_vector" })),
+            field(json!({ "type": "text" })),
+        ];
+        let mut entry = json!({});
+        describe_vectors(&mut entry, &fields.iter().take(1).collect::<Vec<_>>());
+        assert_eq!(entry["indexed_vector_dim_max"], -1);
+        describe_vectors(&mut entry, &fields.iter().collect::<Vec<_>>());
+        assert_eq!(
+            entry,
+            json!({
+                "indexed_vector_count": 1, "indexed_vector_dim_min": -1, "indexed_vector_dim_max": -1,
+                "vector_index_type_count": { "hnsw": 1, "not_indexed": 1 },
+                "vector_similarity_type_count": { "cosine": 1 },
+                "vector_element_type_count": { "byte": 1, "float": 1 },
+            })
         );
     }
 

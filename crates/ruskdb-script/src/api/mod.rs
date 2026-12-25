@@ -30,12 +30,13 @@ mod process;
 mod queue;
 mod random;
 mod regex;
-pub(crate) mod score;
+mod score;
 pub(crate) mod spans;
 mod stream;
 mod string;
 mod string_builder;
 pub(crate) mod time;
+pub(crate) mod vectors;
 mod write;
 mod zones;
 
@@ -187,6 +188,14 @@ impl Members<'_> {
         let (returns, name, params) = read_signature(signature);
         let class = self.class;
         self.builder.methods.push(Method { class, name, params, returns, is_static, code });
+        self
+    }
+
+    /// Makes the last method return a class that has no name of its own.
+    fn returning(self, class: ClassId) -> Self {
+        if let Some(method) = self.builder.methods.last_mut() {
+            method.returns = ty::class(class);
+        }
         self
     }
 

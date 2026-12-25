@@ -263,10 +263,10 @@ impl Range {
                 (End::Number(number), Held::Unsigned | Held::Boolean) => {
                     (number <= u64::MAX as f64).then(|| number.ceil().max(0.0) as u64)
                 }
-                (End::Number(number), Held::Date | Held::DateNanos) => {
-                    let nanos = number.ceil() * 1e6;
-                    (nanos <= i64::MAX as f64).then(|| match nanos >= i64::MIN as f64 {
-                        true => Held::Date.raw_of_millis(number.ceil() as i64).unwrap_or(u64::MAX),
+                (End::Number(number), held) if held.is_date() => {
+                    let count = number.ceil() * held.per_milli() as f64;
+                    (count <= i64::MAX as f64).then(|| match count >= i64::MIN as f64 {
+                        true => held.raw_of_millis(number.ceil() as i64).unwrap_or(u64::MAX),
                         false => 0,
                     })
                 }
