@@ -43,6 +43,10 @@ pub(crate) const MAX_PIPELINE_SIZE: &str = "ingest.pipeline.max_pipeline_size";
 pub(crate) const MAX_PIPELINES: &str = "ingest.pipeline.max_pipelines";
 pub(crate) const MAX_PIPELINES_SIZE: &str = "ingest.pipeline.max_total_metadata_size";
 
+/// Which data streams keep the documents that they cannot take, unless they
+/// say so themselves: patterns for their names.
+pub(crate) const KEEPS_FAILURES: &str = "data_streams.failure_store.enabled";
+
 /// Whether scripted metrics may only have the scripts that are listed: those
 /// that requests bring along by what they say, stored ones by their names.
 const ONLY_ALLOWED_METRICS: &str = "search.aggs.only_allowed_metric_scripts";
@@ -55,12 +59,13 @@ const MOST_BUCKETS: &str = "search.max_buckets";
 
 /// Settings whose values are lists, kept as JSON: there may be commas in
 /// scripts.
-const LISTS: &[&str] = &[ALLOWED_INLINE_METRICS, ALLOWED_STORED_METRICS];
+const LISTS: &[&str] = &[ALLOWED_INLINE_METRICS, ALLOWED_STORED_METRICS, KEEPS_FAILURES];
 
 /// The settings that do something, with their defaults.
 pub const DEFAULTS: &[(&str, &str)] = &[
     (CREATES_INDEXES, "true"),
     (REQUIRES_NAME, "true"),
+    (KEEPS_FAILURES, "[]"),
     (MAX_PIPELINE_SIZE, "1mb"),
     (MAX_PIPELINES, "10000"),
     // They share the registry, which takes twice that.
@@ -154,7 +159,10 @@ fn check(kind: &str, name: &str, value: &str) -> Result<()> {
         CREATES_INDEXES if value.split(',').count() > MAX_PATTERNS => {
             Err(Error::invalid(format!("[{name}] takes at most {MAX_PATTERNS} patterns")))
         }
-        CREATES_INDEXES | ALLOWED_INLINE_METRICS | ALLOWED_STORED_METRICS => Ok(()),
+        KEEPS_FAILURES if read_list(value).len() > MAX_PATTERNS => {
+            Err(Error::invalid(format!("[{name}] takes at most {MAX_PATTERNS} patterns")))
+        }
+        CREATES_INDEXES | KEEPS_FAILURES | ALLOWED_INLINE_METRICS | ALLOWED_STORED_METRICS => Ok(()),
         MAX_PIPELINE_SIZE | MAX_PIPELINES_SIZE => parse_size(name, value).map(drop),
         MAX_PIPELINES => match value.parse::<u32>() {
             Ok(_) => Ok(()),
@@ -350,6 +358,12 @@ impl Node {
         }
         let persistent = self.persistent_settings(self.config.search.manifest_staleness).await?;
         Ok(find(name, &Settings::new(), &persistent.settings))
+    }
+
+    /// Whether one of the patterns in a setting is for this name.
+    pub(crate) async fn setting_names(&self, setting: &str, name: &str) -> Result<bool> {
+        let patterns = read_list(&self.setting(setting).await?);
+        Ok(patterns.iter().any(|pattern| matches(pattern, name)))
     }
 
     /// Refuses patterns, unless a setting allows them, for what cannot be

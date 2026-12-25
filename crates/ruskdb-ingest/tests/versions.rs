@@ -36,7 +36,7 @@ fn delete(id: &str) -> DocInput {
 }
 
 fn update(id: &str, n: u64) -> DocInput {
-    input(id, n, Action::Update(Update::default()), None)
+    input(id, n, Action::Update(Default::default()), None)
 }
 
 fn only_if(input: DocInput, seq_no: u64) -> DocInput {
@@ -192,7 +192,7 @@ async fn routing_stays_with_the_document() {
         let script = Asked::read(&json!("ctx._source.n = ctx._routing == 'south' ? 4 : 5")).unwrap();
         let script = Some(Scripted { script, stored: Arc::default(), on_insert: false });
         let input = DocInput { raw: "{}".into(), ..update(id, 0) };
-        DocInput { action: Action::Update(Update { script, ..Default::default() }), ..input }
+        DocInput { action: Action::Update(Update { script, ..Default::default() }.into()), ..input }
     };
     run(&cluster, vec![routed(scripted("a")), routed(scripted("c"))]).await;
     assert_eq!(routing().await, [Some("south".into()), Some("south".into()), Some("north".into())]);
@@ -302,11 +302,13 @@ async fn random_writes(seed: u64) {
                 0..=2 => Action::Index,
                 3 => Action::Create,
                 4 | 5 => Action::Delete,
-                _ => Action::Update(Update { upsert, ..Default::default() }),
+                _ => Action::Update(Update { upsert, ..Default::default() }.into()),
             };
             let free = !matches!(action, Action::Update(_) | Action::Create);
-            let creates =
-                matches!(&action, Action::Create | Action::Update(Update { upsert: Upsert::Changes, .. }));
+            let creates = match &action {
+                Action::Update(update) => matches!(update.upsert, Upsert::Changes),
+                action => *action == Action::Create,
+            };
             let condition = match random.below(6) {
                 0 if !creates => Some(Condition::SeqNo {
                     seq_no: state.seq_no + random.below(2) * 1_000,

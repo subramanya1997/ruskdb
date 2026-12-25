@@ -59,7 +59,8 @@ impl All {
     }
 }
 
-fn accepts<A: Automaton>(pattern: &A, text: &[u8]) -> bool {
+/// Whether an automaton for a dictionary of words takes this one.
+pub(crate) fn accepts<A: Automaton>(pattern: &A, text: &[u8]) -> bool {
     let end = text.iter().fold(pattern.start(), |at, byte| pattern.accept(&at, *byte));
     pattern.is_match(&end)
 }

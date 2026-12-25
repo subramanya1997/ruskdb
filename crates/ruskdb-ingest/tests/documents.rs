@@ -32,11 +32,11 @@ fn delete(id: &str) -> DocInput {
 
 /// Turns the document into [`doc`] of another status.
 fn update(id: &str, status: i64, upsert: Upsert) -> DocInput {
-    input(id, body(id, status), Action::Update(Update { upsert, ..Default::default() }))
+    input(id, body(id, status), Action::Update(Update { upsert, ..Default::default() }.into()))
 }
 
 fn patch(id: &str, changes: Value, update: Update) -> DocInput {
-    input(id, changes.to_string(), Action::Update(update))
+    input(id, changes.to_string(), Action::Update(update.into()))
 }
 
 async fn run(cluster: &TestCluster, inputs: Vec<DocInput>) -> Vec<ItemResult> {
@@ -157,7 +157,7 @@ async fn updates_change_only_what_they_name() {
     let items = run(&cluster, vec![patch("a", json!({ "status": "many" }), wanted())]).await;
     assert_eq!(outcomes(&items), [Outcome::Invalid]);
     assert!(error_of(&items[0]).contains("status"), "{items:?}");
-    let items = run(&cluster, vec![input("a", "[1]", Action::Update(wanted()))]).await;
+    let items = run(&cluster, vec![input("a", "[1]", Action::Update(wanted().into()))]).await;
     assert_eq!(outcomes(&items), [Outcome::Invalid]);
     // Only a new document can do without an id.
     let nameless = DocInput { action: Action::Delete, ..Default::default() };
@@ -198,7 +198,7 @@ fn by_script(id: &str, source: &str, upsert: Upsert) -> DocInput {
     let script = json!({ "source": source, "params": { "by": 5 } });
     let script = Scripted { script: Asked::read(&script).unwrap(), stored: Arc::default(), on_insert: true };
     let update = Update { script: Some(script), upsert, return_source: true, ..Default::default() };
-    input(id, "", Action::Update(update))
+    input(id, "", Action::Update(update.into()))
 }
 
 #[tokio::test(flavor = "multi_thread")]

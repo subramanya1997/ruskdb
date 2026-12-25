@@ -93,6 +93,14 @@ pub(super) async fn answer(
         // no time.
         key = None;
     }
+    if key.is_some() && !request.indices_boost.is_empty() {
+        // Another name may come to stand for another index.
+        let searched = node.search.resolve(scope).await?;
+        let is_searched = |name: &str| searched.iter().any(|target| *target.index == *name);
+        if !request.indices_boost.iter().all(|(name, _)| is_searched(name)) {
+            key = None;
+        }
+    }
     check_point_in_time(&request, named.as_deref(), &asked.params)?;
     if looked_up
         && let (Some(results), Some(key)) = (&node.results, &key)

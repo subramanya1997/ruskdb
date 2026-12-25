@@ -5,6 +5,7 @@ mod document;
 mod explained;
 mod features;
 mod fields;
+mod lookups;
 mod vectors;
 
 use std::collections::HashMap;
@@ -39,6 +40,8 @@ use explained::explained;
 pub(crate) use features::no_column;
 pub(crate) use fields::stored_values;
 use fields::{FieldPlan, StoredPlan};
+use lookups::LookupPlan;
+pub(crate) use lookups::Sought;
 use vectors::VectorPlan;
 pub(crate) use vectors::is_long;
 
@@ -67,6 +70,7 @@ pub(crate) struct Fetcher {
     reshapes: bool,
     columns: Vec<ColumnAsked>,
     vectors: VectorPlan,
+    lookups: Option<LookupPlan>,
     scripts: Vec<Scripted>,
     version: bool,
     seq_no: bool,
@@ -164,6 +168,7 @@ impl Fetcher {
                 && *builder.mapper().kept_source() != KeptSource::Synthetic,
             columns,
             vectors,
+            lookups: LookupPlan::resolve(&request.fields, ctx, index, occasion)?,
             scripts,
             version: request.version,
             seq_no: request.seq_no_primary_term,
@@ -198,6 +203,7 @@ impl Fetcher {
             || self.about
             || self.columns.iter().any(ColumnAsked::is_number)
             || self.fields.system.iter().any(|name| name == "_version")
+            || self.lookups.as_ref().is_some_and(LookupPlan::needs_numbers)
     }
 
     /// Loads one hit. Call from a blocking thread.
@@ -211,6 +217,9 @@ impl Fetcher {
         self.timed(Step::Whole, || {
             let mut hit = self.read(split, numbers, candidate, opened)?;
             self.run_scripts(split, candidate, opened, &mut hit);
+            if let Some(lookups) = &self.lookups {
+                hit.sought = lookups.read(split, numbers, candidate, opened)?;
+            }
             Ok(hit)
         })
     }

@@ -293,6 +293,7 @@ impl SearchService {
             response.hits.retain(|_| each.next().unwrap_or(false));
             page.retain(is_whole);
         }
+        self.fill_lookups(&mut response.hits, moment.behind).await?;
         response.last = page.last().map(|(_, (_, hit))| hit.keys.clone());
         let rankings: Vec<&Ranking> = gathered.iter().map(|found| &found.ranking).collect();
         show_sort_values(&rankings, &page, &mut response.hits);
@@ -313,7 +314,7 @@ impl SearchService {
             for (hit, (_, (_, candidate))) in response.hits.iter_mut().zip(&page) {
                 let group = candidate.group.as_ref().map(|group| collapse.show(group)).unwrap_or_default();
                 if !group.is_null() {
-                    hit.fields.insert(collapse.field.clone(), json!([group]));
+                    hit.fields.insert(asked.field.clone(), json!([group]));
                 }
             }
             if !asked.inner_hits.is_empty() {

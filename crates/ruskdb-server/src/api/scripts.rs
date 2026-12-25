@@ -14,6 +14,7 @@ use ruskdb_script::{
     Asked, CONTENT_TYPE, Context, FOR_TEMPLATES, JSON_CONTENT, Lang, MAX_SOURCE, TEMPLATES, check_options,
     check_stored,
 };
+use ruskdb_search::Trial;
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -263,12 +264,57 @@ pub(super) async fn languages() -> Json<Value> {
     }))
 }
 
+/// What a script may be tried out for.
+const TO_TRY: [Context; 11] = [
+    Context::PainlessTest,
+    Context::Filter,
+    Context::Score,
+    Context::BooleanField,
+    Context::DateField,
+    Context::DoubleField,
+    Context::GeoPointField,
+    Context::IpField,
+    Context::KeywordField,
+    Context::LongField,
+    Context::CompositeField,
+];
+
+/// What a script is tried out on.
+#[derive(Default)]
+struct Setup {
+    index: Option<String>,
+    document: Option<Value>,
+    query: Option<Value>,
+}
+
+impl Setup {
+    fn read(body: &Value) -> Result<Self, Problem> {
+        const PARSER: &str = "execute_script_context";
+        let refuse = |reason: String| Err(Problem::bad("x_content_parse_exception", reason));
+        let mut setup = Self::default();
+        for (name, value) in body.as_object().into_iter().flatten() {
+            match (name.as_str(), value) {
+                ("index", Value::String(index)) => setup.index = Some(index.clone()),
+                ("document", Value::Object(_)) => setup.document = Some(value.clone()),
+                ("query", Value::Object(_)) => setup.query = Some(value.clone()),
+                ("index" | "document" | "query", _) => {
+                    let kind = token(value);
+                    return refuse(format!("[{PARSER}] {name} doesn't support values of type: {kind}"));
+                }
+                _ => return refuse(format!("[{PARSER}] unknown field [{name}]")),
+            }
+        }
+        Ok(setup)
+    }
+}
+
 /// `POST /_scripts/painless/_execute`: tries a script out.
-pub(super) async fn execute(body: Bytes) -> ApiResult {
+pub(super) async fn execute(State(node): State<Node>, body: Bytes) -> ApiResult {
     const PARSER: &str = "painless_execute_request";
     let refuse = |reason: String| Error::from(Problem::bad("x_content_parse_exception", reason));
     let body = json_body(&body)?;
     let (mut script, mut context) = (None, Context::PainlessTest.name().to_string());
+    let mut setup = None;
     for (name, value) in body.as_object().into_iter().flatten() {
         match name.as_str() {
             // Here it has to be an object.
@@ -276,7 +322,13 @@ pub(super) async fn execute(body: Bytes) -> ApiResult {
                 script = Some(Asked::read_field(PARSER, name, value).map_err(Error::from)?);
             }
             "context" if value.is_string() => context = ruskdb_common::java_text(value),
-            "context_setup" if value.is_object() => {}
+            "context_setup" if value.is_object() => {
+                let failed = format!("[{PARSER}] failed to parse field [{name}]");
+                let read = Setup::read(value);
+                setup = Some(read.map_err(|why| {
+                    Error::from(Problem::bad("x_content_parse_exception", failed).because(why))
+                })?);
+            }
             "script" | "context" | "context_setup" => {
                 let kind = token(value);
                 return Err(
@@ -290,10 +342,31 @@ pub(super) async fn execute(body: Bytes) -> ApiResult {
     if script.is_stored() {
         return Err(validation_failed(&["only inline scripts are supported".into()]).into());
     }
-    if context != Context::PainlessTest.name() {
-        return Err(
-            Error::invalid(format!("scripts cannot be tried out in the context [{context}] yet")).into()
+    let Some(context) = TO_TRY.into_iter().find(|known| known.name() == context) else {
+        let unknown = Problem::bad(
+            "unsupported_operation_exception",
+            format!("unsupported script context name [{context}]"),
         );
+        let failed = format!("Failed to build [{PARSER}] after last required field arrived");
+        return Err(Error::from(Problem::bad("x_content_parse_exception", failed).because(unknown)).into());
+    };
+    let staleness = node.config.search.manifest_staleness;
+    if context != Context::PainlessTest {
+        let missing =
+            |what: &str| validation_failed(&[format!("{what} is a required parameter for current context")]);
+        let setup = setup.ok_or_else(|| missing("context_setup"))?;
+        let index = setup.index.ok_or_else(|| missing("index"))?;
+        let document = setup.document.ok_or_else(|| missing("document"))?;
+        let index = node.metastore.index_to_read(&index, staleness).await?;
+        let trial = Trial { script, context, document, query: setup.query };
+        return Ok(Json(
+            json!({ "result": node.search.try_script(&index, trial, &node.config.ingest.data_dir).await? }),
+        ));
+    }
+    if let Some(index) = setup.and_then(|setup| setup.index) {
+        // It makes no difference, but has to be there.
+        let index = node.metastore.index_to_read(&index, staleness).await?;
+        node.metastore.manifest(&index, staleness).await?;
     }
     let run = move || -> Result<Value> {
         let compiled = script.compile(&StoredScripts::default(), Context::PainlessTest)?;

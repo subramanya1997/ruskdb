@@ -280,6 +280,9 @@ async fn stand_ins_have_the_type_of_other_indexes() {
     create(&cluster, "a-without", json!({ "tag": { "type": "keyword" } })).await;
     create(&cluster, "b-numbers", all_fields()).await;
     create(&cluster, "c-words", json!({ "count": { "type": "keyword" } })).await;
+    create(&cluster, "d-unset", json!({ "tag": { "type": "constant_keyword" }, "n": { "type": "long" } }))
+        .await;
+    cluster.ingest_docs("d-unset", &[json!({ "n": 1 })]).await.unwrap();
     cluster.ingest_docs("a-without", &[json!({ "tag": "x" }), json!({ "tag": "y" })]).await.unwrap();
     cluster
         .ingest_docs("b-numbers", &[json!({ "count": 3, "day": 5 }), json!({ "tag": "z" })])
@@ -294,6 +297,9 @@ async fn stand_ins_have_the_type_of_other_indexes() {
         assert_eq!(counts(&numbers), [(json!(3), 4)]);
         let words = answer(&cluster, "a-without,c-words", json!({}), agg("count", json!("3"))).await.unwrap();
         assert_eq!(counts(&words), [(json!("3"), 3)]);
+        // A field that is the same for all is of words, with or without them.
+        let unset = answer(&cluster, "b-numbers,d-unset", json!({}), agg("tag", json!("y"))).await.unwrap();
+        assert_eq!(counts(&unset), [(json!("y"), 2), (json!("z"), 1)]);
         let days = agg("day", json!("1970-01-01T00:00:00.005Z"));
         let days = answer(&cluster, "a-without,b-numbers", json!({}), days).await.unwrap();
         assert_eq!(counts(&days), [(json!(5), 4)]);
