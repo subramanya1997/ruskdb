@@ -23,6 +23,7 @@ const MAX_LEN: usize = 10_000;
 pub(crate) struct Described {
     pub kind: &'static str,
     pub text: String,
+    #[expect(dead_code, reason = "for profiles")]
     pub parts: Vec<Described>,
 }
 
