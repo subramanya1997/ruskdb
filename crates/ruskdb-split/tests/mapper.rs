@@ -10,8 +10,11 @@ fn mapper() -> DocMapper {
     DocMapper::new(&logs_config("logs")).unwrap()
 }
 
-fn build(mapper: &DocMapper, doc: Value) -> Result<(tantivy::TantivyDocument, Option<i64>), Error> {
-    mapper.build("id-1", &doc.to_string(), &doc).map(|built| (built.doc, built.timestamp))
+/// The document and its first and last time.
+type Times = Option<(i64, i64)>;
+
+fn build(mapper: &DocMapper, doc: Value) -> Result<(tantivy::TantivyDocument, Times), Error> {
+    mapper.build("id-1", &doc.to_string(), &doc).map(|built| (built.doc, built.times))
 }
 
 fn values(mapper: &DocMapper, doc: &tantivy::TantivyDocument, name: &str) -> Vec<OwnedValue> {
@@ -58,7 +61,7 @@ fn coerces_values_to_field_types() {
     assert_eq!(values(&mapper, &doc, "status"), [OwnedValue::I64(404)]);
     assert_eq!(values(&mapper, &doc, "latency_ms"), [OwnedValue::F64(1.5)]);
     assert_eq!(values(&mapper, &doc, "ok"), [OwnedValue::Bool(true)]);
-    assert_eq!(ts, Some(1_767_225_600_250_000));
+    assert_eq!(ts, Some((1_767_225_600_250_000, 1_767_225_600_250_000)));
 
     // Fractions are cut off.
     for status in [json!(200.0), json!(200.5), json!("200.5")] {
@@ -214,7 +217,33 @@ fn timestamp_comes_only_from_the_configured_field() {
     let config = index_config("i", &[("a", FieldType::Date), ("b", FieldType::Date)], Some("b"));
     let mapper = DocMapper::new(&config).unwrap();
     let (_, ts) = build(&mapper, json!({ "a": 10_000, "b": 20_000 })).unwrap();
-    assert_eq!(ts, Some(20_000_000));
+    assert_eq!(ts, Some((20_000_000, 20_000_000)));
+    let (_, ts) = build(&mapper, json!({ "b": [20_000, 15_000, 30_000, 25_000] })).unwrap();
+    assert_eq!(ts, Some((15_000_000, 30_000_000)));
     let (_, ts) = build(&mapper, json!({ "a": 10_000 })).unwrap();
     assert_eq!(ts, None);
+}
+
+#[test]
+fn numbers_become_words_as_they_are_written() {
+    let mapping = json!({ "properties": {
+        "k": { "type": "keyword", "copy_to": "all" }, "all": { "type": "text" },
+        "n": { "type": "long", "null_value": 7 }, "m": { "type": "long" },
+    }});
+    let mapping = Mapping::from_request(&mapping).unwrap();
+    let config = IndexConfig { name: "i".into(), mapping, format: CURRENT_FORMAT, ..Default::default() };
+    let mapper = DocMapper::new(&config).unwrap();
+    let raw = r#"{"k": [1.10, 1E5, 9400110200881234567890, 18446744073709551615, 5, -0, true], "n": [null, "", 3],
+                  "m": ""}"#;
+    let doc = mapper.build("1", raw, &serde_json::from_str(raw).unwrap()).unwrap().doc;
+    let words = ["1.10", "1E5", "9400110200881234567890", "18446744073709551615", "5", "-0", "true"];
+    for name in ["k", "all"] {
+        let found: Vec<&str> =
+            doc.get_all(mapper.mapped(name).unwrap().field).filter_map(|value| value.as_str()).collect();
+        assert_eq!(found, words, "{name}");
+    }
+    let numbers = |name: &str| -> Vec<i64> {
+        doc.get_all(mapper.mapped(name).unwrap().field).filter_map(|value| value.as_i64()).collect()
+    };
+    assert_eq!((numbers("n"), numbers("m")), (vec![7, 7, 3], vec![]));
 }

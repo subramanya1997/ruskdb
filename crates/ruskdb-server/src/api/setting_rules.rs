@@ -39,6 +39,8 @@ const fn rule(name: &'static str, default: &'static str, kind: Kind, change: Cha
 }
 
 pub const RULES: &[Rule] = &[
+    rule("analyze.max_char_count", "1000000", Number(1), Always),
+    rule("analyze.max_token_count", "10000", Number(1), Always),
     rule("auto_expand_replicas", "false", Text, Always),
     rule("blocks.metadata", "false", Flag, Always),
     rule("blocks.read", "false", Flag, Always),

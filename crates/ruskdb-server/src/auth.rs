@@ -197,7 +197,7 @@ pub fn required_role(method: &Method, path: &str) -> Option<Role> {
         return Some(Role::Write);
     }
     // Searching is a read even though clients send it as POST.
-    if matches!(last, "_search" | "_msearch" | "_mget" | "_count" | "_suggest")
+    if matches!(last, "_search" | "_msearch" | "_mget" | "_count" | "_suggest" | "_analyze")
         || matches!(*method, Method::GET | Method::HEAD)
     {
         return Some(Role::Read);
@@ -297,6 +297,10 @@ mod tests {
             (Method::GET, "/_mget"),
             (Method::POST, "/_mget"),
             (Method::POST, "/logs/_mget"),
+            (Method::GET, "/_analyze"),
+            (Method::POST, "/_analyze"),
+            (Method::GET, "/logs/_analyze"),
+            (Method::POST, "/logs/_analyze"),
             (Method::GET, "/_alias"),
             (Method::GET, "/logs/_alias/a"),
             (Method::HEAD, "/_alias/a"),
@@ -323,6 +327,7 @@ mod tests {
             (Method::POST, "/logs/_update/7"),
             (Method::POST, "/logs/_update/_search"),
             (Method::POST, "/logs/_update/_mget"),
+            (Method::POST, "/logs/_doc/_analyze"),
             (Method::GET, "/logs/_update/7"),
         ] {
             assert_eq!(role(method.clone(), path), Some(Role::Write), "{method} {path}");

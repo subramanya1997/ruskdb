@@ -12,6 +12,7 @@ use ruskdb_search::{SearchConfig, SearchService};
 use ruskdb_split::SplitCache;
 use ruskdb_storage::{Storage, StorageOptions};
 
+use crate::api::settings;
 use crate::auth::KeyStore;
 use crate::cluster::Transient;
 use crate::templates::Content;
@@ -129,9 +130,10 @@ impl Node {
             // Where the web console is served, which would hide the index.
             return Err(Error::invalid("index name [console] is taken by the web console"));
         }
-        // Builds every analyzer, so a bad definition is refused now rather
-        // than when the first document arrives.
-        ruskdb_split::DocMapper::new(&config)?;
+        // A bad definition is refused now rather than when the first
+        // document arrives.
+        settings::check_analysis(&config)?;
+        ruskdb_split::DocMapper::check(&config)?;
         self.check_aliases(&config, &aliases)?;
         let manifest = self.metastore.create_index(config).await?;
         self.settle_aliases(&manifest, &aliases).await?;

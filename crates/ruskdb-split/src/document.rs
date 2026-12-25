@@ -12,6 +12,7 @@ use tantivy::{DateTime, TantivyDocument};
 use crate::infer::{Inference, not_allowed};
 use crate::mapper::{DocMapper, MappedField};
 use crate::values::Scalar;
+use crate::written::Written;
 
 /// Fields that a document has and its mapping lacks, as they would be added.
 pub type NewFields = BTreeMap<String, FieldMapping>;
@@ -19,9 +20,9 @@ pub type NewFields = BTreeMap<String, FieldMapping>;
 /// A document ready to be indexed.
 pub struct Built {
     pub doc: TantivyDocument,
-    /// Its time in microseconds, if the index has a timestamp field and the
-    /// document a value for it.
-    pub timestamp: Option<i64>,
+    /// Its first and its last time in microseconds, if the index has a
+    /// timestamp field and the document values for it.
+    pub times: Option<(i64, i64)>,
     /// What has to be added to the mapping first. The document is then to be
     /// built again: as it is, it lacks these.
     pub missing: NewFields,
@@ -92,8 +93,9 @@ impl Node {
 /// What is known so far of the document being read.
 struct Draft<'a> {
     id: &'a str,
+    written: Written<'a>,
     doc: TantivyDocument,
-    timestamp: Option<i64>,
+    times: Option<(i64, i64)>,
     /// How many values each field has got.
     counts: Vec<u32>,
     ignored: BTreeSet<Cow<'a, str>>,
@@ -118,6 +120,21 @@ fn listed(items: &[Value], everywhere: bool) -> u64 {
         _ => 0,
     };
     items.iter().map(count).sum()
+}
+
+/// Does something to the fields of the object at `path`. Objects on the way
+/// to it are put there, unless nothing comes of it.
+fn within(fields: &mut NewFields, path: &str, add: impl FnOnce(&mut NewFields) -> Result<()>) -> Result<()> {
+    if path.is_empty() {
+        return add(fields);
+    }
+    let (name, rest) = path.split_once('.').unwrap_or((path, ""));
+    let object = fields.entry(name.to_string()).or_insert_with(|| FieldMapping::new(Kind::Object));
+    within(&mut object.properties, rest, add)?;
+    if object.properties.is_empty() {
+        fields.remove(name);
+    }
+    Ok(())
 }
 
 impl Tree {
@@ -150,6 +167,38 @@ fn refused(reason: String, why: String) -> Error {
     Problem::bad("document_parsing_exception", reason).because(cause).into()
 }
 
+/// The error of the document `id` with a value that a field cannot have.
+pub(crate) fn unreadable(field: &str, kind: Kind, id: &str, value: &Value, why: String) -> Error {
+    let reason = format!(
+        "failed to parse field [{field}] of type [{}] in document with id '{id}'. Preview of field's value: '{}'",
+        kind.name(),
+        java_text(value)
+    );
+    refused(reason, why)
+}
+
+/// The error of a document with a mere value where there is an object.
+pub(crate) fn not_an_object(path: &str) -> Error {
+    let reason = format!(
+        "object mapping for [{path}] tried to parse field [{path}] as object, but found a concrete value"
+    );
+    Problem::bad("document_parsing_exception", reason).into()
+}
+
+/// Bytes a word may have to be indexed whole, as in Lucene.
+const MAX_WORD: usize = 32_766;
+
+/// Why a word is too long, the way Elasticsearch tells it.
+fn too_long(field: &str, word: &str) -> String {
+    let start: Vec<String> = word.bytes().take(30).map(|byte| (byte as i8).to_string()).collect();
+    format!(
+        "Document contains at least one immense term in field=\"{field}\" (whose UTF8 encoding is longer than \
+         the max length {MAX_WORD}), all of which were skipped. Please correct the analyzer to not produce such \
+         terms. The prefix of the first immense term is: '[{}]...'",
+        start.join(", ")
+    )
+}
+
 impl DocMapper {
     /// Builds a document. `raw` is the JSON text `value` was parsed from; it
     /// is stored as `_source`.
@@ -168,7 +217,7 @@ impl DocMapper {
         value: &Value,
         multi_valued: &mut BTreeSet<String>,
     ) -> Result<Built> {
-        let mut draft = self.read(id, value)?;
+        let mut draft = self.read(id, raw, value)?;
         draft.doc.add_text(self.id_field(), id);
         draft.doc.add_text(self.source_field(), raw);
         for (field, count) in self.fields.iter().zip(&draft.counts) {
@@ -186,25 +235,19 @@ impl DocMapper {
                 draft.doc.add_text(system.ignored, name.as_ref());
             }
         }
-        Ok(Built { doc: draft.doc, timestamp: draft.timestamp, missing: draft.missing })
+        Ok(Built { doc: draft.doc, times: draft.times, missing: draft.missing })
     }
 
-    /// What has to be added to the mapping before a document with these
-    /// fields can be indexed. Nothing, if there is anything wrong with it:
-    /// that is for [`build`](Self::build) to say.
-    pub fn missing(&self, value: &Value) -> NewFields {
-        self.read("", value).map(|draft| draft.missing).unwrap_or_default()
-    }
-
-    fn read<'a>(&'a self, id: &'a str, value: &Value) -> Result<Draft<'a>> {
+    fn read<'a>(&'a self, id: &'a str, raw: &'a str, value: &Value) -> Result<Draft<'a>> {
         let Value::Object(object) = value else {
             let reason = "Malformed content, must start with an object";
             return Err(Problem::bad("document_parsing_exception", reason).into());
         };
         let mut draft = Draft {
             id,
+            written: Written::new(raw),
             doc: TantivyDocument::new(),
-            timestamp: None,
+            times: None,
             counts: vec![0; self.fields.len()],
             ignored: BTreeSet::new(),
             missing: NewFields::new(),
@@ -311,13 +354,7 @@ impl DocMapper {
                 Ok(())
             }
             Value::Null => Ok(()),
-            _ if self.tree.exact => {
-                let reason = format!(
-                    "object mapping for [{path}] tried to parse field [{path}] as object, but found a concrete \
-                     value"
-                );
-                Err(Problem::bad("document_parsing_exception", reason).into())
-            }
+            _ if self.tree.exact => Err(not_an_object(path)),
             _ => Ok(()),
         }
     }
@@ -379,16 +416,10 @@ impl DocMapper {
                     let value = std::slice::from_ref(value);
                     self.count_listed(listed(value, true) - u64::from(value[0].is_object()), draft)?;
                 }
-                let mut fields = &mut draft.missing;
-                for part in parent.split('.').filter(|part| !part.is_empty()) {
-                    let object =
-                        fields.entry(part.to_string()).or_insert_with(|| FieldMapping::new(Kind::Object));
-                    fields = &mut object.properties;
-                }
-                let ignored = &mut draft.ignored;
-                inference.add(fields, parent, key, value, dynamic, &mut |path| {
-                    ignored.insert(path.into());
-                })
+                let mut finder = inference.finder(draft.id);
+                within(&mut draft.missing, parent, |fields| finder.add(fields, parent, key, value))?;
+                draft.ignored.extend(finder.ignored.into_iter().map(Cow::Owned));
+                Ok(())
             }
             (Dynamic::Runtime, _) => Err(Error::invalid("[dynamic: runtime] is not supported yet")),
             _ => Ok(()),
@@ -408,8 +439,14 @@ impl DocMapper {
         let text = match (mapped.field_type, value) {
             (FieldType::Text | FieldType::Keyword, Value::String(text)) => Some(text.as_str()),
             (FieldType::Text | FieldType::Keyword, Value::Number(_) | Value::Bool(_)) => {
-                words = value.to_string();
-                Some(words.as_str())
+                let number = value.as_f64().filter(|_| value.is_f64() && self.tree.exact);
+                match number.and_then(|number| draft.written.number(number)) {
+                    Some(written) => Some(written),
+                    None => {
+                        words = value.to_string();
+                        Some(words.as_str())
+                    }
+                }
             }
             _ => None,
         };
@@ -419,30 +456,33 @@ impl DocMapper {
                 draft.ignored.insert(Cow::Borrowed(&mapped.name));
                 return Ok(());
             }
-            match &mapped.normalizer {
-                Some(normalizer) => draft.doc.add_text(field, normalizer.normalize(text)),
-                None => draft.doc.add_text(field, text),
+            let normalized = mapped.normalizer.as_ref().map(|normalizer| normalizer.normalize(text));
+            let word = normalized.as_deref().unwrap_or(text);
+            if self.tree.exact
+                && word.len() > MAX_WORD
+                && mapped.field_type == FieldType::Keyword
+                && (mapped.indexed || mapped.fast)
+            {
+                let why = too_long(&mapped.name, word);
+                return Err(unreadable(&mapped.name, mapped.kind, draft.id, value, why));
             }
+            draft.doc.add_text(field, word);
             draft.counts[number] += 1;
             return Ok(());
         }
-        let scalar = match mapped.reading.read(value) {
+        let read = match (mapped.reading.read(value), &mapped.null_value) {
+            // An empty string, where a number should be.
+            (Ok(None), Some(instead)) if self.tree.exact => mapped.reading.read(instead),
+            (read, _) => read,
+        };
+        let scalar = match read {
             Ok(Some(scalar)) => scalar,
             Ok(None) => return Ok(()),
             Err(_) if mapped.ignore_malformed => {
                 draft.ignored.insert(Cow::Borrowed(&mapped.name));
                 return Ok(());
             }
-            Err(why) => {
-                let (kind, id) = (mapped.kind.name(), draft.id);
-                let reason = format!(
-                    "failed to parse field [{}] of type [{kind}] in document with id '{id}'. Preview of field's \
-                     value: '{}'",
-                    mapped.name,
-                    java_text(value)
-                );
-                return Err(refused(reason, why));
-            }
+            Err(why) => return Err(unreadable(&mapped.name, mapped.kind, draft.id, value, why)),
         };
         match scalar {
             Scalar::Text(text) => draft.doc.add_text(field, text),
@@ -454,7 +494,9 @@ impl DocMapper {
             Scalar::Date(nanos) => {
                 draft.doc.add_date(field, DateTime::from_timestamp_nanos(nanos));
                 if Some(field) == self.timestamp {
-                    draft.timestamp = Some(nanos.div_euclid(1000));
+                    let time = nanos.div_euclid(1000);
+                    let (first, last) = draft.times.unwrap_or((time, time));
+                    draft.times = Some((first.min(time), last.max(time)));
                 }
             }
         }
