@@ -24,7 +24,7 @@ use super::pattern::{PatternQuery, Rewrite, boosted};
 use super::phrases::{Phrase, Place};
 use super::positions::{PositionalQuery, TooMany, Wanted};
 use super::same_word::SameWordQuery;
-use super::shingles::{ShingledPhrase, ShingledQuery, ShingledWord, Sizes, runs};
+use super::shingles::{ADJACENT_WORDS_BOOST, ShingledPhrase, ShingledQuery, ShingledWord, Sizes, runs};
 use super::similarity::FieldQuery;
 use super::steps::{Finder, side_by_side, steps, written_out};
 use super::term_level::{reach_options, union};
@@ -32,10 +32,6 @@ use crate::fuzzy::{Reach, ScoredFuzzyQuery};
 use crate::limits::{fields_named, parse_query_string};
 use crate::phrase::PrunedPhraseQuery;
 use crate::term::CachedTermQuery;
-
-/// How much two typed words standing side by side in a document add to
-/// its score, as a share of the phrase's own score.
-const ADJACENT_WORDS_BOOST: f32 = 0.2;
 
 /// Options every clause that analyzes text may have.
 pub(super) const TEXT_OPTIONS: &[&str] = &["analyzer", "zero_terms_query"];
@@ -85,8 +81,7 @@ fn shingled_word(field: Field, steps: &[Vec<Piece>], sizes: Sizes) -> Option<Box
     if sizes.within(words.len()) == 0 {
         return None;
     }
-    let next = words.split_off(1);
-    Some(Box::new(PositionalQuery(ShingledWord { word: words.remove(0), next, min: sizes.min })))
+    Some(ShingledWord::boxed(words, sizes.min))
 }
 
 /// Words in these places and the shingles of all that are neighbours, if
@@ -408,14 +403,12 @@ impl Building<'_> {
             clauses.into_iter().map(|clause| self.index.scored(name, clause)).collect();
         let nothing = clauses.is_empty();
         let query = self.together(clauses, matching)?;
-        let query = match sizes {
-            Some(sizes) => ShingledQuery::boxed(field, sizes, query),
-            None => query,
-        };
+        if let Some(sizes) = sizes {
+            return Ok(ShingledQuery::boxed(field, sizes, query));
+        }
         // Indexed as words and phrases, and searched the same way: typed
-        // words that stand side by side in a document count for more still.
-        // Elasticsearch leaves it at their phrase tokens, but this finds more
-        // of what was meant. They select nothing on their own.
+        // words that stand side by side in a document count for more, as
+        // their phrase tokens would have. They select nothing on their own.
         let adjacent = match (index_expansion, search_expansion) {
             (
                 Some(Expansion::Shingle { min, max, unigrams: true }),

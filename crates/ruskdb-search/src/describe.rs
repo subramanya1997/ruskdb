@@ -15,7 +15,7 @@ use crate::query::pattern::PatternQuery;
 use crate::query::positions_text;
 use crate::query::same_word::SameWordQuery;
 use crate::query::scripts::{ScriptQuery, ScriptScoreQuery};
-use crate::query::shingles::{ShingledPhrase, ShingledQuery};
+use crate::query::shingles::{ShingledPhrase, ShingledQuery, ShingledWord};
 use crate::query::similarity::FieldQuery;
 use crate::term::CachedTermQuery;
 
@@ -203,6 +203,9 @@ fn with_parts(query: &dyn Query, schema: &Schema) -> Described {
     }
     if let Some(query) = query.downcast_ref::<ShingledQuery>() {
         return describe(query.inner(), schema);
+    }
+    if let Some(query) = query.downcast_ref::<ShingledWord>() {
+        return Described::new("SynonymQuery", query.text(schema));
     }
     if let Some(query) = query.downcast_ref::<ShingledPhrase>() {
         return describe(query.inner(), schema);

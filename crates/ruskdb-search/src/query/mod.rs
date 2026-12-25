@@ -800,9 +800,7 @@ pub(crate) fn positions_text(query: &dyn Query, schema: &Schema) -> Option<Strin
     fn text<S: Shape>(query: &dyn Query, schema: &Schema) -> Option<String> {
         query.downcast_ref::<PositionalQuery<S>>().map(|query| query.0.text(schema))
     }
-    text::<phrases::Phrase>(query, schema)
-        .or_else(|| text::<intervals::Intervals>(query, schema))
-        .or_else(|| text::<shingles::ShingledWord>(query, schema))
+    text::<phrases::Phrase>(query, schema).or_else(|| text::<intervals::Intervals>(query, schema))
 }
 
 fn unknown_clause(name: &str) -> Error {
