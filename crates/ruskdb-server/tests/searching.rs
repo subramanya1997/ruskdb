@@ -1596,6 +1596,53 @@ async fn nothing_is_marked_in_what_a_query_excludes() {
 }
 
 #[tokio::test]
+async fn objects_have_their_stored_values_without_a_source() {
+    let api = Api::new();
+    let stored = json!({ "type": "text", "store": true });
+    let doc = json!({ "n": [
+        { "t": ["quick fox", "red fox"], "u": "a fox", "m": [{ "w": ["b", "a", "b"] }, { "w": "fox" }] },
+        { "t": "no animal", "m": { "w": "c" } },
+    ]});
+    let shown = json!({
+        "stored_fields": ["n.t", "n.m.w"], "highlight": { "require_field_match": false, "fields": { "n.*": {} } },
+    });
+    let marks = json!({ "n.t": ["quick <em>fox</em>", "red <em>fox</em>"] });
+    for (at, source) in
+        [json!({ "enabled": false }), json!({ "excludes": ["n.t", "n.m", "n.u"] })].iter().enumerate()
+    {
+        for (included, name) in [(false, format!("a{at}")), (true, format!("b{at}"))] {
+            let within = json!({ "type": "nested", "include_in_parent": included });
+            let (mut n, mut m) = (within.clone(), within);
+            m["properties"] = json!({ "w": { "type": "keyword", "store": true } });
+            n["properties"] = json!({ "t": stored, "u": { "type": "text" }, "m": m });
+            let mapping = json!({ "mappings": { "_source": source, "properties": { "n": n } } });
+            api.create(&name, mapping).await;
+            // Objects are found by their places after a merge as well.
+            api.fill(&name, &[vec![json!({}), doc.clone()], vec![json!({ "n": { "t": "other" } })]]).await;
+            api.ok("POST", &format!("/{name}/_forcemerge?max_num_segments=1"), Value::Null).await;
+            let mut body = shown.clone();
+            let fox = json!({ "match": { "n.t": "fox" } });
+            body["query"] = json!({ "nested": { "path": "n", "query": fox, "inner_hits": shown } });
+            let answer = api.search(&format!("/{name}/_search"), body).await;
+            let [hit] = &hits(&answer)[..] else { panic!("{answer}") };
+            let [object] = &hits(&hit["inner_hits"]["n"])[..] else { panic!("{answer}") };
+            let mut fields = json!({ "n.t": ["quick fox", "red fox"] });
+            let mut marks = marks.clone();
+            if included {
+                fields["n.m.w"] = json!(["b", "a", "b", "fox"]);
+                marks["n.m.w"] = json!(["<em>fox</em>"]);
+            }
+            assert_eq!((&object["fields"], &object["highlight"]), (&fields, &marks), "{answer}");
+            // The document only has the values of objects that are part of it.
+            let all =
+                json!({ "n.t": ["quick fox", "red fox", "no animal"], "n.m.w": ["b", "a", "b", "fox", "c"] });
+            let all = if included { (all, marks) } else { (Value::Null, Value::Null) };
+            assert_eq!((&hit["fields"], &hit["highlight"]), (&all.0, &all.1), "{answer}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn an_index_that_cannot_be_highlighted_fails_alone() {
     let api = with_marks(60).await;
     let of = |options: Value| json!({ "query": { "match": { "body": "dog" } }, "highlight": { "fields": { "body": options } } });

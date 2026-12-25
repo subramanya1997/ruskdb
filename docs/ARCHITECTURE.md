@@ -842,7 +842,8 @@ Where a part was left out, an update starts from the part that is there.
 Fields with `store: true` do not depend on it. Usually their values are taken
 from the source, so that asking for `store` costs nothing. Only an index that
 leaves out some of the source holds them a second time, as JSON next to it,
-which `stored_fields` and `highlight` then read.
+which `stored_fields` and `highlight` then read. Nested objects hold those of
+their own fields.
 
 In the mode `synthetic` Elasticsearch stores no source and puts one together
 from the columns when it is asked for. RuskDB gives documents the same form,
@@ -918,7 +919,8 @@ What is different from Elasticsearch:
 - In the hits themselves, words of objects are marked wherever they are in the
   document, each by itself, whether or not the object matches. That is so in
   Elasticsearch, too, but it marks nothing in fields with `term_vector`. In
-  `inner_hits` only what matches is marked.
+  fields with `store` neither does. In `inner_hits` only what matches is
+  marked.
 - Fields of features (`sparse_vector`, `rank_feature`, `rank_features`) cannot
   be in objects with `include_in_parent` or `include_in_root`.
 - Objects do not count as documents in `_stats` and `_cat/indices`.

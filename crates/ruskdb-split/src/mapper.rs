@@ -2,7 +2,7 @@
 //! indexed and queried.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Bound;
 use std::sync::Arc;
 
@@ -296,6 +296,18 @@ impl MappedField {
     ) -> Result<Option<Bound<Scalar>>, String> {
         self.reading.bound(value, inclusive, upper)
     }
+}
+
+/// Has the values of stored fields held apart if the source may lack them.
+/// Those of several that share a tantivy field are held once.
+pub(crate) fn hold_apart(fields: &mut [MappedField], kept: &KeptSource) {
+    if *kept == KeptSource::Whole {
+        return;
+    }
+    let owners: HashSet<String> =
+        fields.iter().filter(|field| field.stored).map(|field| field.stored_as.clone()).collect();
+    let owners = fields.iter_mut().filter(|field| owners.contains(&field.name));
+    owners.for_each(|field| field.held_apart = true);
 }
 
 /// Fields every document has besides its id and source.
@@ -947,12 +959,7 @@ impl DocMapper {
         let names: HashMap<String, usize> =
             fields.iter().enumerate().map(|(n, field)| (field.name.clone(), n)).collect();
         let kept_source = KeptSource::of(config);
-        if kept_source != KeptSource::Whole {
-            let stored = fields.iter().filter(|field| field.stored);
-            let owners: Vec<usize> =
-                stored.filter_map(|field| names.get(&field.stored_as)).copied().collect();
-            owners.into_iter().for_each(|owner| fields[owner].held_apart = true);
-        }
+        hold_apart(&mut fields, &kept_source);
         let left_out = left_out(config, &kept_source, &vectors, &features);
         // No source has them.
         let calculated = fields.iter_mut().filter(|field| field.script.is_some());
@@ -1372,6 +1379,11 @@ impl DocMapper {
     /// for each field, by the name it is [stored as](MappedField::stored_as).
     pub fn held_apart<'a>(&self, doc: &'a TantivyDocument) -> Option<&'a str> {
         doc.get_all(self.source).nth(1).and_then(|value| value.as_str())
+    }
+
+    /// Whether there are fields whose values are [held apart](Self::held_apart).
+    pub fn holds_apart(&self) -> bool {
+        self.fields.iter().any(|field| field.held_apart)
     }
 
     /// The fields that a document has values for of which nothing is indexed.

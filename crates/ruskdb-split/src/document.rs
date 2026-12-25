@@ -188,7 +188,7 @@ impl Node {
 /// What is found of a document, or of one of its nested objects.
 pub(crate) struct Frame<'a> {
     level: Option<usize>,
-    mapper: &'a DocMapper,
+    pub(crate) mapper: &'a DocMapper,
     pub(crate) doc: TantivyDocument,
     /// How many values each field has got.
     pub(crate) counts: Vec<u32>,
@@ -201,6 +201,9 @@ pub(crate) struct Frame<'a> {
     values: BTreeMap<usize, Vec<u64>>,
     /// By the number of the field.
     features: Vec<(usize, features::Found)>,
+    /// Values to be held apart from the source, by field, and their bytes.
+    pub(crate) apart: Map<String, Value>,
+    pub(crate) apart_bytes: usize,
 }
 
 impl<'a> Frame<'a> {
@@ -215,6 +218,8 @@ impl<'a> Frame<'a> {
             worded: HashSet::new(),
             values: BTreeMap::new(),
             features: Vec::new(),
+            apart: Map::new(),
+            apart_bytes: 0,
         }
     }
 
@@ -293,6 +298,18 @@ impl<'a> Frame<'a> {
         counted.or_insert_with(|| words_of_each(doc, mapped.field, shingled)).extend(more);
     }
 
+    /// Adds what is stored: the source, if there is one, and then what is held
+    /// apart from it.
+    fn store(&mut self, source: Option<&str>) {
+        let (field, apart) = (self.mapper.source_field(), std::mem::take(&mut self.apart));
+        if source.is_some() || !apart.is_empty() {
+            self.doc.add_text(field, source.unwrap_or_default());
+        }
+        if !apart.is_empty() {
+            self.doc.add_text(field, Value::Object(apart).to_string());
+        }
+    }
+
     /// Adds what is known once all values have been read: the features, and
     /// which fields have a value.
     fn finish(&mut self) {
@@ -352,8 +369,8 @@ struct Draft<'a> {
     brought: usize,
     /// Objects seen in lists.
     listed_objects: u64,
-    /// Values to be held apart from the source, by field.
-    apart: Map<String, Value>,
+    /// Bytes of the values that are held apart, in the document and in its
+    /// objects.
     apart_bytes: usize,
     /// Bytes of the values of flattened fields with their keys.
     keyed_bytes: usize,
@@ -365,14 +382,21 @@ struct Draft<'a> {
 
 impl Draft<'_> {
     fn hold_apart(&mut self, field: &str, value: Value) -> Result<()> {
-        self.apart_bytes += value.as_str().map_or(size_of::<Value>(), str::len);
+        let bytes = value.as_str().map_or(size_of::<Value>(), str::len);
+        self.here.apart_bytes += bytes;
+        if let Value::Array(values) = self.here.apart.entry(field).or_insert_with(|| Value::Array(Vec::new()))
+        {
+            values.push(value);
+        }
+        self.count_apart(bytes)
+    }
+
+    fn count_apart(&mut self, bytes: usize) -> Result<()> {
+        self.apart_bytes += bytes;
         if self.apart_bytes > MOST_APART {
             let most = MOST_APART >> 20;
             let reason = format!("the values of stored fields must not exceed {most} MiB in a document");
             return Err(Problem::bad("document_parsing_exception", reason).into());
-        }
-        if let Value::Array(values) = self.apart.entry(field).or_insert_with(|| Value::Array(Vec::new())) {
-            values.push(value);
         }
         Ok(())
     }
@@ -657,15 +681,10 @@ impl DocMapper {
         for field in self.left_out().iter().filter(|field| field.is_sparse) {
             let found = frame.features.iter().find(|(number, _)| self.features[*number].name == field.name);
             if let Some(vector) = found.and_then(|(_, found)| found.as_object()) {
-                draft.apart.insert(field.name.to_string(), vec![Value::Object(vector)].into());
+                frame.apart.insert(field.name.to_string(), vec![Value::Object(vector)].into());
             }
         }
-        if !draft.apart.is_empty() {
-            frame.doc.add_text(self.source_field(), source.unwrap_or_default());
-            frame.doc.add_text(self.source_field(), Value::Object(draft.apart).to_string());
-        } else if let Some(source) = source {
-            frame.doc.add_text(self.source_field(), source);
-        }
+        frame.store(source.as_deref());
         for (field, count) in self.fields.iter().zip(&frame.counts) {
             if *count > 1 && !tally.multi_valued.contains(&field.name) {
                 tally.multi_valued.insert(field.name.clone());
@@ -710,7 +729,6 @@ impl DocMapper {
             missing: NewFields::default(),
             brought: 0,
             listed_objects: 0,
-            apart: Map::new(),
             apart_bytes: 0,
             keyed_bytes: 0,
             dimensions: Dimensions::default(),
@@ -878,10 +896,13 @@ impl DocMapper {
         let mut object = std::mem::replace(&mut draft.here, outer);
         if let Some(copies) = &level.to_above {
             copies.carry(&object, &mut draft.here);
+            draft.count_apart(object.apart_bytes)?;
         }
         if let Some(copies) = &level.to_documents {
             copies.carry(&object, draft.around.first_mut().unwrap_or(&mut draft.here));
+            draft.count_apart(object.apart_bytes)?;
         }
+        object.store(None);
         object.finish();
         // The one it is in comes after all that are done at its level.
         let parent = level.above.map_or(0, |above| draft.objects[above].len());
