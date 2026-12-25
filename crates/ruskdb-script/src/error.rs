@@ -23,6 +23,8 @@ pub(crate) struct Exception {
     /// The exception this one was made from.
     pub cause: Option<Thrown>,
     pub explained: Option<Explained>,
+    /// What went wrong in the script of a field that this one reads.
+    pub inner: Option<Box<ScriptError>>,
 }
 
 /// The value `Debug.explain` was called with.
@@ -51,13 +53,54 @@ impl Exception {
 /// An exception of a class with a message.
 #[cold]
 pub(crate) fn throw(class: ClassId, message: impl Into<String>) -> Thrown {
-    Box::new(Exception { class, message: Some(message.into()), pos: None, cause: None, explained: None })
+    Box::new(Exception {
+        class,
+        message: Some(message.into()),
+        pos: None,
+        cause: None,
+        explained: None,
+        inner: None,
+    })
 }
 
 /// An exception without a message.
 #[cold]
 pub(crate) fn throw_bare(class: ClassId) -> Thrown {
-    Box::new(Exception { class, message: None, pos: None, cause: None, explained: None })
+    Box::new(Exception { class, message: None, pos: None, cause: None, explained: None, inner: None })
+}
+
+/// What a host says when it cannot give a script what it asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    Because(String),
+    /// The values come from another script, and that failed.
+    Script(Box<ScriptError>),
+}
+
+impl From<String> for Refusal {
+    fn from(why: String) -> Self {
+        Refusal::Because(why)
+    }
+}
+
+impl From<Box<ScriptError>> for Refusal {
+    fn from(error: Box<ScriptError>) -> Self {
+        Refusal::Script(error)
+    }
+}
+
+impl From<Refusal> for Thrown {
+    #[cold]
+    fn from(refusal: Refusal) -> Thrown {
+        match refusal {
+            Refusal::Because(why) => illegal_argument(why),
+            Refusal::Script(error) => {
+                let mut thrown = throw(crate::types::SCRIPT_EXCEPTION, error.reason.clone());
+                thrown.inner = Some(error);
+                thrown
+            }
+        }
+    }
 }
 
 macro_rules! throws {
@@ -148,6 +191,8 @@ pub struct ScriptError {
     pub position: Option<Position>,
     pub cause: Cause,
     pub explained: Option<Explained>,
+    /// The error of another script, if that is the cause.
+    pub inner: Option<Box<ScriptError>>,
 }
 
 impl ScriptError {
@@ -181,8 +226,13 @@ impl From<Box<ScriptError>> for Problem {
                 }
             }
         }
-        problem.thrown = Some(Box::new(error.cause));
-        problem
+        match error.inner {
+            Some(inner) => problem.because(inner.into()),
+            None => {
+                problem.thrown = Some(Box::new(error.cause));
+                problem
+            }
+        }
     }
 }
 

@@ -617,11 +617,30 @@ impl Mapping {
         }
         .and_then(|mut mapping| mapping.settle().map(|()| mapping))
         .map_err(in_mapping)?;
-        // An empty list of runtime fields is as good as none.
-        if mapping.options.get("runtime").and_then(Value::as_object).is_some_and(Map::is_empty) {
-            mapping.options.remove("runtime");
-        }
+        mapping.settle_runtime().map_err(|error| match error {
+            Error::Problem(cause) => {
+                let reason = format!("Failed to parse mapping: {}", cause.reason);
+                Problem::bad("mapper_parsing_exception", reason).because(*cause).into()
+            }
+            other => other,
+        })?;
         Ok(mapping)
+    }
+
+    fn settle_runtime(&mut self) -> Result<()> {
+        let Some(runtime) = self.options.get_mut("runtime") else { return Ok(()) };
+        let Value::Object(fields) = runtime else {
+            return Err(Problem::bad("parse_exception", "runtime must be a map type").into());
+        };
+        // `null` takes away one that is there.
+        for (name, field) in fields.iter_mut().filter(|(_, field)| !field.is_null()) {
+            *field = crate::settle_runtime(name, field)?.into();
+        }
+        // An empty list is as good as none.
+        if fields.is_empty() {
+            self.options.remove("runtime");
+        }
+        Ok(())
     }
 
     fn settle(&mut self) -> Result<()> {
@@ -707,7 +726,8 @@ impl Mapping {
 
     /// Runtime fields as they were declared, by name.
     pub fn runtime(&self) -> impl Iterator<Item = (&String, &Value)> {
-        self.options.get("runtime").and_then(Value::as_object).into_iter().flatten()
+        let fields = self.options.get("runtime").and_then(Value::as_object).into_iter().flatten();
+        fields.filter(|(_, field)| !field.is_null())
     }
 
     /// Adds what `new` says. Fails, possibly having taken over a part, if a

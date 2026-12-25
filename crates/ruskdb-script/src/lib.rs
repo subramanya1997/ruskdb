@@ -8,7 +8,7 @@
 //! ```
 //! use std::rc::Rc;
 //!
-//! use ruskdb_script::{Column, Context, FieldKind, Host, Lang, Values, compile};
+//! use ruskdb_script::{Column, Context, FieldKind, Host, Lang, Refusal, Values, compile};
 //!
 //! /// Documents with one number each, in the field `views`.
 //! struct Segment(Vec<i64>);
@@ -18,7 +18,7 @@
 //!         Ok((field == "views").then_some(Column { id: 0, kind: FieldKind::Long }))
 //!     }
 //!
-//!     fn read(&self, _column: usize, doc: u32, out: &mut Values) -> Result<(), String> {
+//!     fn read(&self, _column: usize, doc: u32, out: &mut Values) -> Result<(), Refusal> {
 //!         out.push_long(self.0[doc as usize]);
 //!         Ok(())
 //!     }
@@ -80,7 +80,7 @@ mod walk;
 pub use context::Context;
 pub use docs::{Column, FieldKind, Host, Values};
 pub use env::{Env, Lang, MAX_SOURCE, Script, State, Statistics, Summary, TermStats, Token, compile};
-pub use error::{Explained, Position, ScriptError};
+pub use error::{Explained, Position, Refusal, ScriptError};
 pub use ir::Uses;
 pub use meter::Limits;
 pub use mustache::{Escape, Template};

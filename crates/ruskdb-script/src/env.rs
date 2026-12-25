@@ -126,6 +126,7 @@ fn plain_error(
         position: None,
         cause: Cause { kind: exception_name(class.name()), reason: message, cause: None },
         explained: None,
+        inner: None,
     })
 }
 
@@ -261,23 +262,29 @@ impl Env {
         let owner = cycles::new_owner();
         let _owned = cycles::own(owner);
         let program = &script.inner.program;
+        let (doc, stored) = (Value::obj(Lookup), Value::obj(StoredLookup));
+        let vm = Vm::new(program.clone(), Globals { doc, stored, ..Globals::default() });
+        let mut env = Env { vm, limits: Limits::default(), owner, baseline, state: None, script };
+        env.put_params(params);
+        env
+    }
+
+    fn put_params(&mut self, params: &Json) {
+        let (program, globals) = (&self.script.inner.program, &mut self.vm.globals);
         let map = match json::from_json(params, MapKind::Hash) {
             Value::Map(map) => map,
             _ => Map::new(MapKind::Hash),
         };
-        let constants = program.params.iter().map(|name| map.get_str(name).unwrap_or_default()).collect();
-        let (doc, stored) = (Value::obj(Lookup), Value::obj(StoredLookup));
+        globals.constants = program.params.iter().map(|name| map.get_str(name).unwrap_or_default()).collect();
         for name in program.context.lookups().iter().filter(|_| program.puts_lookups) {
             let lookup = match *name {
                 "_source" => Value::Null,
-                "_fields" => stored.clone(),
-                _ => doc.clone(),
+                "_fields" => globals.stored.clone(),
+                _ => globals.doc.clone(),
             };
             map.put_str(name, lookup);
         }
-        let globals = Globals { constants, params: Value::Map(map), doc, stored, ..Globals::default() };
-        let vm = Vm::new(program.clone(), globals);
-        Env { vm, limits: Limits::default(), owner, baseline, state: None, script }
+        globals.params = Value::Map(map);
     }
 
     pub fn with_limits(mut self, limits: Limits) -> Self {
@@ -301,6 +308,25 @@ impl Env {
     }
 
     // What the script sees.
+
+    /// Gives it other parameters, or the same as before it changed them: a
+    /// JSON object or null.
+    pub fn set_params(&mut self, params: &Json) {
+        let _owned = cycles::own(self.owner);
+        self.put_params(params);
+    }
+
+    /// Sets one parameter to a number, or to null.
+    pub fn set_param(&mut self, name: &str, number: Option<f64>) {
+        let value = number.map_or(Value::Null, Value::Double);
+        let named = self.script.inner.program.params.iter().position(|known| **known == *name);
+        if let Some(constant) = named.and_then(|at| self.vm.globals.constants.get_mut(at)) {
+            *constant = value.clone();
+        }
+        if let Value::Map(params) = &self.vm.globals.params {
+            params.put_str(name, value);
+        }
+    }
 
     /// Gives access to the documents of a segment.
     pub fn bind(&mut self, host: Rc<dyn Host>) {
@@ -454,6 +480,14 @@ impl Env {
         self.guarded(|vm| vm.main().map(|v| v.to_f64()))
     }
 
+    /// The same where it may also say that there is none, with null.
+    pub fn run_number(&mut self) -> Result<Option<f64>, Box<ScriptError>> {
+        self.guarded(|vm| match vm.main()? {
+            Value::Null => Ok(None),
+            result => Ok(Some(result.to_f64())),
+        })
+    }
+
     /// Runs the script for a yes or no.
     pub fn run_bool(&mut self) -> Result<bool, Box<ScriptError>> {
         self.guarded(|vm| vm.main().map(|v| v.truth()))
@@ -493,27 +527,30 @@ impl Env {
     }
 
     /// Runs the script of a runtime field and collects what it emits. Numbers
-    /// and strings are in the order they came in, not yet sorted.
+    /// and strings are in the order they came in, not yet sorted. If it fails
+    /// there is what it said before.
     pub fn run_field(&mut self, out: &mut Values) -> Result<(), Box<ScriptError>> {
         out.clear();
         let context = self.script.context();
         self.guarded(|vm| {
-            vm.main()?;
+            let ran = vm.main();
             std::mem::take(&mut vm.globals.emitted)
                 .iter()
                 .for_each(|value| crate::api::doc::collect(value, out));
             if context == Context::BooleanField {
                 out.sort_longs();
             }
-            Ok(())
+            ran.map(drop)
         })
     }
 
-    /// Runs the script of a composite runtime field: each name with its values.
-    pub fn run_composite(&mut self) -> Result<Vec<(String, Vec<Json>)>, Box<ScriptError>> {
+    /// Runs the script of a composite runtime field, and passes on each value
+    /// with the name it has it for. If it fails, that is what it said before.
+    pub fn run_composite(&mut self, mut out: impl FnMut(&str, Json)) -> Result<(), Box<ScriptError>> {
         self.guarded(|vm| {
-            vm.main()?;
-            crate::api::doc::composite(std::mem::take(&mut vm.globals.emitted))
+            let ran = vm.main();
+            crate::api::doc::composite(&std::mem::take(&mut vm.globals.emitted), &mut out)?;
+            ran.map(drop)
         })
     }
 
@@ -544,6 +581,7 @@ impl Env {
         let mut error = plain_error(source, lang, "runtime error", thrown.class, None);
         error.cause = thrown.into();
         error.explained = thrown.explained.clone();
+        error.inner = thrown.inner.clone();
         if lang == Lang::Expression {
             error.reason = "link error".to_string();
             if let Some(name) = error.explained.take() {

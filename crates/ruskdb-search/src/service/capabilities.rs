@@ -177,7 +177,7 @@ fn fields_of(mapping: &Mapping, mapper: &DocMapper, asked: &FieldsAsked, filters
     }
     if filters.metadata != Some(true) {
         // What fields bring along is not in the mapping.
-        let parts = mapper.all().iter().filter(|field| field.part.is_some() && !filters.no_sub_fields);
+        let parts = mapper.all().filter(|field| field.part.is_some() && !filters.no_sub_fields);
         for field in parts.filter(|field| named(&field.name)) {
             fields.insert(field.name.clone(), Capability::of_part(field));
         }

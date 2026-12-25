@@ -521,6 +521,7 @@ impl Vm {
                     pos: Some(node.line),
                     cause: None,
                     explained: None,
+                    inner: None,
                 }))
             }
             Op::Constant(constant) => (constant.value)(),

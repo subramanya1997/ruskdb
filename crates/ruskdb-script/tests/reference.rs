@@ -160,7 +160,12 @@ fn run_painless(script: &Script, params: &Json, segment: &Rc<Segment>) -> Result
             values.points().iter().map(point).collect()
         }
         Context::CompositeField => {
-            env.run_composite()?.into_iter().map(|(name, all)| (name, Json::from(all))).collect()
+            let mut fields: Vec<(String, Vec<Json>)> = Vec::new();
+            env.run_composite(|name, value| match fields.iter_mut().find(|(known, _)| known == name) {
+                Some((_, values)) => values.push(value),
+                None => fields.push((name.to_string(), vec![value])),
+            })?;
+            fields.into_iter().map(|(name, values)| (name, Json::from(values))).collect()
         }
         _ => env.run()?,
     })

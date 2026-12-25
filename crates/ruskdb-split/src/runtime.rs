@@ -1,0 +1,102 @@
+//! Runtime fields: their values are kept nowhere, but made by a script or
+//! taken from the source whenever somebody asks for them.
+
+use std::collections::BTreeMap;
+
+use ruskdb_common::{Error, Kind, Problem, Result, StoredScripts};
+use ruskdb_dates::DateFormat;
+use ruskdb_script::{Asked, Context, Script};
+use serde_json::{Map, Value};
+
+use crate::values::{DATE_FORMAT, Reading};
+
+/// Where the values of a runtime field come from.
+#[derive(Debug, Clone)]
+pub struct RuntimeField {
+    /// None if they are what the source has under the name of the field.
+    pub script: Option<FieldScript>,
+}
+
+/// A script that says what values a field has.
+#[derive(Debug, Clone)]
+pub struct FieldScript {
+    pub asked: Asked,
+    pub script: Script,
+    /// By what name the script calls this field, if it makes several.
+    pub member: Option<String>,
+    /// Whether it is enough what the script said before it failed.
+    pub continues: bool,
+}
+
+/// How a field is read, and from where.
+pub(crate) type Definition = (Reading, RuntimeField);
+
+fn illegal(reason: impl Into<String>) -> Error {
+    Problem::bad("illegal_argument_exception", reason).into()
+}
+
+/// The fields that these definitions, which have been settled, stand for.
+/// Compiles their scripts, which may take a moment.
+pub(crate) fn define<'a>(
+    definitions: impl Iterator<Item = (&'a String, &'a Value)>,
+) -> Result<BTreeMap<String, Definition>> {
+    let mut fields = BTreeMap::new();
+    for (name, definition) in definitions {
+        let Value::Object(options) = definition else { continue };
+        let script = script(options)?;
+        let Some(Value::Object(members)) = options.get("fields") else {
+            fields.insert(name.clone(), (reading(name, options)?, RuntimeField { script }));
+            continue;
+        };
+        for (member, options) in members.iter().filter_map(|(name, own)| Some((name, own.as_object()?))) {
+            let script = script.clone().map(|script| FieldScript { member: Some(member.clone()), ..script });
+            fields.insert(format!("{name}.{member}"), (reading(member, options)?, RuntimeField { script }));
+        }
+    }
+    Ok(fields)
+}
+
+fn script(options: &Map<String, Value>) -> Result<Option<FieldScript>> {
+    let Some(script) = options.get("script") else { return Ok(None) };
+    let kind = options.get("type").and_then(Value::as_str).unwrap_or_default();
+    let context = Context::named(&format!("{kind}_field"))
+        .ok_or_else(|| Error::invalid(format!("runtime fields of type [{kind}] are not supported yet")))?;
+    let asked = Asked::read(script)?;
+    // None that is stored can be called, so there are none to choose from.
+    let script = asked.compile(&StoredScripts::default(), context)?;
+    let continues = options.get("on_script_error").is_some_and(|then| then == "continue");
+    Ok(Some(FieldScript { asked, script, member: None, continues }))
+}
+
+fn reading(name: &str, options: &Map<String, Value>) -> Result<Reading> {
+    let text = |option: &str| options.get(option).and_then(Value::as_str);
+    let kind = text("type").unwrap_or_default();
+    let not_yet = || Error::invalid(format!("runtime field [{name}]: type [{kind}] is not supported yet"));
+    let known = Kind::parse(kind).ok_or_else(not_yet)?;
+    let field_type = known.field_type().ok_or_else(not_yet)?;
+    let pattern = text("format").unwrap_or(DATE_FORMAT);
+    let format = DateFormat::parse_pattern(pattern).map_err(|why| {
+        let cause = Problem::bad("illegal_argument_exception", why.to_string());
+        Problem::bad("illegal_argument_exception", format!("Invalid format: [{pattern}]: {why}"))
+            .because(cause)
+    })?;
+    if let Some(locale) = text("locale") {
+        let parts: Vec<&str> = locale.split(['-', '_']).collect();
+        if parts.len() > 3 {
+            return Err(illegal(format!(
+                "Locales can have at most 3 parts but got {}: [{}]",
+                parts.len(),
+                parts.join(", ")
+            )));
+        }
+    }
+    Ok(Reading {
+        kind: known,
+        field_type,
+        coerce: true,
+        scaling_factor: 1.0,
+        format,
+        date_unit: None,
+        lenient: false,
+    })
+}

@@ -2332,6 +2332,7 @@ dependencies = [
  "ruskdb-analysis",
  "ruskdb-common",
  "ruskdb-dates",
+ "ruskdb-script",
  "ruskdb-storage",
  "ruskdb-testkit",
  "serde",

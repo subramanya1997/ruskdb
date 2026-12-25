@@ -796,7 +796,7 @@ impl Building<'_> {
             return self.index.expand_fields(None);
         }
         // Flags are left out: any word would have to be read as one.
-        let fields = self.index.mapper.all().iter().filter(|field| is_searched_by_default(field));
+        let fields = self.index.mapper.all().filter(|field| is_searched_by_default(field));
         Ok(fields.map(|field| (field.name.clone(), 1.0)).collect())
     }
 

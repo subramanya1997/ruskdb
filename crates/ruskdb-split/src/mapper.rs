@@ -1,16 +1,17 @@
 //! Turns an index mapping into a tantivy schema, and says how each field is
 //! indexed and queried.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ops::Bound;
+use std::sync::Arc;
 
 use ruskdb_analysis::{Analyzer, Expansion, Registry, TantivyAnalyzer};
 use ruskdb_common::{
     Error, FieldMapping, FieldType, IndexConfig, KeptSource, Kind, Leaf, Part, Problem, Result, Routing,
-    TIMESTAMP, java_text, mapping_error,
+    TIMESTAMP, java_text, mapping_error, settle_runtime,
 };
 use ruskdb_dates::{DateError, DateFormat};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use tantivy::schema::{
     BytesOptions, DateOptions, DateTimePrecision, FAST, Field, INDEXED, IndexRecordOption, IpAddrOptions,
     NumericOptions, STORED, STRING, Schema, SchemaBuilder, TEXT, TextFieldIndexing, TextOptions, Value as _,
@@ -22,6 +23,7 @@ use tantivy::{IndexSettings, TantivyDocument};
 use crate::document::{Node, Tree};
 use crate::infer::{as_problem, check_templates};
 use crate::numbers::{IGNORED_FIELD, PLACE_FIELD, ROUTING_FIELD};
+use crate::runtime::{Definition, RuntimeField, define};
 use crate::values::{DATE_FORMAT, DATE_NANOS_FORMAT, Reading, Scalar};
 
 /// The places between two values of an array.
@@ -82,9 +84,43 @@ pub struct MappedField {
     pub(crate) keeps_original: bool,
     /// The fields that get a copy of the values.
     copy_to: Vec<String>,
+    /// For runtime fields, of which `field` says nothing: they are not in
+    /// the index.
+    pub runtime: Option<Arc<RuntimeField>>,
 }
 
 impl MappedField {
+    fn computed(name: &str, (reading, runtime): Definition, nowhere: Field) -> Self {
+        Self {
+            name: name.to_string(),
+            source: name.to_string(),
+            sub_field: false,
+            kind: reading.kind,
+            field_type: reading.field_type,
+            field: nowhere,
+            stored_as: name.to_string(),
+            indexed: false,
+            fast: true,
+            kept: false,
+            stored: false,
+            held_apart: false,
+            part: None,
+            splits_queries: false,
+            counts_gaps: false,
+            reading,
+            null_value: None,
+            ignore_above: None,
+            ignore_malformed: true,
+            index_analyzer: None,
+            search_analyzer: None,
+            search_quote_analyzer: None,
+            normalizer: None,
+            keeps_original: false,
+            copy_to: Vec::new(),
+            runtime: Some(Arc::new(runtime)),
+        }
+    }
+
     /// `value` as something to look for in this field. `None` if no document
     /// can have it.
     pub fn wanted(&self, value: &Value) -> Result<Option<Scalar>, String> {
@@ -152,22 +188,27 @@ pub struct SystemFields {
     pub place: Field,
 }
 
+/// Cheap to clone.
+#[derive(Clone)]
 pub struct DocMapper {
     schema: Schema,
     id: Field,
     source: Field,
     system: Option<SystemFields>,
-    pub(crate) fields: Vec<MappedField>,
-    names: HashMap<String, usize>,
+    /// What documents are indexed as.
+    pub(crate) fields: Arc<Vec<MappedField>>,
+    names: Arc<HashMap<String, usize>>,
+    /// Fields for searches alone, which hide others of the same name.
+    runtime: Arc<BTreeMap<String, MappedField>>,
     pub(crate) timestamp: Option<Field>,
     /// The number of the field that each document has to have one value for.
     pub(crate) required_time: Option<usize>,
     tokenizers: TokenizerManager,
-    registry: Registry,
+    registry: Arc<Registry>,
     routing: Routing,
     kept_source: KeptSource,
     format: u32,
-    pub(crate) tree: Tree,
+    pub(crate) tree: Arc<Tree>,
 }
 
 /// The name an analyzer is registered under with tantivy.
@@ -397,6 +438,7 @@ impl Fields<'_> {
             keeps_original: normalizer.as_ref().is_some_and(|normalizer| !skips_original(normalizer)),
             copy_to: targets.into_iter().flatten().filter_map(|t| t.as_str().map(str::to_owned)).collect(),
             normalizer,
+            runtime: None,
         };
         let parts = mapping.parts().map(|(part, what)| MappedField {
             name: format!("{name}.{part}"),
@@ -529,9 +571,9 @@ impl DocMapper {
             routing: builder.add_text_field(ROUTING_FIELD, whole() | FAST),
             place: builder.add_u64_field(PLACE_FIELD, FAST),
         });
-        if config.mapping.runtime().next().is_some() {
-            return Err(Error::invalid("runtime fields are not supported yet"));
-        }
+        let runtime = define(config.mapping.runtime())?.into_iter();
+        let runtime =
+            runtime.map(|(name, field)| (name.clone(), MappedField::computed(&name, field, source)));
         let mut leaves = config.mapping.leaves();
         if grows {
             let order: HashMap<&str, usize> =
@@ -567,13 +609,14 @@ impl DocMapper {
             id,
             source,
             system,
-            tree: Tree::new(config, &fields)?,
-            fields,
-            names,
+            tree: Arc::new(Tree::new(config, &fields)?),
+            fields: Arc::new(fields),
+            names: Arc::new(names),
+            runtime: Arc::new(runtime.collect()),
             timestamp,
             required_time,
             tokenizers,
-            registry,
+            registry: Arc::new(registry),
             format: config.format,
             routing: Routing::of(config),
             kept_source,
@@ -598,6 +641,17 @@ impl DocMapper {
         })
     }
 
+    /// The same with the runtime fields that a request brings along.
+    pub fn with_runtime(&self, definitions: &Map<String, Value>) -> Result<Self> {
+        let settled = definitions.iter().map(|(name, one)| Ok((name, settle_runtime(name, one)?.into())));
+        let settled = settled.collect::<Result<Vec<(&String, Value)>>>()?;
+        let mut runtime = BTreeMap::clone(&self.runtime);
+        for (name, field) in define(settled.iter().map(|(name, field)| (*name, field)))? {
+            runtime.insert(name.clone(), MappedField::computed(&name, field, self.source));
+        }
+        Ok(Self { runtime: Arc::new(runtime), ..self.clone() })
+    }
+
     /// How new splits of this index are written. Documents are most of an
     /// index's size; the newer format packs them tighter.
     pub fn index_settings(&self) -> IndexSettings {
@@ -619,7 +673,7 @@ impl DocMapper {
 
     /// All there is to know about a field.
     pub fn mapped(&self, name: &str) -> Option<&MappedField> {
-        self.names.get(name).map(|n| &self.fields[*n])
+        self.runtime.get(name).or_else(|| self.names.get(name).map(|n| &self.fields[*n]))
     }
 
     /// The analyzer for queries on a text field, if it does not use the
@@ -748,7 +802,7 @@ impl DocMapper {
         let inside = move |field: &&MappedField| {
             !field.sub_field && field.name.strip_prefix(name).is_some_and(|rest| rest.starts_with('.'))
         };
-        let object = self.mapped(name).is_none().then(|| self.fields.iter().filter(inside));
+        let object = self.mapped(name).is_none().then(|| self.all().filter(inside));
         self.mapped(name).into_iter().chain(object.into_iter().flatten())
     }
 
@@ -756,25 +810,20 @@ impl DocMapper {
     pub fn matching<'a>(&'a self, pattern: &'a str) -> impl Iterator<Item = &'a MappedField> {
         let named = self.mapped(pattern);
         let matching = move |field: &&MappedField| ruskdb_common::glob(pattern, &field.name);
-        let others = pattern.contains('*').then(|| self.fields.iter().filter(matching));
+        let others = pattern.contains('*').then(|| self.all().filter(matching));
         named.into_iter().chain(others.into_iter().flatten())
     }
 
-    /// Every mapped field, sub-fields included.
-    pub fn all(&self) -> &[MappedField] {
-        &self.fields
-    }
-
-    /// Every mapped field, sub-fields included, with its type and whether
-    /// it is a sub-field.
-    pub fn fields(&self) -> impl Iterator<Item = (&str, FieldType, bool)> {
-        self.fields.iter().map(|f| (f.name.as_str(), f.field_type, f.sub_field))
+    /// Every field there is, sub-fields included.
+    pub fn all(&self) -> impl Iterator<Item = &MappedField> {
+        let hidden = |field: &&MappedField| self.runtime.contains_key(&field.name);
+        self.fields.iter().filter(move |field| !hidden(field)).chain(self.runtime.values())
     }
 
     /// Every `text` field that is not a sub-field, the default targets of a
     /// `query_string`.
     pub fn text_fields(&self) -> Vec<Field> {
-        let text = self.fields.iter().filter(|f| f.field_type == FieldType::Text && !f.sub_field);
+        let text = self.all().filter(|f| f.field_type == FieldType::Text && !f.sub_field);
         text.filter(|f| f.indexed).map(|f| f.field).collect()
     }
 }

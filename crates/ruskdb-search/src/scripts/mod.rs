@@ -1,6 +1,7 @@
 //! Scripts in searches: compiled once for a request and an index, and run in
 //! an environment for each segment.
 
+mod computed;
 mod host;
 
 use std::cell::RefCell;
@@ -12,9 +13,12 @@ use std::sync::{Arc, Weak};
 
 use ruskdb_common::Problem;
 use ruskdb_script::{Asked, Context, Env, Lang, Script, ScriptError};
+use ruskdb_split::FieldScript;
 use tantivy::index::SegmentId;
 use tantivy::{DocId, SegmentReader};
 
+use self::computed::Chain;
+pub(crate) use self::computed::{Computed, Reader, order};
 use self::host::Documents;
 pub(crate) use self::host::Fields;
 use crate::query::Occasion;
@@ -29,6 +33,8 @@ pub(crate) struct Ready(Arc<Inner>);
 struct Inner {
     asked: Asked,
     script: Script,
+    /// The runtime field it is for.
+    field: Option<Box<str>>,
     fields: Arc<Fields>,
     mishap: Mishap,
 }
@@ -63,12 +69,18 @@ impl Ready {
         let script = asked.compile(&occasion.scripts, context)?;
         let (fields, mishap) = (fields.clone(), occasion.mishap.clone());
         mishap.expect_scripts();
-        let ready = Self(Arc::new(Inner { asked, script, fields, mishap }));
+        let ready = Self(Arc::new(Inner { asked, script, field: None, fields, mishap }));
         if ready.script().lang() == Lang::Expression {
             // Names that mean nothing are found before any document is.
-            ready.env(None).link()?;
+            ready.env(None, Chain::default()).link()?;
         }
         Ok(ready)
+    }
+
+    /// The script of a runtime field, which has been compiled.
+    fn of_field(script: &FieldScript, name: &str, fields: &Arc<Fields>, mishap: &Mishap) -> Self {
+        let (asked, script, fields) = (script.asked.clone(), script.script.clone(), fields.clone());
+        Self(Arc::new(Inner { asked, script, field: Some(name.into()), fields, mishap: mishap.clone() }))
     }
 
     pub fn script(&self) -> &Script {
@@ -79,21 +91,28 @@ impl Ready {
         &self.0.mishap
     }
 
-    fn env(&self, segment: Option<SegmentReader>) -> Env {
-        let Inner { asked, script, fields, mishap } = &*self.0;
+    fn env(&self, segment: Option<SegmentReader>, chain: Chain) -> Env {
+        let Inner { asked, script, field, fields, mishap } = &*self.0;
         // Filters are the only ones that are not given it.
         let has_source = script.context() != Context::Filter;
-        let host = Documents::new(fields.clone(), segment, has_source, mishap.clone());
+        let host = Documents::new(fields.clone(), segment, has_source, mishap.clone(), chain);
         let mut env = script.env(&asked.params).cancelled_by(mishap.flag());
         env.bind(Rc::new(host));
+        if let Some(name) = field {
+            env.name_field(name);
+        }
         env
     }
 
     /// The script on the documents of a segment.
     pub fn on(&self, segment: &SegmentReader) -> Run {
+        self.run(segment, Chain::default())
+    }
+
+    fn run(&self, segment: &SegmentReader, chain: Chain) -> Run {
         let (ready, segment) = (self.clone(), segment.clone());
         let only = OF_INTEREST.with_borrow(|docs| docs.as_ref()?.get(&segment.segment_id()).cloned());
-        Run { ready, segment, only, pace: Pace::new(), id: Arc::new(()), place: 0 }
+        Run { ready, segment, chain, only, pace: Pace::new(), id: Arc::new(()), place: 0 }
     }
 }
 
@@ -141,6 +160,7 @@ thread_local! {
 pub(crate) struct Run {
     ready: Ready,
     segment: SegmentReader,
+    chain: Chain,
     /// The documents somebody wants to know about, if not all of them.
     only: Option<Arc<Vec<DocId>>>,
     pace: Pace,
@@ -157,6 +177,17 @@ impl Run {
         doc: DocId,
         run: impl FnOnce(&mut Env) -> Result<T, Box<ScriptError>>,
     ) -> Option<T> {
+        let result = self.attempt(doc, run)?;
+        result.map_err(|error| self.ready.mishap().set(Problem::from(error))).ok()
+    }
+
+    /// The same for somebody who does something about an error.
+    #[inline]
+    fn attempt<T>(
+        &mut self,
+        doc: DocId,
+        run: impl FnOnce(&mut Env) -> Result<T, Box<ScriptError>>,
+    ) -> Option<Result<T, Box<ScriptError>>> {
         self.pace.step(self.ready.mishap());
         if self.is_over() || self.only.as_ref().is_some_and(|only| only.binary_search(&doc).is_err()) {
             return None;
@@ -164,12 +195,12 @@ impl Run {
         // Taken out while it runs: a script may lead to another one.
         let mut env = match self.take() {
             Some(env) => env,
-            None => Box::new(self.ready.env(Some(self.segment.clone()))),
+            None => Box::new(self.ready.env(Some(self.segment.clone()), self.chain.clone())),
         };
         env.set_doc(doc);
         let result = run(&mut env);
         self.put(env);
-        result.map_err(|error| self.ready.mishap().set(Problem::from(error))).ok()
+        Some(result)
     }
 
     /// Whether the work on the request has come to an end.

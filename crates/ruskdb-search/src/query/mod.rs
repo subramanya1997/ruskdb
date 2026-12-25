@@ -243,7 +243,7 @@ impl QueryBuilder {
         let items = match spec {
             None | Some(Value::Null) => {
                 let is_text = |field: &&MappedField| field.field_type == FieldType::Text && !field.sub_field;
-                let top_level_text = self.mapper.all().iter().filter(is_text);
+                let top_level_text = self.mapper.all().filter(is_text);
                 return Ok(top_level_text.map(|field| (field.name.clone(), 1.0)).collect());
             }
             Some(Value::Array(items)) => &items[..],
@@ -275,7 +275,7 @@ impl QueryBuilder {
                 }
             };
             if pattern.contains('*') {
-                let fields = self.mapper.all().iter().filter(|field| glob_matches(pattern, &field.name));
+                let fields = self.mapper.all().filter(|field| glob_matches(pattern, &field.name));
                 fields.filter(|field| is_searched_by_pattern(field)).for_each(|field| add(&field.name));
             } else if self.mapper.field(pattern).is_some() {
                 add(pattern);

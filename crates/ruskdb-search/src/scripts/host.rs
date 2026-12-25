@@ -7,9 +7,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use ruskdb_common::{Error, FieldType, Kind, Problem};
-use ruskdb_script::{Column, FieldKind, Host, Values};
+use ruskdb_script::{Column, FieldKind, Host, Refusal, Values};
 use ruskdb_split::{
-    DocMapper, ID_FIELD, IGNORED_FIELD, MappedField, ROUTING_FIELD, ip_text, read_error, to_half,
+    DocMapper, ID_FIELD, IGNORED_FIELD, MappedField, ROUTING_FIELD, Scalar, ip_text, read_error, to_half,
 };
 use serde_json::Value;
 use tantivy::columnar::StrColumn;
@@ -17,6 +17,7 @@ use tantivy::schema::Value as _;
 use tantivy::store::StoreReader;
 use tantivy::{DateTime, DocId, SegmentReader, TantivyDocument};
 
+use super::computed::{Chain, Reader};
 use crate::fetch::{Held as Stored, Values as Opened, stored_values};
 use crate::query::mishap::Mishap;
 use crate::ranking::Held;
@@ -105,6 +106,8 @@ struct Named {
     /// Opened once a value is asked for.
     column: OnceCell<Opened>,
     words: RefCell<HashMap<u64, Rc<str>>>,
+    /// Makes the values if they are in no column.
+    computed: Option<RefCell<Reader>>,
 }
 
 pub(super) struct Documents {
@@ -114,6 +117,8 @@ pub(super) struct Documents {
     /// Whether `params._source` is there.
     has_source: bool,
     mishap: Mishap,
+    /// Whom the script runs for.
+    chain: Chain,
     named: RefCell<Vec<Rc<Named>>>,
     store: OnceCell<StoreReader>,
 }
@@ -146,15 +151,30 @@ fn each_once<T: Ord>(values: impl Iterator<Item = T>, mut push: impl FnMut(&T)) 
     );
 }
 
+/// The value of a runtime field as scripts see it.
+fn push(value: &Scalar, out: &mut Values) {
+    match value {
+        Scalar::Text(text) => out.push_str(text),
+        Scalar::Long(n) => out.push_long(*n),
+        Scalar::UnsignedLong(n) => out.push_long(*n as i64),
+        Scalar::Double(n) => out.push_double(*n),
+        Scalar::Boolean(flag) => out.push_bool(*flag),
+        Scalar::Date(nanos) => out.push_long(nanos.div_euclid(1_000_000)),
+        Scalar::Ip(ip) => out.push_str(&ip_text(*ip)),
+        Scalar::Binary(bytes) => out.push_bytes(bytes),
+    }
+}
+
 impl Documents {
     pub fn new(
         fields: Arc<Fields>,
         segment: Option<SegmentReader>,
         has_source: bool,
         mishap: Mishap,
+        chain: Chain,
     ) -> Self {
         let (named, store) = (RefCell::default(), OnceCell::new());
-        Self { fields, segment, has_source, mishap, named, store }
+        Self { fields, segment, has_source, mishap, chain, named, store }
     }
 
     /// What cannot be read is not the fault of the script.
@@ -178,6 +198,18 @@ impl Documents {
             None => Opened::None,
         };
         Ok(named.column.get_or_init(|| column))
+    }
+
+    /// What makes the values of a runtime field.
+    fn computed(&self, name: &str) -> Result<Option<RefCell<Reader>>, String> {
+        let (Some(segment), Some(field)) = (&self.segment, self.fields.mapper.mapped(name)) else {
+            return Ok(None);
+        };
+        if field.runtime.is_none() {
+            return Ok(None);
+        }
+        let chain = self.chain.to(name)?;
+        Ok(Some(RefCell::new(Reader::new(&self.fields, field, segment, &self.mishap, chain))))
     }
 
     fn document(&self, doc: DocId) -> Result<Option<TantivyDocument>, String> {
@@ -218,15 +250,22 @@ impl Host for Documents {
             return Ok(Some(Column { id, kind: all[id].kind }));
         }
         let Some((held, kind)) = self.fields.find(name)? else { return Ok(None) };
+        let computed = self.computed(name)?;
         let (column, words) = (OnceCell::new(), RefCell::default());
-        all.push(Rc::new(Named { name: name.into(), held, kind, column, words }));
+        all.push(Rc::new(Named { name: name.into(), held, kind, column, words, computed }));
         Ok(Some(Column { id: all.len() - 1, kind }))
     }
 
-    fn read(&self, column: usize, doc: DocId, out: &mut Values) -> Result<(), String> {
+    fn read(&self, column: usize, doc: DocId, out: &mut Values) -> Result<(), Refusal> {
         let named = self.named.borrow()[column].clone();
         if &*named.name == "_index" {
             out.push_str(&self.fields.index);
+            return Ok(());
+        }
+        if let Some(computed) = &named.computed {
+            let values = computed.borrow_mut().attempt(doc);
+            let over = || Err(Refusal::Because("the work on the request is over".into()));
+            values.unwrap_or_else(over)?.iter().for_each(|value| push(value, out));
             return Ok(());
         }
         match self.opened(&named)? {
