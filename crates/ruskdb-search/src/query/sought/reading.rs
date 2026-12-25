@@ -20,12 +20,13 @@ use crate::query::intervals::Intervals;
 use crate::query::kinds::ColumnPattern;
 use crate::query::pattern::PatternQuery;
 use crate::query::phrases::{Phrase, Place};
-use crate::query::positions::{PositionalQuery, Wanted};
+use crate::query::positions::{PositionalQuery, Shape, Wanted};
 use crate::query::same_word::SameWordQuery;
 use crate::query::scripts::ScriptScoreQuery;
 use crate::query::shingles::{ShingledPhrase, ShingledQuery, ShingledWord};
 use crate::query::similarity::FieldQuery;
 use crate::query::telling::{Bare, BegunQuery, BestOf, Boosted, Named};
+use crate::query::typed_shingles::Shingles;
 use crate::term::CachedTermQuery;
 
 pub(super) struct Making<'a> {
@@ -128,6 +129,13 @@ impl<'a> Making<'a> {
         if let Some(bare) = query.downcast_ref::<Bare>() {
             return self.inside(bare.level, |making| making.node(&*bare.inner, None, weight, known));
         }
+        if let Some(shingles) = query.downcast_ref::<PositionalQuery<Shingles>>().map(PositionalQuery::shape)
+        {
+            return match self.shingles(shingles, named.is_some(), weight, known) {
+                Some(node) => node,
+                None => self.elsewhere(query, known),
+            };
+        }
         if query.is::<AllQuery>() {
             return Node::Always;
         }
@@ -137,6 +145,32 @@ impl<'a> Making<'a> {
         match self.looks(query, named.is_some()).filter(|looks| !self.is_apart(looks)) {
             Some(looks) => self.leaf(looks, weight),
             None => self.elsewhere(query, known),
+        }
+    }
+
+    /// Every run of words that a query for shingles finds.
+    fn shingles(&mut self, shingles: &Shingles, named: bool, weight: f32, known: bool) -> Option<Node> {
+        if !self.is_on(shingles.field()?, named) {
+            return None;
+        }
+        let (runs, slop) = shingles.runs();
+        let mut out = Several { known, least: 1, ..Several::default() };
+        for run in runs {
+            let looks = match &run[..] {
+                [(_, only)] => Looks::Word(self.test(only)),
+                _ => {
+                    let places = run.into_iter().map(|(at, word)| (at as i64, self.test(word)));
+                    Looks::Phrase(places.collect(), i64::from(slop))
+                }
+            };
+            if !self.is_apart(&looks) {
+                out.any.push(self.leaf(looks, weight));
+            }
+        }
+        match out.any.len() {
+            0 => None,
+            1 => out.any.pop(),
+            _ => Some(Node::Several(out)),
         }
     }
 
