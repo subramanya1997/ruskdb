@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use futures::StreamExt;
 use parking_lot::RwLock;
-use ruskdb_common::{Error, IndexConfig, Result, validate_index_name};
+use ruskdb_common::{Error, IndexConfig, Result, index_folder, index_in_folder, validate_index_name};
 use ruskdb_storage::{ObjectInfo, Storage};
 use serde::{Deserialize, Serialize};
 
@@ -311,11 +311,11 @@ pub fn now_ms() -> u64 {
 }
 
 pub fn split_key(index: &str, split_id: &str) -> String {
-    format!("indexes/{index}/splits/{split_id}.split")
+    format!("indexes/{}/splits/{split_id}.split", index_folder(index))
 }
 
 pub fn deletes_key(index: &str, deletes_id: &str) -> String {
-    format!("indexes/{index}/deletes/{deletes_id}.del")
+    format!("indexes/{}/deletes/{deletes_id}.del", index_folder(index))
 }
 
 /// The error for losing to other writers every time.
@@ -335,11 +335,11 @@ fn known_name(index: &str) -> Result<()> {
 }
 
 fn manifest_prefix(index: &str) -> String {
-    format!("indexes/{index}/manifest")
+    format!("indexes/{}/manifest", index_folder(index))
 }
 
 fn manifest_key(index: &str, version: u64) -> String {
-    format!("indexes/{index}/manifest/{version:020}.json")
+    format!("indexes/{}/manifest/{version:020}.json", index_folder(index))
 }
 
 struct Cached {
@@ -580,7 +580,7 @@ impl Metastore {
     async fn data_objects(&self, index: &str) -> Result<Vec<String>> {
         let mut keys = Vec::new();
         for kind in ["splits", "deletes"] {
-            let objects = self.storage.list(&format!("indexes/{index}/{kind}"), None).await?;
+            let objects = self.storage.list(&format!("indexes/{}/{kind}", index_folder(index)), None).await?;
             keys.extend(objects.into_iter().map(|object| object.path));
         }
         Ok(keys)
@@ -668,7 +668,7 @@ impl Metastore {
         known_name(index)?;
         // Listed before looking at the manifest: if the index is still
         // deleted after the listing, nothing in it can belong to a new one.
-        let objects = self.storage.list(&format!("indexes/{index}"), None).await?;
+        let objects = self.storage.list(&format!("indexes/{}", index_folder(index)), None).await?;
         let Some(newest) = self.newest(index, None).await? else { return Ok(0) };
         let deleted_for = Duration::from_millis(now_ms().saturating_sub(newest.deleted_at_ms));
         if !newest.deleted || deleted_for < grace {
@@ -689,8 +689,8 @@ impl Metastore {
 
     /// Names that have, or have had, an index.
     pub async fn list_names(&self) -> Result<Vec<String>> {
-        let mut names = self.storage.list_dirs("indexes").await?;
-        names.retain(|name| known_name(name).is_ok());
+        let folders = self.storage.list_dirs("indexes").await?;
+        let mut names: Vec<String> = folders.iter().filter_map(|folder| index_in_folder(folder)).collect();
         names.sort();
         Ok(names)
     }
@@ -1090,6 +1090,12 @@ mod tests {
         }
         assert_eq!(store.refresh("logs").await.unwrap().version, 1);
         assert_eq!(storage.list("indexes", None).await.unwrap().len(), 1);
+
+        // Any other name is found again under itself.
+        store.create_index(config("log-中=2f")).await.unwrap();
+        assert_eq!(store.list_indexes().await.unwrap(), ["log-中=2f", "logs"]);
+        store.delete_index("log-中=2f").await.unwrap();
+        assert_eq!(store.list_indexes().await.unwrap(), ["logs"]);
     }
 
     #[test]

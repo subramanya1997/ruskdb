@@ -405,7 +405,11 @@ mod tests {
 
         // What is unchanged is not even parsed again.
         let words = b.read::<Words>(LONG).await.unwrap();
-        a.update(|limits: &mut Limits| Ok(limits.most = Some(3))).await.unwrap();
+        let raise = |limits: &mut Limits| {
+            limits.most = Some(3);
+            Ok(())
+        };
+        a.update(raise).await.unwrap();
         b.refresh().await.unwrap();
         assert_eq!(b.read::<Limits>(LONG).await.unwrap().most, Some(3));
         assert!(Arc::ptr_eq(&words, &b.read::<Words>(LONG).await.unwrap()));
@@ -446,7 +450,11 @@ mod tests {
         assert_eq!(registry.read::<Words>(LONG).await.unwrap().0["x"], 1);
 
         storage.put(&key(6), Bytes::from_static(br#"{"format":2}"#)).await.unwrap();
-        let refused = registry.update(|words: &mut Words| Ok(words.0.clear())).await;
+        let clear = |words: &mut Words| {
+            words.0.clear();
+            Ok(())
+        };
+        let refused = registry.update(clear).await;
         assert!(refused.unwrap_err().to_string().contains("newer version"));
     }
 

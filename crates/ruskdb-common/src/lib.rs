@@ -6,7 +6,9 @@ mod error;
 mod kind;
 mod mapping;
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
+use std::fmt::Write;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -187,9 +189,48 @@ impl IndexConfig {
     }
 }
 
+/// As much as file systems let a folder have.
+const LONGEST_FOLDER: usize = 255;
+
+/// The folder that holds the files of an index, in the bucket and on disk.
+/// Letters, digits, `-`, `_` and `.` stand for themselves and every other
+/// byte is written as `=` and two hexadecimal digits. Two names never get the
+/// same folder, not even where case or Unicode normalization make no
+/// difference.
+pub fn index_folder(name: &str) -> Cow<'_, str> {
+    let is_plain = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.');
+    if name.bytes().all(is_plain) {
+        return Cow::Borrowed(name);
+    }
+    let mut out = String::with_capacity(name.len() * 3);
+    for b in name.bytes() {
+        match is_plain(b) {
+            true => out.push(b.into()),
+            false => {
+                let _ = write!(out, "={b:02x}");
+            }
+        }
+    }
+    Cow::Owned(out)
+}
+
+/// The index whose files are in a folder, if it is one of an index.
+pub fn index_in_folder(folder: &str) -> Option<String> {
+    let mut bytes = Vec::with_capacity(folder.len());
+    let mut parts = folder.split('=');
+    bytes.extend_from_slice(parts.next()?.as_bytes());
+    for part in parts {
+        let digits = part.get(..2)?;
+        bytes.push(u8::from_str_radix(digits, 16).ok()?);
+        bytes.extend_from_slice(&part.as_bytes()[2..]);
+    }
+    let name = String::from_utf8(bytes).ok()?;
+    // Only as it would have been written.
+    (index_folder(&name) == folder && validate_index_name(&name).is_ok()).then_some(name)
+}
+
 pub fn validate_index_name(name: &str) -> Result<()> {
     const REFUSED: &str = r#" "*,/<>?\|"#;
-    let is_plain = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.');
     let must = if name.is_empty() {
         "must not be empty".to_string()
     } else if name.chars().any(|c| REFUSED.contains(c)) {
@@ -205,9 +246,12 @@ pub fn validate_index_name(name: &str) -> Result<()> {
         "must not be '.' or '..'".into()
     } else if name.chars().any(char::is_uppercase) {
         "must be lowercase".into()
-    } else if name.starts_with('.') || !name.bytes().all(is_plain) {
-        // Stricter than Elasticsearch: it becomes part of paths and URLs.
-        "must be made of the letters a to z, digits, '-', '_' and '.', and not start with '.'".into()
+    } else if name.starts_with('.') || name.chars().any(char::is_control) {
+        // Stricter than Elasticsearch, where these names belong to the
+        // system.
+        "must not start with '.' or contain control characters".into()
+    } else if index_folder(name).len() > LONGEST_FOLDER {
+        format!("index name is too long, it takes more than {LONGEST_FOLDER} bytes to write in ASCII")
     } else {
         return Ok(());
     };
@@ -227,11 +271,43 @@ mod tests {
 
     #[test]
     fn index_names() {
-        for good in ["logs", "logs-2026.11.30", "a", "my_index1"] {
+        for (good, folder) in [
+            ("logs", "logs"),
+            ("logs-2026.11.30", "logs-2026.11.30"),
+            ("my_index1", "my_index1"),
+            ("test-中", "test-=e4=b8=ad"),
+            // The same to a reader and to some file systems.
+            ("\u{e9}", "=c3=a9"),
+            ("e\u{301}", "e=cc=81"),
+            ("a=2fb", "a=3d2fb"),
+            ("%2e%2e", "=252e=252e"),
+        ] {
             assert!(validate_index_name(good).is_ok(), "{good}");
+            assert_eq!(index_folder(good), folder);
+            assert_eq!(index_in_folder(folder).as_deref(), Some(good));
+        }
+        for other in ["", "..", "a=2Fb", "a=2fb", "a=61", "a=", "a=e4", "é", "Logs", "a=2", "a=+f", "=2e=2e"]
+        {
+            assert_eq!(index_in_folder(other), None, "{other}");
         }
         let too_long = "a".repeat(256);
-        for bad in ["", "Logs", "_logs", "-logs", ".logs", "lo gs", "logs/x", "logs*", too_long.as_str()] {
+        let too_long_in_ascii = "中".repeat(29);
+        for bad in [
+            "",
+            "Logs",
+            "É",
+            "_logs",
+            "-logs",
+            ".logs",
+            "..",
+            "lo gs",
+            "logs/x",
+            "logs*",
+            "lo\0gs",
+            "a:b",
+            &too_long,
+            &too_long_in_ascii,
+        ] {
             assert!(
                 validate_index_name(bad).unwrap_err().to_string().starts_with("Invalid index name"),
                 "{bad}"
