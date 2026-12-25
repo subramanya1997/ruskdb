@@ -50,6 +50,8 @@ pub struct MappedField {
     pub field: Field,
     /// The name of the field that adds the values: another's, if shared.
     pub stored_as: String,
+    /// For ranges: the column of the upper ends. `field` has the lower ones.
+    pub(crate) upper: Option<Field>,
     /// Whether its values can be looked up.
     pub indexed: bool,
     /// Whether each document's values can be read from a column.
@@ -251,10 +253,25 @@ pub(crate) fn reading(config: &IndexConfig, name: &str, mapping: &FieldMapping) 
         (Kind::ScaledFloat, None) => return Err(Error::invalid("Field [scaling_factor] is required")),
         _ => 1.0,
     };
+    let coerce = flag(config, mapping, "coerce", true);
+    let ends = mapping.kind.ends().and_then(|kind| {
+        let (field_type, format) = (kind.field_type()?, format.clone());
+        Some(Box::new(Reading {
+            kind,
+            field_type,
+            coerce,
+            scaling_factor,
+            lenient: false,
+            date_unit: None,
+            format,
+            ends: None,
+        }))
+    });
     Ok(Reading {
         kind: mapping.kind,
         field_type,
-        coerce: flag(config, mapping, "coerce", true),
+        coerce,
+        ends,
         scaling_factor,
         lenient: !grows,
         date_unit: (!grows).then(|| {
@@ -363,6 +380,7 @@ impl Fields<'_> {
         if let Some(key) = key {
             self.shared.entry(key).or_insert(self.fields.len());
         }
+        let upper = (field_type == FieldType::Range).then(|| self.column_of_ends(&upper_ends(name), mapping));
         let above = || setting(self.config, "ignore_above");
         let limit = mapping.options.get("ignore_above").cloned().or_else(above);
         // The normalizer that is built in only changes the case.
@@ -378,6 +396,7 @@ impl Fields<'_> {
             field_type,
             field,
             stored_as,
+            upper,
             indexed,
             fast,
             kept: !fast && (indexed || mapping.flag("store", false)),
@@ -502,8 +521,31 @@ impl Fields<'_> {
                 let options = BytesOptions::default();
                 self.builder.add_bytes_field(name, if fast { options.set_fast() } else { options })
             }
+            FieldType::Range => self.column_of_ends(name, mapping),
         })
     }
+
+    /// The column that has one of the ends of each range. Ranges are looked
+    /// up there too, so it is there for either.
+    fn column_of_ends(&mut self, name: &str, mapping: &FieldMapping) -> Field {
+        let used = mapping.flag("index", true) || mapping.flag("doc_values", true);
+        match mapping.kind {
+            Kind::IpRange => {
+                let options = IpAddrOptions::default();
+                self.builder.add_ip_addr_field(name, if used { options.set_fast() } else { options })
+            }
+            _ => {
+                let options = NumericOptions::default();
+                self.builder.add_i64_field(name, if used { options | FAST } else { options })
+            }
+        }
+    }
+}
+
+/// The column of the upper ends of the ranges in the field `name`. No field
+/// can be called so, as none has an empty part in its name.
+pub fn upper_ends(name: &str) -> String {
+    format!("{name}..to")
 }
 
 fn norms(mapping: &FieldMapping) -> bool {

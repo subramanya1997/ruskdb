@@ -3,15 +3,16 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use parking_lot::Mutex;
-use ruskdb_common::{Error, Result};
+use ruskdb_common::{Error, Problem, Result};
 use ruskdb_split::{DocIds, FieldVectors, Magnitudes};
 use tantivy::directory::OwnedBytes;
 use tantivy::query::{EmptyScorer, EnableScoring, Explanation, Query, Scorer, Weight};
 use tantivy::{DocId, DocSet, Score, Searcher, SegmentReader, TERMINATED, TantivyError};
 
 use super::{Nearest, Sought, scan};
+use crate::query::mishap::Mishap;
 use crate::query::no_match;
+use crate::turn::Pace;
 
 /// The documents that have been found to be nearest.
 #[derive(Debug, Clone)]
@@ -70,26 +71,11 @@ impl Scorer for NearestScorer {
     }
 }
 
-/// What went wrong while a query ran, where it had no way to say so. Whoever
-/// runs it has to ask.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct Trouble(Arc<Mutex<Option<Error>>>);
-
-impl Trouble {
-    fn tell(&self, error: Error) {
-        self.0.lock().get_or_insert(error);
-    }
-
-    pub fn check(&self) -> Result<()> {
-        self.0.lock().take().map_or(Ok(()), Err)
-    }
-}
-
 /// Every document that has a vector, with how near it is.
 #[derive(Debug, Clone)]
 pub(crate) struct VectorQuery {
     pub sought: Sought,
-    pub trouble: Trouble,
+    pub mishap: Mishap,
 }
 
 impl Query for VectorQuery {
@@ -112,7 +98,7 @@ fn in_tantivy(error: Error) -> TantivyError {
 
 impl Weight for VectorWeight {
     fn scorer(&self, reader: &SegmentReader, boost: Score) -> tantivy::Result<Box<dyn Scorer>> {
-        let VectorQuery { sought, trouble } = &self.query;
+        let VectorQuery { sought, mishap } = &self.query;
         let directory = self.searcher.index().directory();
         let Some(field) = scan::open(directory, reader, sought).map_err(in_tantivy)? else {
             return Ok(Box::new(EmptyScorer));
@@ -122,7 +108,8 @@ impl Weight for VectorWeight {
             field,
             docs,
             sought: sought.clone(),
-            trouble: trouble.clone(),
+            mishap: mishap.clone(),
+            pace: Pace::new(),
             boost,
             at: 0,
             doc: TERMINATED,
@@ -161,7 +148,8 @@ struct VectorScorer {
     field: FieldVectors,
     docs: DocIds,
     sought: Sought,
-    trouble: Trouble,
+    mishap: Mishap,
+    pace: Pace,
     boost: Score,
     /// The number of the vector this is at, the document that has it, and
     /// its score once somebody has asked.
@@ -176,6 +164,11 @@ impl VectorScorer {
     fn settle(&mut self) -> DocId {
         self.score = None;
         while self.at < self.docs.len() {
+            self.pace.step(&self.mishap);
+            if self.mishap.is_set() {
+                self.at = self.docs.len();
+                break;
+            }
             let Some(least) = self.sought.least else { break };
             match self.compare() {
                 Ok(score) if score < least => self.at += 1,
@@ -183,14 +176,19 @@ impl VectorScorer {
                     self.score = Some(score);
                     break;
                 }
-                Err(error) => {
-                    self.trouble.tell(error);
-                    self.at = self.docs.len();
-                }
+                Err(error) => self.fail(error),
             }
         }
         self.doc = if self.at < self.docs.len() { self.docs.get(self.at) } else { TERMINATED };
         self.doc
+    }
+
+    /// What cannot be read ends the search.
+    fn fail(&self, error: Error) {
+        self.mishap.set(match error {
+            Error::Problem(problem) => *problem,
+            error => Problem::new(500, "exception", error.to_string()),
+        });
     }
 
     fn compare(&mut self) -> Result<Score> {
@@ -242,7 +240,7 @@ impl Scorer for VectorScorer {
     fn score(&mut self) -> Score {
         if self.score.is_none() && self.doc != TERMINATED {
             let score = self.compare().unwrap_or_else(|error| {
-                self.trouble.tell(error);
+                self.fail(error);
                 0.0
             });
             self.score = Some(score);

@@ -21,7 +21,7 @@ use tantivy::index::SegmentId;
 use tantivy::{DocId, Score};
 
 pub(crate) use parse::{ExactClause, Lookup, asks_lookup, lookups};
-pub(crate) use query::{NearestQuery, Trouble, VectorQuery};
+pub(crate) use query::{NearestQuery, VectorQuery};
 pub(crate) use scan::{Best, Found, Unit};
 pub(crate) use sought::{Sought, refused};
 
@@ -76,16 +76,12 @@ impl Nearest {
 
 /// What has been found out about the `knn` clauses of a request by the time
 /// its query is built.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(crate) struct Findings {
     /// How many hits the request wants, which is what clauses go for that do
     /// not say it themselves.
     pub size: usize,
     pub found: Vec<(Knn, Arc<Nearest>)>,
-    /// Where a query leaves word of what went wrong while it ran.
-    pub trouble: Trouble,
-    /// Not everything was looked at.
-    pub timed_out: bool,
 }
 
 impl Findings {

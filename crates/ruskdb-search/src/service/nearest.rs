@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::AtomicUsize;
 use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
@@ -17,10 +17,13 @@ use tantivy::query::Query;
 use super::failures::Stop;
 use super::gather::overlaps;
 use super::{Moment, OpenSplit, Part, QueryContext, Scope, SearchService, join_err};
-use crate::knn::{self, Best, Findings, Found, Given, Knn, Lookup, Nearest, Sought, Trouble, Unit};
-use crate::query::{Built, in_filter, narrowed};
-use crate::request::{SearchRequest, SourceFilter};
+use crate::knn::{self, Best, Findings, Found, Given, Knn, Lookup, Nearest, Sought, Unit};
+use crate::limits;
+use crate::query::mishap::{Abandoned, Mishap};
+use crate::query::{Built, Clauses, Occasion, calls_stored_scripts, in_filter, narrowed};
+use crate::request::{Rescore, SearchRequest, SourceFilter};
 use crate::response::Hit;
+use crate::turn;
 
 /// Bytes of vectors compared in one turn at a core, or read from the bucket
 /// at once.
@@ -34,7 +37,7 @@ const MAX_FOUND: usize = 1_000_000;
 const MAX_LOOKUPS: usize = 100;
 
 /// What the `knn` sections of a request have found in one index.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Sections {
     pub found: Vec<Arc<Nearest>>,
     pub timed_out: bool,
@@ -45,10 +48,10 @@ pub(super) struct Hunt<'a> {
     pub service: &'a SearchService,
     pub part: &'a Part,
     pub ctx: &'a Arc<QueryContext>,
-    pub now: i128,
+    /// Knows nothing about `knn` clauses yet.
+    pub occasion: &'a Occasion,
     /// How many hits the request wants.
     pub size: usize,
-    pub deadline: Option<Instant>,
 }
 
 /// The nearest of an index, and the segments their numbers stand for.
@@ -70,32 +73,44 @@ impl Hits {
 struct Filter {
     query: Option<Box<dyn Query>>,
     bounds: (Option<i64>, Option<i64>),
-    /// Where its clauses tell what they could not read.
-    troubles: Vec<Trouble>,
 }
 
 impl Hunt<'_> {
-    /// Finds what the `knn` clauses in these queries are about. There may be
-    /// more of them in the filter of each.
-    pub fn known<'a>(&'a self, queries: &'a [&'a Value]) -> BoxFuture<'a, Result<Findings, Stop>> {
+    /// Finds what the `knn` clauses in these queries are about, and returns
+    /// what they can be built with. There may be more such clauses in the
+    /// filter of each.
+    pub fn known<'a>(&'a self, queries: &'a [&'a Value]) -> BoxFuture<'a, Result<Occasion, Stop>> {
         async move {
             let mut known = Findings { size: self.size, ..Findings::default() };
             for dsl in queries.iter().filter(|dsl| knn::mentions(dsl)) {
-                let needed = self.ctx.builder.nearest_needed(dsl, self.now).map_err(Stop::of_query)?;
+                let listed = Arc::default();
+                let nearest = Clauses::Listed(Arc::clone(&listed));
+                self.built(dsl, &Occasion { nearest, ..self.occasion.clone() }).await?;
+                let needed = std::mem::take(&mut *listed.lock());
                 for knn in needed {
                     if known.nearest(&knn).is_some() {
                         continue;
                     }
                     let wanted = known.wanted(&knn).map_err(Stop::of_query)?;
                     let hits = self.nearest(&knn, wanted).await?;
-                    known.timed_out |= hits.timed_out;
                     let nearest = hits.nearest(hits.found.iter().copied());
                     known.found.push((knn, Arc::new(nearest)));
                 }
             }
-            Ok(known)
+            Ok(Occasion { nearest: Clauses::Known(Arc::new(known)), ..self.occasion.clone() })
         }
         .boxed()
+    }
+
+    async fn built(&self, dsl: &Value, occasion: &Occasion) -> Result<Built, Stop> {
+        if !limits::takes_a_while(dsl) {
+            return self.ctx.builder.build_on(dsl, occasion).map_err(Stop::of_query);
+        }
+        // Among themselves they queue; other searches go ahead.
+        let _turn = self.service.inner.slow_builds.acquire().await.map_err(Error::internal)?;
+        let (ctx, dsl, occasion) = (self.ctx.clone(), dsl.clone(), occasion.clone());
+        let built = tokio::task::spawn_blocking(move || ctx.builder.build_on(&dsl, &occasion));
+        built.await.map_err(join_err)?.map_err(Stop::of_query)
     }
 
     /// The documents that count: those that match the filters of a clause
@@ -103,7 +118,6 @@ impl Hunt<'_> {
     async fn filter(&self, knn: &Knn) -> Result<Filter, Stop> {
         let mut query: Option<Box<dyn Query>> = None;
         let mut both: Vec<Value> = Vec::new();
-        let mut troubles = Vec::new();
         for (filters, own) in [
             (&knn.filter[..], true),
             (self.part.filter.as_deref().map_or(&[][..], std::slice::from_ref), false),
@@ -112,16 +126,15 @@ impl Hunt<'_> {
                 continue;
             }
             let dsl = json!({ "bool": { "filter": filters } });
-            let known = match own {
+            let occasion = match own {
                 true => self.known(&filters.iter().collect::<Vec<_>>()).await?,
-                false => Findings::default(),
+                false => self.occasion.clone(),
             };
-            troubles.push(known.trouble.clone());
-            let built = self.service.built(self.ctx, &dsl, self.now, Arc::new(known)).await;
-            let Built { query: built, .. } = built.map_err(|stop| match stop {
-                Stop::Request(error) if own => Stop::Request(in_filter(error)),
-                stop => stop,
-            })?;
+            let Built { query: built, .. } =
+                self.built(&dsl, &occasion).await.map_err(|stop| match stop {
+                    Stop::Request(error) if own => Stop::Request(in_filter(error)),
+                    stop => stop,
+                })?;
             query = Some(match query {
                 Some(query) => narrowed(query, built),
                 None => built,
@@ -130,16 +143,17 @@ impl Hunt<'_> {
         }
         let bounds = match &self.ctx.config.timestamp_field {
             Some(field) if !both.is_empty() => {
-                self.ctx.builder.time_bounds(&json!({ "bool": { "filter": both } }), field, self.now)
+                let both = json!({ "bool": { "filter": both } });
+                self.ctx.builder.time_bounds(&both, field, self.occasion.now)
             }
             _ => (None, None),
         };
-        Ok(Filter { query, bounds, troubles })
+        Ok(Filter { query, bounds })
     }
 
     /// The `wanted` documents of the index that are nearest, the best first.
     async fn nearest(&self, knn: &Knn, wanted: usize) -> Result<Hits, Stop> {
-        let Self { service, part, ctx, .. } = self;
+        let Self { service, part, ctx, occasion: Occasion { mishap, .. }, .. } = self;
         let manifest = &part.manifest;
         let sought = ctx.builder.sought(knn).map_err(Stop::of_query)?;
         let filter = self.filter(knn).await?;
@@ -156,8 +170,7 @@ impl Hunt<'_> {
             sought,
             filter: filter.query,
             wanted,
-            deadline: self.deadline,
-            timed_out: AtomicBool::new(false),
+            mishap: mishap.clone(),
         });
         let concurrency = service.inner.config.split_concurrency.max(1);
         let mut splits: Vec<(u32, SplitMeta)> = (0..).zip(manifest.splits.iter().cloned()).collect();
@@ -176,7 +189,7 @@ impl Hunt<'_> {
             found.into_iter().for_each(|found| best.push(found));
             units.extend(rest);
         }
-        filter.troubles.iter().try_for_each(Trouble::check)?;
+        mishap.check().map_err(Stop::Index)?;
         let (local, remote): (Vec<_>, Vec<_>) = units.into_iter().partition(|(is_local, _)| *is_local);
         for (units, concurrency) in [(local, concurrency), (remote, REMOTE_UNITS)] {
             let mut compared = futures::stream::iter(units)
@@ -186,7 +199,7 @@ impl Hunt<'_> {
                 found.into_iter().for_each(|found| best.push(found));
             }
         }
-        Ok(Hits { found: best.into_sorted(), segments, timed_out: chase.timed_out.load(Relaxed) })
+        Ok(Hits { found: best.into_sorted(), segments, timed_out: mishap.is_set() })
     }
 }
 
@@ -198,8 +211,7 @@ struct Chase {
     sought: Sought,
     filter: Option<Box<dyn Query>>,
     wanted: usize,
-    deadline: Option<Instant>,
-    timed_out: AtomicBool,
+    mishap: Mishap,
 }
 
 /// What there is to do about a split.
@@ -214,9 +226,8 @@ struct Opened {
 
 impl Chase {
     fn is_late(&self) -> bool {
-        let late = self.deadline.is_some_and(|deadline| Instant::now() >= deadline);
-        self.timed_out.fetch_or(late, Relaxed);
-        late
+        self.mishap.look_at(Instant::now());
+        self.mishap.is_set()
     }
 
     /// Finds out what there is to compare in a split, and does it if that is
@@ -228,9 +239,14 @@ impl Chase {
         let schema = self.ctx.builder.mapper().schema();
         let open: OpenSplit = self.service.reader(&self.index, split, schema, &AtomicUsize::new(0)).await?;
         let id = split.id.clone();
-        let _turn = self.service.inner.cores.acquire().await.map_err(Error::internal)?;
         let chase = self.clone();
-        tokio::task::spawn_blocking(move || {
+        let opened = self.service.compute(move || {
+            if chase.is_late() {
+                return Ok(Opened::default());
+            }
+            if chase.mishap.has_scripts() {
+                turn::may_take_long();
+            }
             let is_local = open.directory.is_local();
             let filter = chase.filter.as_deref();
             if let Some(filter) = filter {
@@ -248,30 +264,29 @@ impl Chase {
             let mut best = Best::new(chase.wanted);
             units.iter().try_for_each(|unit| unit.compare(&chase.sought, &mut best))?;
             Ok(Opened { segments, found: best.into_sorted(), rest: Vec::new() })
-        })
-        .await
-        .map_err(join_err)?
+        });
+        opened.await?
     }
 
     async fn compare(self: Arc<Self>, is_local: bool, unit: Unit) -> Result<Vec<Found>> {
-        // What has to be read first waits for the bucket, not for a core.
-        let inner = &self.service.inner;
-        let (core, remote) = match is_local {
-            true => (Some(inner.cores.acquire().await.map_err(Error::internal)?), None),
-            false => (None, Some(self.service.remote_turn().await?)),
-        };
-        if self.is_late() {
-            return Ok(Vec::new());
-        }
         let chase = self.clone();
-        let found = tokio::task::spawn_blocking(move || {
-            let _turn = remote;
+        let work = move || {
             let mut best = Best::new(chase.wanted);
-            unit.compare(&chase.sought, &mut best).map(|()| best.into_sorted())
+            if !chase.is_late() {
+                unit.compare(&chase.sought, &mut best)?;
+            }
+            Ok(best.into_sorted())
+        };
+        if is_local {
+            return self.service.compute(work).await?;
+        }
+        // What has to be read first waits for the bucket, not for a core.
+        let turn = self.service.remote_turn().await?;
+        let found = tokio::task::spawn_blocking(move || {
+            let _turn = turn;
+            work()
         });
-        let found = found.await.map_err(join_err)?;
-        drop(core);
-        found
+        found.await.map_err(join_err)?
     }
 }
 
@@ -283,12 +298,16 @@ impl SearchService {
         parts: &[Part],
         request: &SearchRequest,
         Moment { started, now, .. }: Moment<'_>,
-    ) -> Vec<Result<Sections, Stop>> {
+    ) -> Result<Vec<Result<Sections, Stop>>> {
         let empty = |part: &Part| match &part.gone {
             Some(gone) => Err(Stop::Index(gone.clone())),
             None => Ok(Sections::default()),
         };
         let mut out: Vec<Result<Sections, Stop>> = parts.iter().map(empty).collect();
+        let own = request.knn.iter().flat_map(|knn| &knn.filter);
+        let filters = own.chain(parts.iter().filter_map(|part| part.filter.as_deref()));
+        let may_call = !request.knn.is_empty() && { filters }.any(calls_stored_scripts);
+        let scripts = &self.scripts_if(may_call).await?;
         let deadline = request.timeout.map(|timeout| started + timeout);
         for knn in &request.knn {
             let k = knn.k.unwrap_or(request.size);
@@ -297,7 +316,10 @@ impl SearchService {
                     return Ok(Hits::default());
                 }
                 let ctx = &self.context(&part.manifest)?;
-                Hunt { service: self, part, ctx, now, size: request.nearest_size(), deadline }
+                let (scripts, mishap) = (scripts.clone(), Mishap::with_deadline(deadline));
+                let _work = Abandoned(mishap.clone());
+                let occasion = &Occasion { now, scripts, mishap, ..Occasion::default() };
+                Hunt { service: self, part, ctx, occasion, size: request.nearest_size() }
                     .nearest(knn, k)
                     .await
             });
@@ -330,7 +352,7 @@ impl SearchService {
                 }
             }
         }
-        out
+        Ok(out)
     }
 
     /// The request with the vectors in place that it wants to be taken from
@@ -345,7 +367,7 @@ impl SearchService {
             .knn
             .iter()
             .any(|knn| matches!(knn.vector, Given::Lookup(_)) || knn.filter.iter().any(knn::asks_lookup));
-        let in_rescore = request.rescore.iter().any(|pass| knn::asks_lookup(&pass.query));
+        let in_rescore = request.rescore.iter().filter_map(Rescore::query).any(knn::asks_lookup);
         if !in_sections && !in_rescore && !asks(&request.query) && !asks(&request.post_filter) {
             return Ok(None);
         }
@@ -358,7 +380,7 @@ impl SearchService {
         }
         let filters = request.knn.iter_mut().flat_map(|knn| &mut knn.filter);
         let queries = request.query.iter_mut().chain(&mut request.post_filter);
-        let passes = request.rescore.iter_mut().map(|pass| &mut pass.query);
+        let passes = request.rescore.iter_mut().filter_map(Rescore::query_mut);
         for dsl in filters.chain(queries).chain(passes) {
             self.fill_in(dsl, expand, &mut left).await?;
         }

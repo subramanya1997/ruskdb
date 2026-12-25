@@ -21,7 +21,7 @@ use super::scripts;
 use super::update_body::{UpdateBody, parse_update};
 use crate::Node;
 use crate::auth::MayCreate;
-use crate::streams::{Goal, check_write};
+use crate::streams::{Goal, admit};
 
 /// One parsed bulk action, or why it could not be accepted.
 struct Item {
@@ -140,6 +140,7 @@ fn parse_bulk(
     default_index: Option<&str>,
     source: Option<Source>,
     goal: Goal,
+    routing: Option<&String>,
 ) -> Result<Vec<Item>, Error> {
     let mut actions = Vec::new();
     let mut problems = Vec::new();
@@ -172,7 +173,7 @@ fn parse_bulk(
                 .ok_or_else(|| Error::invalid(format!("action on line {} has no document", number + 1)))?,
         };
         let option = |name: &str| match meta.get(name) {
-            None | Some(Value::Null) => None,
+            None | Some(Value::Null) => routing.filter(|_| name == "routing").cloned(),
             Some(Value::String(value)) => Some(value.clone()),
             Some(value) => Some(value.to_string()),
         };
@@ -246,7 +247,8 @@ async fn run_bulk(
         require_alias: strict_flag(params, "require_alias")?.unwrap_or(false),
         require_data_stream: strict_flag(params, "require_data_stream")?.unwrap_or(false),
     };
-    let mut actions = parse_bulk(body, default_index, Source::from_params(params)?, goal)?;
+    let mut actions =
+        parse_bulk(body, default_index, Source::from_params(params)?, goal, params.get("routing"))?;
     scripts::supply(node, actions.iter_mut().filter_map(|action| action.input.as_mut()?.as_mut().ok()))
         .await?;
 
@@ -266,15 +268,12 @@ async fn run_bulk(
         let creates = may_create.0 && docs.iter().any(|(_, doc)| doc.action != Action::Delete);
         match node.index_to_write(&name, goal, creates).await {
             Ok(to) => {
-                if let Some(within) = &to.within {
-                    docs.retain(|(position, doc)| {
-                        let refused = check_write(within, doc).err();
-                        outcomes[*position] = refused
-                            .as_ref()
-                            .map(|error| Written::failed(name.clone(), doc.id.clone(), error));
-                        refused.is_none()
-                    });
-                }
+                docs.retain_mut(|(position, doc)| {
+                    let refused = admit(&name, &to, doc).err();
+                    outcomes[*position] =
+                        refused.as_ref().map(|error| Written::failed(name.clone(), doc.id.clone(), error));
+                    refused.is_none()
+                });
                 if docs.is_empty() {
                     continue;
                 }

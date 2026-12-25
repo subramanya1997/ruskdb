@@ -13,6 +13,7 @@ mod update;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use parking_lot::Mutex;
@@ -195,6 +196,35 @@ pub struct ItemResult {
     /// there is an error.
     pub version: u64,
     pub seq_no: u64,
+}
+
+/// What else goes for a write.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Terms<'a> {
+    /// The index it is for, and no other that has got the same name since. It
+    /// may well have a document with the same id and the same numbers.
+    pub uuid: Option<&'a str>,
+    /// Other writes that it belongs to.
+    pub together: Option<&'a Together>,
+}
+
+/// Writes that are meant for one commit. It begins when the last of them has
+/// arrived, without waiting for others that may come within the interval. If
+/// one never arrives, the interval ends as usual.
+#[derive(Debug, Clone)]
+pub struct Together(Arc<AtomicUsize>);
+
+impl Together {
+    pub fn of(writes: usize) -> Self {
+        Self(Arc::new(AtomicUsize::new(writes)))
+    }
+
+    /// Called by the indexer for each as it arrives.
+    fn is_complete_with_this(&self) -> bool {
+        // One that has to start over is counted again.
+        let left = self.0.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| left.checked_sub(1));
+        left.is_ok_and(|left| left == 1)
+    }
 }
 
 /// Parsed, validated operations. Building this is the CPU-heavy part of
@@ -473,6 +503,15 @@ impl IngestService {
     /// Writes, deletes and updates documents, in any number, and returns what
     /// became of each once that is durable and visible to search.
     pub async fn write(&self, index: &str, docs: Vec<DocInput>) -> Result<Vec<ItemResult>> {
+        self.write_on(index, docs, Terms::default()).await
+    }
+
+    pub async fn write_on(
+        &self,
+        index: &str,
+        docs: Vec<DocInput>,
+        terms: Terms<'_>,
+    ) -> Result<Vec<ItemResult>> {
         // Looked up afresh before saying no: it may be allowed again.
         if let Some(known) = self.inner.metastore.cached(index).filter(|known| !known.deleted)
             && known.check(Access::Write).is_err()
@@ -481,7 +520,7 @@ impl IngestService {
         }
         let docs = Arc::new(docs);
         for last in (0..MAX_PREPARATIONS).rev().map(|left| left == 0) {
-            let (mapper, batch) = self.prepare(index, &docs).await?;
+            let (mapper, batch) = self.prepare(index, terms.uuid, &docs).await?;
             // Refused by the mapping, which may be that of an index deleted
             // and recreated through another node a moment ago.
             if !last && batch.num_valid() < docs.len() {
@@ -490,7 +529,7 @@ impl IngestService {
                     continue;
                 }
             }
-            match self.ingest(index, batch).await {
+            match self.carry_out(index, batch, terms.together).await {
                 Err(Error::Unavailable(_)) if !last && !Arc::ptr_eq(&self.mapper(index).await?, &mapper) => {}
                 result => return result,
             }
@@ -499,10 +538,11 @@ impl IngestService {
     }
 
     /// Prepares documents, after adding to the mapping what they bring that
-    /// is new.
+    /// is new. `meant` is the uuid of the only index they are for.
     async fn prepare(
         &self,
         index: &str,
+        meant: Option<&str>,
         docs: &Arc<Vec<DocInput>>,
     ) -> Result<(Arc<DocMapper>, PreparedBatch)> {
         let mut refused = Arc::new(HashMap::new());
@@ -510,6 +550,9 @@ impl IngestService {
             let handle = self.indexer(index).await?;
             let (uuid, mapper) = (handle.uuid.clone(), handle.mappers.now());
             drop(handle);
+            if meant.is_some_and(|meant| meant != uuid) {
+                return Err(Error::NotFound(format!("index [{index}]")));
+            }
             // Parsing and analysis are CPU-bound; keep them off the reactor.
             let batch = {
                 let (mapper, docs, refused) = (mapper.clone(), docs.clone(), refused.clone());
@@ -535,6 +578,15 @@ impl IngestService {
 
     /// Carries out a batch and returns once that is durable and searchable.
     pub async fn ingest(&self, index: &str, batch: PreparedBatch) -> Result<Vec<ItemResult>> {
+        self.carry_out(index, batch, None).await
+    }
+
+    async fn carry_out(
+        &self,
+        index: &str,
+        batch: PreparedBatch,
+        together: Option<&Together>,
+    ) -> Result<Vec<ItemResult>> {
         let PreparedBatch {
             mapper,
             inputs,
@@ -559,9 +611,17 @@ impl IngestService {
         }
         let (tx, uuid) = (handle.tx.clone(), handle.uuid.clone());
         drop(handle);
-        tx.send(indexer::Batch { mapper, operations, inputs, source_bytes, time_range, multi_valued, ack })
-            .await
-            .map_err(|_| Error::Internal(format!("indexer for [{index}] has stopped")))?;
+        let batch = indexer::Batch {
+            mapper,
+            operations,
+            inputs,
+            source_bytes,
+            time_range,
+            multi_valued,
+            together: together.cloned(),
+            ack,
+        };
+        tx.send(batch).await.map_err(|_| Error::Internal(format!("indexer for [{index}] has stopped")))?;
         drop(tx);
         let done =
             done.await.map_err(|_| Error::Internal(format!("indexer for [{index}] dropped the batch")))?;

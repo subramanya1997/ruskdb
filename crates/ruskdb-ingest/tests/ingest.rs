@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use ruskdb_common::Error;
-use ruskdb_ingest::{DocInput, PreparedBatch};
+use ruskdb_ingest::{DocInput, PreparedBatch, Terms, Together};
 use ruskdb_split::DocMapper;
 use ruskdb_testkit::{LogGenerator, TestCluster, logs_config};
 use serde_json::json;
@@ -171,6 +171,23 @@ async fn shutdown_flushes_pending_documents() {
     cluster.ingest.shutdown().await;
     assert_eq!(pending.await.unwrap().unwrap().len(), 30);
     assert_eq!(cluster.metastore.refresh("logs").await.unwrap().num_docs(), 30);
+}
+
+/// The interval is an hour, so nothing but the last of them begins it.
+#[tokio::test(flavor = "multi_thread")]
+async fn writes_that_belong_together_become_one_commit_at_once() {
+    let cluster = TestCluster::with(Default::default(), |c| c.commit_interval = Duration::from_secs(3600));
+    cluster.create_index(logs_config("logs")).await;
+    let before = cluster.metastore.refresh("logs").await.unwrap().version;
+    let together = Together::of(3);
+    let write = |n: usize| {
+        let docs = vec![DocInput { raw: format!("{{\"status\":{n}}}"), ..Default::default() }; n];
+        cluster.ingest.write_on("logs", docs, Terms { together: Some(&together), ..Default::default() })
+    };
+    let (one, two, three) = tokio::join!(write(1), write(2), write(3));
+    assert_eq!([one, two, three].map(|items| items.unwrap().len()), [1, 2, 3]);
+    let after = cluster.metastore.refresh("logs").await.unwrap();
+    assert_eq!((after.num_docs(), after.version), (6, before + 1));
 }
 
 #[tokio::test(flavor = "multi_thread")]

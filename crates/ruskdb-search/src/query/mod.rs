@@ -12,21 +12,26 @@ mod dates;
 mod full_text;
 mod intervals;
 mod kinds;
+pub(crate) mod mishap;
 mod options;
 pub(crate) mod pattern;
 mod phrases;
 mod positions;
+pub(crate) mod ranges;
 pub(crate) mod regexp;
+pub(crate) mod scripts;
 pub(crate) mod similarity;
 mod stretches;
 mod term_level;
 mod vectors;
+mod word_stats;
 
 use std::cell::{Cell, RefCell};
 use std::ops::Bound;
+use std::sync::Arc;
 
 use ruskdb_analysis::{Analyzer, Piece};
-use ruskdb_common::{Error, FieldType, IndexConfig, Part, Problem, Result};
+use ruskdb_common::{Error, FieldType, IndexConfig, Part, Problem, Result, StoredScripts};
 use ruskdb_split::{DocMapper, MappedField};
 use serde_json::{Map, Value};
 use tantivy::Term;
@@ -36,14 +41,15 @@ use tantivy::tokenizer::{TextAnalyzer, TokenizerManager};
 
 pub(crate) use self::constant::{everything_scored, narrowed, no_match};
 use self::kinds::is_searched_by_pattern;
+use self::mishap::Mishap;
 pub(crate) use self::options::{
     Fuzziness, ON_SHARDS, Options, illegal, not_yet, on_shard, scalar_text, unreadable,
 };
 use self::options::{token, unfit};
 pub(crate) use self::pattern::boosted;
-use self::vectors::Clauses;
-pub(crate) use self::vectors::in_filter;
-use crate::knn::{Findings, refused};
+pub(crate) use self::vectors::{Clauses, in_filter};
+use crate::knn::refused;
+use crate::scripts::Fields;
 
 /// Clauses in all of a query, and words a pattern may stand for where each
 /// is looked up on its own. Elasticsearch's limit depends on its memory.
@@ -58,7 +64,9 @@ const MAX_PATTERN_EFFORT: u64 = 2_000_000;
 
 /// Builds queries for one index. Cheap to share; build once per mapping.
 pub struct QueryBuilder {
-    mapper: DocMapper,
+    mapper: Arc<DocMapper>,
+    /// The same for scripts.
+    fields: Arc<Fields>,
     /// For text fields that name no analyzer of their own.
     analyzer: TextAnalyzer,
     settings: Settings,
@@ -171,20 +179,25 @@ pub(crate) struct Span {
 
 impl QueryBuilder {
     pub fn new(mapper: DocMapper) -> Self {
-        Self::with_settings(
-            mapper,
-            Settings { max_regex_length: 1000, max_terms_count: 65_536, takes_unmapped: true },
-        )
+        let settings = Settings { max_regex_length: 1000, max_terms_count: 65_536, takes_unmapped: true };
+        Self::with_settings(mapper, "", settings)
     }
 
     /// For an index as it is set up.
     pub fn for_index(config: &IndexConfig) -> Result<Self> {
-        Ok(Self::with_settings(DocMapper::new(config)?, Settings::of(config)))
+        Ok(Self::with_settings(DocMapper::new(config)?, &config.name, Settings::of(config)))
     }
 
-    fn with_settings(mapper: DocMapper, settings: Settings) -> Self {
+    fn with_settings(mapper: DocMapper, index: &str, settings: Settings) -> Self {
         let analyzer = mapper.tokenizers().get("default").expect("tantivy registers a default tokenizer");
-        Self { mapper, analyzer, settings }
+        let mapper = Arc::new(mapper);
+        let fields = Arc::new(Fields { mapper: mapper.clone(), index: index.into() });
+        Self { mapper, fields, analyzer, settings }
+    }
+
+    /// What scripts can name in the index.
+    pub(crate) fn fields(&self) -> &Arc<Fields> {
+        &self.fields
     }
 
     pub fn mapper(&self) -> &DocMapper {
@@ -485,24 +498,23 @@ impl QueryBuilder {
         }
     }
 
-    /// The query for `dsl` at this moment.
+    /// The query for `dsl` at this moment, which may call no stored script.
     pub fn build(&self, dsl: &Value) -> Result<Box<dyn Query>> {
-        self.build_at(dsl, now()).map(|built| built.query)
+        self.build_on(dsl, &Occasion::now()).map(|built| built.query)
     }
 
-    /// The same if it is `now`, in nanoseconds since the epoch.
-    pub fn build_at(&self, dsl: &Value, now: i128) -> Result<Built> {
-        Building::new(self, now, Clauses::Refused).finished(dsl)
-    }
-
-    /// The same for a query that is only to be looked at.
-    pub(crate) fn build_to_describe(&self, dsl: &Value, now: i128) -> Result<Built> {
-        Building::new(self, now, Clauses::Unasked).finished(dsl)
-    }
-
-    /// The same for a query whose `knn` clauses have been looked into.
-    pub(crate) fn build_knowing(&self, dsl: &Value, now: i128, known: &Findings) -> Result<Built> {
-        Building::new(self, now, Clauses::Known(known)).finished(dsl)
+    pub(crate) fn build_on(&self, dsl: &Value, occasion: &Occasion) -> Result<Built> {
+        let building = Building {
+            index: self,
+            now: occasion.now,
+            occasion,
+            patterns: Cell::new(MAX_PATTERN_EFFORT),
+            clauses: Cell::new(0),
+            depth: Cell::new(0),
+            named: RefCell::new(Vec::new()),
+        };
+        let query = building.clause(dsl)?;
+        Ok(Built { query, named: building.named.into_inner() })
     }
 
     /// The inclusive range of timestamps (microseconds) a query can match
@@ -580,9 +592,60 @@ pub fn changes_with_time(request: &Value) -> bool {
         Value::String(text) => says_now(text),
         Value::Array(items) => items.iter().any(changes_with_time),
         Value::Object(object) => object.iter().any(|(key, value)| {
-            (key == "random_score" && value.get("seed").is_none()) || changes_with_time(value)
+            (key == "random_score" && value.get("seed").is_none())
+                || (key.contains("script") && script_may_change(value))
+                || changes_with_time(value)
         }),
         _ => false,
+    }
+}
+
+/// Whether a script may give another answer the next time: one that is stored
+/// may be replaced, and some leave things to chance.
+fn script_may_change(script: &Value) -> bool {
+    let is_random = |source: &str| ["andom", "shuffle"].iter().any(|word| source.contains(word));
+    match script {
+        Value::String(source) => is_random(source),
+        Value::Object(script) => {
+            is_stored(script) || script.get("source").and_then(Value::as_str).is_some_and(is_random)
+        }
+        _ => false,
+    }
+}
+
+fn is_stored(script: &Map<String, Value>) -> bool {
+    script.contains_key("id") || script.contains_key("stored")
+}
+
+/// Whether anything in a request may call a script that is stored. Says yes
+/// too often rather than not often enough.
+pub(crate) fn calls_stored_scripts(request: &Value) -> bool {
+    match request {
+        Value::Array(items) => items.iter().any(calls_stored_scripts),
+        Value::Object(object) => object.iter().any(|(key, value)| {
+            (key.contains("script") && value.as_object().is_some_and(is_stored))
+                || calls_stored_scripts(value)
+        }),
+        _ => false,
+    }
+}
+
+/// What a query comes to depends on more than the index.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Occasion {
+    /// What `now` stands for, in nanoseconds since the epoch.
+    pub now: i128,
+    /// Those of the cluster, if any may be called.
+    pub scripts: Arc<StoredScripts>,
+    /// What is told if something goes wrong when the query runs.
+    pub mishap: Mishap,
+    /// What is known about its `knn` clauses.
+    pub nearest: Clauses,
+}
+
+impl Occasion {
+    pub fn now() -> Self {
+        Self { now: now(), ..Self::default() }
     }
 }
 
@@ -590,12 +653,12 @@ pub fn changes_with_time(request: &Value) -> bool {
 struct Building<'a> {
     index: &'a QueryBuilder,
     now: i128,
+    occasion: &'a Occasion,
     /// What all patterns together may still cost.
     patterns: Cell<u64>,
     clauses: Cell<usize>,
     depth: Cell<usize>,
     named: RefCell<Vec<(String, Box<dyn Query>)>>,
-    nearest: Clauses<'a>,
 }
 
 /// Fields every document has in Elasticsearch and that are not kept in a
@@ -615,8 +678,6 @@ const NOT_YET: &[&str] = &[
     "parent_id",
     "percolate",
     "rule",
-    "script",
-    "script_score",
     "semantic",
     "shape",
     "sparse_vector",
@@ -647,30 +708,15 @@ const CLAUSES: &[&str] = &[
     "query_string",
     "range",
     "regexp",
+    "script",
+    "script_score",
     "simple_query_string",
     "term",
     "terms",
     "wildcard",
 ];
 
-impl<'a> Building<'a> {
-    fn new(index: &'a QueryBuilder, now: i128, nearest: Clauses<'a>) -> Self {
-        Self {
-            index,
-            now,
-            patterns: Cell::new(MAX_PATTERN_EFFORT),
-            clauses: Cell::new(0),
-            depth: Cell::new(0),
-            named: RefCell::new(Vec::new()),
-            nearest,
-        }
-    }
-
-    fn finished(self, dsl: &Value) -> Result<Built> {
-        let query = self.clause(dsl)?;
-        Ok(Built { query, named: self.named.into_inner() })
-    }
-
+impl Building<'_> {
     fn clause(&self, dsl: &Value) -> Result<Box<dyn Query>> {
         let Value::Object(object) = dsl else {
             return Err(unreadable("[_na] query malformed, must start with start_object"));
@@ -741,6 +787,8 @@ impl<'a> Building<'a> {
             "wildcard" => self.wildcard(body),
             "regexp" => self.regexp(body),
             "fuzzy" => self.fuzzy(body),
+            "script" => self.script(body),
+            "script_score" => self.script_score(body),
             "intervals" => self.intervals(body),
             "knn" => self.knn(body),
             "dense_vector" => self.dense_vector(body),

@@ -249,6 +249,11 @@ impl FieldMapping {
             }));
         }
         match self.kind {
+            kind if kind.ends().is_some_and(|ends| ends != Kind::Date) && self.text("format").is_some() => {
+                Err(mapping_error(format!(
+                    "field [{path}] of type [range] should not define a dateTimeFormatter unless it is a DATE type"
+                )))
+            }
             Kind::TokenCount if self.text("analyzer").is_none() => {
                 Err(mapping_error(format!("Analyzer must be set for field [{path}] but wasn't.")))
             }

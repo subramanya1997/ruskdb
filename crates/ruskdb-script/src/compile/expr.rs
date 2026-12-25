@@ -272,9 +272,15 @@ impl<'a> Compiler<'a> {
 
     /// `params.name`, if it can be looked up without the map.
     fn param(&mut self, name: &str) -> Option<Op> {
-        if name == "_source" && self.context.reads_documents() {
-            self.program.uses.source = true;
-            return Some(Op::Source);
+        if self.context.lookups().contains(&name) {
+            return Some(match name {
+                "_source" => {
+                    self.program.uses.source = true;
+                    Op::Source
+                }
+                "_fields" => Op::Global(Global::Stored),
+                _ => self.global(Global::Doc),
+            });
         }
         self.params_by_name.then(|| Op::Param(place_of(&mut self.program.params, name)))
     }

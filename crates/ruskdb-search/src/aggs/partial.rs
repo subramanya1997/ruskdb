@@ -70,6 +70,17 @@ pub(crate) struct Keyed {
 }
 
 impl Partial {
+    /// Calls `with` for the buckets at the first level.
+    pub fn each_group(&self, with: &mut dyn FnMut(&Group) -> Result<()>) -> Result<()> {
+        match self {
+            Partial::Group(group) => with(group),
+            Partial::Groups(groups) => groups.iter().try_for_each(with),
+            Partial::Keyed(keyed) => keyed.buckets.iter().try_for_each(|(_, group)| with(group)),
+            Partial::Clusters(clusters) => clusters.iter().try_for_each(|cluster| with(&cluster.group)),
+            _ => Ok(()),
+        }
+    }
+
     /// Makes numbers of documents, and what adds up over them, as much
     /// larger, where only some documents were looked at.
     pub fn scale(&mut self, by: f64) {
@@ -81,6 +92,7 @@ impl Partial {
             Partial::Keyed(keyed) => {
                 keyed.buckets.iter_mut().for_each(|(_, group)| group.scale(by));
                 keyed.other = scaled(keyed.other, by);
+                keyed.seen = scaled(keyed.seen, by);
                 for error in keyed.errors.iter_mut().chain([&mut keyed.error]) {
                     if *error != UNKNOWN {
                         *error = scaled(*error, by);

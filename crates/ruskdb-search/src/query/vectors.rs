@@ -1,27 +1,29 @@
 //! Clauses about vectors.
 
-use std::cell::RefCell;
 use std::sync::Arc;
 
+use parking_lot::Mutex;
 use ruskdb_common::{DenseVector, Error, Problem, Result};
 use serde_json::Value;
 use tantivy::query::{EmptyQuery, Query};
 
-use super::options::{not_yet, unfit};
+use super::options::not_yet;
 use super::pattern::boosted;
 use super::{Building, QueryBuilder, narrowed};
-use crate::knn::{ExactClause, Findings, Given, Knn, NearestQuery, Sought, Trouble, VectorQuery, refused};
+use crate::knn::{ExactClause, Findings, Given, Knn, NearestQuery, Sought, VectorQuery, refused};
 use crate::query::{ON_SHARDS, UNMAPPED};
 
 /// What a builder makes of `knn` clauses.
-pub(super) enum Clauses<'a> {
+#[derive(Debug, Clone, Default)]
+pub(crate) enum Clauses {
     /// Nothing: there is no search that could find the nearest first.
+    #[default]
     Refused,
     /// What they stand for. The query is looked at, and never run.
     Unasked,
     /// They are only listed, to be looked into before the query is built.
-    Listed(RefCell<Vec<Knn>>),
-    Known(&'a Findings),
+    Listed(Arc<Mutex<Vec<Knn>>>),
+    Known(Arc<Findings>),
 }
 
 impl QueryBuilder {
@@ -51,17 +53,6 @@ impl QueryBuilder {
             return Err(not_yet("[query_vector_builder] here"));
         };
         Sought::new(name, vector, given, None, knn.similarity)
-    }
-
-    /// The `knn` clauses in a query whose nearest documents have to be known
-    /// before it can be built.
-    pub(crate) fn nearest_needed(&self, dsl: &Value, now: i128) -> Result<Vec<Knn>> {
-        let building = Building::new(self, now, Clauses::Listed(RefCell::default()));
-        building.clause(dsl)?;
-        match building.nearest {
-            Clauses::Listed(listed) => Ok(listed.into_inner()),
-            _ => Ok(Vec::new()),
-        }
     }
 
     /// Whether a clause compares every vector there is, and finds all of
@@ -100,37 +91,39 @@ pub(crate) fn in_filter(error: Error) -> Error {
 impl Building<'_> {
     pub(super) fn knn(&self, body: &Value) -> Result<Box<dyn Query>> {
         let knn = Knn::clause(body)?;
-        let trouble = match &self.nearest {
-            Clauses::Refused => return Err(not_yet("query [knn] here")),
-            Clauses::Unasked | Clauses::Listed(_) => Trouble::default(),
-            Clauses::Known(known) => known.trouble.clone(),
-        };
-        let all = matches!(self.nearest, Clauses::Unasked) || self.index.finds_all(&knn);
+        let nearest = &self.occasion.nearest;
+        let not_here = || not_yet("query [knn] here");
+        if let Clauses::Refused = nearest {
+            return Err(not_here());
+        }
+        let all = matches!(nearest, Clauses::Unasked) || self.index.finds_all(&knn);
         let query: Box<dyn Query> = if all {
             let filters = knn.filter.iter().map(|filter| self.clause(filter).map_err(in_filter));
             let filters = filters.collect::<Result<Vec<_>>>()?;
             match self.index.sought(&knn)? {
                 None => Box::new(EmptyQuery),
                 Some(sought) => {
-                    let all: Box<dyn Query> = Box::new(VectorQuery { sought, trouble });
+                    let all: Box<dyn Query> = Box::new(self.near(sought));
                     filters.into_iter().fold(all, narrowed)
                 }
             }
         } else {
-            match &self.nearest {
+            match nearest {
                 Clauses::Known(known) => {
-                    let nearest = known.nearest(&knn);
-                    let nearest = nearest.ok_or_else(|| unfit("a [knn] clause nobody has looked into"))?;
-                    Box::new(NearestQuery(nearest.clone()))
+                    Box::new(NearestQuery(known.nearest(&knn).ok_or_else(not_here)?.clone()))
                 }
                 Clauses::Listed(listed) => {
-                    listed.borrow_mut().push(knn.clone());
+                    listed.lock().push(knn.clone());
                     Box::new(EmptyQuery)
                 }
                 Clauses::Refused | Clauses::Unasked => Box::new(EmptyQuery),
             }
         };
         self.named_as(&knn.name, boosted(query, knn.boost))
+    }
+
+    fn near(&self, sought: Sought) -> VectorQuery {
+        VectorQuery { sought, mishap: self.occasion.mishap.clone() }
     }
 
     /// Every document that has a vector, by how similar it is.
@@ -142,13 +135,7 @@ impl Building<'_> {
                 // Vectors that are not indexed are not of a similarity.
                 let similarity = similarity.or_else(|| (!vector.indexed).then_some(vector.similarity));
                 let sought = Sought::new(name, vector, &given, similarity, None)?;
-                let trouble = match &self.nearest {
-                    Clauses::Known(known) => known.trouble.clone(),
-                    _ => Trouble::default(),
-                };
-                sought.map_or(Box::new(EmptyQuery) as Box<dyn Query>, |sought| {
-                    Box::new(VectorQuery { sought, trouble })
-                })
+                sought.map_or(Box::new(EmptyQuery) as Box<dyn Query>, |sought| Box::new(self.near(sought)))
             }
         };
         self.finish(&options, query)

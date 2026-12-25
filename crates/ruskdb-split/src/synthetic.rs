@@ -11,6 +11,7 @@ use serde_json::{Map, Number, Value};
 
 use crate::document::Node;
 use crate::mapper::{DocMapper, MappedField};
+use crate::ranges::{float_value, place_of, place_of_ip};
 use crate::values::{Scalar, base64_text, ip_text};
 use crate::written::Written;
 
@@ -81,7 +82,7 @@ pub(crate) fn forms(fields: &[MappedField]) -> Vec<(usize, Form)> {
             {
                 own
             }
-            kind if kind.is_numeric() && column(field) => own,
+            kind if (kind.is_numeric() || kind.ends().is_some()) && column(field) => own,
             _ => Form::Given,
         };
         (number, form)
@@ -253,7 +254,7 @@ impl<'v> Source<'v> {
 }
 
 fn is_number(scalar: &Scalar) -> bool {
-    !matches!(scalar, Scalar::Text(_) | Scalar::Ip(_) | Scalar::Binary(_))
+    !matches!(scalar, Scalar::Text(_) | Scalar::Ip(_) | Scalar::Binary(_) | Scalar::Range(_))
 }
 
 /// What was given at one place, or, if that is in a list, at several.
@@ -272,21 +273,16 @@ fn as_given(mut values: Vec<&Value>) -> Option<Value> {
 }
 
 /// By which the values in a column are sorted.
-fn order(scalar: &Scalar) -> (i128, &[u8]) {
+fn order(scalar: &Scalar) -> (i128, i128, &[u8]) {
     match scalar {
-        Scalar::Text(text) => (0, text.as_bytes()),
-        Scalar::Binary(bytes) => (0, bytes),
-        Scalar::Long(n) | Scalar::Date(n) => ((*n).into(), &[]),
-        Scalar::UnsignedLong(n) => ((*n).into(), &[]),
-        Scalar::Boolean(b) => (i128::from(*b), &[]),
-        // Its bits, so that those of a larger number are a larger one.
-        Scalar::Double(n) => {
-            let bits = n.to_bits() as i64;
-            ((bits ^ (((bits >> 63) as u64) >> 1) as i64).into(), &[])
-        }
-        // An address has more than fits, but is ordered the same without
-        // its sign.
-        Scalar::Ip(ip) => ((u128::from(*ip) ^ (1 << 127)) as i128, &[]),
+        Scalar::Text(text) => (0, 0, text.as_bytes()),
+        Scalar::Binary(bytes) => (0, 0, bytes),
+        Scalar::Long(n) | Scalar::Date(n) => ((*n).into(), 0, &[]),
+        Scalar::UnsignedLong(n) => ((*n).into(), 0, &[]),
+        Scalar::Boolean(b) => (i128::from(*b), 0, &[]),
+        Scalar::Double(n) => (place_of(*n), 0, &[]),
+        Scalar::Ip(ip) => (place_of_ip(*ip), 0, &[]),
+        Scalar::Range(span) => (span.from, span.to, &[]),
     }
 }
 
@@ -295,15 +291,13 @@ fn shown(field: &MappedField, scalar: Scalar) -> Option<Value> {
         Scalar::Text(text) => text.into(),
         Scalar::Long(n) => n.into(),
         Scalar::UnsignedLong(n) => n.into(),
-        // With as many digits as a number of its size needs.
-        Scalar::Double(n) if matches!(field.kind, Kind::Float | Kind::HalfFloat) => {
-            Number::from_f64((n as f32).to_string().parse().ok()?)?.into()
-        }
+        Scalar::Double(n) if matches!(field.kind, Kind::Float | Kind::HalfFloat) => float_value(n),
         Scalar::Double(n) => Number::from_f64(n)?.into(),
         Scalar::Boolean(b) => b.into(),
         Scalar::Date(nanos) => field.reading().format.format(nanos.into(), None).ok()?.into(),
         Scalar::Ip(ip) => ip_text(ip).into(),
         Scalar::Binary(bytes) => base64_text(&bytes).into(),
+        Scalar::Range(span) => field.reading().ends.as_ref()?.show_span(span, &field.reading().format),
     })
 }
 

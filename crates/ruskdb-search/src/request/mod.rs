@@ -8,13 +8,18 @@ mod sort;
 use std::time::Duration;
 
 use ruskdb_common::{Error, Problem, Result};
+use ruskdb_script::Asked;
 use serde_json::Value;
 
-pub use options::{Collapse, FieldAsked, InnerHits, PointInTime, Rescore, ScoreMode, Slice, StoredFields};
+pub(crate) use options::script;
+pub use options::{
+    Collapse, FieldAsked, InnerHits, PointInTime, Rescore, Rescorer, ScoreMode, ScriptField, Slice,
+    StoredFields,
+};
 pub use params::Params;
 pub use parse::time_value;
 pub use ruskdb_common::SourceFilter;
-pub use sort::{Missing, Mode, NumericType, SortKey};
+pub use sort::{Missing, Mode, NumericType, ScriptKind, SortKey, SortScript};
 
 use crate::knn::Knn;
 use parse::{flag, float, int, parsing, token, unknown_key};
@@ -94,6 +99,7 @@ pub struct SearchRequest {
     pub force_synthetic_source: bool,
     pub fields: Vec<FieldAsked>,
     pub docvalue_fields: Vec<FieldAsked>,
+    pub script_fields: Vec<ScriptField>,
     /// Whether to return all that is known about a document besides its JSON,
     /// for reading documents by id.
     pub about: bool,
@@ -159,6 +165,7 @@ impl Default for SearchRequest {
             force_synthetic_source: false,
             fields: Vec::new(),
             docvalue_fields: Vec::new(),
+            script_fields: Vec::new(),
             about: false,
             groups: Vec::new(),
             version: false,
@@ -255,8 +262,8 @@ impl SearchRequest {
             ("pit", _) => self.point_in_time = Some(PointInTime::from_json(value)?),
             ("stats", Value::Array(_)) => self.count_in(parse::names(key, value)?)?,
             ("ext" | "runtime_mappings", Value::Object(options)) if options.is_empty() => {}
-            ("script_fields", Value::Object(fields)) if fields.is_empty() => {}
-            ("ext" | "runtime_mappings" | "script_fields" | "retriever" | "rank", Value::Object(_)) => {
+            ("script_fields", Value::Object(fields)) => self.script_fields = options::script_fields(fields)?,
+            ("ext" | "runtime_mappings" | "retriever" | "rank", Value::Object(_)) => {
                 return Err(Error::invalid(format!("[{key}] is not supported yet")));
             }
             _ => return Err(unknown_key(key, value)),
@@ -326,11 +333,11 @@ impl SearchRequest {
         }
     }
 
-    /// Whether hits come with their source. Asking for stored fields leaves
-    /// it out unless it is asked for as well.
+    /// Whether hits come with their source. Asking for stored fields or those
+    /// of scripts leaves it out unless it is asked for as well.
     pub fn returns_source(&self) -> bool {
         match self.stored_fields {
-            None => self.include_source,
+            None => self.include_source && (self.source_asked || self.script_fields.is_empty()),
             Some(StoredFields::Named { source: true, .. }) => true,
             _ => self.source_asked && self.include_source,
         }
@@ -339,6 +346,16 @@ impl SearchRequest {
     /// The size `knn` clauses go by.
     pub(crate) fn nearest_size(&self) -> usize {
         self.nearest.unwrap_or(self.size)
+    }
+
+    /// The scripts that hits are sorted, scored again or shown by.
+    pub(crate) fn scripts(&self) -> impl Iterator<Item = &Asked> {
+        let sorting = self.sort.iter().filter_map(|key| Some(&key.script.as_ref()?.script));
+        let scoring = self.rescore.iter().filter_map(|pass| match &pass.by {
+            Rescorer::Script(script) => Some(script),
+            Rescorer::Query { .. } => None,
+        });
+        self.script_fields.iter().map(|field| &field.script).chain(sorting).chain(scoring)
     }
 
     /// Whether nothing but suggestions is wanted.

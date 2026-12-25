@@ -13,6 +13,7 @@ mod infer;
 mod local;
 mod mapper;
 mod numbers;
+mod ranges;
 mod scratch;
 mod synthetic;
 mod tokens;
@@ -28,10 +29,11 @@ pub use directory::SplitDirectory;
 pub use document::{Built, NewFields};
 pub use grow::{complete_lengths, widest_schema};
 pub use local::{SplitCache, SplitCacheStats};
-pub use mapper::{DocMapper, ID_FIELD, MappedField, SOURCE_FIELD, SystemFields};
+pub use mapper::{DocMapper, ID_FIELD, MappedField, SOURCE_FIELD, SystemFields, upper_ends};
 pub use numbers::{
     DocNumbers, IGNORED_FIELD, Names, PLACE_FIELD, ROUTING_FIELD, SegmentTable, SplitNumbers, Versions,
 };
+pub use ranges::{End, Span, ip_at, place_of_ip};
 pub use scratch::ScratchDirectory;
 pub use tokens::TokenCounts;
 pub use values::{Reading, Scalar, base64_text, ip_text, parse_ip, to_half};
