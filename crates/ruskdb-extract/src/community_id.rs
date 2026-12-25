@@ -68,21 +68,23 @@ impl Flow {
                 (kind, reply.unwrap_or(code))
             }
         });
-        let octets = |ip: IpAddr| match ip {
-            IpAddr::V4(ip) => ip.octets().to_vec(),
-            IpAddr::V6(ip) => ip.octets().to_vec(),
+        // One of the fourth version counts as that however it is written.
+        let octets = |ip: IpAddr| match ip.to_canonical() {
+            IpAddr::V4(ip) => (u128::from(ip.to_bits()), ip.octets().to_vec()),
+            IpAddr::V6(ip) => (ip.to_bits(), ip.octets().to_vec()),
         };
+        // The lower one is the first.
         let mut ends = [
             (octets(self.source), ports.map(|ports| ports.0)),
             (octets(self.target), ports.map(|ports| ports.1)),
         ];
-        if !one_way && ends[1] < ends[0] {
+        if !one_way && (ends[1].0.0, ends[1].1) < (ends[0].0.0, ends[0].1) {
             ends.swap(0, 1);
         }
         let mut hash = Sha1::new();
         hash.update(seed.to_be_bytes());
-        hash.update(&ends[0].0);
-        hash.update(&ends[1].0);
+        hash.update(&ends[0].0.1);
+        hash.update(&ends[1].0.1);
         hash.update([self.protocol, 0]);
         for port in ends.iter().filter_map(|(_, port)| *port) {
             hash.update(port.to_be_bytes());
@@ -105,6 +107,7 @@ mod tests {
         let tcp = "1:LQU9qZlK+B5F3KDmev6m5PMibrg=";
         assert_eq!(id("128.232.110.120", "66.35.250.204", "TCP", Ends::Ports(34855, 80)), tcp);
         assert_eq!(id("66.35.250.204", "128.232.110.120", "tcp", Ends::Ports(80, 34855)), tcp);
+        assert_eq!(id("::ffff:128.232.110.120", "66.35.250.204", "tcp", Ends::Ports(34855, 80)), tcp);
         let ping = Ends::Icmp { kind: 8, code: 0 };
         assert_eq!(id("192.168.0.89", "192.168.0.1", "icmp", ping), "1:X0snYXpgwiv9TZtqg64sgzUn6Dk=");
     }

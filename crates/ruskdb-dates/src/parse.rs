@@ -35,6 +35,13 @@ impl Fields {
         true
     }
 
+    /// Whether they say anything of the year.
+    pub fn has_year(&self) -> bool {
+        [Field::Year, Field::YearOfEra, Field::WeekYear, Field::JulianDay]
+            .iter()
+            .any(|field| self.has(*field))
+    }
+
     pub fn take(&mut self, field: Field) -> Option<i64> {
         let value = self.get(field);
         self.known &= !(1 << field as u32);

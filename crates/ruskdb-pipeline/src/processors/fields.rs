@@ -9,7 +9,7 @@ use crate::error::{Result, illegal};
 use crate::path::Path;
 use crate::pipeline::Making;
 use crate::run::{Failed, Flow, Run};
-use crate::template::{Field, Source};
+use crate::template::{Field, Source, Text};
 use crate::value::Value;
 
 /// Where a value comes from: the configuration or another field.
@@ -99,46 +99,51 @@ impl Processor for Set {
 }
 
 #[derive(Debug)]
-struct Remove {
-    fields: Vec<Field>,
-    /// Whether these are the fields to keep.
-    keep: bool,
-    ignore_missing: bool,
+enum Remove {
+    These { fields: Vec<Field>, ignore_missing: bool },
+    AllBut(Vec<Text>),
 }
 
 pub fn remove(options: &mut Options, _: &mut Making) -> Made {
-    let mut read = |name: &str| -> Result<Vec<Field>> {
+    let mut read = |name: &str| -> Result<Vec<String>> {
         match options.take(name) {
             None => Ok(Vec::new()),
-            Some(Value::List(names)) => names.into_iter().map(|name| Field::new(&only_text(name)?)).collect(),
-            Some(name) => Ok(vec![Field::new(&only_text(name)?)?]),
+            Some(Value::List(names)) => names.into_iter().map(only_text).collect(),
+            Some(name) => Ok(vec![only_text(name)?]),
         }
     };
     let (fields, kept) = (read("field")?, read("keep")?);
-    let (fields, keep) = match (fields.is_empty(), kept.is_empty()) {
+    let ignore_missing = options.flag("ignore_missing", false)?;
+    Ok(Box::new(match (fields.is_empty(), kept.is_empty()) {
         (true, true) => return Err(wrong("keep", "or [field] must be specified")),
         (false, false) => {
             return Err(wrong("keep", "and [field] cannot both be used in the same processor"));
         }
-        (false, true) => (fields, false),
-        (true, false) => (kept, true),
-    };
-    let ignore_missing = options.flag("ignore_missing", false)?;
-    Ok(Box::new(Remove { fields, keep, ignore_missing }))
+        (false, true) => {
+            let fields = fields.iter().map(|name| Field::new(name)).collect::<Result<_>>()?;
+            Remove::These { fields, ignore_missing }
+        }
+        (true, false) => {
+            Remove::AllBut(kept.iter().map(|name| Text::new(name, Escape::Json)).collect::<Result<_>>()?)
+        }
+    }))
 }
 
 impl Processor for Remove {
     fn run(&self, document: &mut Document, run: &mut Run) -> Result<Flow, Failed> {
-        if self.keep {
-            let paths = self.fields.iter().map(|field| Ok(field.path(document)?.into_owned()));
-            document.keep(&paths.collect::<Result<Vec<_>>>()?);
-            return Ok(Flow::Next);
-        }
-        for field in &self.fields {
-            run.check()?;
-            let path = field.path(document)?;
-            if !self.ignore_missing || document.has(&path) {
-                document.remove(&path)?;
+        match self {
+            Remove::AllBut(names) => {
+                let names = names.iter().map(|name| name.render(document)).collect::<Result<Vec<_>>>()?;
+                document.keep(&names);
+            }
+            Remove::These { fields, ignore_missing } => {
+                for field in fields {
+                    run.check()?;
+                    let path = field.path(document)?;
+                    if !ignore_missing || document.has(&path) {
+                        document.remove(&path)?;
+                    }
+                }
             }
         }
         Ok(Flow::Next)
