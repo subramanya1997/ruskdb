@@ -10,11 +10,12 @@ use ruskdb_common::{
 use ruskdb_geo::{Point, geohash, is_point_list};
 use serde_json::{Map, Value};
 use tantivy::schema::{Field, Value as _};
+use tantivy::tokenizer::PreTokenizedString;
 use tantivy::{DateTime, TantivyDocument};
 
 use crate::flattened::{Found, Keyed, MOST_WITH_KEYS, each_value};
 use crate::infer::{Inference, not_allowed};
-use crate::mapper::{DocMapper, MappedField};
+use crate::mapper::{DocMapper, Inspected, MappedField, without_words};
 use crate::ranges::ip_at;
 use crate::series::{Dimensions, Identity};
 use crate::synthetic::{Form, Keep, forms};
@@ -126,6 +127,8 @@ struct Draft<'a> {
     counts: Vec<u32>,
     /// The words of keyword fields with several, so that each comes once.
     words: HashSet<(Field, Box<str>)>,
+    /// The fields with words among those that are [inspected](Inspected).
+    worded: HashSet<Field>,
     vectors: Vec<DocVector>,
     ignored: BTreeSet<Cow<'a, str>>,
     missing: NewFields,
@@ -159,6 +162,18 @@ impl Draft<'_> {
             self.words.insert((field, first));
         }
         !self.words.insert((field, word.into()))
+    }
+
+    /// Adds a text by its words.
+    fn add_words(&mut self, field: Field, text: &str, inspected: &Inspected) {
+        let mut tokens = inspected.analyzer.tokens(text);
+        if inspected.once {
+            tokens.retain(|token| self.words.insert((field, token.text.as_str().into())));
+        }
+        if !tokens.is_empty() {
+            self.worded.insert(field);
+        }
+        self.doc.add_pre_tokenized_text(field, PreTokenizedString { text: String::new(), tokens });
     }
 }
 
@@ -391,6 +406,9 @@ impl DocMapper {
             }
             if let (Some(system), true, true) = (self.system_fields(), field.kept, *count > 0) {
                 draft.doc.add_text(system.field_names, &field.name);
+                if field.inspected.is_some() && !draft.worded.contains(&field.field) {
+                    draft.doc.add_text(system.field_names, without_words(&field.name));
+                }
             }
         }
         if let Some(system) = self.system_fields() {
@@ -422,6 +440,7 @@ impl DocMapper {
             times: None,
             counts: vec![0; self.fields.len()],
             words: HashSet::new(),
+            worded: HashSet::new(),
             vectors: Vec::new(),
             ignored: BTreeSet::new(),
             missing: NewFields::new(),
@@ -890,7 +909,9 @@ impl DocMapper {
                 return Err(unreadable(&mapped.name, mapped.kind, draft.id, value, why));
             }
             let is_word = self.tree.exact && mapped.field_type == FieldType::Keyword;
-            if !(is_word && draft.repeats(field, word, draft.counts[number])) {
+            if let Some(inspected) = &mapped.inspected {
+                draft.add_words(field, word, inspected);
+            } else if !(is_word && draft.repeats(field, word, draft.counts[number])) {
                 draft.doc.add_text(field, word);
             }
             draft.counts[number] += 1;
