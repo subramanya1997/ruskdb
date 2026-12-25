@@ -428,3 +428,34 @@ async fn groups_are_scored_like_the_hits_they_stand_for() {
         assert_eq!((&first["_id"], &first["_score"]), (&hit["_id"], &hit["_score"]), "{hit}");
     }
 }
+
+/// Documents whose text comes to no words do not make a field longer or
+/// shorter on average, nor its words rarer. The scores are those of
+/// Elasticsearch 9.6 for the same texts.
+#[tokio::test(flavor = "multi_thread")]
+async fn empty_texts_do_not_count() {
+    let texts = json!(["", "red boat", "red", "blue boat lake", "", null, "...", ["", "red red lake"]]);
+    let doc = |(i, text): (usize, &Value)| json!({ "_id": i.to_string(), "title": text, "about": text });
+    let docs: Vec<Value> = texts.as_array().unwrap().iter().enumerate().map(doc).collect();
+    let cluster = TestCluster::new();
+    index(&cluster, "whole", &fields(), &[&docs]).await;
+    let parts: Vec<&[Value]> = docs.chunks(3).collect();
+    index(&cluster, "parts", &fields(), &parts).await;
+    for (query, wanted) in [
+        (json!({ "match": { "title": "red" } }), vec![("2", 0.461579), ("7", 0.448391), ("1", 0.373659)]),
+        (
+            json!({ "match": { "title": "boat lake" } }),
+            vec![("3", 1.219939), ("1", 0.726154), ("7", 0.60997)],
+        ),
+    ] {
+        for index in ["whole", "parts"] {
+            let hits = found(&cluster.search(index, json!({ "query": query })).await.unwrap()).0;
+            assert_eq!(hits.len(), wanted.len());
+            for (hit, wanted) in hits.iter().zip(&wanted) {
+                assert!(hit.0 == wanted.0 && (hit.1 - wanted.1).abs() < 1e-5, "{index}: {hits:?}");
+            }
+        }
+    }
+    let there = json!({ "query": { "exists": { "field": "title" } }, "size": 0 });
+    assert_eq!(found(&cluster.search("parts", there).await.unwrap()).1, 7);
+}

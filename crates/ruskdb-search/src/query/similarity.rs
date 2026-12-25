@@ -23,6 +23,10 @@ const B: Score = 0.75;
 static WITH_VALUE: LazyLock<moka::sync::Cache<(SegmentId, Field), u64>> =
     LazyLock::new(|| moka::sync::Cache::builder().max_capacity(1_000_000).build());
 
+/// Documents of a segment with a length above zero in a field.
+static WITH_LENGTH: LazyLock<moka::sync::Cache<(SegmentId, Field), u64>> =
+    LazyLock::new(|| moka::sync::Cache::builder().max_capacity(1_000_000).build());
+
 /// The numbers for one field.
 pub(crate) struct FieldStats<'a> {
     inner: &'a dyn Bm25StatisticsProvider,
@@ -41,10 +45,9 @@ impl<'a> FieldStats<'a> {
         let entry = schema.get_field_entry(field);
         let docs = match schema.get_field("_field_names") {
             Err(_) => None,
-            Ok(names) => Some(match inner.doc_freq(&Term::from_field_text(names, entry.name()))? {
-                // A bare searcher only knows of fields without a column,
-                // which documents list by name.
-                0 if entry.is_fast() => documents_with(searcher, field)?,
+            Ok(names) => Some(match inner.doc_freq(&with_words(names, entry.name()))? {
+                // A bare searcher has no such word.
+                0 => documents_with_words(searcher, field)?,
                 docs => docs,
             }),
         };
@@ -71,8 +74,47 @@ impl<'a> FieldStats<'a> {
     }
 }
 
+/// Ends the name of a field where the documents are asked for that have words
+/// in it, and not only a value, which may be an empty text. No name has it.
+const WITH_WORDS: char = '\u{0}';
+
+/// What statistics are asked for these documents by.
+fn with_words(names: Field, name: &str) -> Term {
+    Term::from_field_text(names, &format!("{name}{WITH_WORDS}"))
+}
+
+/// The name of the field, if a word asks for that.
+pub(crate) fn name_of_words(word: &str) -> Option<&str> {
+    word.strip_suffix(WITH_WORDS)
+}
+
+/// How many documents have words in a field. Without lengths all count that
+/// have a value.
+pub(crate) fn documents_with_words(searcher: &Searcher, field: Field) -> tantivy::Result<u64> {
+    let schema = searcher.schema();
+    let entry = schema.get_field_entry(field);
+    if entry.has_fieldnorms() {
+        return searcher.segment_readers().iter().map(|segment| with_length(segment, field)).sum();
+    }
+    match schema.get_field("_field_names") {
+        Ok(names) if !entry.is_fast() => searcher.doc_freq(&Term::from_field_text(names, entry.name())),
+        _ => documents_with(searcher, field),
+    }
+}
+
+fn with_length(segment: &SegmentReader, field: Field) -> tantivy::Result<u64> {
+    let key = (segment.segment_id(), field);
+    if let Some(known) = WITH_LENGTH.get(&key) {
+        return Ok(known);
+    }
+    let lengths = segment.get_fieldnorms_reader(field)?;
+    let count = (0..segment.max_doc()).filter(|doc| lengths.fieldnorm_id(*doc) > 0).count() as u64;
+    WITH_LENGTH.insert(key, count);
+    Ok(count)
+}
+
 /// How many documents have a value in a field with a column.
-pub(crate) fn documents_with(searcher: &Searcher, field: Field) -> tantivy::Result<u64> {
+fn documents_with(searcher: &Searcher, field: Field) -> tantivy::Result<u64> {
     let name = searcher.schema().get_field_name(field);
     searcher.segment_readers().iter().map(|segment| with_value(segment, field, name)).sum()
 }

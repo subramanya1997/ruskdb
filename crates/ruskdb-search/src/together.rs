@@ -27,7 +27,7 @@ use tantivy::{Searcher, SegmentReader, Term};
 
 use crate::fetch::SystemColumns;
 use crate::query::mishap::Mishap;
-use crate::query::similarity::{FieldStats, documents_with};
+use crate::query::similarity::{FieldStats, documents_with_words, name_of_words};
 
 /// Term statistics remembered per term.
 const MAX_CACHED_TERMS: usize = 100_000;
@@ -72,14 +72,14 @@ impl Split {
         Ok(self.system.get_or_init(|| columns))
     }
 
-    /// How many documents have a field, as indexes that score together count
-    /// them. Those of older formats do not know better than all of them.
-    fn documents_with(&self, field: Field) -> tantivy::Result<u64> {
-        let schema = self.searcher.schema();
+    /// How many documents have words in a field, as indexes that score
+    /// together count them. Some fields of older formats do not know better
+    /// than all of them.
+    fn documents_with_words(&self, field: Field) -> tantivy::Result<u64> {
+        let entry = self.searcher.schema().get_field_entry(field);
         match self.names {
-            Some(names) => self.doc_freq(&Term::from_field_text(names, schema.get_field_name(field))),
-            None if schema.get_field_entry(field).is_fast() => documents_with(&self.searcher, field),
-            None => self.total_num_docs(),
+            None if !entry.is_fast() && !entry.has_fieldnorms() => self.total_num_docs(),
+            _ => documents_with_words(&self.searcher, field),
         }
     }
 
@@ -96,15 +96,12 @@ impl Split {
         terms.into_iter().try_for_each(|term| self.doc_freq(term).map(|_| ()))
     }
 
-    /// The field with a column that `term` is the name of. Documents do not
-    /// list those, as the column knows.
-    fn column_named(&self, term: &Term) -> Option<Field> {
+    /// The field whose documents with words `term` asks for.
+    fn asked_for(&self, term: &Term) -> Option<Field> {
         if self.names != Some(term.field()) {
             return None;
         }
-        let schema = self.searcher.schema();
-        let field = schema.get_field(term.value().as_str()?).ok()?;
-        schema.get_field_entry(field).is_fast().then_some(field)
+        self.searcher.schema().get_field(name_of_words(term.value().as_str()?)?).ok()
     }
 }
 
@@ -129,13 +126,12 @@ impl Bm25StatisticsProvider for Split {
         self.searcher.total_num_docs()
     }
 
-    /// For the name of a field, the documents that have the field.
     fn doc_freq(&self, term: &Term) -> tantivy::Result<u64> {
         if let Some(doc_freq) = self.doc_freqs.read().get(term) {
             return Ok(*doc_freq);
         }
-        let doc_freq = match self.column_named(term) {
-            Some(field) => documents_with(&self.searcher, field)?,
+        let doc_freq = match self.asked_for(term) {
+            Some(field) => self.documents_with_words(field)?,
             None => Bm25StatisticsProvider::doc_freq(&self.searcher, term)?,
         };
         let mut doc_freqs = self.doc_freqs.write();
@@ -292,18 +288,16 @@ impl Bm25StatisticsProvider for Sum {
         }
         let value = term.value();
         let word = value.as_str();
-        let is_name = self.splits.first().is_some_and(|split| split.names == Some(term.field()));
-        let theirs = |other: &Split| match word {
-            Some(name) if is_name => {
-                let own = self.schema().and_then(|schema| schema.get_field(name).ok());
-                let field = own.and_then(|field| self.like(field, other));
-                field.map_or(Ok(0), |field| other.documents_with(field))
+        let asked_for = self.splits.first().and_then(|split| split.asked_for(term));
+        // The same field has another number there.
+        let theirs = |other: &Split| match (asked_for, word) {
+            (Some(field), _) => {
+                self.like(field, other).map_or(Ok(0), |field| other.documents_with_words(field))
             }
-            // The same field has another number there.
-            Some(word) => self
+            (None, Some(word)) => self
                 .like(term.field(), other)
                 .map_or(Ok(0), |field| other.doc_freq(&Term::from_field_text(field, word))),
-            None => Ok(0),
+            (None, None) => Ok(0),
         };
         let doc_freq = self.add(|split| split.doc_freq(term), theirs)?;
         self.doc_freqs.write().insert(term.clone(), doc_freq);
