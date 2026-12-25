@@ -26,6 +26,7 @@ mod slots;
 mod source;
 mod tree;
 mod value;
+mod valued;
 
 use std::sync::Arc;
 
@@ -138,6 +139,7 @@ impl Request {
         };
         let mapper = binding.ctx.builder.mapper();
         let is_runtime = |name: &String| mapper.mapped(name).is_some_and(|field| field.runtime.is_some());
+        let needs = binding.needs.get();
         Ok(Bound {
             request: self.clone(),
             aggs,
@@ -145,7 +147,8 @@ impl Request {
             shapes,
             levels,
             only_index,
-            makes_values: self.fields.iter().any(is_runtime),
+            makes_values: needs.docs || self.fields.iter().any(is_runtime),
+            scores_values: needs.scores,
             meters: None,
             has_doc_counts: !self.counts_once && mapper.doc_count().is_some(),
         })
@@ -246,7 +249,7 @@ impl Bound {
     }
 
     pub fn needs_scores(&self) -> bool {
-        tree::any_needs_scores(&self.aggs)
+        self.scores_values || tree::any_needs_scores(&self.aggs)
     }
 
     /// Has every aggregation measured from here on.

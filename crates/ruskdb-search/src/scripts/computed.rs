@@ -77,7 +77,13 @@ impl Computed {
         let field = fields.mapper.mapped(name)?;
         match script_of(field) {
             Some(script) => fields.announce(&script.script, &occasion.mishap),
-            None => drop(field.runtime.as_ref()?),
+            None => {
+                field.runtime.as_ref()?;
+                if fields.level.is_some() {
+                    // The source is in the documents around.
+                    occasion.mishap.expect_scripts();
+                }
+            }
         }
         let (fields, splits, mishap) = (fields.clone(), occasion.splits.clone(), occasion.mishap.clone());
         Some(Self { name: name.into(), is_bounded: true, fields, splits, mishap })
@@ -213,6 +219,10 @@ impl Reader {
 
     pub fn is_over(&self) -> bool {
         self.mishap.is_set()
+    }
+
+    pub fn mishap(&self) -> &Mishap {
+        &self.mishap
     }
 
     /// Gives back what this thread holds for it.

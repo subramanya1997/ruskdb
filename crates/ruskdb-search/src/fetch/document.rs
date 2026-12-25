@@ -146,6 +146,13 @@ fn taken_apart<'v>(field: &MappedField, found: Vec<&'v Value>) -> Vec<&'v Value>
     }
 }
 
+/// All that stands at a path like `a.b` of a source, in whatever arrays it is.
+pub(crate) fn values_at<'v>(source: &'v Value, path: &str) -> Vec<&'v Value> {
+    let mut found = Vec::new();
+    collect(source, path, &mut found);
+    found.into_iter().flat_map(leaves).collect()
+}
+
 fn leaves(value: &Value) -> Vec<&Value> {
     match value {
         Value::Array(items) => items.iter().flat_map(leaves).collect(),

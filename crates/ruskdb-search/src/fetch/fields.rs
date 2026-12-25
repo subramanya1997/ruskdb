@@ -98,7 +98,7 @@ impl FieldPlan {
             }
             // Values of nested objects are shown with these, wherever else they
             // are indexed.
-            let own = |name: &str| builder.holding(name).level() == builder.level();
+            let own = |name: &str| root.builder.holding(name).level() == builder.level();
             for (field, name, _) in mapper.holders(name).filter(|(_, name, _)| own(name)) {
                 if field.runtime.is_some() || field.script.is_some() {
                     plan.computed.retain(|known| known.name != name);
@@ -190,7 +190,7 @@ impl FieldPlan {
             let is_key = field.name != *name;
             // Copies to a key are found there, but not shown.
             let own = if is_key { name.as_str() } else { field.source.as_str() };
-            let copied = ctx.copied_to(name).filter(|_| !is_key);
+            let copied = ctx.copied_to(own).filter(|_| !is_key);
             let sources = std::iter::once(own).chain(copied);
             for value in sources.flat_map(|source| part.given(field, source)) {
                 if field.kind == Kind::Flattened {

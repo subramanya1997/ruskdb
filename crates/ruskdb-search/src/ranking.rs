@@ -334,6 +334,8 @@ impl Key {
                 Self { absent: Absent::As(SortValue::Double(most)), mode: key.mode, ..own }
             }
             None => {
+                let made = holding.mapper().mapped(&key.field).is_some_and(|field| field.runtime.is_some());
+                let holding = if made { inner } else { holding };
                 let own = Self::resolve_own(key, holding, occasion, number)?;
                 // No object at the path has a field that is somewhere else.
                 let by = if holding.level() == inner.level() { own.by } else { By::Nothing };

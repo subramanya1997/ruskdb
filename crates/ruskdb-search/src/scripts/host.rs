@@ -46,6 +46,8 @@ pub(crate) struct Fields {
     pub index: Arc<str>,
     /// The number of the nested objects these are of. `None` for documents.
     pub level: Option<usize>,
+    /// What knows the fields of the documents and of all nested objects.
+    whole: Arc<DocMapper>,
     pub numbers: DocsNumbers,
 }
 
@@ -56,8 +58,8 @@ impl fmt::Debug for Fields {
 }
 
 impl Fields {
-    pub fn new(mapper: Arc<DocMapper>, index: Arc<str>, level: Option<usize>) -> Self {
-        Self { mapper, index, level, numbers: DocsNumbers::default() }
+    pub fn new(mapper: Arc<DocMapper>, index: Arc<str>, level: Option<usize>, whole: Arc<DocMapper>) -> Self {
+        Self { mapper, index, level, whole, numbers: DocsNumbers::default() }
     }
 
     /// Says what a script will need, by the names that are written in it.
@@ -81,6 +83,12 @@ impl Fields {
             })
     }
 
+    /// The documents and all nested objects.
+    fn everywhere(&self) -> impl Iterator<Item = &DocMapper> {
+        let nested = self.whole.levels().iter().map(|level| &*level.mapper);
+        std::iter::once(&*self.whole).chain(nested)
+    }
+
     /// The column of a field and how it is held, unless it is a vector, and
     /// what scripts take it for, or why its values cannot be read document by
     /// document.
@@ -91,18 +99,22 @@ impl Fields {
         if matches!(name, VERSION | SEQ_NO) {
             return Ok(Some((Some((name.into(), Held::Long)), FieldKind::Long)));
         }
-        if let Some(field) = self.mapper.vector(name) {
+        // There is no column of a field that only others have, and so there
+        // are no values.
+        let own = self.mapper.vector(name);
+        if let Some(field) = own.or_else(|| self.everywhere().find_map(|mapper| mapper.vector(name))) {
             let kind = match field.vector.element {
                 Element::Float | Element::Bfloat16 => FieldKind::DenseVector,
                 Element::Byte => FieldKind::ByteVector,
                 Element::Bit => FieldKind::BitVector,
             };
-            return Ok(Some((None, kind)));
+            return Ok(Some((own.is_none().then(|| (name.into(), Held::Long)), kind)));
         }
         if let Some(kind) = self.mapper.special(name) {
             return Err(crate::fetch::no_column(kind));
         }
-        match self.mapper.holder(name) {
+        let elsewhere = || self.everywhere().find_map(|mapper| mapper.mapped(name));
+        match self.mapper.holder(name).or_else(|| Some((elsewhere()?, name.into()))) {
             Some((field, column)) => {
                 let kind = field.seen_by_scripts(&self.index)?;
                 Ok(Held::of(field).map(|held| (Some((column, held)), kind)))
@@ -223,6 +235,9 @@ impl Documents {
         let Some(segment) = self.segment.as_ref().filter(|_| [VERSION, SEQ_NO].contains(&name)) else {
             return Ok(None);
         };
+        if self.fields.level.is_some() {
+            return Err(format!("the field [{name}] cannot be read for nested objects yet"));
+        }
         let numbers = self.fields.numbers.of(segment).ok_or_else(|| {
             format!("the field [{name}] can only be read by scripts that have its name written in them")
         })?;

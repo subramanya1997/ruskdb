@@ -58,6 +58,7 @@ mod function;
 mod ir;
 mod json;
 mod lexer;
+mod made;
 mod map;
 mod meter;
 mod metric;

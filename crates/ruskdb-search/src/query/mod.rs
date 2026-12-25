@@ -6,8 +6,10 @@
 //! which clauses have names.
 
 pub(crate) mod automaton;
-mod compound;
+pub(crate) mod compound;
 pub(crate) mod constant;
+pub(crate) mod constants;
+pub(crate) mod covering;
 mod dates;
 mod distance;
 mod features;
@@ -19,6 +21,7 @@ mod geo;
 mod intervals;
 mod judged;
 mod kinds;
+pub(crate) mod lookups;
 pub(crate) mod mishap;
 mod nested;
 mod options;
@@ -41,6 +44,7 @@ mod term_level;
 mod typed_shingles;
 mod vectors;
 mod word_stats;
+mod wrapper;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
@@ -59,6 +63,7 @@ use tantivy::schema::{Field, Schema};
 use tantivy::tokenizer::{TextAnalyzer, TokenizerManager};
 
 pub(crate) use self::constant::{everything_scored, narrowed, no_match};
+use self::constants::{INDEX_FIELD, asks_index_name, is_constant};
 pub(crate) use self::distance::text as distance_text;
 pub(crate) use self::flat::flat_score;
 use self::kinds::{Shingling, is_searched_by_pattern};
@@ -72,6 +77,7 @@ use self::positions::{PositionalQuery, Shape, Wanted};
 use self::telling::{Bare, Named};
 use self::typed_shingles::Shingles;
 pub(crate) use self::vectors::{Clauses, in_filter};
+use self::wrapper::is_inside;
 use crate::knn::refused;
 use crate::nested::inner::Shown;
 use crate::nested::query::NestedQuery;
@@ -112,6 +118,8 @@ struct Settings {
     max_regex_length: usize,
     /// Values of a `terms` clause.
     max_terms_count: usize,
+    /// Hits a page may reach to, and values of an `ids` clause.
+    max_result_window: usize,
     /// What query strings search if they do not say.
     default_fields: Vec<String>,
     /// Whether they let a field have no value like what is looked for.
@@ -126,6 +134,7 @@ impl Default for Settings {
         Self {
             max_regex_length: 1000,
             max_terms_count: 65_536,
+            max_result_window: 10_000,
             default_fields: vec!["*".to_string()],
             lenient: false,
             takes_unmapped: true,
@@ -152,6 +161,7 @@ impl Settings {
         Self {
             max_regex_length: number("max_regex_length", defaults.max_regex_length).min(MAX_REGEX_LENGTH),
             max_terms_count: number("max_terms_count", defaults.max_terms_count),
+            max_result_window: number("max_result_window", defaults.max_result_window),
             default_fields,
             lenient: lenient.is_some_and(|value| value == true || value == "true"),
             takes_unmapped: config
@@ -250,9 +260,10 @@ impl QueryBuilder {
 
     fn of(mapper: Arc<DocMapper>, index: &Arc<str>, settings: &Arc<Settings>) -> Self {
         let paths: Arc<[Arc<str>]> = mapper.levels().iter().map(|level| level.path.clone()).collect();
+        let whole = mapper.clone();
         let make = |mapper: &Arc<DocMapper>, level, inside| Self {
             mapper: mapper.clone(),
-            fields: Arc::new(Fields::new(mapper.clone(), index.clone(), level)),
+            fields: Arc::new(Fields::new(mapper.clone(), index.clone(), level, whole.clone())),
             analyzer: mapper.tokenizers().get("default").expect("tantivy registers a default tokenizer"),
             settings: settings.clone(),
             level,
@@ -337,6 +348,8 @@ impl QueryBuilder {
         let features = || self.mapper.feature_field(name).map(|field| (field.field, FieldType::Binary));
         match self.mapper.field(name).or_else(keyed).or_else(features) {
             Some(field) => Ok(field),
+            // What looks for a word in it knows better, see `constants`.
+            None if is_constant(name) => Ok((self.mapper.id_field(), FieldType::Keyword)),
             None if self.mapper.vector(name).is_some() => {
                 Err(refused(format!("Field [{name}] of type [dense_vector] doesn't support term queries")))
             }
@@ -356,7 +369,7 @@ impl QueryBuilder {
     /// Whether there is anything to search under a name.
     fn is_known(&self, name: &str) -> bool {
         let own = || self.mapper.keyed(name).is_some() || self.mapper.special(name).is_some();
-        self.mapper.field(name).is_some() || own()
+        is_constant(name) || self.mapper.field(name).is_some() || own()
     }
 
     /// What holds the values of a field, or of a key of a flattened one.
@@ -612,6 +625,7 @@ impl QueryBuilder {
                 // Text is tokenized, so it has no one term per value.
                 match self.field(name) {
                     Ok((_, FieldType::Text)) | Err(_) => return single_pass,
+                    _ if is_constant(name) => return single_pass,
                     Ok(_) if matches!(self.in_dictionary(name), Ok(true)) => {}
                     Ok(_) => return single_pass,
                 }
@@ -632,7 +646,7 @@ impl QueryBuilder {
 
     /// The one term that finds `value`, if there is one.
     fn only_term(&self, name: &str, value: &Value) -> Option<Term> {
-        if self.part(name).is_some() || self.is_shingle(name, value) {
+        if is_constant(name) || self.part(name).is_some() || self.is_shingle(name, value) {
             return None;
         }
         match (self.in_dictionary(name), self.term(name, value)) {
@@ -751,6 +765,15 @@ pub fn now() -> i128 {
 
 /// Whether the answer to a request may change although no document does.
 pub fn changes_with_time(request: &Value) -> bool {
+    // An index may be given another alias.
+    let names_index = match request {
+        Value::String(text) => text.contains(INDEX_FIELD),
+        request => asks_index_name(request),
+    };
+    names_index || goes_by_time(request)
+}
+
+fn goes_by_time(request: &Value) -> bool {
     // As a word of its own: `now-1d/d`, `[now TO *]`, but not `snow`.
     let says_now = |text: &str| {
         text.match_indices("now").any(|(at, word)| {
@@ -760,14 +783,17 @@ pub fn changes_with_time(request: &Value) -> bool {
     };
     match request {
         Value::String(text) => says_now(text),
-        Value::Array(items) => items.iter().any(changes_with_time),
+        Value::Array(items) => items.iter().any(goes_by_time),
+        // What is in a document of another index may have changed.
+        Value::Object(object) if ["index", "id", "path"].iter().all(|key| object.contains_key(*key)) => true,
         Value::Object(object) => object.iter().any(|(key, value)| {
             (key == "random_score" && value.get("seed").is_none_or(Value::is_null))
                 || (matches!(key.as_str(), "gauss" | "exp" | "linear") && lacks_origin(value))
                 // The cluster may allow their scripts no longer.
                 || key == "scripted_metric"
                 || (key.contains("script") && script_may_change(value))
-                || changes_with_time(value)
+                || is_inside(key, value, goes_by_time)
+                || goes_by_time(value)
         }),
         _ => false,
     }
@@ -803,6 +829,7 @@ pub(crate) fn calls_stored_scripts(request: &Value) -> bool {
         Value::Array(items) => items.iter().any(calls_stored_scripts),
         Value::Object(object) => object.iter().any(|(key, value)| {
             (key.contains("script") && value.as_object().is_some_and(is_stored))
+                || is_inside(key, value, calls_stored_scripts)
                 || calls_stored_scripts(value)
         }),
         _ => false,
@@ -826,6 +853,11 @@ pub(crate) struct Occasion {
     pub splits: Splits,
     /// What is known for clauses that are about all of the index.
     pub nearest: Clauses,
+    /// What the index may be called besides its name, if a query asks for
+    /// that.
+    pub other_names: Arc<[String]>,
+    /// Documents are read by their ids, however many these are.
+    pub reads_by_id: bool,
 }
 
 impl Occasion {
@@ -876,7 +908,7 @@ impl Building<'_> {
 
 /// Fields every document has in Elasticsearch and that are not kept in a
 /// form that can be searched here.
-pub(crate) const NOT_SEARCHED: &[&str] = &["_index", "_primary_term", "_seq_no", "_tier", "_version"];
+pub(crate) const NOT_SEARCHED: &[&str] = &["_primary_term", "_seq_no", "_tier", "_version"];
 
 /// Clauses Elasticsearch has and this does not, yet.
 const NOT_YET: &[&str] = &[
@@ -928,8 +960,10 @@ const CLAUSES: &[&str] = &[
     "sparse_vector",
     "term",
     "terms",
+    "terms_set",
     "weighted_tokens",
     "wildcard",
+    "wrapper",
 ];
 
 impl<'a> Building<'a> {
@@ -1022,6 +1056,8 @@ impl Building<'_> {
             "bool" => self.bool_clause(body),
             "term" => self.term_clause(body),
             "terms" => self.terms(body),
+            "terms_set" => self.terms_set(body),
+            "wrapper" => self.wrapper(body),
             "ids" => self.ids(body),
             "range" => self.range(body),
             "exists" => self.exists_clause(body),

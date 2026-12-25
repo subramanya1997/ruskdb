@@ -13,7 +13,7 @@ use super::answer::{Answer, Answers, Finishing};
 use super::block::{Budget, Collector, Lease, Subs};
 use super::bucket::significant::Wanted;
 use super::doc_counts::DocCounts;
-use super::made::Sight;
+use super::made::{Seen, Sight};
 use super::meter::Meters;
 use super::options::{Options, closest, refused, token, unparsable};
 use super::partial::Partial;
@@ -497,8 +497,8 @@ pub(crate) fn collectors<'a>(
                 let (split, documents) = (&*level.stats, segment.documents());
                 let (reader, ordinal) = (level.segment(&way), way.segment);
                 let mut lease = Lease::new(segment.budget);
-                let docs = documents.sight.inside(&way, &mut lease)?;
-                let sight = &docs.as_deref().map_or_else(Sight::default, Sight::of);
+                let seen = documents.sight.inside(&way, &mut lease)?;
+                let sight = &seen.as_ref().map_or_else(Sight::default, Seen::sight);
                 let documents = Some(documents);
                 let objects = Segment { reader, split, ordinal, documents, sight, doc_counts: None, ..here };
                 collectors_of(&agg.subs, &objects)?

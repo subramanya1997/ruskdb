@@ -62,7 +62,11 @@ struct Text {
 impl Significant {
     pub fn parse(name: &str, options: &Options<'_>) -> Result<Self> {
         parse_hint(options)?;
-        Self::parse_with(name, options, Source::parse(options)?, None)
+        let source = Source::parse(options)?;
+        if source.script.is_some() {
+            return Err(not_yet("[script] in [significant_terms]"));
+        }
+        Self::parse_with(name, options, source, None)
     }
 
     pub fn parse_text(name: &str, options: &Options<'_>) -> Result<Self> {

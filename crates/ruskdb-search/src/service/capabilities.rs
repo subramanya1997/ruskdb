@@ -178,6 +178,7 @@ fn parents(path: &str) -> impl Iterator<Item = &str> {
 /// The fields of one index that were asked for, without their objects.
 fn fields_of(mapping: &Mapping, mapper: &DocMapper, asked: &FieldsAsked, filters: &Filters) -> Fields {
     let named = |path: &str| asked.names.iter().any(|name| glob(name, path));
+    let left_out = |path: &str| filters.no_nested && mapper.level_around(path).is_some();
     let typed = |found: &Capability| asked.types.is_empty() || asked.types.iter().any(|t| t == found.kind);
     let mut fields = Fields::new();
     if filters.metadata != Some(false) {
@@ -202,7 +203,6 @@ fn fields_of(mapping: &Mapping, mapper: &DocMapper, asked: &FieldsAsked, filters
         // What fields bring along is not in the mapping.
         let all = mapper.all().chain(mapper.levels().iter().flat_map(|level| level.mapper.all()));
         let parts = all.filter(|field| field.part.is_some() && !filters.no_sub_fields);
-        let left_out = |path: &str| filters.no_nested && mapper.level_around(path).is_some();
         for field in parts.filter(|field| named(&field.name) && !left_out(&field.name)) {
             fields.insert(field.name.clone(), Capability::of_part(field));
         }
@@ -215,7 +215,7 @@ fn fields_of(mapping: &Mapping, mapper: &DocMapper, asked: &FieldsAsked, filters
             }
         }
     }
-    fields.extend(runtime_fields(mapper).into_iter().filter(|(path, _)| named(path)));
+    fields.extend(runtime_fields(mapper).into_iter().filter(|(path, _)| named(path) && !left_out(path)));
     fields.retain(|_, found| typed(found));
     fields
 }

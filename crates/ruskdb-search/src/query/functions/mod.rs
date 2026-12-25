@@ -18,6 +18,7 @@ use tantivy::{DocId, DocSet, Score, SeekDangerResult, SegmentReader, TERMINATED,
 
 use self::decay::{Decay, DecayHere};
 use self::factor::{Factor, FactorHere};
+pub(super) use self::numbers::{FieldColumn, Numbers};
 use self::random::{Random, RandomHere};
 use super::constant::{no_match, unscored};
 use super::mishap::Mishap;

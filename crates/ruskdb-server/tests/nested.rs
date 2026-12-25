@@ -789,3 +789,66 @@ async fn features_and_distances_count_as_in_documents() {
         assert_eq!(found(answer).await, found(expected).await, "{order} {mode}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scripts_see_one_object_after_the_other() {
+    let api = shop().await;
+    let color = "def items = params._source.items; \
+                 if (items instanceof Map && items.t != null) { emit(items.t.splitOnToken(' ')[0]) }";
+    let runtime = json!({
+        "items.twice": { "type": "long",
+            "script": "if (doc['items.q'].size() > 0) { emit(2 * doc['items.q'].value) }" },
+        "items.color": { "type": "keyword", "script": color },
+        "items.parts.w": { "type": "keyword" },
+        // Neither knows the values of the other.
+        "seen": { "type": "long", "script": "emit(doc['n'].size() + 10 * doc['items.q'].size())" },
+    });
+    let search = async |mut body: Value| {
+        body["runtime_mappings"] = runtime.clone();
+        body["_source"] = false.into();
+        api.ok("POST", "/s/_search", body).await
+    };
+    let nested = |path: &str, query: Value, hits: Value| json!({ "query": { "nested": { "path": path, "query": query, "inner_hits": hits } }, "sort": ["n"] });
+    let fields = json!({ "fields": ["items.twice", "items.color", "seen"] });
+    let found = search(nested("items", json!({ "range": { "items.twice": { "gte": 4 } } }), fields)).await;
+    let first = &found["hits"]["hits"][0]["inner_hits"]["items"];
+    let shown =
+        |twice: u32, color: &str| json!({ "items": [{ "twice": [twice], "color": [color] }], "seen": [10] });
+    assert_eq!(
+        places(first, "/fields"),
+        [json!(["items/1", shown(4, "red")]), json!(["items/2", shown(6, "blue")])]
+    );
+    let by_twice = json!({ "sort": [{ "items.twice": "desc" }] });
+    let found = search(nested("items", json!({ "term": { "items.color": "red" } }), by_twice)).await;
+    let first = &found["hits"]["hits"][0]["inner_hits"]["items"];
+    assert_eq!(places(first, "/sort/0"), [json!(["items/1", 4]), json!(["items/0", 2])]);
+    let fields = json!({ "fields": ["items.parts.w"] });
+    let query = json!({ "term": { "items.parts.w": "3" } });
+    let found = search(nested("items.parts", query, fields)).await;
+    let first = &found["hits"]["hits"][0]["inner_hits"]["items.parts"];
+    assert_eq!(
+        first.pointer("/hits/hits/0/fields"),
+        Some(&json!({ "items": [{ "parts": [{ "w": ["3"] }] }] }))
+    );
+
+    let red = json!({ "path": "items", "filter": { "term": { "items.color": "red" } } });
+    let sort = json!([{ "items.twice": { "order": "desc", "mode": "min", "nested": red } }]);
+    let found = search(json!({ "sort": sort })).await;
+    let sorted: Vec<&Value> =
+        found["hits"]["hits"].as_array().unwrap().iter().map(|hit| &hit["sort"][0]).collect();
+    assert_eq!(sorted, [&json!(10), &json!(2), &json!(i64::MIN)]);
+    let found = search(json!({ "query": { "exists": { "field": "items.twice" } } })).await;
+    assert_eq!(found["hits"]["total"]["value"], 0);
+
+    let inside = json!({
+        "twice": { "sum": { "field": "items.twice" } },
+        "color": { "terms": { "field": "items.color" } },
+        "most": { "max": { "script": "doc['items.q'].value + doc['n'].size()" } },
+    });
+    let aggs = json!({ "items": { "nested": { "path": "items" }, "aggs": inside } });
+    let found = search(json!({ "size": 0, "query": { "term": { "n": 1 } }, "aggs": aggs })).await;
+    let items = &found["aggregations"]["items"];
+    assert_eq!((&items["twice"]["value"], &items["most"]["value"]), (&json!(12.0), &json!(3.0)));
+    let colors = json!([{ "key": "red", "doc_count": 2 }, { "key": "blue", "doc_count": 1 }]);
+    assert_eq!(items["color"]["buckets"], colors);
+}
