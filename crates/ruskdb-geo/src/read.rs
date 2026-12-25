@@ -108,9 +108,12 @@ fn number(value: &Value, name: &str) -> Result<f64, String> {
 }
 
 fn of_text(text: &str, rules: Rules) -> Result<Point, String> {
-    let parts: Vec<&str> = text.split(',').take(4).collect();
-    let part =
-        |at: usize, name: &str| parse_number(parts[at]).ok_or_else(|| format!("{name} must be a number"));
+    // Commas at the end are taken for nothing.
+    let parts: Vec<&str> = text.trim_end_matches(',').split(',').take(4).collect();
+    let part = |at: usize, name: &str| {
+        let number = parts.get(at).and_then(|part| parse_number(part));
+        number.ok_or_else(|| format!("{name} must be a number"))
+    };
     if parts.len() > 3 {
         return Err(format!("failed to parse [{text}], expected 2 or 3 coordinates"));
     }
@@ -212,6 +215,9 @@ mod tests {
             json!("41.12,-71.34"),
             json!(" 41.12 , -71.34,10 "),
             json!("41.12d,-7134e-2"),
+            json!("41.12,-71.34,"),
+            json!("41.12,-71.34,,,"),
+            json!("41.12,-71.34,5,"),
             json!([-71.34, 41.12]),
             json!([-71.34, "41.12", 10]),
             json!("POINT (-71.34 41.12)"),
@@ -274,6 +280,11 @@ mod tests {
             json!("0x10,1"),
             json!("abc,1"),
             json!("1,"),
+            json!(","),
+            json!("1,,2"),
+            json!(",1,2"),
+            json!("1,2, "),
+            json!("1,2,3,4,"),
             json!("POINT(1,2)"),
             json!("POINT(1 2"),
             json!("POINT(1 2 3 4)"),
