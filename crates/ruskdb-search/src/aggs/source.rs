@@ -427,7 +427,7 @@ impl Source {
                 let kind = kind.map_or("range", Kind::name);
                 return Err(not_yet(format!("[{agg}] of the field [{name}] of type [{kind}]")));
             }
-            FieldType::Range | FieldType::Point => {
+            FieldType::Range | FieldType::Point | FieldType::Place | FieldType::Shape => {
                 let kind = kind.map_or("range", Kind::name);
                 return Err(refused(format!(
                     "Field [{name}] of type [{kind}] is not supported for aggregation [{agg}]"

@@ -23,6 +23,7 @@ mod runtime;
 mod scratch;
 mod scripted;
 mod series;
+mod shapes;
 mod shingles;
 mod synthetic;
 mod tokens;
@@ -44,7 +45,9 @@ pub use grow::{check_files, combine_metas, complete_lengths, widest_schema};
 pub use infer::ChosenTemplates;
 pub use left_out::{LeftOut, returns_as_written};
 pub use local::{SplitCache, SplitCacheStats};
-pub use mapper::{DocMapper, ID_FIELD, MappedField, SOURCE_FIELD, SystemFields, upper_ends, without_words};
+pub use mapper::{
+    DocMapper, ID_FIELD, MappedField, SOURCE_FIELD, SystemFields, shapes_of, upper_ends, without_words,
+};
 pub use nested::{LEVELS_FILE, Level, Links, MergedSegment, NestedParts, Objects, SplitLevel, write_objects};
 pub use numbers::{
     DocNumbers, IGNORED_FIELD, Names, PLACE_FIELD, ROUTING_FIELD, SegmentNumbers, SegmentTable, SplitNumbers,

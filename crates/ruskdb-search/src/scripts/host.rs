@@ -124,7 +124,7 @@ impl Fields {
     }
 
     /// A field of these, or one that only others have.
-    pub(super) fn mapped(&self, name: &str) -> Option<&MappedField> {
+    pub(crate) fn mapped(&self, name: &str) -> Option<&MappedField> {
         self.mapper.mapped(name).or_else(|| self.everywhere().find_map(|mapper| mapper.mapped(name)))
     }
 

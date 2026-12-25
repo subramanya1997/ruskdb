@@ -136,7 +136,7 @@ fn reading(name: &str, options: &Map<String, Value>) -> Result<Reading> {
         return Err(illegal(format!("[{name}] cannot be a [lookup], as its values come from a script")));
     }
     let known = Kind::parse(kind).ok_or_else(not_yet)?;
-    let field_type = known.field_type().ok_or_else(not_yet)?;
+    let field_type = known.field_type().filter(|_| known != Kind::GeoShape).ok_or_else(not_yet)?;
     let pattern = text("format").unwrap_or(DATE_FORMAT);
     let format = DateFormat::parse_pattern(pattern).map_err(|why| {
         let why = why.to_string();
@@ -165,5 +165,6 @@ fn reading(name: &str, options: &Map<String, Value>) -> Result<Reading> {
         lenient: false,
         ends: None,
         points: Rules::default(),
+        turns_left: false,
     })
 }

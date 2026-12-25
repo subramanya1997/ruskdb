@@ -1,14 +1,22 @@
 //! Scoring documents by how near one of their values is to an origin: the
 //! newest first, but not only them.
+//!
+//! The best of many documents are found by looking at few. A score that as
+//! many reach as are wanted is found out first, from the documents in the
+//! cells around the origin or from a sample. Then only those can be among the
+//! best that are not farther away than such a score allows, and where these
+//! are the index knows, or a look at the bare numbers tells.
 
 use std::fmt::Debug;
+use std::ops::RangeInclusive;
 
 use ruskdb_common::{Error, Kind, Problem, Result};
-use ruskdb_geo::{NOT_NUMBERS, Point, metres_of};
+use ruskdb_geo::{Area, NOT_NUMBERS, Point, Toll, metres_of};
 use ruskdb_split::{MappedField, Scalar};
 use serde_json::Value;
 use tantivy::columnar::Column;
-use tantivy::query::{EmptyScorer, EnableScoring, Explanation, Query, Scorer, Weight};
+use tantivy::query::{EmptyQuery, EmptyScorer, EnableScoring, Explanation, Query, Scorer, Weight};
+use tantivy::schema::Field;
 use tantivy::{DateTime, DocId, DocSet, Score, SegmentReader, TERMINATED};
 
 use super::constant::no_match;
@@ -16,7 +24,9 @@ use super::mishap::Mishap;
 use super::options::{Options, illegal, not_created, not_yet};
 use super::{Building, dates};
 use crate::aggs::java_double;
-use crate::geo::{self, Distance, Measure, Nearest, asked_point, invalid, no_point, off_the_earth};
+use crate::geo::{
+    self, Distance, Effort, Measure, Nearest, WithinQuery, asked_point, invalid, no_point, nth, off_the_earth,
+};
 use crate::knn::refused;
 use crate::request::Mode;
 use crate::request::parse::{token, x_content};
@@ -27,8 +37,21 @@ use crate::turn::Pace;
 pub(crate) trait Origin: Debug + Clone + Send + Sync + 'static {
     type Distances: Distances;
 
+    /// Whether a column has the values. Those of scripts are made one by one.
+    fn is_held(&self) -> bool;
+
     /// `None` if no document of the segment has a value.
     fn distances(&self, segment: &SegmentReader) -> tantivy::Result<Option<Self::Distances>>;
+
+    /// A distance that at least `k` documents are not farther away than, if
+    /// the index leads to these.
+    fn nearby(&self, _: &SegmentReader, _: &Self::Distances, _k: usize) -> tantivy::Result<Option<f64>> {
+        Ok(None)
+    }
+
+    /// Those documents in their order that are not farther away than `most`,
+    /// and maybe others. `None` if that is no less work than to look at all.
+    fn near(&self, segment: &SegmentReader, most: f64) -> tantivy::Result<Option<Box<dyn DocSet>>>;
 
     /// What Lucene calls the query.
     const NAME: &'static str;
@@ -83,6 +106,24 @@ impl<O: Origin> DistanceQuery<O> {
         self.pivot * f64::from(self.boost) / f64::from(least) * (1.0 + 1e-6) - self.pivot
     }
 
+    /// A score that at least `k` living documents reach. `None` if there are
+    /// too few documents for that to be of use, or it is not known.
+    fn reached(&self, segment: &SegmentReader, k: usize) -> tantivy::Result<Option<Score>> {
+        let sample = SAMPLE.max(4 * k);
+        if (segment.max_doc() as usize) < 8 * sample || !self.origin.is_held() {
+            return Ok(None);
+        }
+        let Some(mut distances) = self.origin.distances(segment)? else { return Ok(None) };
+        let mut away = self.origin.nearby(segment, &distances, k)?;
+        if away.is_none() && !self.mishap.is_set() {
+            let alive = segment.alive_bitset();
+            let docs = (0..segment.max_doc()).step_by(segment.max_doc() as usize / sample);
+            let docs = docs.filter(|doc| alive.is_none_or(|alive| alive.is_alive(*doc)));
+            away = nth(docs.filter_map(|doc| distances.of(doc)).collect(), k);
+        }
+        Ok(away.map(|away| self.score(away, 1.0)))
+    }
+
     /// Calls `each` for all documents until it returns `false`.
     fn each(
         &self,
@@ -104,6 +145,19 @@ impl<O: Origin> DistanceQuery<O> {
         }
         Ok(())
     }
+}
+
+/// A score that at least `k` living documents of a segment reach, if the query
+/// is about a distance and that is found out quickly.
+pub(crate) fn reached(
+    query: &dyn Query,
+    segment: &SegmentReader,
+    k: usize,
+) -> tantivy::Result<Option<Score>> {
+    if let Some(query) = query.downcast_ref::<DistanceQuery<Moment>>() {
+        return query.reached(segment, k);
+    }
+    query.downcast_ref::<DistanceQuery<Place>>().map_or(Ok(None), |query| query.reached(segment, k))
 }
 
 /// `query` with its scores multiplied, if it is about a distance.
@@ -174,7 +228,8 @@ impl<O: Origin> Weight for DistanceQuery<O> {
         callback: &mut dyn FnMut(DocId, Score) -> Score,
     ) -> tantivy::Result<()> {
         let mut most = self.farthest(least);
-        self.each(segment, |distances, doc| {
+        let near = if most.is_finite() { self.origin.near(segment, most)? } else { None };
+        let mut look = |distances: &mut O::Distances, doc| {
             let score = distances.of_near(doc, most).map(|distance| self.score(distance, 1.0));
             if let Some(score) = score.filter(|score| *score > least) {
                 least = callback(doc, score);
@@ -182,9 +237,19 @@ impl<O: Origin> Weight for DistanceQuery<O> {
             }
             // Nothing is better than to be there.
             least < self.boost
-        })
+        };
+        let Some(mut near) = near else { return self.each(segment, look) };
+        let Some(mut distances) = self.origin.distances(segment)? else { return Ok(()) };
+        let mut doc = near.doc();
+        while doc != TERMINATED && look(&mut distances, doc) {
+            doc = near.advance();
+        }
+        Ok(())
     }
 }
+
+/// Documents that are looked at to learn how near the best are.
+const SAMPLE: usize = 4096;
 
 struct DistanceScorer<O: Origin> {
     query: DistanceQuery<O>,
@@ -248,6 +313,7 @@ pub(crate) struct Moment {
     at: i64,
     /// How far apart two numbers of the column are that differ by one unit.
     unit: i64,
+    mishap: Mishap,
 }
 
 pub(crate) struct Times {
@@ -296,6 +362,27 @@ impl Origin for Moment {
         Ok(dates.map(|dates| Times { dates, at: self.at, unit: self.unit }))
     }
 
+    fn is_held(&self) -> bool {
+        self.computed.is_none()
+    }
+
+    fn near(&self, segment: &SegmentReader, most: f64) -> tantivy::Result<Option<Box<dyn DocSet>>> {
+        if !self.is_held() {
+            return Ok(None);
+        }
+        let Some(column) = segment.fast_fields().column_opt::<DateTime>(&self.field)? else {
+            return Ok(Some(Box::new(EmptyScorer)));
+        };
+        let most = most.ceil() as i64;
+        let first = self.at.saturating_sub(most).saturating_mul(self.unit);
+        let last = self.at.saturating_add(most).saturating_add(1).saturating_mul(self.unit);
+        let [first, last] = [first, last].map(DateTime::from_timestamp_nanos);
+        if first <= column.min_value() && column.max_value() <= last {
+            return Ok(None);
+        }
+        Ok(Some(Box::new(Between::new(column, first..=last, segment.max_doc(), &self.mishap))))
+    }
+
     fn text(&self) -> String {
         format!("origin={}", self.at)
     }
@@ -305,10 +392,66 @@ impl Origin for Moment {
     }
 }
 
+/// The documents that have one of their dates between two moments, in their
+/// order. The numbers are looked at a stretch at a time.
+struct Between {
+    column: Column<DateTime>,
+    range: RangeInclusive<DateTime>,
+    docs: Vec<DocId>,
+    at: usize,
+    /// The first document after the stretch at hand.
+    next: DocId,
+    end: DocId,
+    effort: Effort,
+}
+
+impl Between {
+    const STRETCH: u32 = 1 << 14;
+
+    fn new(column: Column<DateTime>, range: RangeInclusive<DateTime>, end: DocId, mishap: &Mishap) -> Self {
+        let mut between =
+            Self { column, range, docs: Vec::new(), at: 0, next: 0, end, effort: Effort::new(mishap) };
+        between.fill();
+        between
+    }
+
+    /// Goes on to the next stretch that has any.
+    fn fill(&mut self) {
+        self.docs.clear();
+        self.at = 0;
+        while self.docs.is_empty() && self.next < self.end && self.effort.pay(Self::STRETCH / 16).is_ok() {
+            let stretch = self.next..(self.next + Self::STRETCH).min(self.end);
+            self.next = stretch.end;
+            self.column.get_docids_for_value_range(self.range.clone(), stretch, &mut self.docs);
+            self.docs.dedup();
+        }
+    }
+}
+
+impl DocSet for Between {
+    fn advance(&mut self) -> DocId {
+        self.at += 1;
+        if self.at >= self.docs.len() {
+            self.fill();
+        }
+        self.doc()
+    }
+
+    fn doc(&self) -> DocId {
+        self.docs.get(self.at).copied().unwrap_or(TERMINATED)
+    }
+
+    fn size_hint(&self) -> u32 {
+        self.end
+    }
+}
+
 /// A place on the earth, from which points are metres away.
 #[derive(Debug, Clone)]
 pub(crate) struct Place {
     field: String,
+    /// Where the documents of each cell are looked up, if they are.
+    cells: Option<Field>,
     at: Measure,
 }
 
@@ -335,6 +478,25 @@ impl Origin for Place {
     fn distances(&self, segment: &SegmentReader) -> tantivy::Result<Option<Metres>> {
         let all = geo::Distances::open(segment, &self.field, &self.at, Mode::Min)?;
         Ok(all.map(|all| Metres { all, nearest: Nearest::default() }))
+    }
+
+    fn is_held(&self) -> bool {
+        self.at.computed.is_none()
+    }
+
+    fn nearby(&self, segment: &SegmentReader, metres: &Metres, k: usize) -> tantivy::Result<Option<f64>> {
+        let Some(cells) = self.cells else { return Ok(None) };
+        geo::nearby(segment, cells, &metres.all, k, &self.at.mishap)
+    }
+
+    fn near(&self, segment: &SegmentReader, most: f64) -> tantivy::Result<Option<Box<dyn DocSet>>> {
+        let [place] = self.at.distance.origins[..] else { return Ok(None) };
+        if !self.is_held() {
+            return Ok(None);
+        }
+        let area = Area::around(place, most);
+        let query = WithinQuery::new(&self.field, self.cells, area, String::new(), self.at.mishap.clone());
+        Ok(Some(Box::new(query.scorer(segment, 1.0)?)))
     }
 
     fn text(&self) -> String {
@@ -407,14 +569,13 @@ impl Building<'_> {
         else {
             return Err(illegal(format!("Required [{}]", missing.join(", "))));
         };
-        let query = self.lenient_field(&name, || {
-            let unfit = |kind: &str| {
-                refused(format!(
-                    "Illegal data type of [{kind}]![{CLAUSE}] query can only be run on a date, date_nanos or \
-                     geo_point field type!"
-                ))
-            };
-            let Some(field) = self.index.mapped(&name) else { return Err(unfit(self.type_name(&name))) };
+        let unfit = |kind: &str| {
+            refused(format!(
+                "Illegal data type of [{kind}]![{CLAUSE}] query can only be run on a date, date_nanos or \
+                 geo_point field type!"
+            ))
+        };
+        let make = |field: &MappedField| -> Result<Box<dyn Query>> {
             // Nanoseconds in the unit that distances are counted in.
             let unit: i128 = match field.reading().kind {
                 Kind::Date => 1_000_000,
@@ -422,6 +583,11 @@ impl Building<'_> {
                 Kind::GeoPoint => 0,
                 other => return Err(unfit(other.name())),
             };
+            if !field.indexed && !field.fast {
+                return Err(refused(format!(
+                    "Cannot search on field [{name}] since it is not indexed nor has doc values."
+                )));
+            }
             let computed = self.computed(&name);
             if computed.is_none() && !field.fast {
                 return Err(not_yet(format!("[{CLAUSE}] on the field [{name}], which has no [doc_values],")));
@@ -430,7 +596,7 @@ impl Building<'_> {
             if field.reading().kind == Kind::GeoPoint {
                 let (point, pivot) = place(origin, &pivot)?;
                 let at = Measure { distance: Distance::from(point), computed, mishap: mishap.clone() };
-                let origin = Place { field: field.stored_as.clone(), at };
+                let origin = Place { field: field.stored_as.clone(), cells: field.cells, at };
                 return Ok(Box::new(DistanceQuery { origin, pivot, boost: 1.0, mishap }));
             }
             let pivot = ruskdb_dates::duration(&pivot, PIVOT).map_err(|why| refused(why.to_string()))?;
@@ -445,12 +611,20 @@ impl Building<'_> {
             let counted = if computed.is_some() { 1 } else { field.reading().date_of_count(1) };
             let unit = (unit / counted).max(1) as i64;
             Ok(Box::new(DistanceQuery {
-                origin: Moment { field: field.stored_as.clone(), computed, at, unit },
+                origin: Moment { field: field.stored_as.clone(), computed, at, unit, mishap: mishap.clone() },
                 pivot: pivot as f64,
                 boost: 1.0,
                 mishap,
             }))
-        })?;
+        };
+        let query = match (self.index.mapped(&name), self.index.fields().mapped(&name)) {
+            // Documents here have no such field, but others do.
+            (None, Some(field)) => make(field).map(|_| Box::new(EmptyQuery) as Box<dyn Query>),
+            (field, _) => self.lenient_field(&name, || match field {
+                Some(field) => make(field),
+                None => Err(unfit(self.type_name(&name))),
+            }),
+        }?;
         self.finish(&options, query)
     }
 
@@ -466,5 +640,109 @@ impl Building<'_> {
             },
             other => other,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tantivy::schema::{DateOptions, FAST, INDEXED, NumericOptions, Schema};
+    use tantivy::{Index, IndexWriter, TantivyDocument, Term};
+
+    use super::*;
+    use crate::best::best_of;
+
+    const DAY: i64 = 86_400_000_000_000;
+    const DOCS: i64 = 40_000;
+
+    /// The same numbers each time.
+    fn dice() -> impl FnMut(f64, f64) -> f64 {
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        move |low, high| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            low + (high - low) * (state >> 11) as f64 / (1u64 << 53) as f64
+        }
+    }
+
+    /// The best are those that come first when all are scored, also where
+    /// many are equally good, some are deleted, and most lie together.
+    #[test]
+    fn looking_at_few_finds_the_same() {
+        let mut between = dice();
+        let mut schema = Schema::builder();
+        let points = schema.add_i64_field("p", NumericOptions::default().set_fast());
+        let cells = schema.add_u64_field("p..cells", INDEXED);
+        let dates = schema.add_date_field("d", DateOptions::default().set_fast());
+        let gone = schema.add_u64_field("gone", INDEXED | FAST);
+        let index = Index::create_in_ram(schema.build());
+        let mut writer: IndexWriter = index.writer_with_num_threads(1, 50_000_000).unwrap();
+        for n in 0..DOCS {
+            let mut doc = TantivyDocument::new();
+            // Two in twenty have none, and one has three.
+            for _ in 0..[0, 0, 3].get(n as usize % 20).copied().unwrap_or(1) {
+                let (lat, lon, size) = match between(0.0, 4.0) as usize {
+                    0 => (0.0, 0.0, 0.0),
+                    1 => (52.5, 13.4, 0.1),
+                    2 => (-17.0, 179.95, 0.05),
+                    _ => (0.0, 0.0, 90.0),
+                };
+                let mut near = |middle: f64| middle + between(-size, size);
+                let held = Point::new(near(lat), near(lon)).held();
+                doc.add_i64(points, held);
+                doc.add_u64(cells, Point::cell(held));
+                // They get later, if not each time.
+                let day = n / 100 + between(-3.0, 3.0) as i64;
+                doc.add_date(dates, DateTime::from_timestamp_nanos(day * DAY));
+            }
+            doc.add_u64(gone, u64::from(n % 7 == 0));
+            writer.add_document(doc).unwrap();
+        }
+        writer.commit().unwrap();
+        writer.delete_term(Term::from_field_u64(gone, 1));
+        writer.commit().unwrap();
+        let searcher = index.reader().unwrap().searcher();
+        let [segment] = searcher.segment_readers() else { panic!("more than one segment") };
+
+        /// Tells how often the index led to the nearest.
+        fn check<O: Origin>(query: &DistanceQuery<O>, segment: &SegmentReader) -> usize {
+            let mut all = Vec::new();
+            query.for_each(segment, &mut |doc, score| all.push((score, doc))).unwrap();
+            all.retain(|(_, doc)| !segment.is_deleted(*doc));
+            all.sort_by(|one, two| two.0.total_cmp(&one.0).then(one.1.cmp(&two.1)));
+            let mut led = 0;
+            for k in [1, 10, 700] {
+                let known = query.reached(segment, k).unwrap();
+                assert!(known.is_some_and(|known| known <= all[k - 1].0), "{query:?} {k} {known:?}");
+                let distances = query.origin.distances(segment).unwrap().unwrap();
+                led += usize::from(query.origin.nearby(segment, &distances, k).unwrap().is_some());
+                // No score can be known that leaves less to look at.
+                for known in [known, Some(all[k - 1].0), None] {
+                    let mut found = best_of(query, segment, k, 1.0, known, None).unwrap();
+                    found.sort_by(|one, two| two.score.total_cmp(&one.score).then(one.doc.cmp(&two.doc)));
+                    let found: Vec<_> = found.iter().map(|hit| (hit.score, hit.doc)).collect();
+                    assert_eq!(found, all[..k], "{query:?} {k} {known:?}");
+                }
+            }
+            led
+        }
+        let mut led = 0;
+        let mishap = Mishap::default();
+        for (lat, lon) in [(0.0, 0.0), (52.5, 13.4), (-17.0, -179.99), (90.0, 0.0), (-40.0, 100.0)] {
+            for (pivot, cells) in [(1.0, Some(cells)), (5e6, Some(cells)), (1e3, None)] {
+                let distance = Distance::from(Point::new(lat, lon));
+                let at = Measure { distance, computed: None, mishap: mishap.clone() };
+                let origin = Place { field: "p".into(), cells, at };
+                led += check(&DistanceQuery { origin, pivot, boost: 2.5, mishap: mishap.clone() }, segment);
+            }
+        }
+        for at in [0, 200, 398, 5000, -100_000] {
+            for (pivot, unit) in [(1.0, DAY), (1e6, DAY / 1000)] {
+                let at = at * (DAY / unit);
+                let origin = Moment { field: "d".into(), computed: None, at, unit, mishap: mishap.clone() };
+                check(&DistanceQuery { origin, pivot, boost: 1.0, mishap: mishap.clone() }, segment);
+            }
+        }
+        assert!(led >= 12, "{led}");
     }
 }

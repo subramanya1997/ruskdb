@@ -9,7 +9,7 @@ use ruskdb_common::{
     DOC_COUNT, Dynamic, Error, FieldMapping, FieldType, IndexConfig, KeptSource, Kind, METADATA, Mapping,
     NewFields, Problem, Result, TIMESTAMP, java_text, only_a_name, token,
 };
-use ruskdb_geo::{NOT_NUMBERS, Point, geohash, points_in};
+use ruskdb_geo::{Budget, Geometry, NOT_NUMBERS, Point, geohash, points_in};
 use serde_json::{Map, Value};
 use tantivy::schema::{Field, Value as _};
 use tantivy::tokenizer::{PreTokenizedString, Token};
@@ -24,6 +24,7 @@ use crate::nested::{Level, Objects};
 use crate::ranges::ip_at;
 use crate::scripted::{Made, Tally};
 use crate::series::{Dimensions, Identity};
+use crate::shapes;
 use crate::shingles::Shingled;
 use crate::synthetic::{Form, Keep, forms};
 use crate::values::Scalar;
@@ -96,6 +97,8 @@ pub(crate) struct Node {
     pub(crate) keyed: bool,
     /// Whether that field has points, one of which can be a list.
     pub(crate) point: bool,
+    /// Whether that field has shapes.
+    shape: bool,
     /// Whether that field takes no lists of several, as positions of a series.
     single: bool,
     /// Whether one of its values can be an object.
@@ -162,9 +165,10 @@ impl Node {
         node.alias = mapping.is_alias();
         node.dimensions = mapping.has_dimensions();
         node.flat = mapping.kind == Kind::Flattened;
-        node.point = mapping.kind == Kind::GeoPoint;
+        node.point = matches!(mapping.kind, Kind::GeoPoint | Kind::Point);
+        node.shape = matches!(mapping.kind, Kind::GeoShape | Kind::Shape);
         node.single = node.point && mapping.text("time_series_metric").is_some();
-        node.takes_objects = node.flat || node.point || mapping.kind.ends().is_some();
+        node.takes_objects = node.flat || node.point || node.shape || mapping.kind.ends().is_some();
         let length = before + usize::from(before > 0) + name.len();
         if mapping.is_dotted() {
             node.dotted = Some(length);
@@ -205,6 +209,8 @@ pub(crate) struct Frame<'a> {
     /// Values to be held apart from the source, by field, and their bytes.
     pub(crate) apart: Map<String, Value>,
     pub(crate) apart_bytes: usize,
+    /// The same for all shapes of a field.
+    pub(crate) shapes: Vec<(usize, Vec<Geometry>)>,
 }
 
 impl<'a> Frame<'a> {
@@ -221,6 +227,16 @@ impl<'a> Frame<'a> {
             features: Vec::new(),
             apart: Map::new(),
             apart_bytes: 0,
+            shapes: Vec::new(),
+        }
+    }
+
+    /// Adds a shape to the field `number`. All it has are held together, once
+    /// they are known.
+    pub(crate) fn add_shape(&mut self, number: usize, shape: Geometry) {
+        match self.shapes.iter_mut().find(|(other, _)| *other == number) {
+            Some((_, shapes)) => shapes.push(shape),
+            None => self.shapes.push((number, vec![shape])),
         }
     }
 
@@ -311,9 +327,17 @@ impl<'a> Frame<'a> {
         }
     }
 
-    /// Adds what is known once all values have been read: the features, and
-    /// which fields have a value.
-    fn finish(&mut self) {
+    /// Adds what is known once all values have been read: the shapes, the
+    /// features, and which fields have a value.
+    fn finish(&mut self, id: &str) -> Result<()> {
+        for (number, shapes) in std::mem::take(&mut self.shapes) {
+            let field = &self.mapper.fields[number];
+            let is_there = shapes::add(field, shapes, &mut self.doc).map_err(|why| {
+                let (name, kind) = (&field.name, field.kind.name());
+                refused(format!("failed to parse field [{name}] of type [{kind}] in {}", document(id)), why)
+            })?;
+            self.counts[number] = is_there.into();
+        }
         let features = std::mem::take(&mut self.features);
         if let Some(system) = self.mapper.system_fields() {
             for (field, count) in self.mapper.fields.iter().zip(&self.counts) {
@@ -339,6 +363,7 @@ impl<'a> Frame<'a> {
                 self.doc.add_pre_tokenized_text(self.mapper.features[number].field, text);
             }
         }
+        Ok(())
     }
 }
 
@@ -364,6 +389,9 @@ struct Draft<'a> {
     num_objects: u64,
     times: Option<(i64, i64)>,
     vectors: Vec<DocVector>,
+    /// What may still be spent on cutting shapes, and on looking for edges that
+    /// cross each other.
+    checks: Budget,
     ignored: BTreeSet<Cow<'a, str>>,
     missing: NewFields,
     /// How many fields `missing` counts for.
@@ -688,7 +716,7 @@ impl DocMapper {
                 tally.multi_valued.insert(field.name.clone());
             }
         }
-        frame.finish();
+        frame.finish(id)?;
         if let Some(system) = self.system_fields() {
             for name in &draft.ignored {
                 frame.doc.add_text(system.ignored, name.as_ref());
@@ -723,6 +751,7 @@ impl DocMapper {
             num_objects: 0,
             times: None,
             vectors: Vec::new(),
+            checks: Budget(shapes::MOST_CHECKS),
             ignored: BTreeSet::new(),
             missing: NewFields::default(),
             brought: 0,
@@ -829,6 +858,11 @@ impl DocMapper {
             return self.found_features(node, value, draft);
         }
         match value {
+            Value::Array(items)
+                if (node.point || node.shape) && !node.copy_to.is_empty() && !items.is_empty() =>
+            {
+                Err(not_copied(path, &node.copy_to))
+            }
             Value::Array(_) if node.point => points_in(value).enumerate().try_for_each(|(at, point)| {
                 if node.single && at > 0 {
                     let why = format!("field type for [{path}] does not accept more than single value");
@@ -901,7 +935,7 @@ impl DocMapper {
             draft.count_apart(object.apart_bytes)?;
         }
         object.store(None);
-        object.finish();
+        object.finish(draft.id)?;
         // The one it is in comes after all that are done at its level.
         let parent = level.above.map_or(0, |above| draft.objects[above].len());
         draft.objects[number].push((parent as u32, object.doc));
@@ -921,7 +955,7 @@ impl DocMapper {
             return Ok(());
         }
         for target in &node.copy_to {
-            if node.point && !value.is_string() {
+            if (node.point || node.shape) && !value.is_string() {
                 return Err(not_copied(path, &node.copy_to));
             }
             self.copy(target, value, draft)?;
@@ -942,17 +976,19 @@ impl DocMapper {
     }
 
     /// Adds one value to the field that has it and to its sub-fields. Those of
-    /// a point get the geohash of what it was read as, if it was.
+    /// a point get the geohash of what it was read as, if it was, and those of
+    /// shapes and places on a flat map nothing.
     fn give<'a>(&'a self, node: &'a Node, value: &Value, draft: &mut Draft<'a>) -> Result<()> {
         self.compare(node, value, draft)?;
-        if !node.point || node.fields.len() < 2 {
+        if !(node.point || node.shape) || node.fields.len() < 2 {
             return node.fields.iter().try_for_each(|number| self.add(*number, value, draft));
         }
         let fields = &draft.here.mapper.fields;
         let mut hash = None;
         for number in node.fields.iter().filter(|number| !fields[**number].sub_field) {
             self.add(*number, value, draft)?;
-            if let Ok(Some(Scalar::Point(point))) = fields[*number].taken(value) {
+            let is_known = fields[*number].field_type == FieldType::Point;
+            if is_known && let Ok(Some(Scalar::Point(point))) = fields[*number].taken(value) {
                 hash = Some(Value::String(geohash(point, usize::MAX)));
             }
         }
@@ -1477,6 +1513,13 @@ impl DocMapper {
             (Ok(None), Some(instead)) if self.tree.exact => mapped.reading.read(instead),
             (read, _) => read,
         };
+        let read = match read {
+            Ok(Some(Scalar::Shape(given))) => {
+                let shape = shapes::settled(&mapped.reading, *given, &mut draft.checks);
+                shape.map(|shape| Some(Scalar::Shape(Box::new(shape))))
+            }
+            read => read,
+        };
         let scalar = match read {
             Ok(Some(scalar)) => scalar,
             Ok(None) => return Ok(()),
@@ -1524,6 +1567,14 @@ impl DocMapper {
                     draft.here.doc.add_u64(cells, Point::cell(held));
                 }
             }
+            Scalar::Place(place) => {
+                let held = mapped.reading.plane().hold(place);
+                draft.here.doc.add_i64(field, held);
+                if let Some(cells) = mapped.cells {
+                    draft.here.doc.add_u64(cells, Point::cell(held));
+                }
+            }
+            Scalar::Shape(shape) => draft.here.add_shape(number, *shape),
             Scalar::Date(nanos) => {
                 let count = mapped.reading.date_count(nanos);
                 draft.here.doc.add_date(field, DateTime::from_timestamp_nanos(count));

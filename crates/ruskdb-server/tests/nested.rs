@@ -807,6 +807,11 @@ async fn features_and_distances_count_as_in_documents() {
         let nested = json!({ "nested": { "path": "o", "query": of_object, "score_mode": "max" } });
         assert_eq!(found(ranked(&nested)).await, expected, "{own}");
     }
+    // Fields of others have no values here, but are not unknown.
+    assert!(found(json!({ "query": near("o.g") })).await.is_empty());
+    let body = json!({ "query": { "nested": { "path": "o", "query": near("n") } } });
+    let (status, answer) = api.call("POST", "/f/_search", body).await;
+    assert!(status == 400 && answer.to_string().contains("Illegal data type of [long]"), "{answer}");
     for (order, mode) in [("asc", "min"), ("desc", "max"), ("asc", "avg")] {
         let by = |field: &str, nested: Value| {
             let mut sort = json!({ field: [10, 10], "order": order, "mode": mode, "unit": "km" });
