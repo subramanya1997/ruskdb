@@ -23,8 +23,9 @@ use crate::Node;
 use crate::pipelines::{ANY_VERSION, Arrived, End, Instead, Own, Sent};
 use crate::templates::{Templates, overlay_values};
 
-/// Bytes of an answer, which has the mapping with every document.
-const LARGEST_ANSWER: usize = 512 << 20;
+/// Bytes of an answer, which has the mapping with every document. Whoever may
+/// read can ask for several at once.
+pub(super) const LARGEST_ANSWER: usize = 100 << 20;
 /// Indexes of one request, each of which is kept with all its fields.
 const MOST_INDEXES: usize = 100;
 

@@ -96,6 +96,9 @@ impl Fields {
             };
             return Ok(Some((None, kind)));
         }
+        if let Some(kind) = self.mapper.special(name) {
+            return Err(crate::fetch::no_column(kind));
+        }
         match self.mapper.holder(name) {
             Some((field, column)) => {
                 let kind = field.seen_by_scripts(&self.index)?;

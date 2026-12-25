@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use ruskdb_common::{Error, IndexConfig, Problem, Result, java_text};
-use ruskdb_ingest::{Action, Condition, DocInput, Finish, Finished, Upsert};
+use ruskdb_ingest::{Action, Condition, DocInput, Finish, Finished, Unfinished, Upsert};
 use ruskdb_pipeline::{
     CIRCULAR, Document, Flow, MAX_TIME, Pipeline, PipelineCounters, Pipelines as _, Run, Value, read,
     write_map,
@@ -306,11 +306,12 @@ impl Moving {
         }
         *self.text() = text;
         // An update is about the document it was about.
-        if matches!(self.input.action, Action::Update(_)) {
+        if let Action::Update(update) = &mut self.input.action {
             self.name.clone_from(&self.names[0]);
+            update.insert_if = condition(&document, None)?;
             return Ok(());
         }
-        if document.meta().get("_dynamic_templates").is_some() {
+        if document.meta().get("_dynamic_templates").is_some_and(|templates| !templates.is_null()) {
             return Err(illegal("[_dynamic_templates] is not supported yet"));
         }
         let input = &mut self.input;
@@ -402,9 +403,14 @@ fn run_all(
 }
 
 impl Node {
-    /// The pipelines of the index that a name to write to stands for.
+    /// The pipelines of the index that a name to write to stands for. That
+    /// it stands for none is no error yet: the pipeline that a request asks
+    /// for may choose another name.
     pub(crate) async fn own_pipelines(&self, name: &str) -> Result<Own> {
-        self.destination(name, None, Own::of).await
+        match self.destination(name, None, Own::of).await {
+            Err(error) if describe(&error).status == 400 => Ok(Own::default()),
+            own => own,
+        }
     }
 
     /// Reads something of the index that a name to write to stands for. It
@@ -501,45 +507,57 @@ impl Node {
 
     /// What the pipelines of an index do to every document that an update
     /// leaves there. None if it has no pipelines.
-    pub(crate) async fn finish_updates(&self, name: &str) -> Result<Option<Finish>> {
-        let own = self.own_pipelines(name).await?;
+    pub(crate) async fn finish_updates(&self, name: &str) -> Result<Option<Finishing>> {
+        let known = |config: &IndexConfig| (Own::of(config), config.name.clone());
+        let (own, index) = match self.destination(name, None, known).await {
+            Err(error) if describe(&error).status == 400 => return Ok(None),
+            known => known?,
+        };
         let plan = own.plan(None, &DocInput::default());
         if plan.is_empty() {
             return Ok(None);
         }
         let book = self.book(plan.names()).await?;
-        let name = name.to_string();
+        let last: Arc<Mutex<Option<(Unfinished, Finished)>>> = Arc::default();
         // An update may be worked out more than once, as when it brings new
         // fields. What has been done to the same document counts once.
-        let done: Mutex<Option<(Finished, Option<Finished>)>> = Mutex::default();
-        Ok(Some(Finish::new(move |id, routing, raw| {
-            let before = Finished { raw, routing: routing.map(str::to_string) };
-            if let Some((known, after)) = &*done.lock()
-                && *known == before
+        let known = last.clone();
+        let finish = Finish::new(move |document| {
+            if let Some((before, after)) = &*known.lock()
+                && *before == document
             {
                 return Ok(after.clone());
             }
-            let Finished { raw, routing } = before.clone();
-            let input = DocInput { id: Some(id.to_string()), routing, raw, ..DocInput::default() };
-            let moving = Moving::new(0, Sent { name: name.clone(), input, plan: plan.clone() });
+            let Unfinished { id, routing, raw, .. } = document.clone();
+            let input = DocInput { id: Some(id), routing, raw, ..DocInput::default() };
+            let moving = Moving::new(0, Sent { name: index.clone(), input, plan: plan.clone() });
             let (arrived, _) = run_all(vec![moving], &book, Instant::now() + MAX_TIME, Arc::default());
             let after = match arrived.into_iter().next().map(|(_, document)| document) {
                 Some(Arrived { end: End::Fail(error), .. }) => return Err(error),
-                Some(Arrived { end: End::Drop, .. }) => None,
-                Some(Arrived { input, .. }) if input.id.as_deref() == Some(id) => {
-                    Some(Finished { raw: input.raw, routing: input.routing })
+                Some(Arrived { end: End::Drop, .. }) => Finished::Nothing,
+                Some(Arrived { input: DocInput { id, raw, routing, condition, .. }, .. })
+                    if id.as_ref() == Some(&document.id) =>
+                {
+                    Finished::Write { raw, routing, condition }
                 }
-                // To another index, or under another id.
-                _ => {
-                    let reason = format!(
-                        "[{id}]: the pipelines of [{name}] send the document elsewhere, which an update cannot \
-                         do"
-                    );
-                    return Err(Error::invalid(reason));
-                }
+                _ => Finished::Elsewhere,
             };
-            *done.lock() = Some((before, after.clone()));
+            *known.lock() = Some((document, after.clone()));
             Ok(after)
-        })))
+        });
+        Ok(Some(Finishing { finish, last }))
+    }
+}
+
+/// How what an update leaves goes through pipelines.
+pub(crate) struct Finishing {
+    pub finish: Finish,
+    last: Arc<Mutex<Option<(Unfinished, Finished)>>>,
+}
+
+impl Finishing {
+    /// The last document that was given to them, and what they made of it.
+    pub fn last(&self) -> Option<(Unfinished, Finished)> {
+        self.last.lock().take()
     }
 }

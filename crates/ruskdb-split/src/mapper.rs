@@ -22,6 +22,7 @@ use tantivy::tokenizer::TokenizerManager;
 use tantivy::{IndexSettings, TantivyDocument};
 
 use crate::document::{Node, Tree};
+use crate::features::FeatureField;
 use crate::flattened::{Flat, with_keys};
 use crate::infer::{as_problem, check_templates};
 use crate::numbers::{IGNORED_FIELD, PLACE_FIELD, ROUTING_FIELD};
@@ -110,6 +111,11 @@ pub struct MappedField {
 }
 
 impl MappedField {
+    /// Whether its values are those of an object's keys.
+    pub fn is_flattened(&self) -> bool {
+        self.flat.is_some()
+    }
+
     fn computed(name: &str, (reading, runtime): Definition, nowhere: Field) -> Self {
         Self {
             name: name.to_string(),
@@ -274,6 +280,7 @@ pub struct DocMapper {
     pub(crate) fields: Arc<Vec<MappedField>>,
     names: Arc<HashMap<String, usize>>,
     pub(crate) vectors: Arc<Vec<VectorField>>,
+    pub(crate) features: Arc<Vec<FeatureField>>,
     /// For each flattened field what holds its values with their keys.
     pub(crate) with_keys: Arc<HashMap<String, MappedField>>,
     /// The fields that scripts make of the others, if there are any.
@@ -803,11 +810,14 @@ impl DocMapper {
             with_keys: HashMap::new(),
             shared: HashMap::new(),
         };
-        let mut vectors = Vec::new();
+        let (mut vectors, mut features) = (Vec::new(), Vec::new());
         let mut add = |fields: &mut Fields<'_>, leaf: &Leaf<'_>| {
-            match VectorField::new(&leaf.path, leaf.field).filter(|_| grows) {
-                Some(field) => vectors.push(field),
-                None => fields.add(leaf)?,
+            if let Some(field) = VectorField::new(&leaf.path, leaf.field).filter(|_| grows) {
+                vectors.push(field);
+            } else if leaf.field.kind.has_features() && grows {
+                features.extend(FeatureField::new(leaf, &mut fields.builder));
+            } else {
+                fields.add(leaf)?;
             }
             Ok::<_, Error>(())
         };
@@ -837,11 +847,12 @@ impl DocMapper {
             source,
             system,
             doc_count,
-            tree: Arc::new(Tree::new(config, &fields, &vectors)?),
+            tree: Arc::new(Tree::new(config, &fields, &vectors, &features)?),
             calculated: Calculated::new(&config.name, &fields).map(Arc::new),
             fields: Arc::new(fields),
             names: Arc::new(names),
             vectors: Arc::new(vectors),
+            features: Arc::new(features),
             with_keys: Arc::new(with_keys),
             runtime: Arc::new(runtime.collect()),
             timestamp,
@@ -924,12 +935,39 @@ impl DocMapper {
 
     /// A field of vectors.
     pub fn vector(&self, name: &str) -> Option<&VectorField> {
-        self.vectors.iter().find(|field| *field.name == *name)
+        self.vectors().find(|field| *field.name == *name)
     }
 
-    /// All fields of vectors.
-    pub fn vectors(&self) -> &[VectorField] {
+    /// The fields of vectors, without those that runtime fields hide.
+    pub fn vectors(&self) -> impl Iterator<Item = &VectorField> {
+        self.vectors.iter().filter(|field| !self.runtime.contains_key(&*field.name))
+    }
+
+    /// The fields of vectors in documents.
+    pub fn given_vectors(&self) -> &[VectorField] {
         &self.vectors
+    }
+
+    /// A field of features.
+    pub fn feature_field(&self, name: &str) -> Option<&FeatureField> {
+        self.feature_fields().find(|field| *field.name == *name)
+    }
+
+    /// The fields of features, without those that runtime fields hide.
+    pub fn feature_fields(&self) -> impl Iterator<Item = &FeatureField> {
+        self.features.iter().filter(|field| !self.runtime.contains_key(&*field.name))
+    }
+
+    /// The fields of features in documents.
+    pub fn given_features(&self) -> &[FeatureField] {
+        &self.features
+    }
+
+    /// The type of a field that is held in a way of its own, and has neither
+    /// a column nor values that can be looked up like those of others.
+    pub fn special(&self, name: &str) -> Option<Kind> {
+        let vector = self.vector(name).map(|_| Kind::DenseVector);
+        vector.or_else(|| Some(self.feature_field(name)?.options.kind))
     }
 
     /// The analyzer for queries on a text field, if it does not use the

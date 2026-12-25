@@ -15,6 +15,7 @@ use ruskdb_geo::points_in;
 use serde_json::{Map, Value, json};
 
 use crate::document::{NOT_GIVEN, no_object, not_an_object, unreadable};
+use crate::features::FeatureField;
 use crate::flattened::{Flat, each_value};
 use crate::mapper::{DocMapper, ignores_malformed, reading, takes_anything};
 use crate::values::parse_double;
@@ -606,6 +607,9 @@ impl Finder<'_, '_> {
     fn check(&self, field: &FieldMapping, path: &str, value: &Value) -> Result<()> {
         if let Some(field) = VectorField::new(path, field) {
             return vectors::take(&field, self.id, value).map(|_| ());
+        }
+        if field.kind.has_features() {
+            return FeatureField::check(path, field, self.id, value);
         }
         if field.options.contains_key("script") {
             return Err(unreadable(path, field.kind, self.id, value, NOT_GIVEN.into()));

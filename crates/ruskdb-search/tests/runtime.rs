@@ -360,3 +360,62 @@ async fn endless_fields_come_to_an_end() {
     assert!(trips.search("trips", body).await.unwrap().timed_out);
     assert!(started.elapsed() < Duration::from_secs(20), "took {:?}", started.elapsed());
 }
+
+#[tokio::test]
+async fn runtime_fields_hide_vectors_and_features() {
+    let cluster = TestCluster::new();
+    let mapping = json!({ "properties": {
+        "v": { "type": "dense_vector", "dims": 2, "similarity": "l2_norm" },
+        "r": { "type": "rank_feature" },
+        "s": { "type": "sparse_vector" },
+        "n": { "type": "long" },
+    } });
+    let config = json!({ "name": "trips", "format": 3, "mapping": mapping });
+    cluster.create_index(serde_json::from_value::<IndexConfig>(config).unwrap()).await;
+    let doc = |n: u32| json!({ "_id": n.to_string(), "v": [n, 1], "r": n + 1, "s": { "a": n + 1 }, "n": n });
+    cluster.ingest_docs("trips", &[doc(0), doc(1), doc(2)]).await.unwrap();
+    for name in ["v", "r", "s"] {
+        let hiding = json!({ name: { "type": "long", "script": "emit(doc['n'].value * 10)" } });
+        let search = async |mut body: Value| {
+            body["runtime_mappings"] = hiding.clone();
+            cluster.search("trips", body).await
+        };
+        let body = json!({
+            "query": { "range": { name: { "gte": 10 } } },
+            "sort": [{ name: "desc" }],
+            "fields": [name],
+            "docvalue_fields": [name],
+            "_source": { "exclude_vectors": false },
+            "aggs": { "most": { "max": { "field": name } } },
+        });
+        let result = search(body).await.unwrap();
+        assert_eq!(ids(&result), ["2", "1"], "{name}");
+        for (hit, value) in result.hits.iter().zip([20, 10]) {
+            assert_eq!((&hit.sort[..], &hit.fields[name]), (&[json!(value)][..], &json!([value])), "{name}");
+        }
+        // What documents were given is not touched.
+        let source: Value = serde_json::from_str(result.hits[0].source.as_ref().unwrap().get()).unwrap();
+        assert_eq!((&source["v"], &source["s"]), (&json!([2.0, 1.0]), &json!({ "a": 3.0 })), "{name}");
+        assert_eq!(result.aggregations.unwrap()["most"], json!({ "value": 20.0 }), "{name}");
+        let script = format!("doc['{name}'].value > 10");
+        for (query, count) in [
+            (json!({ "term": { name: 20 } }), 1),
+            (json!({ "exists": { "field": name } }), 3),
+            (json!({ "script": { "script": script } }), 1),
+        ] {
+            let result = search(json!({ "query": query })).await.unwrap_or_else(|e| panic!("{query}: {e}"));
+            assert_eq!(result.hits.len(), count, "{query}");
+        }
+    }
+    let queries = [
+        ("v", json!({ "knn": { "field": "v", "query_vector": [0, 1], "k": 2, "num_candidates": 5 } })),
+        ("r", json!({ "rank_feature": { "field": "r" } })),
+        ("s", json!({ "sparse_vector": { "field": "s", "query_vector": { "a": 1 } } })),
+    ];
+    for (name, query) in queries {
+        assert!(cluster.search("trips", json!({ "query": query })).await.is_ok(), "{query}");
+        let hiding = json!({ name: { "type": "long", "script": "emit(1)" } });
+        let body = json!({ "query": query, "runtime_mappings": hiding });
+        assert!(cluster.search("trips", body).await.is_err(), "{query}");
+    }
+}

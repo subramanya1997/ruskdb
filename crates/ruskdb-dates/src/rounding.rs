@@ -46,7 +46,7 @@ impl Interval {
 
     /// A `fixed_interval`, such as `30s` or `2d`.
     pub fn fixed(text: &str) -> Result<Interval, DateError> {
-        duration(text, "date_histogram.fixedInterval").map(Interval::Fixed)
+        in_millis(text, "date_histogram.fixedInterval").map(Interval::Fixed)
     }
 
     /// The first moment of the interval a local time is in, both as if the
@@ -206,13 +206,20 @@ pub fn parse_offset(text: &str) -> Result<i64, DateError> {
         Some(rest) => (true, rest),
         None => (false, text.strip_prefix('+').unwrap_or(text)),
     };
-    let millis = duration(length, "DateHistogramAggregationBuilder.parseOffset")?;
+    let millis = in_millis(length, "DateHistogramAggregationBuilder.parseOffset")?;
     Ok(if negative { millis.saturating_neg() } else { millis })
 }
 
-/// A number and a unit of time in milliseconds. `setting` is where it stands,
+const NANOS_PER_MILLI: i128 = 1_000_000;
+
+/// The same in milliseconds, of which only whole ones count.
+fn in_millis(text: &str, setting: &str) -> Result<i64, DateError> {
+    Ok(i64::try_from(duration(text, setting)? / NANOS_PER_MILLI).unwrap_or(i64::MAX))
+}
+
+/// A number and a unit of time in nanoseconds. `setting` is where it stands,
 /// for the error.
-fn duration(text: &str, setting: &str) -> Result<i64, DateError> {
+pub fn duration(text: &str, setting: &str) -> Result<i128, DateError> {
     let error = |reason: &str| {
         let value = format!("failed to parse setting [{setting}] with value [{text}] as a time value");
         Err(DateError::new(format!("{value}: {reason}")))
@@ -220,31 +227,30 @@ fn duration(text: &str, setting: &str) -> Result<i64, DateError> {
     let blank = |c: char| c <= ' ';
     let lower = text.trim_matches(blank).to_ascii_lowercase();
     if lower == "-1" {
-        return Ok(-1);
+        return Ok(-NANOS_PER_MILLI);
     }
     if !lower.is_empty() && lower.bytes().all(|b| b == b'0') {
         return Ok(0);
     }
-    // How many of a unit are a millisecond, or how many milliseconds it is.
     let units = [
-        ("nanos", 1_000_000, 1),
-        ("micros", 1000, 1),
-        ("ms", 1, 1),
-        ("s", 1, 1000),
+        ("nanos", 1),
+        ("micros", 1000),
+        ("ms", NANOS_PER_MILLI),
+        ("s", 1000 * NANOS_PER_MILLI),
         // An `M` would be a month, which is no fixed time.
-        ("m", 1, 60_000),
-        ("h", 1, 3_600_000),
-        ("d", 1, DAY_MILLIS),
+        ("m", 60_000 * NANOS_PER_MILLI),
+        ("h", 3_600_000 * NANOS_PER_MILLI),
+        ("d", i128::from(DAY_MILLIS) * NANOS_PER_MILLI),
     ];
     let is = |unit: &str| if unit == "m" { text.ends_with('m') } else { lower.ends_with(unit) };
-    let Some((unit, per_milli, millis)) = units.iter().find(|(unit, ..)| is(unit)) else {
+    let Some((unit, nanos)) = units.iter().find(|(unit, _)| is(unit)) else {
         return error("unit is missing or unrecognized");
     };
     let number = lower[..lower.len() - unit.len()].trim_matches(blank);
     match number.parse::<i64>() {
         // Elsewhere -1 stands for no limit, so that is let through.
         Ok(..-1) => error("negative durations are not supported"),
-        Ok(number) => Ok((number / per_milli).saturating_mul(*millis)),
+        Ok(number) => Ok(i128::from(number) * nanos),
         Err(_) if is_fractional(number) => {
             let reason = "fractional time values are not supported";
             Err(DateError::new(format!("failed to parse [{text}], {reason}")))

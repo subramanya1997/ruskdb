@@ -94,9 +94,22 @@ impl Source {
                 format!("FILTER({})({})", script.script().source(), source.text())
             }
             Self::Filtered { source, relation, wanted, other } => {
-                let not = if *wanted { "" } else { "NOT_" };
-                let relation = format!("{relation:?}").to_uppercase();
-                format!("{not}{relation}({},{})", source.text(), other.text())
+                let (source, other) = (source.text(), other.text());
+                let far = i32::MAX;
+                match (relation, wanted) {
+                    (Relation::Containing, _) => format!("CONTAINING({source},{other})"),
+                    (Relation::Meeting, _) => format!("NOT_CONTAINING({source},{other})"),
+                    (Relation::Within, true) => format!("CONTAINED_BY({source},{other})"),
+                    (Relation::Within, false) => format!("NOT_CONTAINED_BY({source},{other})"),
+                    (Relation::Overlapping, true) => format!("OVERLAPPING({source},{other})"),
+                    (Relation::Overlapping, false) => format!("NON_OVERLAPPING({source},{other})"),
+                    (Relation::Before, _) => {
+                        format!("CONTAINED_BY({source},EXTEND(PRECEDING({other}),{far},0))")
+                    }
+                    (Relation::After, _) => {
+                        format!("CONTAINED_BY({source},EXTEND(FOLLOWING({other}),0,{far}))")
+                    }
+                }
             }
         }
     }
@@ -709,7 +722,7 @@ impl Building<'_> {
                 self.type_name(&name)
             )));
         }
-        self.whole_words(&name, "intervals")?;
+        self.no_part(&name, "intervals")?;
         if !self.index.has_positions(field) {
             let why = format!("Cannot create intervals over field [{name}] with no positions indexed");
             return Err(failed_to_create(why));

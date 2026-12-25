@@ -10,10 +10,12 @@ use tantivy::{Searcher, SegmentReader, TantivyError, Term};
 use super::MAX_CLAUSES;
 use super::automaton::Matcher;
 use super::constant::ConstantQuery;
+use super::distance;
 use super::functions::FunctionScoreQuery;
 use super::options::failed_to_create;
 use super::scripts::ScriptScoreQuery;
 use super::telling::Boosted;
+use crate::features::FeatureQuery;
 use crate::fuzzy::Blended;
 use crate::term::CachedTermQuery;
 use crate::together::{Choice, Segments, Together};
@@ -176,6 +178,12 @@ pub(crate) fn boosted(query: Box<dyn Query>, boost: f32) -> Box<dyn Query> {
     }
     if let Some(constant) = query.downcast_ref::<ConstantQuery>() {
         return constant.boosted(boost);
+    }
+    if let Some(features) = query.downcast_ref::<FeatureQuery>() {
+        return features.boosted(boost);
+    }
+    if let Some(boosted) = distance::boosted(&*query, boost) {
+        return boosted;
     }
     if let Some(scored) = query.downcast_ref::<FunctionScoreQuery>() {
         return scored.boosted(boost);

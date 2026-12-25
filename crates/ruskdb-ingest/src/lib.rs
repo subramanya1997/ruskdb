@@ -143,29 +143,45 @@ pub struct Update {
     pub detect_noop: bool,
     /// Return the document as it then is, in [`ItemResult::source`].
     pub return_source: bool,
+    /// The condition for writing a document if there is none yet.
+    pub insert_if: Option<Condition>,
     /// What is done to the document it leaves before that is written.
     pub finish: Option<Finish>,
 }
 
-/// Changes a document that is about to be written. It is given the `_id`, the
-/// routing value and the JSON, and returns nothing if the document is not to
-/// be written.
+/// Changes a document that is about to be written.
 #[derive(Clone)]
 pub struct Finish(Arc<Finisher>);
 
-type Finisher = dyn Fn(&str, Option<&str>, String) -> Result<Option<Finished>> + Send + Sync;
+type Finisher = dyn Fn(Unfinished) -> Result<Finished> + Send + Sync;
+
+/// A document that an update is about to write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unfinished {
+    pub id: String,
+    pub routing: Option<String>,
+    pub raw: String,
+    /// Whether it is to replace one that is there.
+    pub replaces: bool,
+}
 
 /// What a [`Finish`] has made of a document.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Finished {
-    pub raw: String,
-    pub routing: Option<String>,
+pub enum Finished {
+    Write {
+        raw: String,
+        routing: Option<String>,
+        condition: Option<Condition>,
+    },
+    /// It is not to be written.
+    Nothing,
+    /// It is to be written under another name. An update cannot do that: if
+    /// there is a document that it replaces, it is not there.
+    Elsewhere,
 }
 
 impl Finish {
-    pub fn new(
-        change: impl Fn(&str, Option<&str>, String) -> Result<Option<Finished>> + Send + Sync + 'static,
-    ) -> Self {
+    pub fn new(change: impl Fn(Unfinished) -> Result<Finished> + Send + Sync + 'static) -> Self {
         Self(Arc::new(change))
     }
 }
@@ -186,7 +202,14 @@ impl Eq for Finish {}
 
 impl Default for Update {
     fn default() -> Self {
-        Self { script: None, upsert: Upsert::No, detect_noop: true, return_source: false, finish: None }
+        Self {
+            script: None,
+            upsert: Upsert::No,
+            detect_noop: true,
+            return_source: false,
+            insert_if: None,
+            finish: None,
+        }
     }
 }
 
@@ -370,12 +393,7 @@ impl PreparedBatch {
                 return Ok(indexer::Write::Update.into());
             }
         };
-        let external = matches!(input.condition, Some(Condition::External { .. }));
-        if external && self.mapper.system_fields().is_none() {
-            let reason = "an index created by an earlier version of RuskDB does not keep versions: it has to be \
-                          created again for them to be given";
-            return Err(Error::invalid(reason));
-        }
+        check_versions(&mapper, input.condition)?;
         if write == indexer::Write::Delete {
             // It may take a look at the document.
             let plain = input.condition.is_none() && !mapper.routing().matters();
@@ -398,6 +416,16 @@ impl PreparedBatch {
     pub fn num_valid(&self) -> usize {
         self.operations.len()
     }
+}
+
+/// Refuses to write a version of the caller's where none are kept.
+fn check_versions(mapper: &DocMapper, condition: Option<Condition>) -> Result<()> {
+    if !matches!(condition, Some(Condition::External { .. })) || mapper.system_fields().is_some() {
+        return Ok(());
+    }
+    let reason = "an index created by an earlier version of RuskDB does not keep versions: it has to be created \
+                  again for them to be given";
+    Err(Error::invalid(reason))
 }
 
 fn parse(raw: &str) -> Result<serde_json::Value> {
