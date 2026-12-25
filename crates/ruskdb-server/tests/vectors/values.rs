@@ -32,3 +32,40 @@ async fn a_whole_number_among_others_is_no_reason_against_a_vector() {
         assert_eq!(mapping[index]["mappings"]["properties"]["e"]["type"], wanted, "{index}");
     }
 }
+
+/// A value that is no vector is refused wherever it is, and so is a second
+/// one, even if it is nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_no_vector_is_refused() {
+    let api = Api::new();
+    let vector = json!({ "type": "dense_vector", "dims": 2 });
+    let properties = json!({ "v": vector, "o": { "properties": { "v": vector, "p": {
+        "properties": { "w": vector } } } } });
+    api.ok("PUT", "/a", json!({ "mappings": { "properties": properties } })).await;
+    for document in [
+        json!({ "v.x": 1 }),
+        json!({ "v": { "x": 1 } }),
+        json!({ "v.x": null }),
+        json!({ "v.x.y": [1, 2] }),
+        json!({ "o.p.w.x": 1 }),
+        json!({ "o": { "v.x": 1 } }),
+        json!({ "o": { "p": { "w.x": { "y": 1 } } } }),
+    ] {
+        let (status, why) = reason(&api, "/a/_doc/1", document.clone()).await;
+        assert!(status == 400 && why.contains("START_OBJECT"), "{document}: {status} {why}");
+    }
+    for document in [
+        json!({ "o": [{ "v": [1, 2] }, { "v": null }] }),
+        json!({ "o": [{ "v": [1, 2] }, { "v": [1, 2] }] }),
+        json!({ "v": [1, 2], "v.x": 1 }),
+    ] {
+        let (status, why) = reason(&api, "/a/_doc/1", document.clone()).await;
+        assert!(status == 400 && why.contains("multiple values"), "{document}: {status} {why}");
+    }
+    for document in [
+        json!({ "v": null, "o": [{ "v": null }, { "v": null }] }),
+        json!({ "v": [1, 2], "o": [{ "v": null }, { "v": [1, 2] }] }),
+    ] {
+        api.ok("PUT", "/a/_doc/1", document).await;
+    }
+}

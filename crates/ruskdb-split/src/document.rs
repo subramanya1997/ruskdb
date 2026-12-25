@@ -742,6 +742,7 @@ impl DocMapper {
             return Ok(());
         }
         let object = Value::Object(Map::from_iter([(rest.to_string(), value.clone())]));
+        node.vector.map_or(Ok(()), |number| self.add_vector(number, &object, draft))?;
         node.fields.iter().try_for_each(|number| self.add(*number, &object, draft))
     }
 
@@ -896,28 +897,29 @@ impl DocMapper {
     }
 
     fn add_vector(&self, number: usize, value: &Value, draft: &mut Draft<'_>) -> Result<()> {
+        let field = &self.vectors[number];
+        if draft.vectors.iter().any(|vector| vector.field == field.name) {
+            let why = format!(
+                "Field [{}] of type [dense_vector] doesn't support indexing multiple values for the same field in \
+                 the same document",
+                field.name
+            );
+            return Err(refused(format!("failed to parse: {why}"), why));
+        }
         if value.is_null() {
             return Ok(());
         }
-        match vectors::take(&self.vectors[number], draft.id, value)? {
-            Taken::Vector(vector) if draft.vectors.iter().any(|other| other.field == vector.field) => {
-                let why = format!(
-                    "Field [{}] of type [dense_vector] doesn't support indexing multiple values for the same \
-                     field in the same document",
-                    vector.field
-                );
-                Err(refused(format!("failed to parse: {why}"), why))
-            }
+        match vectors::take(field, draft.id, value)? {
             Taken::Vector(vector) => {
                 draft.vectors.push(vector);
                 Ok(())
             }
             // The first vector there is says how long they are.
-            Taken::Completed(field) => {
-                let name = &self.vectors[number].name;
+            Taken::Completed(completed) => {
+                let name = &field.name;
                 let (parent, key) = name.rsplit_once('.').unwrap_or(("", name));
                 within(&mut draft.missing.properties, parent, |fields| {
-                    fields.insert(key.to_string(), field);
+                    fields.insert(key.to_string(), completed);
                     Ok(())
                 })
             }
