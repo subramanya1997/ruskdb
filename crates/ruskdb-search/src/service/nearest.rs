@@ -142,14 +142,14 @@ impl Hunt<'_> {
         let index = &self.part.manifest.config.name;
         let open = service.reader(index, &split, schema, &AtomicUsize::new(0)).await?;
         if open.directory.is_local() {
-            let work = move || Tally::of(&open.searcher, ctx.builder.mapper(), &ask, None);
+            let work = move || Tally::of(open.stats.split(), ctx.builder.mapper(), &ask, None);
             return service.compute(work).await?;
         }
         let turn = service.remote_turn().await?;
         let inner = service.inner.clone();
         let tally = tokio::task::spawn_blocking(move || {
             let _turn = turn;
-            Tally::of(&open.searcher, ctx.builder.mapper(), &ask, Some(&inner.io_pool))
+            Tally::of(open.stats.split(), ctx.builder.mapper(), &ask, Some(&inner.io_pool))
         });
         tally.await.map_err(join_err)?
     }

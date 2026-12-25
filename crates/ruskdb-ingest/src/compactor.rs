@@ -121,6 +121,8 @@ pub async fn merge_splits(
         // Every split's segment files now sit side by side (names are unique
         // UUIDs); write one meta.json that lists all of their segments.
         let mut counts = TokenCounts::default();
+        // Segments of splits that may have a wrong number of words.
+        let mut uncounted = HashSet::new();
         let mut parsed = Vec::with_capacity(metas.len());
         // The commit that wrote each segment, unless it has been merged.
         let mut commits = HashMap::new();
@@ -129,8 +131,15 @@ pub async fn merge_splits(
             let meta: serde_json::Value = serde_json::from_slice(&meta).map_err(|e| err(&e))?;
             let segments = meta["segments"].as_array().into_iter().flatten();
             let ids = segments.filter_map(|segment| segment["segment_id"].as_str());
-            commits.extend(ids.map(|id| (id.replace('-', ""), numbers)));
-            counts.extend(TokenCounts::of_meta(&meta));
+            let own_counts = TokenCounts::of_meta(&meta);
+            for id in ids {
+                let segment = SegmentId::from_uuid_string(id).map_err(|e| err(&e))?;
+                if !own_counts.knows(segment) {
+                    uncounted.insert(segment);
+                }
+                commits.insert(id.replace('-', ""), numbers);
+            }
+            counts.extend(own_counts);
             parsed.push(meta);
         }
         let schema = widest_schema(&parsed)?;
@@ -218,7 +227,7 @@ pub async fn merge_splits(
                     let vectors: Vec<Part<'_>> = vectors.collect::<Result<_>>()?;
                     join_vectors(&scratch, &merged.id().uuid_string(), merged.max_doc(), &vectors)?;
                 }
-                if group.iter().any(|s| shrunk.contains(s) || counts.covers(*s)) {
+                if group.iter().any(|s| shrunk.contains(s) || counts.covers(*s) || uncounted.contains(s)) {
                     to_count.extend(merged.map(|segment| segment.id()));
                 }
             }
@@ -229,7 +238,7 @@ pub async fn merge_splits(
             table.write(&scratch, &id.uuid_string())?;
         }
         for segment in index.searchable_segments().map_err(|e| err(&e))? {
-            if to_count.contains(&segment.id()) {
+            if to_count.contains(&segment.id()) || uncounted.contains(&segment.id()) {
                 counts.count(&SegmentReader::open(&segment).map_err(|e| err(&e))?)?;
             }
         }

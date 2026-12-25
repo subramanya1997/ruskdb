@@ -20,6 +20,8 @@ mod left_out;
 mod lookups;
 #[path = "vectors/older.rs"]
 mod older;
+#[path = "vectors/totals.rs"]
+mod totals;
 #[path = "vectors/values.rs"]
 mod values;
 
