@@ -155,6 +155,8 @@ impl Problem {
     fn roots(&self) -> Vec<&Problem> {
         match self.failed_shards() {
             Some(failed) => failed.iter().map(|shard| shard.reason.root()).collect(),
+            // It came up where there are no shards.
+            None if self.kind == ALL_SHARDS_FAILED => Vec::new(),
             None => vec![self.root()],
         }
     }

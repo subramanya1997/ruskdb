@@ -517,6 +517,17 @@ they did not exist.
   without an end unless there are `hard_bounds`. A range cannot have both `gt`
   and `gte`: which of them came last, and would win in Elasticsearch, is not
   known here.
+- `flattened`: all texts, numbers and flags in an object, held as texts. Two
+  columns and two sets of words, however many keys there are: one has the
+  values alone, for `field`, and the other, named like the field with
+  `..keyed` behind it, has each with its key before it, for `field.key`. So
+  the values of a key lie side by side in the dictionary, and what is asked of
+  a key is asked of that stretch. Queries, sorting, aggregations, scripts and
+  fetched values take a key like a keyword, but patterns and typos are refused
+  as they are in Elasticsearch. Counting per key reads the values of all keys
+  of the documents, so a key that is used a lot is better off with a field of
+  its own, which `properties` gives it. The keys and values of a document may
+  have 64 MiB, and objects go 20 deep unless `depth_limit` says otherwise.
 
 ### What is kept of a source
 
@@ -595,6 +606,19 @@ changes. Instead:
   (`iphone => iphone, apple phone`) are supported, in Solr and WordNet format.
 - Expanded terms are scored as one term (as Lucene's `SynonymQuery` does), so
   a rare synonym does not outrank the word the user typed.
+- Where some of the ways to say a word take several words, a document counts by
+  the best of them. Elasticsearch adds them up. On a real product catalogue
+  that found fewer of the products searched for, so this difference stays.
+
+**Shingles are not stored either.** A final shingle filter leaves only words
+and positions in the index, which hold all it would add, at a fraction of the
+size. Queries count them as if they were there: a word occurs once more for
+each typed shingle it begins, a phrase is as rare as its words and shingles
+together, and the average field is longer by its shingles. These are the scores of
+Elasticsearch; only for shingles of very common words is it estimated how many
+documents hold them. `match` adds to that a fifth of the score of each typed
+shingle's phrase, which Elasticsearch does not: without it a query of nothing
+but `match` clauses found fewer products of the same catalogue.
 
 The rest of what a search product expects, by milestone:
 

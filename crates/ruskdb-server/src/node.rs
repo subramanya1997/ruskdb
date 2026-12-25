@@ -1,6 +1,7 @@
 //! One process-worth of RuskDB: storage, manifest, ingest and search.
 
 use std::collections::BTreeMap;
+use std::ops::Deref;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -78,8 +79,20 @@ impl NodeConfig {
     }
 }
 
+/// A server. Cheap to clone, which every request does several times.
 #[derive(Clone)]
-pub struct Node {
+pub struct Node(Arc<Parts>);
+
+impl Deref for Node {
+    type Target = Parts;
+
+    fn deref(&self) -> &Parts {
+        &self.0
+    }
+}
+
+/// What a node is made of.
+pub struct Parts {
     pub storage: Storage,
     pub metastore: Metastore,
     pub ingest: IngestService,
@@ -147,7 +160,7 @@ impl Node {
                 })
                 .build()
         });
-        Ok(Self {
+        Ok(Self(Arc::new(Parts {
             storage,
             metastore,
             ingest,
@@ -161,7 +174,7 @@ impl Node {
             workshop: Arc::default(),
             pages: Arc::new(Semaphore::new(by_query::PAGES)),
             results,
-        })
+        })))
     }
 
     pub async fn create_index(&self, config: IndexConfig) -> Result<Arc<Manifest>> {
