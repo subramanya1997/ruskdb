@@ -183,13 +183,11 @@ async fn sorting_aggregating_and_highlighting_across_indexes() {
         fragments.contains(&"ball valve <em>repair</em> kit") && fragments.contains(&"copper <em>elbow</em>")
     );
 
-    // A filter on a field only one index has is an error, as a query on an
-    // unmapped field is for a single index.
-    assert!(c.search("shop-*", json!({ "query": { "term": { "customer": "acme" } } })).await.is_err());
-    assert_eq!(
-        ids(hits(&c, "shop-orders", json!({ "query": { "term": { "customer": "acme" } } })).await),
-        ["o1", "o2"]
-    );
+    // A filter on a field that only one index has finds nothing in others.
+    for index in ["shop-*", "shop-orders"] {
+        let found = hits(&c, index, json!({ "query": { "term": { "customer": "acme" } } })).await;
+        assert_eq!(ids(found), ["o1", "o2"], "{index}");
+    }
 }
 
 fn ids_in_order(found: &[(String, String)]) -> Vec<&str> {

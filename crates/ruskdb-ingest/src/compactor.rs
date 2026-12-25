@@ -6,7 +6,10 @@ use std::time::{Duration, Instant};
 
 use ruskdb_common::{Error, Result};
 use ruskdb_metastore::{Metastore, RetiredSplit, SplitMeta, deletes_key, now_ms, split_key};
-use ruskdb_split::{SplitCache, TokenCounts, apply_deletes, build_split_file, unpack_split_file};
+use ruskdb_split::{
+    SplitCache, TokenCounts, apply_deletes, build_split_file, complete_lengths, unpack_split_file,
+    widest_schema,
+};
 use ruskdb_storage::Storage;
 use tantivy::merge_policy::NoMergePolicy;
 use tantivy::{Index, IndexWriter, SegmentReader};
@@ -110,28 +113,28 @@ pub async fn merge_splits(
         let err = |e: &dyn std::fmt::Display| Error::Index(e.to_string());
         // Every split's segment files now sit side by side (names are unique
         // UUIDs); write one meta.json that lists all of their segments.
-        let mut combined: Option<serde_json::Value> = None;
         let mut counts = TokenCounts::default();
+        let mut parsed = Vec::with_capacity(metas.len());
         for (meta, dropped) in metas.iter().zip(&dropped) {
             let meta = apply_deletes(meta, dropped, &path)?;
-            let mut meta: serde_json::Value = serde_json::from_slice(&meta).map_err(|e| err(&e))?;
+            let meta: serde_json::Value = serde_json::from_slice(&meta).map_err(|e| err(&e))?;
             counts.extend(TokenCounts::of_meta(&meta));
-            match &mut combined {
-                None => combined = Some(meta),
-                Some(all) => {
-                    let segments = meta["segments"].take();
-                    let (Some(dst), serde_json::Value::Array(src)) =
-                        (all["segments"].as_array_mut(), segments)
-                    else {
-                        return Err(Error::Index("split meta.json has no segments".into()));
-                    };
-                    dst.extend(src);
-                    let opstamp = all["opstamp"].as_u64().max(meta["opstamp"].as_u64());
-                    all["opstamp"] = opstamp.into();
-                }
-            }
+            parsed.push(meta);
         }
-        let combined = combined.ok_or_else(|| Error::invalid("nothing to merge"))?;
+        let schema = widest_schema(&parsed);
+        let mut parsed = parsed.into_iter();
+        let mut combined = parsed.next().ok_or_else(|| Error::invalid("nothing to merge"))?;
+        combined["schema"] = schema.unwrap_or_default();
+        for mut meta in parsed {
+            let segments = meta["segments"].take();
+            let (Some(dst), serde_json::Value::Array(src)) = (combined["segments"].as_array_mut(), segments)
+            else {
+                return Err(Error::Index("split meta.json has no segments".into()));
+            };
+            dst.extend(src);
+            let opstamp = combined["opstamp"].as_u64().max(meta["opstamp"].as_u64());
+            combined["opstamp"] = opstamp.into();
+        }
         std::fs::write(path.join("meta.json"), serde_json::to_vec(&combined).map_err(|e| err(&e))?)
             .map_err(|e| err(&e))?;
 
@@ -148,6 +151,7 @@ pub async fn merge_splits(
                 )));
             }
         }
+        complete_lengths(&index)?;
         let mut writer: IndexWriter = index.writer_with_num_threads(1, 64 << 20).map_err(|e| err(&e))?;
         writer.set_merge_policy(Box::new(NoMergePolicy));
         // Merge neighbouring segments into groups of about the target size.

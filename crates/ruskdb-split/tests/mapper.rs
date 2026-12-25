@@ -1,6 +1,6 @@
 //! Document mapping: JSON values to typed tantivy fields.
 
-use ruskdb_common::{Error, FieldType};
+use ruskdb_common::{CURRENT_FORMAT, Error, FieldType, IndexConfig, Mapping};
 use ruskdb_split::{DocMapper, ID_FIELD, SOURCE_FIELD, parse_date_micros};
 use ruskdb_testkit::{index_config, logs_config};
 use serde_json::{Value, json};
@@ -11,7 +11,7 @@ fn mapper() -> DocMapper {
 }
 
 fn build(mapper: &DocMapper, doc: Value) -> Result<(tantivy::TantivyDocument, Option<i64>), Error> {
-    mapper.build("id-1", &doc.to_string(), &doc)
+    mapper.build("id-1", &doc.to_string(), &doc).map(|built| (built.doc, built.timestamp))
 }
 
 fn values(mapper: &DocMapper, doc: &tantivy::TantivyDocument, name: &str) -> Vec<OwnedValue> {
@@ -37,7 +37,7 @@ fn schema_has_reserved_and_mapped_fields() {
 fn stores_id_and_verbatim_source() {
     let mapper = mapper();
     let raw = r#"{ "message":"hi there",   "extra": {"kept": true} }"#;
-    let (doc, _) = mapper.build("abc", raw, &serde_json::from_str(raw).unwrap()).unwrap();
+    let doc = mapper.build("abc", raw, &serde_json::from_str(raw).unwrap()).unwrap().doc;
     assert_eq!(doc.get_first(mapper.id_field()).unwrap().as_str(), Some("abc"));
     // Byte-for-byte, including whitespace and unmapped fields.
     assert_eq!(doc.get_first(mapper.source_field()).unwrap().as_str(), Some(raw));
@@ -60,10 +60,11 @@ fn coerces_values_to_field_types() {
     assert_eq!(values(&mapper, &doc, "ok"), [OwnedValue::Bool(true)]);
     assert_eq!(ts, Some(1_767_225_600_250_000));
 
-    // Whole-number floats are accepted for long fields; fractions are not.
-    let (doc, _) = build(&mapper, json!({ "status": 200.0 })).unwrap();
-    assert_eq!(values(&mapper, &doc, "status"), [OwnedValue::I64(200)]);
-    assert!(build(&mapper, json!({ "status": 200.5 })).is_err());
+    // Fractions are cut off.
+    for status in [json!(200.0), json!(200.5), json!("200.5")] {
+        let (doc, _) = build(&mapper, json!({ "status": status })).unwrap();
+        assert_eq!(values(&mapper, &doc, "status"), [OwnedValue::I64(200)]);
+    }
 }
 
 #[test]
@@ -91,23 +92,121 @@ fn rejects_wrong_types_with_field_name() {
     ] {
         let field = doc.as_object().unwrap().keys().next().unwrap().clone();
         match build(&mapper, doc) {
-            Err(Error::InvalidRequest(message)) => assert!(message.contains(&field), "{message}"),
-            other => panic!("expected InvalidRequest for [{field}], got {:?}", other.map(|_| ())),
+            Err(Error::Problem(problem)) => {
+                assert_eq!((problem.status, problem.kind), (400, "document_parsing_exception"));
+                assert!(problem.reason.contains(&format!("[{field}]")), "{}", problem.reason);
+            }
+            other => panic!("expected a problem with [{field}], got {:?}", other.map(|_| ())),
         }
     }
-    assert!(matches!(mapper.build("x", "[]", &json!([])), Err(Error::InvalidRequest(_))));
+    assert!(mapper.build("x", "[]", &json!([])).is_err());
 }
 
 #[test]
 fn dotted_fields_read_nested_objects_and_literal_keys() {
     let config = index_config("i", &[("user.name", FieldType::Keyword)], None);
     let mapper = DocMapper::new(&config).unwrap();
-    let (nested, _) = build(&mapper, json!({ "user": { "name": "ada" } })).unwrap();
-    assert_eq!(values(&mapper, &nested, "user.name"), [OwnedValue::Str("ada".into())]);
-    let (literal, _) = build(&mapper, json!({ "user.name": "bob", "user": { "name": "ada" } })).unwrap();
-    assert_eq!(values(&mapper, &literal, "user.name"), [OwnedValue::Str("bob".into())]);
+    let names = |doc: Value| {
+        let (doc, _) = build(&mapper, doc).unwrap();
+        let names = values(&mapper, &doc, "user.name").into_iter();
+        names.map(|v| v.as_ref().as_str().unwrap().to_string()).collect::<Vec<_>>()
+    };
+    assert_eq!(names(json!({ "user": { "name": "ada" } })), ["ada"]);
+    assert_eq!(names(json!({ "user.name": "bob", "user": { "name": "ada" } })), ["ada", "bob"]);
+    assert_eq!(names(json!({ "user": [{ "name": "ada" }, { "name": ["bob", null] }] })), ["ada", "bob"]);
+    assert!(build(&mapper, json!({ "user": "flat" })).is_err());
+    assert!(build(&mapper, json!({ "user.name": { "first": "ada" } })).is_err());
+
+    // An index from before objects were mapped ignores what it cannot read.
+    let old = IndexConfig { format: 2, field_order: Vec::new(), ..config };
+    let mapper = DocMapper::new(&old).unwrap();
     let (absent, _) = build(&mapper, json!({ "user": "flat" })).unwrap();
     assert!(values(&mapper, &absent, "user.name").is_empty());
+}
+
+fn config(mapping: Value) -> IndexConfig {
+    let mapping = Mapping::from_request(&mapping).unwrap();
+    let mut config = IndexConfig { name: "i".into(), mapping, format: CURRENT_FORMAT, ..Default::default() };
+    config.settle();
+    config
+}
+
+#[test]
+fn unknown_fields_are_reported_ignored_or_refused() {
+    let doc = json!({ "a": 1, "o": { "b": "x" }, "none": null });
+    let missing = |mapping: Value| {
+        let mapper = DocMapper::new(&config(mapping)).unwrap();
+        mapper.build("1", "{}", &doc).map(|built| built.missing.into_keys().collect::<Vec<_>>())
+    };
+    assert_eq!(missing(json!({})).unwrap(), ["a", "o"]);
+    assert_eq!(missing(json!({ "properties": { "a": { "type": "long" } } })).unwrap(), ["o"]);
+    assert_eq!(missing(json!({ "dynamic": false })).unwrap(), [""; 0]);
+    assert_eq!(
+        missing(json!({ "properties": { "o": { "type": "object", "dynamic": false } } })).unwrap(),
+        ["a"]
+    );
+    assert_eq!(missing(json!({ "enabled": false })).unwrap(), [""; 0]);
+    let error = missing(json!({ "dynamic": "strict" })).unwrap_err().to_string();
+    assert_eq!(error, "mapping set to strict, dynamic introduction of [a] within [_doc] is not allowed");
+    let strict =
+        json!({ "dynamic": false, "properties": { "o": { "type": "object", "dynamic": "strict" } } });
+    assert!(missing(strict).unwrap_err().to_string().contains("of [b] within [o]"));
+    // Those of older indexes do not grow.
+    let old = IndexConfig { format: 2, ..config(json!({})) };
+    assert!(DocMapper::new(&old).unwrap().build("1", "{}", &doc).unwrap().missing.is_empty());
+}
+
+#[test]
+fn options_of_fields_are_followed() {
+    let mapper = DocMapper::new(&config(json!({ "dynamic": false, "properties": {
+        "k": { "type": "keyword", "ignore_above": 3, "null_value": "-", "copy_to": ["all", "o.n"] },
+        "all": { "type": "text" },
+        "n": { "type": "integer", "ignore_malformed": true, "coerce": false },
+        "o": { "properties": { "n": { "type": "keyword" } } },
+        "off": { "enabled": false },
+        "ip": { "type": "ip" },
+    }})))
+    .unwrap();
+    let system = mapper.system_fields().unwrap();
+    let texts = |doc: &tantivy::TantivyDocument, field| {
+        doc.get_all(field).map(|v| v.as_str().unwrap().to_string()).collect::<Vec<_>>()
+    };
+    let doc = json!({
+        "k": ["abc", "abcd", null], "n": ["1", 2], "off": { "k": [{}] }, "ip": ["10.0.0.1", "::1"],
+    });
+    let (doc, _) = build(&mapper, doc).unwrap();
+    assert_eq!(texts(&doc, mapper.field("k").unwrap().0), ["abc", "-"]);
+    assert_eq!(texts(&doc, mapper.field("all").unwrap().0), ["abc", "abcd"]);
+    assert_eq!(texts(&doc, mapper.field("o.n").unwrap().0), ["abc", "abcd"]);
+    assert_eq!(values(&mapper, &doc, "n"), [OwnedValue::I64(2)]);
+    assert_eq!(values(&mapper, &doc, "ip").len(), 2);
+    assert_eq!(texts(&doc, system.ignored), ["k", "n"]);
+    // Only what has no column has to be listed.
+    assert_eq!(texts(&doc, system.field_names), ["all"]);
+    for bad in [json!({ "_id": "x" }), json!({ "": 1 }), json!({ "a..b": 1 }), json!({ "ip": "10" })] {
+        assert!(build(&mapper, bad.clone()).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn a_grown_mapping_only_adds_to_the_schema() {
+    let mut config = config(json!({ "properties": {
+        "m": { "type": "text", "fields": { "raw": { "type": "keyword" } } }, "z": { "type": "long" },
+    }}));
+    let before = DocMapper::new(&config).unwrap().schema().clone();
+    let more = json!({ "properties": {
+        "a": { "type": "text" }, "m": { "type": "text", "fields": {
+            "again": { "type": "text", "search_analyzer": "whitespace" }, "raw": { "type": "keyword" },
+        }},
+    }});
+    config.grow(&Mapping::from_request(&more).unwrap()).unwrap();
+    let mapper = DocMapper::new(&config).unwrap();
+    let after: Vec<_> = mapper.schema().fields().map(|(_, entry)| entry.clone()).collect();
+    let before: Vec<_> = before.fields().map(|(_, entry)| entry.clone()).collect();
+    assert_eq!(after[..before.len()], before[..]);
+    // The new sub-field reads the words its parent has indexed all along.
+    assert_eq!(after.len(), before.len() + 1);
+    assert_eq!(mapper.mapped("m.again").unwrap().field, mapper.mapped("m").unwrap().field);
 }
 
 #[test]
@@ -117,7 +216,8 @@ fn date_formats() {
     assert_eq!(parse_date_micros(&json!("2026-01-01T00:00:00Z")), Some(1_767_225_600_000_000));
     assert_eq!(parse_date_micros(&json!("2026-01-01T05:30:00+05:30")), Some(1_767_225_600_000_000));
     assert_eq!(parse_date_micros(&json!("1969-12-31T23:59:59Z")), Some(-1_000_000));
-    assert_eq!(parse_date_micros(&json!("2026-01-01")), None);
+    assert_eq!(parse_date_micros(&json!("2026-01-01")), Some(1_767_225_600_000_000));
+    assert_eq!(parse_date_micros(&json!("soon")), None);
     assert_eq!(parse_date_micros(&json!(true)), None);
     assert_eq!(parse_date_micros(&json!(i64::MAX)), None, "overflow must not wrap");
 }

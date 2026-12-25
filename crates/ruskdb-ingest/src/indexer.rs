@@ -12,9 +12,10 @@
 //! those that do.
 
 use std::collections::{BTreeSet, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
+use parking_lot::{Mutex, RwLock};
 use ruskdb_common::{Error, Result};
 use ruskdb_metastore::{Metastore, SplitMeta, now_ms, split_key};
 use ruskdb_split::{DocMapper, build_split_file};
@@ -54,7 +55,7 @@ pub(crate) struct Operation {
 pub(crate) struct Done {
     pub outcome: Outcome,
     /// Why nothing was written.
-    pub error: Option<String>,
+    pub error: Option<Error>,
     /// The document an update left, if it was asked for.
     pub source: Option<String>,
 }
@@ -68,9 +69,43 @@ impl From<Outcome> for Done {
 /// What came of each operation, in their order, or why that is not known.
 type Ack = oneshot::Sender<Vec<Result<Done, Arc<Error>>>>;
 
+/// Turns documents into what is indexed, for one index as its mapping grows.
+/// Fields are only ever added after those there are, so what an earlier
+/// mapper made fits an index made for a later one.
+pub(crate) struct Mappers {
+    now: RwLock<Arc<DocMapper>>,
+    /// Those replaced that someone may still hold.
+    earlier: Mutex<Vec<Weak<DocMapper>>>,
+}
+
+impl Mappers {
+    pub fn new(mapper: DocMapper) -> Self {
+        Self { now: RwLock::new(Arc::new(mapper)), earlier: Mutex::default() }
+    }
+
+    pub fn now(&self) -> Arc<DocMapper> {
+        self.now.read().clone()
+    }
+
+    pub fn replace(&self, mapper: DocMapper) {
+        let before = std::mem::replace(&mut *self.now.write(), Arc::new(mapper));
+        let mut earlier = self.earlier.lock();
+        earlier.retain(|mapper| mapper.strong_count() > 0);
+        earlier.push(Arc::downgrade(&before));
+    }
+
+    /// Whether this is one of them, and not one for another index.
+    pub fn include(&self, mapper: &Arc<DocMapper>) -> bool {
+        let known = Arc::downgrade(mapper);
+        Arc::ptr_eq(&self.now.read(), mapper) || self.earlier.lock().iter().any(|m| m.ptr_eq(&known))
+    }
+}
+
 /// Operations ready to carry out, plus what the manifest needs to know about
 /// their documents.
 pub(crate) struct Batch {
+    /// What prepared it.
+    pub mapper: Arc<DocMapper>,
     pub operations: Vec<Operation>,
     pub inputs: Arc<Vec<DocInput>>,
     pub source_bytes: usize,
@@ -98,7 +133,7 @@ pub(crate) struct IndexerContext {
     pub index: String,
     /// Which index of that name.
     pub uuid: String,
-    pub mapper: Arc<DocMapper>,
+    pub mappers: Arc<Mappers>,
     pub lookup: Arc<SplitLookup>,
     pub storage: Storage,
     pub metastore: Metastore,
@@ -121,6 +156,8 @@ impl IndexerContext {
 /// A split being written.
 pub(crate) struct Draft {
     dir: tempfile::TempDir,
+    /// Those of the schema it was opened with.
+    num_fields: usize,
     pub writer: Arc<IndexWriter>,
     pub source_bytes: usize,
     pub time_range: Option<(i64, i64)>,
@@ -189,6 +226,14 @@ pub(crate) async fn run(ctx: IndexerContext, mut rx: mpsc::Receiver<Batch>) {
         };
         match message {
             Some(Some(batch)) => {
+                // Documents with fields that the split being written has not.
+                let wanted = batch.mapper.schema().num_fields();
+                let draft = pending.as_ref().and_then(|p| p.draft.as_ref());
+                if draft.is_some_and(|draft| draft.num_fields < wanted)
+                    && let Some(p) = pending.take()
+                {
+                    start_commit(&ctx, &permits, &updates, &mut inflight, p).await;
+                }
                 if let Err(e) = add(&ctx, &mut pending, batch).await {
                     fail(pending.take(), &e);
                     continue;
@@ -234,7 +279,7 @@ async fn add(ctx: &IndexerContext, pending: &mut Option<Pending>, batch: Batch) 
         deadline: Instant::now() + ctx.config.commit_interval,
     });
     p.source_bytes += batch.source_bytes;
-    let id_field = ctx.mapper.id_field();
+    let id_field = batch.mapper.id_field();
     let mut writes = Vec::with_capacity(batch.operations.len());
     // To the draft: the id whose document goes, and the one that comes.
     let mut changes = Vec::with_capacity(batch.operations.len());
@@ -281,7 +326,7 @@ async fn add(ctx: &IndexerContext, pending: &mut Option<Pending>, batch: Batch) 
     if p.draft.is_none() {
         // A slow disk must not leave less time for others to join.
         let started = Instant::now();
-        p.draft = Some(open(ctx)?);
+        p.draft = Some(open(ctx, &ctx.mappers.now())?);
         p.deadline += started.elapsed();
     }
     let draft = p.draft.as_mut().expect("opened above");
@@ -307,17 +352,17 @@ async fn add(ctx: &IndexerContext, pending: &mut Option<Pending>, batch: Batch) 
     .map_err(|e| Error::Index(e.to_string()))
 }
 
-pub(crate) fn open(ctx: &IndexerContext) -> Result<Draft> {
+pub(crate) fn open(ctx: &IndexerContext, mapper: &DocMapper) -> Result<Draft> {
     let err = |e: &dyn std::fmt::Display| Error::Index(e.to_string());
     std::fs::create_dir_all(&ctx.config.data_dir).map_err(|e| err(&e))?;
     let dir =
         tempfile::Builder::new().prefix("indexing-").tempdir_in(&ctx.config.data_dir).map_err(|e| err(&e))?;
     let mut index = Index::builder()
-        .schema(ctx.mapper.schema().clone())
-        .settings(ctx.mapper.index_settings())
+        .schema(mapper.schema().clone())
+        .settings(mapper.index_settings())
         .create_in_dir(dir.path())
         .map_err(|e| err(&e))?;
-    index.set_tokenizers(ctx.mapper.tokenizers().clone());
+    index.set_tokenizers(mapper.tokenizers().clone());
     let writer: IndexWriter = index
         .writer_with_num_threads(ctx.config.writer_threads, ctx.config.writer_memory_bytes)
         .map_err(|e| err(&e))?;
@@ -326,6 +371,7 @@ pub(crate) fn open(ctx: &IndexerContext) -> Result<Draft> {
     writer.set_merge_policy(Box::new(NoMergePolicy));
     Ok(Draft {
         dir,
+        num_fields: mapper.schema().num_fields(),
         writer: Arc::new(writer),
         source_bytes: 0,
         time_range: None,
@@ -490,7 +536,7 @@ async fn publish_split(
     mut found: HashMap<String, Found>,
     report: &mut CommitReport,
 ) -> Result<Published> {
-    let Draft { dir, writer, source_bytes, time_range, multi_valued } = draft;
+    let Draft { dir, writer, source_bytes, time_range, multi_valued, .. } = draft;
     let started = Instant::now();
     let path = dir.path().to_path_buf();
     let single_segment = ctx.config.single_segment_splits;

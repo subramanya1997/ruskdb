@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use common::{assert_holds, doc, merge, model, write};
-use ruskdb_common::Error;
+use ruskdb_common::{Error, FieldMapping, Kind};
 use ruskdb_ingest::{Action, DocInput, ItemResult, MergePolicy, Outcome, PreparedBatch};
 use ruskdb_testkit::{TestCluster, logs_config};
 use serde_json::{Value, json};
@@ -77,7 +77,7 @@ async fn creating_never_replaces() {
         [Created, Created, Exists]
     );
     let items = create(&cluster, &[doc("b", 9), doc("c", 4)]).await;
-    assert!(items[0].error.as_deref().unwrap().contains("document already exists"));
+    assert!(items[0].error.as_ref().unwrap().to_string().contains("document already exists"));
     assert!(items[1].error.is_none());
     assert_eq!(outcomes(items), [Exists, Created]);
     let expected = model(&[("a", 1), ("b", 2), ("c", 4)]);
@@ -360,7 +360,7 @@ async fn documents_are_prepared_again_for_a_recreated_index() {
     a.ingest.write("logs", input(r#"{"status": 1}"#)).await.unwrap();
     b.metastore.delete_index("logs").await.unwrap();
     let mut config = logs_config("logs");
-    config.mapping.properties.get_mut("status").unwrap().field_type = ruskdb_common::FieldType::Keyword;
+    config.mapping.properties.insert("status".into(), FieldMapping::new(Kind::Keyword));
     b.create_index(config).await;
     // Valid for the new index only, so the old mapping refuses it unseen.
     let items = a.ingest.write("logs", input(r#"{"status": "open"}"#)).await.unwrap();

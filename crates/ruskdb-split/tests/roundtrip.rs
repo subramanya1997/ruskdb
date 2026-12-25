@@ -16,7 +16,8 @@ use tantivy::{Index, IndexWriter, ReloadPolicy, Searcher, TantivyDocument, Term}
 /// Indexes `docs` generated documents into `dir` over `commits` commits, so
 /// the index has at least that many segments.
 fn write_index(dir: &Path, mapper: &DocMapper, docs: usize, commits: usize) {
-    let index = Index::create_in_dir(dir, mapper.schema().clone()).unwrap();
+    let mut index = Index::create_in_dir(dir, mapper.schema().clone()).unwrap();
+    index.set_tokenizers(mapper.tokenizers().clone());
     let mut writer: IndexWriter = index.writer_with_num_threads(1, 20 << 20).unwrap();
     writer.set_merge_policy(Box::new(tantivy::merge_policy::NoMergePolicy));
     let mut generator = LogGenerator::with_vocabulary(42, 500);
@@ -24,7 +25,7 @@ fn write_index(dir: &Path, mapper: &DocMapper, docs: usize, commits: usize) {
         for i in 0..docs / commits {
             let raw = generator.next_doc();
             let value = serde_json::from_str(&raw).unwrap();
-            let (doc, _) = mapper.build(&format!("{commit}-{i}"), &raw, &value).unwrap();
+            let doc = mapper.build(&format!("{commit}-{i}"), &raw, &value).unwrap().doc;
             writer.add_document(doc).unwrap();
         }
         writer.commit().unwrap();

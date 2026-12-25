@@ -7,6 +7,7 @@ mod error;
 mod index;
 mod keys;
 mod search;
+mod settings;
 
 use axum::extract::DefaultBodyLimit;
 use axum::routing::{get, post};
@@ -59,6 +60,14 @@ pub fn router(node: Node) -> Router {
         .route("/{index}/_search", get(search::search).post(search::search))
         .route("/{index}/_count", get(search::count).post(search::count))
         .route("/{index}/_stats", get(index::index_stats))
+        .route("/_mapping", get(index::get_mapping_all))
+        .route("/{index}/_mapping", get(index::get_mapping).put(index::put_mapping).post(index::put_mapping))
+        .route("/_settings", get(index::get_settings_all))
+        .route("/{index}/_settings", get(index::get_settings))
+        .route("/_refresh", get(index::refresh_all).post(index::refresh_all))
+        .route("/{index}/_refresh", get(index::refresh).post(index::refresh))
+        .route("/_flush", get(index::refresh_all).post(index::refresh_all))
+        .route("/{index}/_flush", get(index::refresh).post(index::refresh))
         .route("/{index}/_forcemerge", post(index::force_merge))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         // Bodies sent with `Content-Encoding: gzip` or `zstd`. JSON shrinks

@@ -1,0 +1,301 @@
+//! What a field that the mapping does not know should be, going by its value.
+
+use std::collections::BTreeMap;
+
+use regex::Regex;
+use ruskdb_common::{Dynamic, FieldMapping, Kind, Mapping, Problem, Result, mapping_error};
+use serde_json::{Map, Value, json};
+
+use crate::dates::DateFormat;
+
+/// Strings in one of these formats are dates, unless the mapping says
+/// otherwise.
+const DATES: &[&str] = &["strict_date_optional_time", "yyyy/MM/dd HH:mm:ss||yyyy/MM/dd||epoch_millis"];
+
+/// The rules an index has for new fields.
+pub(crate) struct Inference {
+    templates: Vec<Template>,
+    date_detection: bool,
+    numeric_detection: bool,
+    dates: Vec<DateFormat>,
+}
+
+/// One of the `dynamic_templates`.
+struct Template {
+    names: Patterns,
+    paths: Patterns,
+    types: Option<Vec<String>>,
+    not_types: Vec<String>,
+    mapping: Value,
+}
+
+/// Names to match, and names not to.
+struct Patterns {
+    wanted: Option<Vec<Regex>>,
+    unwanted: Vec<Regex>,
+}
+
+impl Patterns {
+    fn new(rule: &Map<String, Value>, wanted: &str, unwanted: &str, as_regex: bool) -> Result<Self> {
+        let compile = |key: &str| -> Result<Option<Vec<Regex>>> {
+            let Some(patterns) = rule.get(key) else { return Ok(None) };
+            let pattern = |text: String| {
+                let pattern = match as_regex {
+                    true => format!("^(?:{text})$"),
+                    false => format!("(?s)^{}$", regex::escape(&text).replace("\\*", ".*")),
+                };
+                Regex::new(&pattern)
+                    .map_err(|_| mapping_error(format!("Pattern [{text}] of type [regex] is invalid.")))
+            };
+            strings(patterns).into_iter().map(pattern).collect::<Result<_>>().map(Some)
+        };
+        Ok(Self { wanted: compile(wanted)?, unwanted: compile(unwanted)?.unwrap_or_default() })
+    }
+
+    fn accept(&self, text: &str) -> bool {
+        let one_of = |patterns: &[Regex]| patterns.iter().any(|p| p.is_match(text));
+        self.wanted.as_ref().is_none_or(|p| one_of(p)) && !one_of(&self.unwanted)
+    }
+}
+
+/// One string or a list of them.
+fn strings(value: &Value) -> Vec<String> {
+    match value {
+        Value::Array(items) => items.iter().flat_map(strings).collect(),
+        Value::String(text) => vec![text.clone()],
+        other => vec![other.to_string()],
+    }
+}
+
+impl Template {
+    fn new(rule: &Map<String, Value>) -> Result<Self> {
+        let as_regex = rule.get("match_pattern").and_then(Value::as_str) == Some("regex");
+        let types = |key: &str| rule.get(key).map(strings);
+        Ok(Self {
+            names: Patterns::new(rule, "match", "unmatch", as_regex)?,
+            paths: Patterns::new(rule, "path_match", "path_unmatch", as_regex)?,
+            types: types("match_mapping_type"),
+            not_types: types("unmatch_mapping_type").unwrap_or_default(),
+            mapping: rule.get("mapping").cloned().unwrap_or_else(|| json!({})),
+        })
+    }
+
+    fn matches(&self, path: &str, name: &str, detected: &str) -> bool {
+        let is = |t: &String| t == "*" || t == detected;
+        self.types.as_ref().is_none_or(|types| types.iter().any(is))
+            && !self.not_types.iter().any(is)
+            && self.names.accept(name)
+            && self.paths.accept(path)
+    }
+}
+
+/// `value` with the placeholders of dynamic templates filled in.
+fn fill_in(value: &Value, name: &str, kind: &str) -> Value {
+    let text =
+        |s: &str| s.replace("{name}", name).replace("{dynamic_type}", kind).replace("{dynamicType}", kind);
+    match value {
+        Value::String(s) => text(s).into(),
+        Value::Array(items) => items.iter().map(|v| fill_in(v, name, kind)).collect(),
+        Value::Object(map) => {
+            Value::Object(map.iter().map(|(k, v)| (text(k), fill_in(v, name, kind))).collect())
+        }
+        other => other.clone(),
+    }
+}
+
+impl Inference {
+    pub fn new(mapping: &Mapping) -> Result<Self> {
+        let formats = |value: &Value| {
+            let formats = strings(value).into_iter().map(|f| DateFormat::parse(&f).map_err(mapping_error));
+            formats.collect::<Result<Vec<_>>>()
+        };
+        let templates = mapping.options.get("dynamic_templates").and_then(Value::as_array);
+        let rules = templates.into_iter().flatten().filter_map(Value::as_object).flatten();
+        Ok(Self {
+            templates: rules
+                .filter_map(|(_, rule)| rule.as_object())
+                .map(Template::new)
+                .collect::<Result<_>>()?,
+            date_detection: mapping.flag("date_detection", true),
+            numeric_detection: mapping.flag("numeric_detection", false),
+            dates: match mapping.options.get("dynamic_date_formats") {
+                Some(value) => formats(value)?,
+                None => formats(&json!(DATES))?,
+            },
+        })
+    }
+
+    /// Adds to `fields`, which are those of the object at `parent`, what the
+    /// value of `key` calls for.
+    pub fn add(
+        &self,
+        fields: &mut BTreeMap<String, FieldMapping>,
+        parent: &str,
+        key: &str,
+        value: &Value,
+        dynamic: Dynamic,
+    ) -> Result<()> {
+        if let Some((first, rest)) = key.split_once('.') {
+            let mut inner = Map::new();
+            inner.insert(rest.to_string(), value.clone());
+            return self.add(fields, parent, first, &Value::Object(inner), dynamic);
+        }
+        let path = if parent.is_empty() { key.to_string() } else { format!("{parent}.{key}") };
+        match value {
+            Value::Null => {}
+            Value::Array(items) => {
+                for item in items {
+                    self.add(fields, parent, key, item, dynamic)?;
+                }
+            }
+            Value::Object(object) => {
+                if !fields.contains_key(key) {
+                    let new = match self.templated(&path, key, "object", "object")? {
+                        Some(new) => new,
+                        None => FieldMapping::new(Kind::Object),
+                    };
+                    fields.insert(key.to_string(), new);
+                }
+                let new = fields.get_mut(key).expect("inserted above");
+                let dynamic = new.dynamic().unwrap_or(dynamic);
+                if new.kind.is_object() && dynamic == Dynamic::True && new.flag("enabled", true) {
+                    for (key, value) in object {
+                        self.add(&mut new.properties, &path, key, value, dynamic)?;
+                    }
+                }
+            }
+            // The first value decides. What does not fit it is an error of
+            // the document, noticed when that is indexed.
+            _ if fields.contains_key(key) => {}
+            scalar => {
+                let new = self.scalar(&path, key, scalar)?;
+                fields.insert(key.to_string(), new);
+            }
+        }
+        Ok(())
+    }
+
+    fn templated(&self, path: &str, name: &str, detected: &str, kind: &str) -> Result<Option<FieldMapping>> {
+        let Some(template) = self.templates.iter().find(|t| t.matches(path, name, detected)) else {
+            return Ok(None);
+        };
+        let mut mapping = fill_in(&template.mapping, name, kind);
+        if let Some(mapping) = mapping.as_object_mut() {
+            mapping.entry("type").or_insert_with(|| kind.into());
+        }
+        FieldMapping::defined(path, mapping).map(Some)
+    }
+
+    fn scalar(&self, path: &str, name: &str, value: &Value) -> Result<FieldMapping> {
+        let (detected, default) = self.detect(value);
+        let templated = self.templated(path, name, detected, default.kind.name())?;
+        Ok(templated.unwrap_or(default))
+    }
+
+    /// The type of a value as templates call it, and what it becomes if none
+    /// of them applies.
+    fn detect(&self, value: &Value) -> (&'static str, FieldMapping) {
+        let text = match value {
+            Value::Bool(_) => return ("boolean", FieldMapping::new(Kind::Boolean)),
+            Value::Number(n) if n.is_f64() => return ("double", FieldMapping::new(Kind::Float)),
+            Value::Number(_) => return ("long", FieldMapping::new(Kind::Long)),
+            Value::String(text) => text,
+            _ => return ("object", FieldMapping::new(Kind::Object)),
+        };
+        // Numbers are not taken for dates, although many formats would.
+        let (long, double) = (text.parse::<i64>().is_ok(), text.parse::<f64>().is_ok());
+        if self.numeric_detection && long {
+            return ("long", FieldMapping::new(Kind::Long));
+        }
+        if self.numeric_detection && double {
+            return ("double", FieldMapping::new(Kind::Float));
+        }
+        if self.date_detection
+            && !double
+            && let Some(format) = self.dates.iter().find(|format| format.read(value).is_some())
+        {
+            let date = FieldMapping::new(Kind::Date);
+            return match format.to_string().as_str() {
+                "strict_date_optional_time" => ("date", date),
+                other => ("date", date.with("format", other)),
+            };
+        }
+        let mut field = FieldMapping::new(Kind::Text);
+        field.fields.insert("keyword".into(), FieldMapping::new(Kind::Keyword).with("ignore_above", 256));
+        ("string", field)
+    }
+}
+
+/// Refuses a document with a field that a strict mapping does not have.
+pub(crate) fn not_allowed(parent: &str, name: &str) -> Problem {
+    let parent = if parent.is_empty() { "_doc" } else { parent };
+    Problem::bad(
+        "strict_dynamic_mapping_exception",
+        format!("mapping set to strict, dynamic introduction of [{name}] within [{parent}] is not allowed"),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn inferred(mapping: Value, document: Value) -> Value {
+        let mapping = Mapping::from_request(&mapping).unwrap();
+        let rules = Inference::new(&mapping).unwrap();
+        let mut fields = BTreeMap::new();
+        for (key, value) in document.as_object().unwrap() {
+            rules.add(&mut fields, "", key, value, Dynamic::True).unwrap();
+        }
+        serde_json::to_value(&fields).unwrap()
+    }
+
+    #[test]
+    fn types_follow_the_values() {
+        let text =
+            json!({ "type": "text", "fields": { "keyword": { "type": "keyword", "ignore_above": 256 } } });
+        let document = json!({
+            "text": "abc", "year": "2015", "whole": 3, "part": [null, 1.5, 2], "flag": true, "none": null,
+            "no": [], "empty": {}, "day": "2015-01-01", "user.name": "x", "user": { "age": 1 },
+            "list": [{ "a": 1 }, { "b": false }],
+        });
+        let expected = json!({
+            "text": text, "year": text, "whole": { "type": "long" }, "part": { "type": "float" },
+            "flag": { "type": "boolean" }, "empty": { "type": "object" }, "day": { "type": "date" },
+            "user": { "properties": { "name": text, "age": { "type": "long" } } },
+            "list": { "properties": { "a": { "type": "long" }, "b": { "type": "boolean" } } },
+        });
+        assert_eq!(inferred(json!({}), document), expected);
+        let numbers =
+            inferred(json!({ "numeric_detection": true }), json!({ "a": "5", "b": "1.5", "c": "x" }));
+        assert_eq!(numbers["a"]["type"], "long");
+        assert_eq!(numbers["b"]["type"], "float");
+        assert_eq!(numbers["c"]["type"], "text");
+        let plain = inferred(json!({ "date_detection": false }), json!({ "a": "2015-01-01" }));
+        assert_eq!(plain["a"]["type"], "text");
+    }
+
+    #[test]
+    fn templates_come_first() {
+        let mapping = json!({ "dynamic_templates": [
+            { "codes": { "match": ["*_code", "*_id"], "unmatch": "old_*", "mapping": { "type": "keyword" } } },
+            { "sizes": { "path_match": "size.*", "match_mapping_type": "long",
+                         "mapping": { "type": "{dynamic_type}", "copy_to": "{name}_all" } } },
+            { "shorts": { "match_pattern": "regex", "match": "^n\\d+$", "mapping": { "type": "short" } } },
+            { "closed": { "match_mapping_type": "object", "match": "raw", "mapping": { "dynamic": false } } },
+            { "words": { "match_mapping_type": "string", "mapping": { "norms": false } } },
+        ]});
+        let document = json!({
+            "part_code": 5, "old_code": 5, "size": { "mm": 3, "in": 0.5 }, "n12": 1, "nx": 1,
+            "raw": { "a": 1 }, "name": "x",
+        });
+        let expected = json!({
+            "part_code": { "type": "keyword" }, "old_code": { "type": "long" },
+            "size": { "properties": {
+                "mm": { "type": "long", "copy_to": ["mm_all"] }, "in": { "type": "float" },
+            }},
+            "n12": { "type": "short" }, "nx": { "type": "long" },
+            "raw": { "type": "object", "dynamic": "false" }, "name": { "type": "text", "norms": false },
+        });
+        assert_eq!(inferred(mapping, document), expected);
+    }
+}

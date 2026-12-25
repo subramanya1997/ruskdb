@@ -1,20 +1,22 @@
-//! Turns an index mapping into a tantivy schema, and JSON into documents.
+//! Turns an index mapping into a tantivy schema, and says how each field is
+//! indexed and queried.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 
 use ruskdb_analysis::{Analyzer, Expansion, Registry, TantivyAnalyzer};
-use ruskdb_common::{Error, FieldMapping, FieldType, IndexConfig, Result};
+use ruskdb_common::{Error, FieldMapping, FieldType, IndexConfig, Kind, Leaf, Result};
 use serde_json::Value;
 use tantivy::IndexSettings;
 use tantivy::schema::{
-    DateOptions, DateTimePrecision, FAST, Field, INDEXED, IndexRecordOption, STORED, STRING, Schema, TEXT,
-    TextFieldIndexing, TextOptions,
+    DateOptions, DateTimePrecision, FAST, Field, INDEXED, IndexRecordOption, IpAddrOptions, NumericOptions,
+    STORED, STRING, Schema, SchemaBuilder, TEXT, TextFieldIndexing, TextOptions,
 };
 use tantivy::store::{Compressor, ZstdCompressor};
 use tantivy::tokenizer::TokenizerManager;
-use tantivy::{DateTime, TantivyDocument};
-use time::OffsetDateTime;
-use time::format_description::well_known::Rfc3339;
+
+use crate::dates::DateFormat;
+use crate::document::Tree;
+use crate::values::{Reading, Scalar};
 
 pub const ID_FIELD: &str = "_id";
 pub const SOURCE_FIELD: &str = "_source";
@@ -24,35 +26,72 @@ pub const SOURCE_FIELD: &str = "_source";
 /// open for each hit.
 const DOCSTORE_BLOCK_BYTES: usize = 16 << 10;
 
-struct MappedField {
-    name: String,
-    /// The key of the document this field reads. A sub-field (`title.raw`)
-    /// reads its parent's.
-    source: String,
-    sub_field: bool,
-    field_type: FieldType,
-    /// Where the values are indexed. Fields that read the same key and
-    /// index it the same way share one.
-    field: Field,
-    /// False for a field that shares another's storage: the other one adds
-    /// the values.
-    owner: bool,
+/// A field that can be queried.
+pub struct MappedField {
+    pub name: String,
+    /// Whose values it holds: a sub-field (`title.raw`) has its parent's.
+    pub source: String,
+    pub sub_field: bool,
+    pub kind: Kind,
+    pub field_type: FieldType,
+    /// Where the values are indexed. Text fields that index the same values
+    /// the same way share one.
+    pub field: Field,
+    /// The name of the field that adds the values: another's, if shared.
+    pub stored_as: String,
+    /// Whether its values can be looked up.
+    pub indexed: bool,
+    /// Whether each document's values can be read from a column.
+    pub fast: bool,
+    pub(crate) reading: Reading,
+    pub(crate) null_value: Option<Value>,
+    pub(crate) ignore_above: Option<usize>,
+    pub(crate) ignore_malformed: bool,
     /// For text with an analyzer of its own.
     index_analyzer: Option<Analyzer>,
     /// For text whose queries are analyzed differently from its documents.
     search_analyzer: Option<Analyzer>,
     /// For keywords.
-    normalizer: Option<Analyzer>,
+    pub(crate) normalizer: Option<Analyzer>,
+}
+
+impl MappedField {
+    /// `value` as something to look for in this field. `None` if no document
+    /// can have it.
+    pub fn wanted(&self, value: &Value) -> Result<Option<Scalar>, String> {
+        self.reading.wanted(value)
+    }
+
+    /// See [`Reading::whole_bound`].
+    pub fn whole_bound(&self, value: &Value, inclusive: bool, upper: bool) -> Result<Option<Scalar>, String> {
+        self.reading.whole_bound(value, inclusive, upper)
+    }
+}
+
+/// Fields every document has besides its id and source.
+#[derive(Debug, Clone, Copy)]
+pub struct SystemFields {
+    /// Names of the fields that have a value but no column.
+    pub field_names: Field,
+    /// Names of the fields with values that were left out.
+    pub ignored: Field,
+    pub routing: Field,
+    pub seq_no: Field,
+    pub primary_term: Field,
+    pub version: Field,
 }
 
 pub struct DocMapper {
     schema: Schema,
     id: Field,
     source: Field,
-    fields: Vec<MappedField>,
-    timestamp: Option<Field>,
+    system: Option<SystemFields>,
+    pub(crate) fields: Vec<MappedField>,
+    names: HashMap<String, usize>,
+    pub(crate) timestamp: Option<Field>,
     tokenizers: TokenizerManager,
     format: u32,
+    pub(crate) tree: Tree,
 }
 
 /// The name an analyzer is registered under with tantivy.
@@ -60,140 +99,290 @@ fn tokenizer_name(field: &str) -> String {
     format!("ruskdb:{field}")
 }
 
+/// Words that are looked up whole, without lengths to weigh.
+fn whole() -> TextOptions {
+    let indexing = TextFieldIndexing::default()
+        .set_tokenizer("raw")
+        .set_index_option(IndexRecordOption::Basic)
+        .set_fieldnorms(false);
+    TextOptions::default().set_indexing_options(indexing)
+}
+
+/// Options that change what is found or returned in ways not built yet.
+/// Better no index than one that quietly behaves differently.
+const NOT_YET: &[&str] = &["script", "on_script_error", "time_series_dimension", "time_series_metric"];
+
+/// Builds the fields of a schema.
+struct Fields<'a> {
+    config: &'a IndexConfig,
+    registry: Registry,
+    tokenizers: TokenizerManager,
+    builder: SchemaBuilder,
+    fields: Vec<MappedField>,
+    /// (source, how it is indexed) to the field that holds it.
+    shared: HashMap<(String, String), usize>,
+}
+
+impl Fields<'_> {
+    /// A setting of the index that fields may override.
+    fn setting(&self, name: &str) -> Option<Value> {
+        let value = self.config.settings.get(&format!("mapping.{name}"))?;
+        // Settings are often given as text.
+        Some(match value.as_str() {
+            Some(text) => serde_json::from_str(text).unwrap_or_else(|_| value.clone()),
+            None => value.clone(),
+        })
+    }
+
+    fn add(&mut self, leaf: &Leaf<'_>) -> Result<()> {
+        let (name, mapping) = (&leaf.path, leaf.field);
+        let not_yet = |what: String| Error::invalid(format!("field [{name}]: {what} is not supported yet"));
+        let Some(field_type) = mapping.kind.field_type() else {
+            return Err(not_yet(format!("type [{}]", mapping.kind.name())));
+        };
+        if let Some(option) = NOT_YET.iter().find(|option| mapping.options.contains_key(**option)) {
+            return Err(not_yet(format!("[{option}]")));
+        }
+        if let Some(similarity) = mapping.text("similarity") {
+            return Err(not_yet(format!("similarity [{similarity}]")));
+        }
+        let in_field = |e: Error| Error::invalid(format!("field [{name}]: {e}"));
+        let grows = self.config.can_grow();
+        let (mut index_analyzer, mut search_analyzer, mut normalizer) = (None, None, None);
+        if field_type == FieldType::Text {
+            let custom =
+                |name: &'static str| self.config.analysis.analyzer.contains_key(name).then_some(name);
+            // Indexes of the older formats use tantivy's own default.
+            let default = || grows.then(|| custom("default").unwrap_or("standard"));
+            let given = mapping.text("analyzer");
+            let analyzer = |a: &str| self.registry.analyzer(a).map_err(in_field);
+            index_analyzer = given.or_else(default).map(analyzer).transpose()?;
+            let for_queries = mapping.text("search_analyzer");
+            let for_queries =
+                for_queries.or_else(|| given.is_none().then(|| custom("default_search")).flatten());
+            search_analyzer = for_queries.map(analyzer).transpose()?;
+        }
+        if field_type == FieldType::Keyword {
+            let given = mapping.text("normalizer");
+            normalizer = given.map(|n| self.registry.normalizer(n)).transpose().map_err(in_field)?;
+        }
+        let indexed = mapping.flag("index", true);
+        let fast = match field_type {
+            FieldType::Text => false,
+            // Sub-fields used to be for searching only.
+            FieldType::Keyword if leaf.sub_field && self.config.format == 2 => false,
+            _ => mapping.flag("doc_values", true),
+        };
+        // Text sub-fields that differ only in how queries are analyzed, or
+        // only by a final shingle or prefix filter, index the same words:
+        // one copy serves them all.
+        let shared_as = (field_type == FieldType::Text && indexed).then(|| {
+            let words = index_analyzer.as_ref().map_or("", Analyzer::identity);
+            let detail =
+                [mapping.text("index_options").unwrap_or(""), if norms(mapping) { "" } else { "bare" }];
+            format!("{}:{words}", detail.concat())
+        });
+        let key = shared_as.map(|how| (leaf.source.clone(), how));
+        let existing = key.as_ref().and_then(|key| self.shared.get(key)).map(|n| &self.fields[*n]);
+        let (field, stored_as) = match existing {
+            Some(other) => (other.field, other.name.clone()),
+            None => {
+                let field =
+                    self.declare(name, mapping, field_type, index_analyzer.as_ref(), indexed, fast)?;
+                (field, name.clone())
+            }
+        };
+        if let Some(key) = key {
+            self.shared.entry(key).or_insert(self.fields.len());
+        }
+        let number = |option: &str| mapping.options.get(option).and_then(Value::as_f64);
+        let flag = |option: &str, default: bool| {
+            let given = mapping.options.get(option).cloned().or_else(|| self.setting(option));
+            given.and_then(|v| v.as_bool()).unwrap_or(default)
+        };
+        let format = match mapping.text("format") {
+            Some(pattern) => DateFormat::parse(pattern).map_err(|e| in_field(Error::invalid(e)))?,
+            None => DateFormat::default(),
+        };
+        let scaling_factor = match (mapping.kind, number("scaling_factor")) {
+            (Kind::ScaledFloat, Some(factor)) if factor > 0.0 => factor,
+            (Kind::ScaledFloat, Some(factor)) => {
+                return Err(Error::invalid(format!(
+                    "[scaling_factor] must be a positive number, got [{factor:?}]"
+                )));
+            }
+            (Kind::ScaledFloat, None) => {
+                return Err(Error::invalid("Field [scaling_factor] is required"));
+            }
+            _ => 1.0,
+        };
+        let limit = mapping.options.get("ignore_above").cloned().or_else(|| self.setting("ignore_above"));
+        self.fields.push(MappedField {
+            name: name.clone(),
+            source: leaf.source.clone(),
+            sub_field: leaf.sub_field,
+            kind: mapping.kind,
+            field_type,
+            field,
+            stored_as,
+            indexed,
+            fast,
+            reading: Reading {
+                kind: mapping.kind,
+                field_type,
+                coerce: flag("coerce", true),
+                scaling_factor,
+                format,
+            },
+            null_value: mapping.options.get("null_value").cloned(),
+            ignore_above: limit
+                .filter(|_| field_type == FieldType::Keyword)
+                .and_then(|v| v.as_u64())
+                .map(|limit| limit as usize),
+            ignore_malformed: flag("ignore_malformed", false)
+                && !matches!(field_type, FieldType::Text | FieldType::Keyword),
+            index_analyzer,
+            search_analyzer,
+            normalizer,
+        });
+        Ok(())
+    }
+
+    /// Adds a field to the schema.
+    fn declare(
+        &mut self,
+        name: &str,
+        mapping: &FieldMapping,
+        field_type: FieldType,
+        analyzer: Option<&Analyzer>,
+        indexed: bool,
+        fast: bool,
+    ) -> Result<Field> {
+        let numeric = || {
+            let options = NumericOptions::default();
+            let options = if indexed { options | INDEXED } else { options };
+            if fast { options | FAST } else { options }
+        };
+        Ok(match field_type {
+            FieldType::Text if !indexed => self.builder.add_text_field(name, TextOptions::default()),
+            FieldType::Text => {
+                let Some(analyzer) = analyzer else { return Ok(self.builder.add_text_field(name, TEXT)) };
+                let registered = tokenizer_name(name);
+                self.tokenizers.register(&registered, TantivyAnalyzer(analyzer.clone()));
+                // A value analyzed whole (a part number and its pieces) has
+                // no word order and no length to weigh.
+                let whole = self.config.format >= 2 && analyzer.single_position();
+                let record = match mapping.text("index_options") {
+                    Some("docs") => IndexRecordOption::Basic,
+                    Some("freqs") => IndexRecordOption::WithFreqs,
+                    _ if whole => IndexRecordOption::WithFreqs,
+                    _ => IndexRecordOption::WithFreqsAndPositions,
+                };
+                let indexing = TextFieldIndexing::default()
+                    .set_tokenizer(&registered)
+                    .set_fieldnorms(!whole && norms(mapping))
+                    .set_index_option(record);
+                self.builder.add_text_field(name, TextOptions::default().set_indexing_options(indexing))
+            }
+            FieldType::Keyword if self.config.format < 2 => self.builder.add_text_field(name, STRING | FAST),
+            // Keywords are matched whole: their length is always one, so
+            // recording it per document is waste.
+            FieldType::Keyword => {
+                let options = if indexed { whole() } else { TextOptions::default() };
+                self.builder.add_text_field(name, if fast { options | FAST } else { options })
+            }
+            FieldType::Long => self.builder.add_i64_field(name, numeric()),
+            FieldType::UnsignedLong => self.builder.add_u64_field(name, numeric()),
+            FieldType::Double => self.builder.add_f64_field(name, numeric()),
+            FieldType::Boolean => self.builder.add_bool_field(name, numeric()),
+            FieldType::Date => {
+                // Looked up as terms, dates are cut to seconds. So they are
+                // looked up in the column, which then has to be there.
+                let fast = fast || indexed;
+                let precision = match mapping.kind {
+                    Kind::DateNanos => DateTimePrecision::Nanoseconds,
+                    _ => DateTimePrecision::Milliseconds,
+                };
+                let mut options = DateOptions::default().set_precision(precision);
+                if indexed {
+                    options = options.set_indexed();
+                }
+                if fast {
+                    options = options.set_fast();
+                }
+                self.builder.add_date_field(name, options)
+            }
+            FieldType::Ip => {
+                let mut options = IpAddrOptions::default();
+                if indexed {
+                    options = options.set_indexed();
+                }
+                if fast {
+                    options = options.set_fast();
+                }
+                self.builder.add_ip_addr_field(name, options)
+            }
+        })
+    }
+}
+
+fn norms(mapping: &FieldMapping) -> bool {
+    mapping.flag("norms", true)
+}
+
 impl DocMapper {
     pub fn new(config: &IndexConfig) -> Result<Self> {
         config.validate()?;
-        let lean = config.format >= 2;
-        let registry = Registry::new(&config.analysis)?;
-        let tokenizers = TokenizerManager::default();
         let mut builder = Schema::builder();
-        let id = builder.add_text_field(ID_FIELD, STRING | STORED);
+        let grows = config.can_grow();
+        let id = builder.add_text_field(ID_FIELD, if grows { whole() | STORED } else { STRING | STORED });
         // The original JSON, returned verbatim in hits. Stored, not indexed.
         let source = builder.add_text_field(SOURCE_FIELD, TextOptions::default().set_stored());
-        let mut fields: Vec<MappedField> = Vec::new();
-        // (document key, how it is indexed) to the field that holds it.
-        let mut stored: HashMap<(String, String), Field> = HashMap::new();
-        let mut add = |name: &str, source: &str, sub_field: bool, mapping: &FieldMapping| -> Result<()> {
-            let misplaced = |option: &str, wanted: &str| {
-                Error::invalid(format!("field [{name}]: [{option}] is only for {wanted} fields"))
-            };
-            let text = mapping.field_type == FieldType::Text;
-            if !text && (mapping.analyzer.is_some() || mapping.search_analyzer.is_some()) {
-                return Err(misplaced("analyzer", "text"));
-            }
-            if mapping.normalizer.is_some() && mapping.field_type != FieldType::Keyword {
-                return Err(misplaced("normalizer", "keyword"));
-            }
-            let in_field = |e: Error| Error::invalid(format!("field [{name}]: {e}"));
-            let index_analyzer =
-                mapping.analyzer.as_deref().map(|a| registry.analyzer(a)).transpose().map_err(in_field)?;
-            let search_analyzer = mapping
-                .search_analyzer
-                .as_deref()
-                .map(|a| registry.analyzer(a))
-                .transpose()
-                .map_err(in_field)?;
-            let normalizer = mapping
-                .normalizer
-                .as_deref()
-                .map(|n| registry.normalizer(n))
-                .transpose()
-                .map_err(in_field)?;
-            // Text sub-fields that differ only in how queries are analyzed,
-            // or only by a final shingle or prefix filter, index the same
-            // words: one copy serves them all.
-            let shared_as = match (mapping.field_type, &index_analyzer) {
-                (FieldType::Text, Some(analyzer)) => Some(format!("text:{}", analyzer.identity())),
-                (FieldType::Text, None) => Some("text".to_string()),
-                _ => None,
-            };
-            let existing = shared_as.as_ref().and_then(|how| stored.get(&(source.to_string(), how.clone())));
-            let (field, owner) = match existing {
-                Some(field) => (*field, false),
-                None => {
-                    let field = match mapping.field_type {
-                        FieldType::Text => match &index_analyzer {
-                            Some(analyzer) => {
-                                let registered = tokenizer_name(name);
-                                tokenizers.register(&registered, TantivyAnalyzer(analyzer.clone()));
-                                // A value analyzed whole (a part number
-                                // and its pieces) has no word order and
-                                // no length to weigh.
-                                let whole = lean && analyzer.single_position();
-                                let indexing = TextFieldIndexing::default()
-                                    .set_tokenizer(&registered)
-                                    .set_fieldnorms(!whole)
-                                    .set_index_option(match whole {
-                                        true => IndexRecordOption::WithFreqs,
-                                        false => IndexRecordOption::WithFreqsAndPositions,
-                                    });
-                                builder.add_text_field(
-                                    name,
-                                    TextOptions::default().set_indexing_options(indexing),
-                                )
-                            }
-                            None => builder.add_text_field(name, TEXT),
-                        },
-                        // Keywords are matched whole: their length is
-                        // always one, so recording it per document is
-                        // waste. Sub-fields are for searching; sorting and
-                        // aggregating use the field itself.
-                        FieldType::Keyword if lean => {
-                            let indexing = TextFieldIndexing::default()
-                                .set_tokenizer("raw")
-                                .set_index_option(IndexRecordOption::Basic)
-                                .set_fieldnorms(false);
-                            let options = TextOptions::default().set_indexing_options(indexing);
-                            builder.add_text_field(name, if sub_field { options } else { options | FAST })
-                        }
-                        FieldType::Keyword => builder.add_text_field(name, STRING | FAST),
-                        FieldType::Long => builder.add_i64_field(name, INDEXED | FAST),
-                        FieldType::Double => builder.add_f64_field(name, INDEXED | FAST),
-                        FieldType::Boolean => builder.add_bool_field(name, INDEXED | FAST),
-                        FieldType::Date => builder.add_date_field(
-                            name,
-                            DateOptions::default()
-                                .set_indexed()
-                                .set_fast()
-                                .set_precision(DateTimePrecision::Milliseconds),
-                        ),
-                    };
-                    if let Some(how) = shared_as {
-                        stored.insert((source.to_string(), how), field);
-                    }
-                    (field, true)
-                }
-            };
-            fields.push(MappedField {
-                name: name.to_string(),
-                source: source.to_string(),
-                sub_field,
-                field_type: mapping.field_type,
-                field,
-                owner,
-                index_analyzer,
-                search_analyzer,
-                normalizer,
-            });
-            Ok(())
-        };
-        for (name, mapping) in &config.mapping.properties {
-            add(name, name, false, mapping)?;
-            for (sub, sub_mapping) in &mapping.fields {
-                if sub.is_empty() || sub.contains('.') || !sub_mapping.fields.is_empty() {
-                    return Err(Error::invalid(format!(
-                        "field [{name}]: sub-field [{sub}] must have a plain name and no sub-fields of its own"
-                    )));
-                }
-                add(&format!("{name}.{sub}"), name, true, sub_mapping)?;
-            }
+        let system = grows.then(|| SystemFields {
+            field_names: builder.add_text_field("_field_names", whole()),
+            ignored: builder.add_text_field("_ignored", whole() | FAST),
+            routing: builder.add_text_field("_routing", whole() | FAST),
+            seq_no: builder.add_i64_field("_seq_no", INDEXED | FAST),
+            primary_term: builder.add_i64_field("_primary_term", FAST),
+            version: builder.add_i64_field("_version", FAST),
+        });
+        if config.mapping.runtime().next().is_some() {
+            return Err(Error::invalid("runtime fields are not supported yet"));
         }
-        let timestamp = config
-            .timestamp_field
-            .as_ref()
-            .and_then(|ts| fields.iter().find(|f| &f.name == ts))
-            .map(|f| f.field);
-        Ok(Self { schema: builder.build(), id, source, fields, timestamp, tokenizers, format: config.format })
+        let mut leaves = config.mapping.leaves();
+        if grows {
+            let order: HashMap<&str, usize> =
+                config.field_order.iter().enumerate().map(|(n, path)| (path.as_str(), n)).collect();
+            leaves.sort_by_key(|leaf| order.get(leaf.path.as_str()).copied().unwrap_or(usize::MAX));
+        }
+        let mut fields = Fields {
+            config,
+            registry: Registry::new(&config.analysis)?,
+            tokenizers: TokenizerManager::default(),
+            builder,
+            fields: Vec::with_capacity(leaves.len()),
+            shared: HashMap::new(),
+        };
+        for leaf in &leaves {
+            fields.add(leaf)?;
+        }
+        let Fields { tokenizers, builder, fields, .. } = fields;
+        let names: HashMap<String, usize> =
+            fields.iter().enumerate().map(|(n, field)| (field.name.clone(), n)).collect();
+        let timestamp =
+            config.timestamp_field.as_ref().and_then(|ts| names.get(ts)).map(|n| fields[*n].field);
+        Ok(Self {
+            schema: builder.build(),
+            id,
+            source,
+            system,
+            tree: Tree::new(config, &fields)?,
+            fields,
+            names,
+            timestamp,
+            tokenizers,
+            format: config.format,
+        })
     }
 
     /// How new splits of this index are written. Documents are most of an
@@ -215,8 +404,9 @@ impl DocMapper {
         &self.tokenizers
     }
 
-    fn mapped(&self, name: &str) -> Option<&MappedField> {
-        self.fields.iter().find(|f| f.name == name)
+    /// All there is to know about a field.
+    pub fn mapped(&self, name: &str) -> Option<&MappedField> {
+        self.names.get(name).map(|n| &self.fields[*n])
     }
 
     /// The analyzer for queries on a text field, if it does not use the
@@ -263,12 +453,31 @@ impl DocMapper {
         self.source
     }
 
-    /// The tantivy field and mapped type for a field name.
+    /// `None` for an index from before they were kept.
+    pub fn system_fields(&self) -> Option<SystemFields> {
+        self.system
+    }
+
+    /// The tantivy field and type for a field name.
     pub fn field(&self, name: &str) -> Option<(Field, FieldType)> {
-        if name == ID_FIELD {
-            return Some((self.id, FieldType::Keyword));
-        }
-        self.fields.iter().find(|f| f.name == name).map(|f| (f.field, f.field_type))
+        let system = |field: fn(&SystemFields) -> Field| self.system.as_ref().map(field);
+        let field = match name {
+            ID_FIELD => Some(self.id),
+            "_routing" => system(|s| s.routing),
+            "_ignored" => system(|s| s.ignored),
+            name => return self.mapped(name).map(|f| (f.field, f.field_type)),
+        };
+        field.map(|field| (field, FieldType::Keyword))
+    }
+
+    /// The fields that `name` stands for when asking whether there is any
+    /// value: itself, or everything in the object of that name.
+    pub fn within<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a MappedField> {
+        let inside = move |field: &&MappedField| {
+            !field.sub_field && field.name.strip_prefix(name).is_some_and(|rest| rest.starts_with('.'))
+        };
+        let object = self.mapped(name).is_none().then(|| self.fields.iter().filter(inside));
+        self.mapped(name).into_iter().chain(object.into_iter().flatten())
     }
 
     /// Every mapped field, sub-fields included, with its type and whether
@@ -277,164 +486,10 @@ impl DocMapper {
         self.fields.iter().map(|f| (f.name.as_str(), f.field_type, f.sub_field))
     }
 
-    /// Every top-level `text` field, the default targets of a `query_string`.
+    /// Every `text` field that is not a sub-field, the default targets of a
+    /// `query_string`.
     pub fn text_fields(&self) -> Vec<Field> {
-        self.fields
-            .iter()
-            .filter(|f| f.field_type == FieldType::Text && !f.sub_field)
-            .map(|f| f.field)
-            .collect()
-    }
-
-    /// Builds a document. `raw` is the JSON text `value` was parsed from; it
-    /// is stored as `_source`. Also returns the timestamp in microseconds if
-    /// the index has a timestamp field and the document carries it.
-    pub fn build(&self, id: &str, raw: &str, value: &Value) -> Result<(TantivyDocument, Option<i64>)> {
-        self.build_tracking(id, raw, value, &mut BTreeSet::new())
-    }
-
-    /// Like [`build`](Self::build), and also records in `multi_valued` the
-    /// name of every field this document gives more than one value. A split
-    /// that knows which fields are single-valued can count term matches
-    /// from the term dictionary alone.
-    pub fn build_tracking(
-        &self,
-        id: &str,
-        raw: &str,
-        value: &Value,
-        multi_valued: &mut BTreeSet<String>,
-    ) -> Result<(TantivyDocument, Option<i64>)> {
-        let Value::Object(object) = value else {
-            return Err(Error::invalid("document must be a JSON object"));
-        };
-        let mut doc = TantivyDocument::new();
-        doc.add_text(self.id, id);
-        doc.add_text(self.source, raw);
-        let mut timestamp = None;
-        for mapped in self.fields.iter().filter(|f| f.owner) {
-            // A literal key wins over a dotted path into nested objects.
-            let found = object.get(&mapped.source).or_else(|| {
-                mapped.source.contains('.').then(|| lookup_path(value, &mapped.source)).flatten()
-            });
-            let Some(found) = found else { continue };
-            let mut add = |v: &Value| -> Result<()> {
-                if let Some(ts) = self.add_value(&mut doc, mapped, v)?
-                    && Some(mapped.field) == self.timestamp
-                {
-                    timestamp = Some(ts);
-                }
-                Ok(())
-            };
-            match found {
-                Value::Null => {}
-                Value::Array(items) => {
-                    let mut count = 0;
-                    for item in items.iter().filter(|v| !v.is_null()) {
-                        add(item)?;
-                        count += 1;
-                    }
-                    if count > 1 && !multi_valued.contains(&mapped.name) {
-                        multi_valued.insert(mapped.name.clone());
-                    }
-                }
-                other => add(other)?,
-            }
-        }
-        Ok((doc, timestamp))
-    }
-
-    /// Adds one value. Returns the microsecond timestamp for date fields.
-    fn add_value(&self, doc: &mut TantivyDocument, mapped: &MappedField, v: &Value) -> Result<Option<i64>> {
-        let bad = |expected: &str| {
-            Error::invalid(format!("failed to parse field [{}] of type [{expected}]: value {v}", mapped.name))
-        };
-        match mapped.field_type {
-            FieldType::Text | FieldType::Keyword => match (v, &mapped.normalizer) {
-                (Value::String(s), Some(normalizer)) => doc.add_text(mapped.field, normalizer.normalize(s)),
-                _ => match v {
-                    Value::String(s) => doc.add_text(mapped.field, s),
-                    Value::Number(n) => doc.add_text(mapped.field, n.to_string()),
-                    Value::Bool(b) => doc.add_text(mapped.field, b.to_string()),
-                    _ => return Err(bad("text")),
-                },
-            },
-            FieldType::Long => {
-                let n = match v {
-                    Value::Number(n) => {
-                        n.as_i64().or_else(|| n.as_f64().filter(|f| f.fract() == 0.0).map(|f| f as i64))
-                    }
-                    Value::String(s) => s.parse().ok(),
-                    _ => None,
-                };
-                doc.add_i64(mapped.field, n.ok_or_else(|| bad("long"))?);
-            }
-            FieldType::Double => {
-                let n = match v {
-                    Value::Number(n) => n.as_f64(),
-                    Value::String(s) => s.parse().ok(),
-                    _ => None,
-                };
-                doc.add_f64(mapped.field, n.ok_or_else(|| bad("double"))?);
-            }
-            FieldType::Boolean => {
-                let b = match v {
-                    Value::Bool(b) => Some(*b),
-                    Value::String(s) if s == "true" => Some(true),
-                    // An empty string is false, as in Elasticsearch.
-                    Value::String(s) if s == "false" || s.is_empty() => Some(false),
-                    _ => None,
-                };
-                doc.add_bool(mapped.field, b.ok_or_else(|| bad("boolean"))?);
-            }
-            FieldType::Date => {
-                let micros = parse_date_micros(v).ok_or_else(|| bad("date"))?;
-                doc.add_date(mapped.field, DateTime::from_timestamp_micros(micros));
-                return Ok(Some(micros));
-            }
-        }
-        Ok(None)
-    }
-}
-
-/// An RFC 3339 string, or a number of epoch milliseconds, as microseconds.
-pub fn parse_date_micros(v: &Value) -> Option<i64> {
-    match v {
-        Value::String(s) => match OffsetDateTime::parse(s, &Rfc3339) {
-            Ok(t) => i64::try_from(t.unix_timestamp_nanos() / 1000).ok(),
-            Err(_) => s.parse::<i64>().ok()?.checked_mul(1000),
-        },
-        Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64))?.checked_mul(1000),
-        _ => None,
-    }
-}
-
-fn lookup_path<'a>(value: &'a Value, path: &str) -> Option<&'a Value> {
-    path.split('.').try_fold(value, |v, key| v.get(key))
-}
-
-#[cfg(test)]
-mod tests {
-    use ruskdb_common::{FieldMapping, Mapping};
-    use serde_json::json;
-
-    use super::*;
-
-    #[test]
-    fn booleans_accept_what_elasticsearch_accepts() {
-        let properties = [("active".to_string(), FieldMapping::new(FieldType::Boolean))].into();
-        let config = IndexConfig {
-            name: "products".into(),
-            mapping: Mapping { properties },
-            ..IndexConfig::default()
-        };
-        let mapper = DocMapper::new(&config).unwrap();
-        for value in [json!(true), json!(false), json!("true"), json!("false"), json!(""), json!(null)] {
-            let doc = json!({ "active": value });
-            assert!(mapper.build("1", &doc.to_string(), &doc).is_ok(), "{value}");
-        }
-        for value in [json!("yes"), json!(1)] {
-            let doc = json!({ "active": value });
-            assert!(mapper.build("1", &doc.to_string(), &doc).is_err(), "{value}");
-        }
+        let text = self.fields.iter().filter(|f| f.field_type == FieldType::Text && !f.sub_field);
+        text.filter(|f| f.indexed).map(|f| f.field).collect()
     }
 }

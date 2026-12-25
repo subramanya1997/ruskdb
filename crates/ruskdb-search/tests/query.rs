@@ -13,11 +13,31 @@ fn builder() -> QueryBuilder {
 
 fn rejects(dsl: Value, needle: &str) {
     match builder().build(&dsl) {
-        Err(Error::InvalidRequest(message)) => {
+        Err(error @ (Error::InvalidRequest(_) | Error::Problem(_))) => {
+            let message = error.to_string();
             assert!(message.contains(needle), "expected [{needle}] in [{message}] for {dsl}")
         }
         Err(other) => panic!("expected InvalidRequest for {dsl}, got {other:?}"),
         Ok(_) => panic!("expected {dsl} to be rejected"),
+    }
+}
+
+/// No document has a value in a field that is not mapped, and nothing is
+/// wrong with looking for one.
+#[test]
+fn unmapped_fields_match_nothing() {
+    let b = builder();
+    for dsl in [
+        json!({ "match": { "nope": "x" } }),
+        json!({ "match_phrase": { "nope": "x y" } }),
+        json!({ "term": { "nope": 1 } }),
+        json!({ "terms": { "nope": [1, 2] } }),
+        json!({ "range": { "nope": { "gte": 1 } } }),
+        json!({ "exists": { "field": "nope" } }),
+        json!({ "query_string": { "query": "a", "fields": ["nope"] } }),
+    ] {
+        let query = b.build(&dsl).unwrap_or_else(|e| panic!("{dsl}: {e}"));
+        assert!(query.is::<tantivy::query::EmptyQuery>(), "{dsl}: {query:?}");
     }
 }
 
@@ -48,7 +68,9 @@ fn accepts_every_supported_clause() {
         json!({ "range": { "latency_ms": { "gt": 1.5 } } }),
         json!({ "range": { "ts": { "gte": "2026-01-01T00:00:00Z", "lte": 1_767_225_600_000i64 } } }),
         json!({ "range": { "level": { "gte": "a", "lte": "f" } } }),
+        json!({ "range": { "message": { "gte": "a", "lt": "b" } } }),
         json!({ "exists": { "field": "status" } }),
+        json!({ "exists": { "field": "message" } }),
         json!({ "bool": {} }),
         json!({ "bool": { "must": { "match_all": {} } } }),
         json!({ "bool": {
@@ -78,19 +100,16 @@ fn rejects_malformed_clauses_with_useful_messages() {
     rejects(json!({}), "exactly one key");
     rejects(json!({ "match_all": {}, "term": {} }), "exactly one key");
     rejects(json!("match_all"), "exactly one key");
-    rejects(json!({ "match": { "nope": "x" } }), "no mapping found for field [nope]");
     rejects(json!({ "match": { "message": { "operator": "and" } } }), "requires [query]");
     rejects(json!({ "match": { "message": { "query": "x", "operator": "xor" } } }), "operator");
     rejects(json!({ "match": { "message": ["a"] } }), "scalar");
-    rejects(json!({ "term": { "status": "abc" } }), "not valid for field [status]");
-    rejects(json!({ "term": { "ok": "maybe" } }), "not valid for field [ok]");
-    rejects(json!({ "term": { "ts": "yesterday" } }), "not valid for field [ts]");
+    rejects(json!({ "term": { "status": "abc" } }), "For input string: \"abc\"");
+    rejects(json!({ "term": { "ok": "maybe" } }), "[maybe]");
+    rejects(json!({ "term": { "ts": "yesterday" } }), "yesterday");
     rejects(json!({ "terms": { "level": "error" } }), "requires an array");
     rejects(json!({ "ids": { "values": "a" } }), "[values] array");
-    rejects(json!({ "range": { "message": { "gte": "a" } } }), "not supported on text field");
     rejects(json!({ "range": { "status": { "from": 1 } } }), "does not support [from]");
     rejects(json!({ "range": { "status": 5 } }), "object of bounds");
-    rejects(json!({ "exists": { "field": "message" } }), "not supported on text field");
     rejects(json!({ "exists": {} }), "[field] string");
     rejects(json!({ "bool": { "musts": [] } }), "does not support [musts]");
     rejects(json!({ "bool": { "must": [{ "nope": {} }] } }), "unsupported query type [nope]");
@@ -99,7 +118,6 @@ fn rejects_malformed_clauses_with_useful_messages() {
         "minimum_should_match",
     );
     rejects(json!({ "query_string": {} }), "[query] string");
-    rejects(json!({ "query_string": { "query": "a", "fields": ["nope"] } }), "no mapping found");
     rejects(json!({ "query_string": { "query": "message:(unclosed" } }), "failed to parse");
 }
 

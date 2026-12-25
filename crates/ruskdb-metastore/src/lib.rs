@@ -265,8 +265,10 @@ impl Metastore {
         Self { storage, cache: Arc::default(), deletes }
     }
 
-    pub async fn create_index(&self, config: IndexConfig) -> Result<Arc<Manifest>> {
+    pub async fn create_index(&self, mut config: IndexConfig) -> Result<Arc<Manifest>> {
         config.validate()?;
+        config.settle();
+        config.created_at_ms = now_ms();
         let name = config.name.clone();
         let exists = || Error::AlreadyExists(format!("index [{name}]"));
         let mut leftovers = Vec::new();
@@ -1036,7 +1038,7 @@ mod tests {
     async fn invalid_config_is_rejected_before_writing() {
         let storage = Storage::from_uri("memory://", StorageOptions::default()).unwrap();
         let store = Metastore::new(storage.clone());
-        assert!(matches!(store.create_index(config("Bad Name")).await, Err(Error::InvalidRequest(_))));
+        assert!(matches!(store.create_index(config("Bad Name")).await, Err(Error::Problem(_))));
         assert_eq!(storage.stats().puts, 0);
         assert!(store.list_indexes().await.unwrap().is_empty());
         assert!(matches!(store.delete_index("missing").await, Err(Error::NotFound(_))));

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use futures::{StreamExt, TryStreamExt};
 use parking_lot::Mutex;
-use ruskdb_common::{Error, IndexConfig, Result};
+use ruskdb_common::{Error, IndexConfig, Problem, Result};
 use ruskdb_metastore::{Manifest, Metastore, SplitMeta, split_key};
 use ruskdb_split::{DeletedDocs, DocMapper, SplitCache, SplitDirectory, read_error};
 use ruskdb_storage::Storage;
@@ -15,7 +15,7 @@ use serde_json::Value;
 use serde_json::value::RawValue;
 use tantivy::aggregation::agg_req::Aggregations;
 use tantivy::aggregation::intermediate_agg_result::IntermediateAggregationResults;
-use tantivy::schema::Value as _;
+use tantivy::schema::{Schema, Value as _};
 use tantivy::{DocAddress, Executor, Index, ReloadPolicy, Searcher, TantivyDocument};
 
 use crate::highlight::Highlighter;
@@ -273,8 +273,34 @@ impl SearchService {
         Ok(ctx)
     }
 
-    async fn reader(&self, index: &str, split: &SplitMeta, opened: &AtomicUsize) -> Result<OpenSplit> {
+    /// The open reader of a split, with every field of `schema`: one that was
+    /// opened when the mapping had fewer is opened again.
+    async fn reader(
+        &self,
+        index: &str,
+        split: &SplitMeta,
+        schema: &Schema,
+        opened: &AtomicUsize,
+    ) -> Result<OpenSplit> {
+        for _ in 0..MAX_REOPENINGS {
+            let known = self.reader_with(index, split, schema, opened).await?;
+            if known.searcher.schema().num_fields() >= schema.num_fields() {
+                return Ok(known);
+            }
+            self.inner.readers.invalidate(&split.view()).await;
+        }
+        Err(Error::Unavailable(format!("the mapping of [{index}] is changing too fast to search it")))
+    }
+
+    async fn reader_with(
+        &self,
+        index: &str,
+        split: &SplitMeta,
+        schema: &Schema,
+        opened: &AtomicUsize,
+    ) -> Result<OpenSplit> {
         let inner = &self.inner;
+        let schema = schema.clone();
         inner
             .readers
             .try_get_with(split.view(), async {
@@ -306,6 +332,7 @@ impl SearchService {
                         Some(deleted) => directory.with_deletes(&deleted)?,
                         None => directory,
                     };
+                    let directory = directory.with_schema(&schema)?;
                     let mut index = Index::open(directory.clone()).map_err(err)?;
                     // Tantivy hops onto the pool even for one segment,
                     // which costs more than a selective query takes.
@@ -546,9 +573,7 @@ impl SearchService {
         let ranking = match &request.sort {
             None => Ranking::Score,
             Some(sort) => {
-                let (_, field_type) = ctx.builder.mapper().field(&sort.field).ok_or_else(|| {
-                    Error::InvalidRequest(format!("no mapping found for sort field [{}]", sort.field))
-                })?;
+                let field_type = sortable(ctx.builder.mapper(), index, &sort.field)?;
                 Ranking::Field { name: sort.field.clone(), field_type, descending: sort.descending }
             }
         };
@@ -590,7 +615,12 @@ impl SearchService {
         }
 
         let bounds = match (&request.query, &ctx.config.timestamp_field) {
-            (Some(dsl), Some(field)) => crate::query::time_bounds(dsl, field),
+            // Bounds in a format of the field's own may mean something else.
+            (Some(dsl), Some(field))
+                if ctx.config.mapping.get(field).is_some_and(|field| field.text("format").is_none()) =>
+            {
+                crate::query::time_bounds(dsl, field)
+            }
             _ => (None, None),
         };
         // Owned, so the fan-out futures below borrow nothing from this frame.
@@ -632,8 +662,10 @@ impl SearchService {
             let opened = opened.clone();
             let service = self.clone();
             let index = index.to_string();
+            let ctx = ctx.clone();
             async move {
-                let open = service.reader(&index, &split, &opened).await?;
+                let schema = ctx.builder.mapper().schema();
+                let open = service.reader(&index, &split, schema, &opened).await?;
                 let blocking = open.clone();
                 let inner = service.inner.clone();
                 let split_id = split.id.clone();
@@ -1045,6 +1077,9 @@ fn source_of(request: &SearchRequest) -> (Option<Arc<SourceFilter>>, bool) {
 /// another node shows up in `prod-*` and `_all` within this time.
 const INDEX_NAMES_TTL: Duration = Duration::from_secs(5);
 
+/// Times the reader of a split is opened again because the mapping has grown.
+const MAX_REOPENINGS: usize = 8;
+
 /// What one index contributes to a search before hits are fetched.
 struct Gathered {
     index: String,
@@ -1162,11 +1197,13 @@ impl SearchService {
     /// norms. `store` is the compressed documents.
     pub async fn disk_usage(&self, index: &str) -> Result<Value> {
         let manifest = self.inner.metastore.refresh(index).await?;
+        let ctx = self.context(&manifest)?;
+        let schema = ctx.builder.mapper().schema();
         let opened = AtomicUsize::new(0);
         let mut fields: std::collections::BTreeMap<String, [u64; 5]> = Default::default();
         let (mut store, mut total) = (0u64, 0u64);
         for split in &manifest.splits {
-            let open = self.reader(index, split, &opened).await?;
+            let open = self.reader(index, split, schema, &opened).await?;
             let searcher = open.searcher.clone();
             let usage = tokio::task::spawn_blocking(move || searcher.space_usage())
                 .await
@@ -1216,6 +1253,8 @@ impl SearchService {
         let inner = &self.inner;
         let manifest = inner.metastore.refresh(index).await?;
         self.observe(&manifest).await;
+        let ctx = self.context(&manifest)?;
+        let schema = ctx.builder.mapper().schema();
         let opened = AtomicUsize::new(0);
         let mut loaded = 0;
         if let Some(cache) = &inner.config.split_cache
@@ -1224,7 +1263,7 @@ impl SearchService {
             loaded += self.sync_local(index, &manifest, cache).await?;
         }
         for split in &manifest.splits {
-            let open = self.reader(index, split, &opened).await?;
+            let open = self.reader(index, split, schema, &opened).await?;
             if open.directory.is_local()
                 || !inner.config.preload_splits
                 || inner.preloaded.lock().contains(&split.id)
@@ -1319,7 +1358,8 @@ impl SearchService {
             let opened = AtomicUsize::new(0);
             let mut counts: HashMap<String, u64> = HashMap::new();
             for split in &manifest.splits {
-                let searcher = self.reader(index, split, &opened).await?.searcher;
+                let schema = ctx.builder.mapper().schema();
+                let searcher = self.reader(index, split, schema, &opened).await?.searcher;
                 let pool = self.inner.io_pool.clone();
                 let terms =
                     tokio::task::spawn_blocking(move || leaf::term_counts(&searcher, tantivy_field, &pool))
@@ -1407,6 +1447,34 @@ impl SearchService {
     }
 }
 
+/// The type of a field to sort on, which has to have a column.
+fn sortable(mapper: &DocMapper, index: &str, name: &str) -> Result<ruskdb_common::FieldType> {
+    let Some((_, field_type)) = mapper.field(name) else {
+        let reason = format!("No mapping found for [{name}] in order to sort on");
+        return Err(Problem::bad("query_shard_exception", reason).into());
+    };
+    if mapper.mapped(name).is_none_or(|field| field.fast) {
+        return Ok(field_type);
+    }
+    Err(no_column(mapper, index, name))
+}
+
+/// The error for a field whose values cannot be read document by document.
+fn no_column(mapper: &DocMapper, index: &str, name: &str) -> Error {
+    let kind = mapper.mapped(name).map_or("keyword", |field| field.kind.name());
+    let reason = match mapper.field(name) {
+        Some((_, ruskdb_common::FieldType::Text)) => format!(
+            "Fielddata is disabled on [{name}] in [{index}]. Text fields cannot be sorted or aggregated on; use a \
+             keyword field instead."
+        ),
+        _ => format!(
+            "Can't load fielddata on [{name}] because fielddata is unsupported on fields of type [{kind}]. Use doc \
+             values instead."
+        ),
+    };
+    Problem::bad("illegal_argument_exception", reason).into()
+}
+
 /// A request that is exactly one `terms` aggregation on a keyword field,
 /// over every document. Its answer is in the term dictionaries.
 struct TermsFromDictionary {
@@ -1425,8 +1493,9 @@ impl TermsFromDictionary {
         if terms.keys().any(|k| k != "field" && k != "size") {
             return None;
         }
-        let (field, field_type) = mapper.field(terms.get("field")?.as_str()?)?;
-        if field_type != ruskdb_common::FieldType::Keyword {
+        let name_of_field = terms.get("field")?.as_str()?;
+        let (field, field_type) = mapper.field(name_of_field)?;
+        if field_type != ruskdb_common::FieldType::Keyword || !mapper.mapped(name_of_field)?.indexed {
             return None;
         }
         let size = match terms.get("size") {
@@ -1447,14 +1516,17 @@ impl SearchService {
         started: Instant,
     ) -> Result<SearchResponse> {
         let opened = Arc::new(AtomicUsize::new(0));
+        let ctx = self.context(manifest)?;
         let field = plan.field;
         let per_split: Vec<Vec<(String, u64)>> = futures::stream::iter(manifest.splits.iter().cloned())
             .map(|split| {
                 let service = self.clone();
                 let opened = opened.clone();
                 let index = index.to_string();
+                let ctx = ctx.clone();
                 async move {
-                    let searcher = service.reader(&index, &split, &opened).await?.searcher;
+                    let schema = ctx.builder.mapper().schema();
+                    let searcher = service.reader(&index, &split, schema, &opened).await?.searcher;
                     let pool = service.inner.io_pool.clone();
                     tokio::task::spawn_blocking(move || leaf::term_counts(&searcher, field, &pool))
                         .await

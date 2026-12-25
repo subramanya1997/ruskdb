@@ -125,7 +125,8 @@ async fn index_lifecycle() {
     let (status, body) = api.get("/logs").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["logs"]["mappings"]["properties"]["status"]["type"], "long");
-    assert_eq!(body["logs"]["settings"]["timestamp_field"], "ts");
+    let settings = &body["logs"]["settings"]["index"];
+    assert_eq!((&settings["timestamp_field"], &settings["number_of_shards"]), (&json!("ts"), &json!("1")));
 
     let (status, body) = api.get("/_cat/indices").await;
     assert_eq!(status, StatusCode::OK);
@@ -144,16 +145,22 @@ async fn index_lifecycle() {
 #[tokio::test(flavor = "multi_thread")]
 async fn create_index_validation() {
     let api = Api::new();
-    for (path, body) in [
-        ("/Bad_Name", json!({})),
-        ("/logs", json!({ "mappings": { "properties": { "v": { "type": "dense_vector" } } } })),
-        ("/logs", json!({ "settings": { "timestamp_field": "missing" } })),
-        ("/logs", json!({ "settings": { "timestamp_field": 5 } })),
-        ("/logs", json!({ "mappings": { "properties": { "_id": { "type": "keyword" } } } })),
+    let field = |mapping: Value| json!({ "mappings": { "properties": { "v": mapping } } });
+    for (path, body, kind) in [
+        ("/Bad_Name", json!({}), "invalid_index_name_exception"),
+        ("/_bad", json!({}), "invalid_index_name_exception"),
+        ("/logs", field(json!({ "type": "dense_vector" })), "illegal_argument_exception"),
+        ("/logs", field(json!({ "type": "nope" })), "mapper_parsing_exception"),
+        ("/logs", field(json!({ "type": "long", "analyzer": "standard" })), "mapper_parsing_exception"),
+        ("/logs", field(json!({ "dynamic": false })), "mapper_parsing_exception"),
+        ("/logs", json!({ "settings": { "timestamp_field": "missing" } }), "illegal_argument_exception"),
+        ("/logs", json!({ "settings": { "timestamp_field": 5 } }), "illegal_argument_exception"),
+        ("/logs", json!({ "settings": { "colour": 5 } }), "illegal_argument_exception"),
+        ("/logs", json!({ "mapings": {} }), "parse_exception"),
     ] {
         let (status, response) = api.put(path, body.clone()).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{path} {body}");
-        assert_eq!(error_type(&response), "illegal_argument_exception");
+        assert_eq!(error_type(&response), kind, "{path} {body}: {response}");
     }
     let (status, _, _) = api.call(Method::PUT, "/logs", "{ not json").await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -341,8 +348,7 @@ async fn bulk_reports_each_item_in_order() {
         r#"{"n":1}"#,
         r#"{"index":{"_id":"bad"}}"#,
         r#"{"status":"not-a-number"}"#,
-        r#"{"index":{"_index":"missing"}}"#,
-        r#"{"n":2}"#,
+        r#"{"delete":{"_index":"missing","_id":"1"}}"#,
         "",
         r#"{"index":{}}"#,
         r#"{"message":"last"}"#,
@@ -362,10 +368,11 @@ async fn bulk_reports_each_item_in_order() {
     assert_eq!(items[1]["create"]["_index"], "other");
     assert_eq!(items[1]["create"]["_id"], "7");
     assert_eq!(items[2]["index"]["status"], 400);
-    assert_eq!(items[2]["index"]["error"]["type"], "mapper_parsing_exception");
+    assert_eq!(items[2]["index"]["error"]["type"], "document_parsing_exception");
+    assert_eq!(items[2]["index"]["error"]["caused_by"]["type"], "illegal_argument_exception");
     assert!(items[2]["index"]["error"]["reason"].as_str().unwrap().contains("status"));
-    assert_eq!(items[3]["index"]["status"], 404);
-    assert_eq!(items[3]["index"]["error"]["type"], "index_not_found_exception");
+    assert_eq!(items[3]["delete"]["status"], 404);
+    assert_eq!(items[3]["delete"]["error"]["type"], "index_not_found_exception");
     assert_eq!(items[4]["index"]["status"], 201);
     assert!(!items[4]["index"]["_id"].as_str().unwrap().is_empty());
 
@@ -434,7 +441,6 @@ async fn single_document_endpoints() {
     assert!(body["error"]["reason"].as_str().unwrap().contains("status"));
     let (status, _, _) = api.call(Method::POST, "/logs/_doc", "{ broken").await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(api.post("/missing/_doc", json!({})).await.0, StatusCode::NOT_FOUND);
 
     let (_, body) = api
         .post("/logs/_search", json!({ "query": { "ids": { "values": [auto_id, "my-id", "other-id"] } } }))
@@ -462,9 +468,8 @@ async fn search_request_forms_and_errors() {
 
     for (body, needle) in [
         (json!({ "query": { "nope": {} } }), "unsupported query type"),
-        (json!({ "query": { "term": { "missing": 1 } } }), "no mapping found"),
         (json!({ "size": 20000 }), "from + size"),
-        (json!({ "sort": [{ "message": "asc" }] }), "cannot sort"),
+        (json!({ "sort": [{ "message": "asc" }] }), "Fielddata is disabled on [message] in [logs]"),
         (json!({ "suggest": {} }), "unsupported search option"),
         (json!({ "aggs": { "a": { "terms": { "field": "level" }, "bogus": 1 } } }), "aggregations"),
     ] {
@@ -949,7 +954,10 @@ async fn names_with_separators_reach_no_index() {
         let action = json!({ "index": { "_index": name } }).to_string();
         let (status, body) = api.bulk("/_bulk", &[action, json!({ "message": "x" }).to_string()]).await;
         assert_eq!((status, &body["errors"]), (StatusCode::OK, &json!(true)), "{name}");
-        assert_eq!(body["items"][0]["index"]["status"], 404, "{name}: {body}");
+        assert_eq!(
+            body["items"][0]["index"]["error"]["type"], "invalid_index_name_exception",
+            "{name}: {body}"
+        );
     }
     assert_eq!(api.node.storage.list("indexes", None).await.unwrap().len(), objects);
     assert_eq!(api.get("/logs/_count").await.1["count"], 1);
@@ -1020,7 +1028,7 @@ async fn writing_an_id_again_replaces_the_document() {
         ("version_conflict_engine_exception", 409),
         ("created", 201),
         ("illegal_argument_exception", 400),
-        ("mapper_parsing_exception", 400),
+        ("document_parsing_exception", 400),
         ("illegal_argument_exception", 400),
         ("version_conflict_engine_exception", 409),
     ];
@@ -1379,22 +1387,24 @@ async fn many_documents_are_read_at_once() {
         )
         .await;
     assert_eq!(status, StatusCode::OK);
-    let reason = "index [none] not found";
-    let kind = "index_not_found_exception";
     let expected = json!([
         { "_index": "logs", "_id": "2", "found": true, "_source": { "status": 2 } },
         { "_index": "orders", "_id": "1", "found": true, "_source": { "status": 100 } },
         { "_index": "logs", "_id": "3", "found": false },
-        { "_index": "none", "_id": "1", "error": {
-            "type": kind, "reason": reason, "root_cause": [{ "type": kind, "reason": reason }],
-        } },
+        { "_index": "none", "_id": "1", "error": null },
         { "_index": "logs", "_id": "1", "found": true, "_source": { "level": "info", "o": { "y": "z" } } },
         { "_index": "orders", "_id": "1", "found": true },
         { "_index": "orders", "_id": "1", "found": true, "_source": { "level": "paid" } },
         { "_index": "orders", "_id": "1", "found": true, "_source": { "status": 100, "level": "paid" } },
         { "_index": "logs", "_id": "2", "found": true, "_source": { "status": 2 } },
     ]);
-    assert_eq!(body["docs"], expected);
+    let mut docs = body["docs"].clone();
+    let error = docs[3]["error"].take();
+    assert_eq!(docs, expected);
+    for error in [&error, &error["root_cause"][0]] {
+        assert_eq!(error["type"], "index_not_found_exception");
+        assert_eq!((&error["reason"], &error["index"]), (&json!("no such index [none]"), &json!("none")));
+    }
 
     // By id alone, in the index of the path. Long numbers are not rounded.
     let long = "12345678901234567890123";
@@ -1534,7 +1544,6 @@ async fn documents_are_updated_by_id() {
         ("3", json!({ "doc": {}, "if_seq_no": 1 }), "[if_seq_no] is not supported"),
         ("3", json!({ "dac": {} }), "[UpdateRequest] unknown field [dac] did you mean [doc]?"),
         ("3", json!({ "status": 1 }), "[UpdateRequest] unknown field [status]"),
-        ("3", json!({ "doc": { "status": "many" } }), "status"),
         ("3", json!([]), "malformed update"),
         ("3?if_seq_no=1&if_primary_term=1", json!({ "doc": { "status": 0 } }), "[if_seq_no]"),
     ] {
@@ -1542,6 +1551,9 @@ async fn documents_are_updated_by_id() {
         assert_eq!((status, error_type(&answer)), (400, "illegal_argument_exception"), "{needle}: {answer}");
         assert!(answer["error"]["reason"].as_str().unwrap().contains(needle), "{needle}: {answer}");
     }
+    let (status, answer) = update("3", json!({ "doc": { "status": "many" } })).await;
+    assert_eq!((status, error_type(&answer)), (400, "document_parsing_exception"), "{answer}");
+    assert!(answer["error"]["reason"].as_str().unwrap().contains("[status] of type [long]"), "{answer}");
     assert_eq!(api.get("/logs/_source/3").await.1, whole);
     assert_eq!(api.call(Method::POST, "/logs/_update/3", "").await.0, StatusCode::BAD_REQUEST);
     let (status, body) = api.post("/none/_update/3", changes).await;
@@ -1601,7 +1613,7 @@ async fn bulk_deletes_and_updates_in_order() {
         ("delete", "illegal_argument_exception", 400),
         ("update", "illegal_argument_exception", 400),
         ("update", "illegal_argument_exception", 400),
-        ("update", "mapper_parsing_exception", 400),
+        ("update", "document_parsing_exception", 400),
         ("delete", "illegal_argument_exception", 400),
         ("delete", "index_not_found_exception", 404),
         ("delete", "deleted", 200),

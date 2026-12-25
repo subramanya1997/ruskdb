@@ -21,18 +21,16 @@ pub fn memory_storage_with(options: StorageOptions) -> Storage {
 
 /// Builds an index config from `(field, type)` pairs.
 pub fn index_config(name: &str, fields: &[(&str, FieldType)], timestamp_field: Option<&str>) -> IndexConfig {
-    IndexConfig {
+    let field = |(name, kind): &(&str, FieldType)| (name.to_string(), FieldMapping::new((*kind).into()));
+    let mut config = IndexConfig {
         name: name.to_string(),
-        mapping: Mapping {
-            properties: fields
-                .iter()
-                .map(|(field, field_type)| (field.to_string(), FieldMapping::new(*field_type)))
-                .collect(),
-        },
+        mapping: Mapping::new(fields.iter().map(field)),
         timestamp_field: timestamp_field.map(str::to_string),
         format: ruskdb_common::CURRENT_FORMAT,
         ..IndexConfig::default()
-    }
+    };
+    config.settle();
+    config
 }
 
 /// The mapping for documents produced by [`LogGenerator`].

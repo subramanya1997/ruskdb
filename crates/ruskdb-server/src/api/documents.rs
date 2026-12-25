@@ -10,17 +10,18 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use futures::StreamExt;
-use ruskdb_common::Error;
+use ruskdb_common::{Error, Problem};
 use ruskdb_ingest::{Action, DocInput, ItemResult, MAX_RETURNED_BYTES, Outcome, Update, Upsert};
 use ruskdb_search::{Hit, SourceFilter};
 use serde::Serialize;
 use serde_json::Value;
 use serde_json::value::RawValue;
 
-use super::error::{classify, error_body, error_response};
+use super::error::{classify, describe, error_body};
 use super::search::MAX_MSEARCH;
 use super::{ApiError, ApiResult};
 use crate::Node;
+use crate::auth::MayCreate;
 
 pub(super) type Params = HashMap<String, String>;
 
@@ -197,11 +198,10 @@ pub(super) async fn get_source(
     }
     match read(&node, &index, &id, &params, source).await?.and_then(|hit| hit.source) {
         Some(source) => Ok(Json(source).into_response()),
-        None => Ok(error_response(
-            StatusCode::NOT_FOUND,
-            "resource_not_found_exception",
-            &format!("Document not found [{index}]/[{id}]"),
-        )),
+        None => {
+            let reason = format!("Document not found [{index}]/[{id}]");
+            Err(Error::from(Problem::new(404, "resource_not_found_exception", reason)).into())
+        }
     }
 }
 
@@ -277,10 +277,10 @@ fn parse_mget(body: &[u8], default_index: Option<&str>) -> Result<Vec<Wanted>, E
 }
 
 /// The answer to a request that leaves out what it must not.
-fn validation_failed(problems: &[String]) -> Response {
+fn validation_failed(problems: &[String]) -> Error {
     let numbered = problems.iter().enumerate().map(|(i, problem)| format!(" {}: {problem};", i + 1));
     let reason = format!("Validation Failed:{}", numbered.collect::<String>());
-    error_response(StatusCode::BAD_REQUEST, "action_request_validation_exception", &reason)
+    Problem::bad("action_request_validation_exception", reason).into()
 }
 
 /// All documents of an index of which the same is wanted.
@@ -314,10 +314,10 @@ async fn get_many(node: &Node, index: Option<&str>, params: &Params, body: &[u8]
         wanted.push((lookup, id));
     }
     if !problems.is_empty() {
-        return Ok(validation_failed(&problems));
+        return Err(validation_failed(&problems).into());
     }
     if wanted.is_empty() {
-        return Ok(validation_failed(&["no documents to get".into()]));
+        return Err(validation_failed(&["no documents to get".into()]).into());
     }
     // Each is a search of its own.
     if lookups.len() > MAX_MSEARCH {
@@ -350,7 +350,7 @@ async fn get_many(node: &Node, index: Option<&str>, params: &Params, body: &[u8]
     let docs = wanted.iter().map(|(lookup, id)| match &found[*lookup] {
         Ok(hits) => Document::new(&indexes[*lookup], id, hits.get(id)),
         Err(error) => {
-            let error = Some(error_body(classify(error).1, &error.to_string()));
+            let error = Some(error_body(error));
             Document { index: &indexes[*lookup], id, found: None, source: None, error }
         }
     });
@@ -417,26 +417,24 @@ impl Written {
     /// to return of the document an update left.
     pub(super) fn new(index: String, item: ItemResult, source: &Source) -> Result<(StatusCode, Self), Error> {
         let (status, result) = match item.outcome {
-            Outcome::Created => (StatusCode::CREATED, Ok("created")),
-            Outcome::Updated => (StatusCode::OK, Ok("updated")),
-            Outcome::Unchanged => (StatusCode::OK, Ok("noop")),
-            Outcome::Deleted => (StatusCode::OK, Ok("deleted")),
-            Outcome::Missing if item.error.is_none() => (StatusCode::NOT_FOUND, Ok("not_found")),
-            Outcome::Missing => (StatusCode::NOT_FOUND, Err("document_missing_exception")),
-            Outcome::Exists | Outcome::Conflict => {
-                (StatusCode::CONFLICT, Err("version_conflict_engine_exception"))
+            Outcome::Created => (StatusCode::CREATED, "created"),
+            Outcome::Updated => (StatusCode::OK, "updated"),
+            Outcome::Unchanged => (StatusCode::OK, "noop"),
+            Outcome::Deleted => (StatusCode::OK, "deleted"),
+            Outcome::Missing if item.error.is_none() => (StatusCode::NOT_FOUND, "not_found"),
+            Outcome::Failed => {
+                let why = item.error.map(|error| error.to_string()).unwrap_or_default();
+                return Err(Error::Unavailable(why));
             }
-            Outcome::Invalid => (StatusCode::BAD_REQUEST, Err("mapper_parsing_exception")),
-            Outcome::Failed => (StatusCode::SERVICE_UNAVAILABLE, Err("unavailable_shards_exception")),
+            _ => return Err(item.error.unwrap_or_else(|| Error::internal("no reason given"))),
         };
-        let reason = item.error.unwrap_or_default();
         let source = item.source.map(|raw| source.of(raw)).transpose()?.flatten();
         let written = Self {
             index,
             id: item.id,
-            result: result.ok(),
+            result: Some(result),
             status: None,
-            error: result.err().map(|kind| serde_json::json!({ "type": kind, "reason": reason })),
+            error: None,
             get: source.map(|source| Updated { found: true, source }),
         };
         Ok((status, written))
@@ -453,38 +451,37 @@ impl Written {
 
     /// An item of a `_bulk` that was not carried out.
     pub(super) fn failed(index: String, id: Option<String>, error: &Error) -> Self {
-        let (status, kind) = classify(error);
         Self {
             index,
             id: id.unwrap_or_default(),
             result: None,
-            status: Some(status.as_u16()),
-            error: Some(serde_json::json!({ "type": kind, "reason": error.to_string() })),
+            status: Some(classify(error).0.as_u16()),
+            error: Some(describe(error).to_json()),
             get: None,
         }
     }
 }
 
 /// Carries out one operation and describes the result.
-async fn write(node: &Node, index: String, input: DocInput, source: &Source) -> ApiResult<Response> {
+async fn write(
+    node: &Node,
+    may_create: MayCreate,
+    index: String,
+    input: DocInput,
+    source: &Source,
+) -> ApiResult<Response> {
     if let Some(id) = &input.id {
         check_id(id)?;
     }
-    let mut items = node.ingest.write(&index, vec![input]).await?;
+    let mut items = node.write(&index, vec![input], may_create.0).await?;
     let item = items.pop().ok_or_else(|| Error::internal("ingest returned no result"))?;
-    if item.outcome == Outcome::Invalid {
-        return Err(ApiError(Error::invalid(item.error.unwrap_or_default())));
-    }
     let (status, written) = Written::new(index, item, source)?;
-    let text = |error: &Value, key: &str| error[key].as_str().unwrap_or_default().to_string();
-    Ok(match &written.error {
-        Some(error) => error_response(status, &text(error, "type"), &text(error, "reason")),
-        None => (status, Json(written)).into_response(),
-    })
+    Ok((status, Json(written)).into_response())
 }
 
 async fn index_one(
     node: &Node,
+    may_create: MayCreate,
     index: String,
     id: Option<String>,
     create: bool,
@@ -492,55 +489,60 @@ async fn index_one(
 ) -> ApiResult<Response> {
     let raw = String::from_utf8(body.to_vec()).map_err(|_| Error::invalid("document is not UTF-8"))?;
     let action = if create { Action::Create } else { Action::Index };
-    write(node, index, DocInput { id, raw, action }, &Source::Nothing).await
+    write(node, may_create, index, DocInput { id, raw, action }, &Source::Nothing).await
 }
 
 pub(super) async fn index(
     State(node): State<Node>,
+    may_create: MayCreate,
     Path(index): Path<String>,
     Query(params): Query<Params>,
     body: Bytes,
 ) -> ApiResult<Response> {
     // Without an id every document is new, so creating is all it can do.
     let create = wants_create(|name| params.get(name).cloned())?;
-    index_one(&node, index, None, create, body).await
+    index_one(&node, may_create, index, None, create, body).await
 }
 
 pub(super) async fn index_with_id(
     State(node): State<Node>,
+    may_create: MayCreate,
     Path((index, id)): Path<(String, String)>,
     Query(params): Query<Params>,
     body: Bytes,
 ) -> ApiResult<Response> {
     let create = wants_create(|name| params.get(name).cloned())?;
-    index_one(&node, index, Some(id), create, body).await
+    index_one(&node, may_create, index, Some(id), create, body).await
 }
 
 /// `PUT /{index}/_create/{id}`: only if there is no document with this id.
 pub(super) async fn create(
     State(node): State<Node>,
+    may_create: MayCreate,
     Path((index, id)): Path<(String, String)>,
     Query(params): Query<Params>,
     body: Bytes,
 ) -> ApiResult<Response> {
     wants_create(|name| params.get(name).cloned())?;
-    index_one(&node, index, Some(id), true, body).await
+    index_one(&node, may_create, index, Some(id), true, body).await
 }
 
 /// `DELETE /{index}/_doc/{id}`.
 pub(super) async fn delete(
     State(node): State<Node>,
+    may_create: MayCreate,
     Path((index, id)): Path<(String, String)>,
     Query(params): Query<Params>,
 ) -> ApiResult<Response> {
     refuse_versions(|name| params.get(name).cloned())?;
     let input = DocInput { id: Some(id), action: Action::Delete, ..Default::default() };
-    write(&node, index, input, &Source::Nothing).await
+    write(&node, may_create, index, input, &Source::Nothing).await
 }
 
 /// `POST /{index}/_update/{id}`.
 pub(super) async fn update(
     State(node): State<Node>,
+    may_create: MayCreate,
     Path((index, id)): Path<(String, String)>,
     Query(params): Query<Params>,
     body: Bytes,
@@ -548,7 +550,7 @@ pub(super) async fn update(
     refuse_versions(|name| params.get(name).cloned())?;
     let body = std::str::from_utf8(&body).map_err(|_| Error::invalid("update is not UTF-8"))?;
     let (input, source) = parse_update(id, body, Source::from_params(&params))?;
-    write(&node, index, input, &source).await
+    write(&node, may_create, index, input, &source).await
 }
 
 const UPDATE_OPTIONS: &[&str] = &["doc", "upsert", "doc_as_upsert", "detect_noop", "_source"];

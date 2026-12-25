@@ -189,12 +189,8 @@ pub(super) async fn msearch(State(node): State<Node>, Path(index): Path<String>,
                 response
             }
             Err(error) => {
-                let (status, kind) = super::error::classify(&error);
-                let reason = error.to_string();
-                json!({
-                    "error": { "type": kind, "reason": reason, "root_cause": [{ "type": kind, "reason": reason }] },
-                    "status": status.as_u16(),
-                })
+                let status = super::error::classify(&error).0.as_u16();
+                json!({ "error": super::error::error_body(&error), "status": status })
             }
         })
         .collect();

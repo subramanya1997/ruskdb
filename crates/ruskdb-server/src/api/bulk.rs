@@ -15,6 +15,7 @@ use serde_json::value::RawValue;
 use super::ApiResult;
 use super::documents::{Params, Source, Written, check_id, parse_update, refuse_versions, wants_create};
 use crate::Node;
+use crate::auth::MayCreate;
 
 /// One parsed bulk action, or why it could not be accepted.
 struct Item {
@@ -188,6 +189,7 @@ pub(super) struct BulkResponse {
 
 async fn run_bulk(
     node: &Node,
+    may_create: MayCreate,
     body: Bytes,
     default_index: Option<&str>,
     params: &Params,
@@ -210,7 +212,7 @@ async fn run_bulk(
     let tasks = by_index.into_iter().map(|(index, docs)| async move {
         let (positions, inputs): (Vec<usize>, Vec<DocInput>) = docs.into_iter().unzip();
         let ids: Vec<Option<String>> = inputs.iter().map(|doc| doc.id.clone()).collect();
-        let result = node.ingest.write(&index, inputs).await;
+        let result = node.write(&index, inputs, may_create.0).await;
         (index, positions, ids, result)
     });
     for (index, positions, ids, result) in futures::future::join_all(tasks).await {
@@ -245,17 +247,19 @@ async fn run_bulk(
 
 pub(super) async fn bulk(
     State(node): State<Node>,
+    may_create: MayCreate,
     Query(params): Query<Params>,
     body: Bytes,
 ) -> ApiResult<Json<BulkResponse>> {
-    run_bulk(&node, body, None, &params).await
+    run_bulk(&node, may_create, body, None, &params).await
 }
 
 pub(super) async fn bulk_into(
     State(node): State<Node>,
+    may_create: MayCreate,
     Path(index): Path<String>,
     Query(params): Query<Params>,
     body: Bytes,
 ) -> ApiResult<Json<BulkResponse>> {
-    run_bulk(&node, body, Some(&index), &params).await
+    run_bulk(&node, may_create, body, Some(&index), &params).await
 }

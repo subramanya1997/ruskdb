@@ -498,21 +498,26 @@ fn fields_indexed_the_same_way_share_storage() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn bad_analysis_settings_are_refused() {
-    let refuse = |config: Value| {
-        let config: ruskdb_common::IndexConfig = serde_json::from_value(config).unwrap();
-        ruskdb_split::DocMapper::new(&config).err().map(|e| e.to_string()).unwrap_or_default()
+    let refuse = |field: Value| {
+        let mapping = json!({ "properties": { "f": field } });
+        let mapper = ruskdb_common::Mapping::from_request(&mapping).and_then(|mapping| {
+            let config = ruskdb_common::IndexConfig { name: "x".into(), mapping, ..Default::default() };
+            ruskdb_split::DocMapper::new(&config)
+        });
+        mapper.err().map(|e| e.to_string()).unwrap_or_default()
     };
-    let field = |mapping: Value| json!({ "name": "x", "mapping": { "properties": { "f": mapping } } });
+    assert!(refuse(json!({ "type": "text", "analyzer": "nope" })).contains("analyzer [nope] is not defined"));
     assert!(
-        refuse(field(json!({ "type": "text", "analyzer": "nope" })))
-            .contains("analyzer [nope] is not defined")
+        refuse(json!({ "type": "keyword", "analyzer": "standard" })).contains("unknown parameter [analyzer]")
     );
-    assert!(refuse(field(json!({ "type": "keyword", "analyzer": "standard" }))).contains("only for text"));
-    assert!(refuse(field(json!({ "type": "text", "normalizer": "lowercase" }))).contains("only for keyword"));
     assert!(
-        refuse(field(json!({ "type": "text", "fields": { "a.b": { "type": "keyword" } } })))
-            .contains("plain name")
+        refuse(json!({ "type": "text", "normalizer": "lowercase" }))
+            .contains("unknown parameter [normalizer]")
+    );
+    assert!(
+        refuse(json!({ "type": "text", "fields": { "a.b": { "type": "keyword" } } }))
+            .contains("cannot contain '.'")
     );
     // Built-in analyzers need no settings.
-    assert_eq!(refuse(field(json!({ "type": "text", "analyzer": "english" }))), "");
+    assert_eq!(refuse(json!({ "type": "text", "analyzer": "english" })), "");
 }

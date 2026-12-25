@@ -26,8 +26,8 @@ fn prepared_batch_keeps_input_order_and_reports_bad_documents() {
     assert_eq!(batch.items.len(), 5);
     assert_eq!(batch.items[0].id, "a");
     assert!(batch.items[0].error.is_none());
-    assert!(batch.items[1].error.as_deref().unwrap().contains("status"));
-    assert!(batch.items[2].error.as_deref().unwrap().contains("malformed JSON"));
+    assert!(batch.items[1].error.as_ref().unwrap().to_string().contains("status"));
+    assert!(batch.items[2].error.as_ref().unwrap().to_string().contains("malformed JSON"));
     assert!(batch.items[3].error.is_none());
     assert!(batch.items[4].error.is_some());
     // Generated ids are unique and non-empty.

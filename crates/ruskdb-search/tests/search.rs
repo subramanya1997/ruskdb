@@ -206,9 +206,14 @@ async fn sorting_by_each_field_type_with_missing_values_last() {
     assert_eq!(response.hits[0].sort, Some(json!(-302_486_400_000i64)));
     assert_eq!(response.hits[0].score, None);
 
-    for bad in [json!([{ "title": "asc" }]), json!([{ "in_print": "asc" }]), json!([{ "nope": "asc" }])] {
+    let in_print = c.search("books", json!({ "sort": [{ "in_print": "desc" }], "size": 9 })).await.unwrap();
+    let values: Vec<Value> = in_print.hits.into_iter().map(|hit| hit.sort.unwrap()).collect();
+    assert!(values.windows(2).all(|pair| pair[0].as_i64() >= pair[1].as_i64()), "{values:?}");
+
+    for bad in [json!([{ "title": "asc" }]), json!([{ "nope": "asc" }])] {
         let result = c.search("books", json!({ "sort": bad })).await;
-        assert!(matches!(result, Err(Error::InvalidRequest(_))), "{:?}", result.map(|r| r.total));
+        let refused = matches!(result, Err(Error::InvalidRequest(_) | Error::Problem(_)));
+        assert!(refused, "{:?}", result.map(|r| r.total));
     }
 }
 
@@ -377,10 +382,10 @@ async fn empty_and_missing_indexes() {
     assert_eq!((response.total, response.hits.len()), (0, 0));
     assert!(response.aggregations.is_some());
     // Invalid requests fail the same way whether or not there is data.
-    assert!(matches!(
-        c.search("books", json!({ "query": { "term": { "nope": 1 } } })).await,
-        Err(Error::InvalidRequest(_))
-    ));
+    assert!(c.search("books", json!({ "query": { "term": { "year": "many" } } })).await.is_err());
+    // No document has a field that is not mapped, which is not an error.
+    let unmapped = c.search("books", json!({ "query": { "term": { "nope": 1 } } })).await.unwrap();
+    assert_eq!(unmapped.total, 0);
     assert!(matches!(c.search("missing", json!({})).await, Err(Error::NotFound(_))));
 }
 

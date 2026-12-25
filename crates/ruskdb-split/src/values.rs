@@ -1,0 +1,376 @@
+//! JSON values to the values a field holds.
+
+use std::net::Ipv6Addr;
+
+use ruskdb_common::{FieldType, Kind, java_text};
+use serde_json::Value;
+
+use crate::dates::DateFormat;
+
+/// A value as it is indexed.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Scalar {
+    Text(String),
+    Long(i64),
+    UnsignedLong(u64),
+    Double(f64),
+    Boolean(bool),
+    /// Nanoseconds since the epoch.
+    Date(i64),
+    Ip(Ipv6Addr),
+}
+
+/// How the values of a field are read.
+#[derive(Debug, Clone)]
+pub struct Reading {
+    pub kind: Kind,
+    pub field_type: FieldType,
+    /// Whether numbers may be strings, and lose their fraction.
+    pub coerce: bool,
+    pub scaling_factor: f64,
+    pub format: DateFormat,
+}
+
+impl Reading {
+    /// The value, or why it is none. An empty string where a number is
+    /// expected stands for no value at all.
+    pub fn read(&self, value: &Value) -> Result<Option<Scalar>, String> {
+        let scalar = match self.field_type {
+            FieldType::Text | FieldType::Keyword => match value {
+                Value::String(s) => Scalar::Text(s.clone()),
+                Value::Number(n) => Scalar::Text(n.to_string()),
+                Value::Bool(b) => Scalar::Text(b.to_string()),
+                _ => return Err("Expected text but found START_OBJECT".into()),
+            },
+            FieldType::Boolean => match value {
+                Value::Bool(b) => Scalar::Boolean(*b),
+                Value::String(s) if s == "true" => Scalar::Boolean(true),
+                // An empty string is false, as in Elasticsearch.
+                Value::String(s) if s == "false" || s.is_empty() => Scalar::Boolean(false),
+                other => {
+                    return Err(format!(
+                        "Failed to parse value [{}] as only [true] or [false] are allowed.",
+                        java_text(other)
+                    ));
+                }
+            },
+            FieldType::Long | FieldType::UnsignedLong | FieldType::Double => return self.number(value),
+            FieldType::Date => {
+                if value.is_object() || value.is_array() {
+                    return Err("Cannot parse object or array as a date value".into());
+                }
+                let nanos = self.format.read(value).ok_or_else(|| {
+                    format!("failed to parse date field [{}] with format [{}]", java_text(value), self.format)
+                })?;
+                Scalar::Date(nanos)
+            }
+            FieldType::Ip => {
+                let text = value.as_str().ok_or("Expected an IP address as text")?;
+                Scalar::Ip(parse_ip(text).ok_or_else(|| format!("'{text}' is not an IP string literal."))?)
+            }
+        };
+        Ok(Some(scalar))
+    }
+
+    fn number(&self, value: &Value) -> Result<Option<Scalar>, String> {
+        let text;
+        let given = match value {
+            Value::Number(n) => Given::of(n),
+            Value::String(s) => {
+                if !self.coerce {
+                    return Err(format!("{} value passed as String", self.java_name()));
+                }
+                if s.is_empty() {
+                    return Ok(None);
+                }
+                text = s.trim();
+                Given::parse(text).ok_or_else(|| format!("For input string: \"{s}\""))?
+            }
+            Value::Bool(_) => return Err("Current token (VALUE_BOOLEAN) not numeric".into()),
+            _ => return Err("Cannot parse object as number".into()),
+        };
+        self.fit(given).map(Some)
+    }
+
+    /// A number as this type holds it.
+    fn fit(&self, given: Given) -> Result<Scalar, String> {
+        if self.field_type == FieldType::Double {
+            let number = given.as_f64();
+            let held = self.round(number);
+            if !held.is_finite() {
+                let name = self.kind.name();
+                return Err(format!("[{name}] supports only finite values, but got [{number}]"));
+            }
+            return Ok(Scalar::Double(held));
+        }
+        let whole = match given {
+            Given::Signed(n) => i128::from(n),
+            Given::Unsigned(n) => i128::from(n),
+            Given::Float(f) => {
+                if f.fract() != 0.0 && !self.coerce {
+                    return Err(format!("{f} cannot be converted to {} without data loss", self.java_name()));
+                }
+                if !f.is_finite() || f.abs() >= 1.8446744073709552e19 {
+                    return Err(format!("Value [{f}] is out of range for {}", self.article_name()));
+                }
+                f.trunc() as i128
+            }
+        };
+        if !self.limits().contains(&whole) {
+            return Err(format!("Value [{whole}] is out of range for {}", self.article_name()));
+        }
+        Ok(self.whole(whole))
+    }
+
+    /// The value as something to look for. `None` if no document can have it.
+    pub fn wanted(&self, value: &Value) -> Result<Option<Scalar>, String> {
+        let whole = matches!(self.field_type, FieldType::Long | FieldType::UnsignedLong);
+        if !whole {
+            return self.read(value);
+        }
+        Ok(match self.nearest(value, false)? {
+            Some((n, true)) if self.limits().contains(&n) => Some(self.whole(n)),
+            _ => None,
+        })
+    }
+
+    /// The closest whole number that is not beyond `value`, coming from
+    /// above or from below, and whether it is that very number.
+    fn nearest(&self, value: &Value, from_above: bool) -> Result<Option<(i128, bool)>, String> {
+        let given = match value {
+            Value::Number(n) => Given::of(n),
+            Value::String(s) => Given::parse(s.trim()).ok_or_else(|| format!("For input string: \"{s}\""))?,
+            other => return Err(format!("For input string: \"{}\"", java_text(other))),
+        };
+        Ok(match given {
+            Given::Signed(n) => Some((n.into(), true)),
+            Given::Unsigned(n) => Some((n.into(), true)),
+            Given::Float(f) if f.is_nan() => None,
+            // Whatever is out of all proportion saturates.
+            Given::Float(f) => {
+                Some(((if from_above { f.ceil() } else { f.floor() }) as i128, f.fract() == 0.0))
+            }
+        })
+    }
+
+    /// The least whole number a range from `value` on contains, or with
+    /// `upper` the greatest that one up to it does. `None` if this type has
+    /// no such number.
+    pub fn whole_bound(&self, value: &Value, inclusive: bool, upper: bool) -> Result<Option<Scalar>, String> {
+        let Some((n, exact)) = self.nearest(value, !upper)? else { return Ok(None) };
+        let n = match (exact && !inclusive, upper) {
+            (true, true) => n - 1,
+            (true, false) => n + 1,
+            (false, _) => n,
+        };
+        let limits = self.limits();
+        Ok(match upper {
+            true if n < *limits.start() => None,
+            false if n > *limits.end() => None,
+            _ => Some(self.whole(n.clamp(*limits.start(), *limits.end()))),
+        })
+    }
+
+    fn whole(&self, n: i128) -> Scalar {
+        match self.field_type {
+            FieldType::UnsignedLong => Scalar::UnsignedLong(n as u64),
+            _ => Scalar::Long(n as i64),
+        }
+    }
+
+    fn limits(&self) -> std::ops::RangeInclusive<i128> {
+        match self.kind {
+            Kind::Byte => i8::MIN.into()..=i8::MAX.into(),
+            Kind::Short => i16::MIN.into()..=i16::MAX.into(),
+            Kind::Integer => i32::MIN.into()..=i32::MAX.into(),
+            Kind::UnsignedLong => 0..=u64::MAX.into(),
+            _ => i64::MIN.into()..=i64::MAX.into(),
+        }
+    }
+
+    /// A floating point number with the precision of this type.
+    pub fn round(&self, number: f64) -> f64 {
+        match self.kind {
+            Kind::Float => f64::from(number as f32),
+            Kind::HalfFloat => to_half(number as f32),
+            Kind::ScaledFloat => (number * self.scaling_factor).round() / self.scaling_factor,
+            _ => number,
+        }
+    }
+
+    fn java_name(&self) -> &'static str {
+        match self.kind {
+            Kind::Integer => "Integer",
+            Kind::Short => "Short",
+            Kind::Byte => "Byte",
+            Kind::Double | Kind::ScaledFloat => "Double",
+            Kind::Float | Kind::HalfFloat => "Float",
+            _ => "Long",
+        }
+    }
+
+    fn article_name(&self) -> &'static str {
+        match self.kind {
+            Kind::Integer => "an integer",
+            Kind::Short => "a short",
+            Kind::Byte => "a byte",
+            Kind::UnsignedLong => "an unsigned long",
+            _ => "a long",
+        }
+    }
+}
+
+/// A number as it was written.
+#[derive(Clone, Copy)]
+enum Given {
+    Signed(i64),
+    Unsigned(u64),
+    Float(f64),
+}
+
+impl Given {
+    fn of(n: &serde_json::Number) -> Self {
+        match (n.as_i64(), n.as_u64()) {
+            (Some(n), _) => Self::Signed(n),
+            (_, Some(n)) => Self::Unsigned(n),
+            _ => Self::Float(n.as_f64().unwrap_or(f64::NAN)),
+        }
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        if let Ok(n) = text.parse() {
+            return Some(Self::Signed(n));
+        }
+        if let Ok(n) = text.parse() {
+            return Some(Self::Unsigned(n));
+        }
+        // Rust also reads "inf" and "nan", in any case.
+        let numeric =
+            text.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E' | b'+' | b'-'));
+        match text {
+            "NaN" => Some(Self::Float(f64::NAN)),
+            "Infinity" => Some(Self::Float(f64::INFINITY)),
+            "-Infinity" => Some(Self::Float(f64::NEG_INFINITY)),
+            _ if numeric => text.parse().ok().map(Self::Float),
+            _ => None,
+        }
+    }
+
+    fn as_f64(self) -> f64 {
+        match self {
+            Self::Signed(n) => n as f64,
+            Self::Unsigned(n) => n as f64,
+            Self::Float(n) => n,
+        }
+    }
+}
+
+/// An address as it is held: IPv4 ones inside IPv6.
+pub fn parse_ip(text: &str) -> Option<Ipv6Addr> {
+    match text.parse::<std::net::IpAddr>().ok()? {
+        std::net::IpAddr::V4(ip) => Some(ip.to_ipv6_mapped()),
+        std::net::IpAddr::V6(ip) => Some(ip),
+    }
+}
+
+/// An address as it is shown.
+pub fn ip_text(ip: Ipv6Addr) -> String {
+    match ip.to_ipv4_mapped() {
+        Some(ip) => ip.to_string(),
+        None => ip.to_string(),
+    }
+}
+
+/// The nearest number that 16 bits can hold, ties to even.
+fn to_half(number: f32) -> f64 {
+    if number == 0.0 || !number.is_finite() {
+        return f64::from(number);
+    }
+    let magnitude = f64::from(number.abs());
+    // Eleven bits of precision, and nothing finer than 2^-24.
+    let exponent = (magnitude.log2().floor() as i32).max(-14);
+    let step = 2f64.powi(exponent - 10);
+    let rounded = (magnitude / step).round_ties_even() * step;
+    let held = if rounded > 65504.0 { f64::INFINITY } else { rounded };
+    held.copysign(f64::from(number))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn reading(kind: Kind) -> Reading {
+        Reading {
+            kind,
+            field_type: kind.field_type().unwrap(),
+            coerce: true,
+            scaling_factor: 100.0,
+            format: DateFormat::default(),
+        }
+    }
+
+    #[test]
+    fn numbers_fit_their_type() {
+        let read = |kind, value: Value| reading(kind).read(&value);
+        assert_eq!(read(Kind::Integer, json!("12.9")), Ok(Some(Scalar::Long(12))));
+        assert_eq!(read(Kind::Long, json!(1.9)), Ok(Some(Scalar::Long(1))));
+        assert_eq!(read(Kind::Long, json!("")), Ok(None));
+        assert_eq!(read(Kind::Byte, json!(-128)), Ok(Some(Scalar::Long(-128))));
+        assert_eq!(read(Kind::Byte, json!(128)), Err("Value [128] is out of range for a byte".into()));
+        assert!(read(Kind::Long, json!(u64::MAX)).is_err());
+        assert_eq!(read(Kind::UnsignedLong, json!(u64::MAX)), Ok(Some(Scalar::UnsignedLong(u64::MAX))));
+        assert!(read(Kind::UnsignedLong, json!(-1)).is_err());
+        assert_eq!(read(Kind::Double, json!("1e3")), Ok(Some(Scalar::Double(1000.0))));
+        assert!(read(Kind::Double, json!("NaN")).is_err());
+        assert!(read(Kind::Double, json!("nan")).is_err());
+        assert!(read(Kind::Long, json!(true)).is_err());
+        assert_eq!(read(Kind::ScaledFloat, json!(1.239)), Ok(Some(Scalar::Double(1.24))));
+        assert_eq!(read(Kind::Float, json!(1.1)), Ok(Some(Scalar::Double(f64::from(1.1f32)))));
+        let strict = Reading { coerce: false, ..reading(Kind::Long) };
+        assert!(strict.read(&json!("1")).is_err());
+        assert!(strict.read(&json!(1.5)).is_err());
+        assert_eq!(strict.read(&json!(1.0)), Ok(Some(Scalar::Long(1))));
+    }
+
+    #[test]
+    fn numbers_to_look_for() {
+        let byte = reading(Kind::Byte);
+        assert_eq!(byte.wanted(&json!("5")), Ok(Some(Scalar::Long(5))));
+        assert_eq!(byte.wanted(&json!(5.0)), Ok(Some(Scalar::Long(5))));
+        assert_eq!(byte.wanted(&json!(5.5)), Ok(None));
+        assert_eq!(byte.wanted(&json!(500)), Ok(None));
+        assert!(byte.wanted(&json!("five")).is_err());
+        let bound = |value: Value, inclusive, upper| match byte.whole_bound(&value, inclusive, upper) {
+            Ok(Some(Scalar::Long(n))) => Some(n),
+            _ => None,
+        };
+        assert_eq!(bound(json!(5), true, false), Some(5));
+        assert_eq!(bound(json!(5), false, false), Some(6));
+        assert_eq!(bound(json!(5.5), false, false), Some(6));
+        assert_eq!(bound(json!(5.5), true, true), Some(5));
+        assert_eq!(bound(json!(5), false, true), Some(4));
+        assert_eq!(bound(json!(1e300), true, true), Some(127));
+        assert_eq!(bound(json!(1e300), true, false), None);
+        assert_eq!(bound(json!(127), false, false), None);
+    }
+
+    #[test]
+    fn half_precision() {
+        for (given, held) in
+            [(1.1, 1.099609375), (65504.0, 65504.0), (0.0, 0.0), (-2.5, -2.5), (6e-8, 5.960464477539063e-8)]
+        {
+            assert_eq!(to_half(given), held, "{given}");
+        }
+        assert!(to_half(70000.0).is_infinite());
+    }
+
+    #[test]
+    fn addresses() {
+        assert_eq!(ip_text(parse_ip("192.168.0.1").unwrap()), "192.168.0.1");
+        assert_eq!(ip_text(parse_ip("2001:DB8::1").unwrap()), "2001:db8::1");
+        assert_eq!(parse_ip("::ffff:10.0.0.1"), parse_ip("10.0.0.1"));
+        assert_eq!(parse_ip("10.0.0"), None);
+    }
+}

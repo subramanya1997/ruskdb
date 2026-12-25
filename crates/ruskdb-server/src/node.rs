@@ -4,8 +4,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ruskdb_common::{Error, IndexConfig, Result};
-use ruskdb_ingest::{IngestConfig, IngestService};
+use ruskdb_common::{CURRENT_FORMAT, Error, IndexConfig, Mapping, Result};
+use ruskdb_ingest::{Action, DocInput, IngestConfig, IngestService, ItemResult, Upsert};
 use ruskdb_metastore::{Manifest, Metastore};
 use ruskdb_search::{SearchConfig, SearchService};
 use ruskdb_split::SplitCache;
@@ -110,6 +110,10 @@ impl Node {
     }
 
     pub async fn create_index(&self, config: IndexConfig) -> Result<Arc<Manifest>> {
+        if config.name == "console" {
+            // Where the web console is served, which would hide the index.
+            return Err(Error::invalid("index name [console] is taken by the web console"));
+        }
         // Builds every analyzer, so a bad definition is refused now rather
         // than when the first document arrives.
         ruskdb_split::DocMapper::new(&config)?;
@@ -117,6 +121,51 @@ impl Node {
         self.search.names_changed();
         tracing::info!(index = %manifest.config.name, "index created");
         Ok(manifest)
+    }
+
+    /// Writes documents. An index that does not exist is created, if there is
+    /// something to put into it and `may_create` says so.
+    pub async fn write(&self, index: &str, docs: Vec<DocInput>, may_create: bool) -> Result<Vec<ItemResult>> {
+        let brings_document = |doc: &DocInput| match &doc.action {
+            Action::Index | Action::Create => true,
+            Action::Update(update) => update.upsert != Upsert::No,
+            Action::Delete => false,
+        };
+        let known = self.metastore.cached(index).is_some_and(|manifest| !manifest.deleted);
+        if !known && may_create && docs.iter().any(brings_document) {
+            self.ensure_index(index).await?;
+        }
+        self.ingest.write(index, docs).await
+    }
+
+    async fn ensure_index(&self, index: &str) -> Result<()> {
+        match self.manifest(index).await {
+            Err(Error::NotFound(_)) => {}
+            result => return result.map(|_| ()),
+        }
+        let config = IndexConfig { name: index.into(), format: CURRENT_FORMAT, ..Default::default() };
+        match self.create_index(config).await {
+            // Someone else has just done it.
+            Err(Error::AlreadyExists(_)) => Ok(()),
+            result => result.map(|_| ()),
+        }
+    }
+
+    /// Adds to the mapping of an index what `new` says.
+    pub async fn grow_mapping(&self, index: &str, new: &Mapping) -> Result<()> {
+        let mut changed = false;
+        let committed = self.metastore.commit(index, |manifest| {
+            changed = manifest.config.grow(new)?;
+            if !changed {
+                return Err(Error::Conflict(String::new()));
+            }
+            // Refused before it is there to stay.
+            ruskdb_split::DocMapper::new(&manifest.config).map(|_| ())
+        });
+        match committed.await {
+            Err(Error::Conflict(_)) if !changed => Ok(()),
+            result => result.map(|_| ()),
+        }
     }
 
     /// Deletes an index and its data. Once started this is seen through even

@@ -23,7 +23,7 @@ use tantivy::aggregation::agg_req::Aggregations;
 use tantivy::aggregation::intermediate_agg_result::IntermediateAggregationResults;
 use tantivy::aggregation::{AggContextParams, AggregationLimitsGuard, DistributedAggregationCollector};
 use tantivy::collector::{Count, TopDocs};
-use tantivy::columnar::Column;
+use tantivy::columnar::{Column, DynamicColumn, HasAssociatedColumnType};
 use tantivy::query::{Bm25StatisticsProvider, EnableScoring, Query, Weight};
 use tantivy::schema::Field;
 use tantivy::schema::IndexRecordOption;
@@ -35,6 +35,7 @@ use tantivy::{DateTime, DocAddress, DocId, DocSet, Order, Searcher, SegmentReade
 pub(crate) enum SortValue {
     Score(f32),
     Long(Option<i64>),
+    Unsigned(Option<u64>),
     Double(Option<f64>),
     /// Microseconds since the epoch.
     Date(Option<i64>),
@@ -53,6 +54,7 @@ impl SortValue {
         let ordering = match (self, other) {
             (SortValue::Score(a), SortValue::Score(b)) => a.partial_cmp(b),
             (SortValue::Long(a), SortValue::Long(b)) | (SortValue::Date(a), SortValue::Date(b)) => opt(a, b),
+            (SortValue::Unsigned(a), SortValue::Unsigned(b)) => opt(a, b),
             (SortValue::Double(a), SortValue::Double(b)) => opt(a, b),
             (SortValue::Keyword(a), SortValue::Keyword(b)) => opt(a, b),
             _ => None,
@@ -64,6 +66,7 @@ impl SortValue {
         matches!(
             self,
             SortValue::Long(None)
+                | SortValue::Unsigned(None)
                 | SortValue::Double(None)
                 | SortValue::Date(None)
                 | SortValue::Keyword(None)
@@ -88,6 +91,7 @@ impl SortValue {
         match self {
             SortValue::Score(s) => (*s).into(),
             SortValue::Long(v) => (*v).into(),
+            SortValue::Unsigned(v) => (*v).into(),
             SortValue::Double(v) => (*v).into(),
             // Elasticsearch reports date sort values in epoch milliseconds.
             SortValue::Date(v) => v.map(|micros| micros.div_euclid(1000)).into(),
@@ -373,6 +377,8 @@ fn top_hits(
         Ranking::Field { name, field_type, descending } => {
             let kind = match field_type {
                 FieldType::Long => KeyKind::Long,
+                FieldType::UnsignedLong => KeyKind::Unsigned,
+                FieldType::Boolean => KeyKind::Boolean,
                 FieldType::Date => KeyKind::Date,
                 FieldType::Double => KeyKind::Double,
                 FieldType::Keyword => {
@@ -384,7 +390,7 @@ fn top_hits(
                         .collect();
                     return Ok((hits, None));
                 }
-                FieldType::Boolean | FieldType::Text => {
+                _ => {
                     return Err(Error::InvalidRequest(format!(
                         "cannot sort on field [{name}] of type {field_type:?}"
                     )));
@@ -502,6 +508,8 @@ fn term_sum(segment: &SegmentReader, terms: &[Term]) -> Result<Option<u64>> {
 #[derive(Debug, Clone, Copy)]
 enum KeyKind {
     Long,
+    Unsigned,
+    Boolean,
     Date,
     Double,
 }
@@ -516,20 +524,42 @@ fn key_f64(key: i64) -> f64 {
     f64::from_bits((key ^ (((key >> 63) as u64) >> 1) as i64) as u64)
 }
 
+/// Maps an unsigned number to a signed one with the same ordering (and back).
+fn u64_key(value: u64) -> i64 {
+    (value ^ (1 << 63)) as i64
+}
+
+fn key_u64(key: i64) -> u64 {
+    key as u64 ^ (1 << 63)
+}
+
 /// A sort column whose values are exposed as order-preserving integers.
 enum KeyColumn {
     Long(Column<i64>),
+    Unsigned(Column<u64>),
+    Boolean(Column<bool>),
     Date(Column<DateTime>),
     Double(Column<f64>),
 }
 
 impl KeyColumn {
     fn open(segment: &SegmentReader, name: &str, kind: KeyKind) -> Result<Self> {
-        let fields = segment.fast_fields();
+        /// Empty if no document of the segment has a value, or none could
+        /// when it was written.
+        fn column<T>(segment: &SegmentReader, name: &str) -> Result<Column<T>>
+        where
+            T: PartialOrd + Default + HasAssociatedColumnType,
+            DynamicColumn: Into<Option<Column<T>>>,
+        {
+            let column = segment.fast_fields().column_opt(name).map_err(err)?;
+            Ok(column.unwrap_or_else(|| Column::build_empty_column(segment.max_doc())))
+        }
         Ok(match kind {
-            KeyKind::Long => KeyColumn::Long(fields.i64(name).map_err(err)?),
-            KeyKind::Date => KeyColumn::Date(fields.date(name).map_err(err)?),
-            KeyKind::Double => KeyColumn::Double(fields.f64(name).map_err(err)?),
+            KeyKind::Long => KeyColumn::Long(column(segment, name)?),
+            KeyKind::Unsigned => KeyColumn::Unsigned(column(segment, name)?),
+            KeyKind::Boolean => KeyColumn::Boolean(column(segment, name)?),
+            KeyKind::Date => KeyColumn::Date(column(segment, name)?),
+            KeyKind::Double => KeyColumn::Double(column(segment, name)?),
         })
     }
 
@@ -537,6 +567,8 @@ impl KeyColumn {
     fn bounds(&self) -> (i64, i64) {
         match self {
             KeyColumn::Long(c) => (c.min_value(), c.max_value()),
+            KeyColumn::Unsigned(c) => (u64_key(c.min_value()), u64_key(c.max_value())),
+            KeyColumn::Boolean(c) => (c.min_value().into(), c.max_value().into()),
             KeyColumn::Date(c) => {
                 (c.min_value().into_timestamp_micros(), c.max_value().into_timestamp_micros())
             }
@@ -547,6 +579,8 @@ impl KeyColumn {
     fn key(&self, doc: DocId) -> Option<i64> {
         match self {
             KeyColumn::Long(c) => c.first(doc),
+            KeyColumn::Unsigned(c) => c.first(doc).map(u64_key),
+            KeyColumn::Boolean(c) => c.first(doc).map(i64::from),
             KeyColumn::Date(c) => c.first(doc).map(DateTime::into_timestamp_micros),
             KeyColumn::Double(c) => c.first(doc).map(f64_key),
         }
@@ -682,13 +716,15 @@ fn top_by_field(
     let value = |rank: i64| {
         let key = if descending { rank } else { !rank };
         match kind {
-            KeyKind::Long => SortValue::Long(Some(key)),
+            KeyKind::Long | KeyKind::Boolean => SortValue::Long(Some(key)),
+            KeyKind::Unsigned => SortValue::Unsigned(Some(key_u64(key))),
             KeyKind::Date => SortValue::Date(Some(key)),
             KeyKind::Double => SortValue::Double(Some(key_f64(key))),
         }
     };
     let absent = match kind {
-        KeyKind::Long => SortValue::Long(None),
+        KeyKind::Long | KeyKind::Boolean => SortValue::Long(None),
+        KeyKind::Unsigned => SortValue::Unsigned(None),
         KeyKind::Date => SortValue::Date(None),
         KeyKind::Double => SortValue::Double(None),
     };

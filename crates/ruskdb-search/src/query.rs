@@ -3,8 +3,8 @@
 use std::ops::Bound;
 
 use ruskdb_analysis::{Expansion, Piece};
-use ruskdb_common::{Error, FieldType, Result};
-use ruskdb_split::{DocMapper, parse_date_micros};
+use ruskdb_common::{Error, FieldType, Problem, Result};
+use ruskdb_split::{DocMapper, ID_FIELD, Scalar, ip_text, parse_date_micros, parse_ip};
 use serde_json::{Map, Value};
 use tantivy::query::{
     AllQuery, BooleanQuery, BoostQuery, ConstScoreQuery, DisjunctionMaxQuery, EmptyQuery, ExistsQuery,
@@ -227,6 +227,46 @@ pub(crate) fn scalar_text(v: &Value) -> Result<String> {
     }
 }
 
+/// The kind of the error for a field that is not mapped. It does not get
+/// out: such a field matches nothing.
+const UNMAPPED: &str = "unmapped_field";
+
+/// The error for a value that a field of this type cannot have.
+fn unfit(name: &str, why: String) -> Error {
+    let cause = Problem::bad("illegal_argument_exception", why.clone());
+    Problem::bad("query_shard_exception", format!("failed to create query: {why}"))
+        .because(cause)
+        .with("field", name)
+        .into()
+}
+
+fn scalar_term(field: Field, scalar: Scalar) -> Term {
+    match scalar {
+        Scalar::Text(text) => Term::from_field_text(field, &text),
+        Scalar::Long(n) => Term::from_field_i64(field, n),
+        Scalar::UnsignedLong(n) => Term::from_field_u64(field, n),
+        Scalar::Double(n) => Term::from_field_f64(field, n),
+        Scalar::Boolean(b) => Term::from_field_bool(field, b),
+        Scalar::Date(nanos) => Term::from_field_date(field, DateTime::from_timestamp_nanos(nanos)),
+        Scalar::Ip(ip) => Term::from_field_ip_addr(field, ip),
+    }
+}
+
+/// The first and last address of a network such as `10.0.0.0/8`.
+fn network(text: &str) -> Option<(String, String)> {
+    let (address, bits) = text.split_once('/')?;
+    let (ip, bits) = (parse_ip(address)?, bits.parse::<u32>().ok()?);
+    // IPv4 addresses are held inside IPv6.
+    let bits = if address.contains(':') { bits } else { bits.checked_add(96)? };
+    let host = u128::MAX.checked_shr(bits).unwrap_or(0);
+    let ip = u128::from(ip);
+    (bits <= 128).then(|| (ip_text((ip & !host).into()), ip_text((ip | host).into())))
+}
+
+fn is_network(value: &Value) -> bool {
+    value.as_str().is_some_and(|text| text.contains('/') && network(text).is_some())
+}
+
 impl QueryBuilder {
     pub fn new(mapper: DocMapper) -> Self {
         let analyzer = mapper.tokenizers().get("default").expect("tantivy registers a default tokenizer");
@@ -243,7 +283,9 @@ impl QueryBuilder {
     }
 
     fn field(&self, name: &str) -> Result<(Field, FieldType)> {
-        self.mapper.field(name).ok_or_else(|| bad(format!("no mapping found for field [{name}]")))
+        self.mapper
+            .field(name)
+            .ok_or_else(|| Problem::bad(UNMAPPED, format!("no mapping found for field [{name}]")).into())
     }
 
     /// Each token of a value of field `name`, as it was indexed, with the
@@ -336,52 +378,116 @@ impl QueryBuilder {
         }
     }
 
-    /// An exact-value term for a field, coerced to the field's type.
-    fn term(&self, name: &str, value: &Value) -> Result<Term> {
+    /// What to look for to find `value`. `None` if no document can have it.
+    fn term(&self, name: &str, value: &Value) -> Result<Option<Term>> {
         let (field, field_type) = self.field(name)?;
-        let invalid = || bad(format!("value {value} is not valid for field [{name}]"));
-        Ok(match field_type {
-            FieldType::Text => Term::from_field_text(field, &scalar_text(value)?),
-            FieldType::Keyword => Term::from_field_text(field, &self.keyword(name, scalar_text(value)?)),
-            FieldType::Long => {
-                let n = value
-                    .as_i64()
-                    .or_else(|| value.as_str().and_then(|s| s.parse().ok()))
-                    .ok_or_else(invalid)?;
-                Term::from_field_i64(field, n)
+        match field_type {
+            FieldType::Text => return Ok(Some(Term::from_field_text(field, &scalar_text(value)?))),
+            FieldType::Keyword => {
+                return Ok(Some(Term::from_field_text(field, &self.keyword(name, scalar_text(value)?))));
             }
-            FieldType::Double => {
-                let n = value
-                    .as_f64()
-                    .or_else(|| value.as_str().and_then(|s| s.parse().ok()))
-                    .ok_or_else(invalid)?;
-                Term::from_field_f64(field, n)
-            }
-            FieldType::Boolean => {
-                let b = value
-                    .as_bool()
-                    .or_else(|| value.as_str().and_then(|s| s.parse().ok()))
-                    .ok_or_else(invalid)?;
-                Term::from_field_bool(field, b)
-            }
-            FieldType::Date => {
-                let micros = parse_date_micros(value).ok_or_else(invalid)?;
-                // Full precision: date terms in the inverted index are
-                // truncated to seconds, so dates are always matched through
-                // range queries on the column instead (see `exact`).
-                Term::from_field_date(field, DateTime::from_timestamp_micros(micros))
-            }
-        })
+            _ => {}
+        }
+        let mapped = self.mapper.mapped(name).expect("others than keywords are mapped");
+        let wanted = mapped.wanted(value).map_err(|why| unfit(name, why))?;
+        Ok(wanted.map(|scalar| scalar_term(field, scalar)))
     }
 
     /// A query matching documents whose field equals `value` exactly.
     fn exact(&self, name: &str, value: &Value) -> Result<Box<dyn Query>> {
-        let term = self.term(name, value)?;
-        Ok(match self.field(name)?.1 {
-            FieldType::Date => {
-                Box::new(RangeQuery::new(Bound::Included(term.clone()), Bound::Included(term)))
+        if let (Some((_, FieldType::Ip)), Some(text)) = (self.mapper.field(name), value.as_str())
+            && let Some((first, last)) = network(text)
+        {
+            return self.between(name, Bound::Included(&first.into()), Bound::Included(&last.into()));
+        }
+        Ok(match self.term(name, value)? {
+            None => Box::new(EmptyQuery),
+            Some(term) if self.in_dictionary(name)? => {
+                Box::new(TermQuery::new(term, IndexRecordOption::WithFreqs))
             }
-            _ => Box::new(TermQuery::new(term, IndexRecordOption::WithFreqs)),
+            Some(term) => Box::new(RangeQuery::new(Bound::Included(term.clone()), Bound::Included(term))),
+        })
+    }
+
+    /// Whether the values of a field can be looked up. If not, they are found
+    /// by going through the column, or not at all, which is an error.
+    fn in_dictionary(&self, name: &str) -> Result<bool> {
+        let Some(mapped) = self.mapper.mapped(name) else { return Ok(true) };
+        if !mapped.indexed && !mapped.fast {
+            return Err(Problem::bad(
+                "query_shard_exception",
+                format!(
+                    "failed to create query: Cannot search on field [{name}] since it is not indexed nor has doc \
+                     values."
+                ),
+            )
+            .into());
+        }
+        // Terms of dates are cut to seconds, so only their column will do.
+        Ok(mapped.indexed && mapped.field_type != FieldType::Date)
+    }
+
+    /// Values from `lower` to `upper`.
+    fn between(&self, name: &str, lower: Bound<&Value>, upper: Bound<&Value>) -> Result<Box<dyn Query>> {
+        let (field, field_type) = self.field(name)?;
+        self.in_dictionary(name)?;
+        let bound = |bound: Bound<&Value>, is_upper: bool| -> Result<Option<Bound<Term>>> {
+            let (value, inclusive) = match bound {
+                Bound::Unbounded => return Ok(Some(Bound::Unbounded)),
+                Bound::Included(value) => (value, true),
+                Bound::Excluded(value) => (value, false),
+            };
+            if value.is_null() {
+                return Ok(Some(Bound::Unbounded));
+            }
+            let term = match (field_type, self.mapper.mapped(name)) {
+                (FieldType::Text, _) => {
+                    Some(Term::from_field_text(field, &scalar_text(value)?.to_lowercase()))
+                }
+                (FieldType::Long | FieldType::UnsignedLong, Some(mapped)) => {
+                    let whole = mapped.whole_bound(value, inclusive, is_upper);
+                    let whole = whole.map_err(|why| unfit(name, why))?;
+                    return Ok(whole.map(|scalar| Bound::Included(scalar_term(field, scalar))));
+                }
+                _ => self.term(name, value)?,
+            };
+            Ok(term.map(|term| if inclusive { Bound::Included(term) } else { Bound::Excluded(term) }))
+        };
+        Ok(match (bound(lower, false)?, bound(upper, true)?) {
+            (Some(Bound::Unbounded), Some(Bound::Unbounded)) => self.exists(name)?,
+            (Some(lower), Some(upper)) => Box::new(RangeQuery::new(lower, upper)),
+            _ => Box::new(EmptyQuery),
+        })
+    }
+
+    /// Documents with any value in a field, or in any field of an object.
+    fn exists(&self, name: &str) -> Result<Box<dyn Query>> {
+        if name == ID_FIELD {
+            return Ok(Box::new(AllQuery));
+        }
+        let mut each: Vec<Box<dyn Query>> = Vec::new();
+        if self.mapper.mapped(name).is_none() && self.mapper.field(name).is_some() {
+            each.push(Box::new(ExistsQuery::new(name.to_string(), false)));
+        }
+        for field in self.mapper.within(name) {
+            each.push(match (field.fast, self.mapper.system_fields()) {
+                (true, _) => Box::new(ExistsQuery::new(field.name.clone(), false)),
+                (false, Some(system)) => {
+                    let listed = Term::from_field_text(system.field_names, &field.stored_as);
+                    Box::new(TermQuery::new(listed, IndexRecordOption::Basic))
+                }
+                (false, None) => {
+                    return Err(bad(format!(
+                        "[exists] on field [{}] needs an index created by a later version; use a keyword field",
+                        field.name
+                    )));
+                }
+            });
+        }
+        Ok(match each.len() {
+            0 => Box::new(EmptyQuery),
+            1 => each.pop().expect("length checked"),
+            _ => Box::new(BooleanQuery::union(each)),
         })
     }
 
@@ -398,9 +504,9 @@ impl QueryBuilder {
                 let Ok((name, value, _)) = field_and_body(body, "term", "value") else {
                     return single_pass;
                 };
-                match (self.field(name), self.term(name, value)) {
-                    (Ok((_, FieldType::Date)), _) | (Err(_), _) | (_, Err(_)) => single_pass,
-                    (Ok(_), Ok(term)) => CountPlan::Term(term),
+                match (self.in_dictionary(name), self.term(name, value)) {
+                    (Ok(true), Ok(Some(term))) if !is_network(value) => CountPlan::Term(term),
+                    _ => single_pass,
                 }
             }
             "match" => {
@@ -421,10 +527,10 @@ impl QueryBuilder {
                         }
                         pieces.len()
                     }
-                    Ok((_, FieldType::Date)) | Err(_) => 1,
-                    Ok(_) => match self.term(name, value) {
-                        Ok(term) => return CountPlan::Term(term),
-                        Err(_) => 1,
+                    Err(_) => 1,
+                    Ok(_) => match (self.in_dictionary(name), self.term(name, value)) {
+                        (Ok(true), Ok(Some(term))) if !is_network(value) => return CountPlan::Term(term),
+                        _ => 1,
                     },
                 };
                 // One term is counted for free; a union of terms lets the
@@ -447,16 +553,14 @@ impl QueryBuilder {
                 let Ok((name, Value::Array(values))) = single_entry(body, "terms") else {
                     return single_pass;
                 };
-                match self.field(name) {
-                    // Dates are matched through the column, and text is
-                    // tokenized, so neither has one dictionary term per value.
-                    Ok((_, FieldType::Date | FieldType::Text)) | Err(_) => return single_pass,
-                    Ok(_) => {}
+                // Text is tokenized, so it has no one term per value.
+                match (self.field(name), self.in_dictionary(name)) {
+                    (Ok((_, FieldType::Text)), _) | (Err(_), _) => return single_pass,
+                    (Ok(_), Ok(true)) if !values.iter().any(is_network) => {}
+                    _ => return single_pass,
                 }
-                let Ok(mut terms) = values.iter().map(|v| self.term(name, v)).collect::<Result<Vec<_>>>()
-                else {
-                    return single_pass;
-                };
+                let terms = values.iter().filter_map(|v| self.term(name, v).transpose());
+                let Ok(mut terms) = terms.collect::<Result<Vec<_>>>() else { return single_pass };
                 // Frequencies of the same term must not be added twice.
                 terms.sort();
                 terms.dedup();
@@ -472,6 +576,14 @@ impl QueryBuilder {
 
     fn clause(&self, dsl: &Value, budget: &Budget) -> Result<Box<dyn Query>> {
         let (kind, body) = single_entry(dsl, "query")?;
+        match self.clause_of(kind, body, budget) {
+            // No document has a value in a field that is not mapped.
+            Err(Error::Problem(problem)) if problem.kind == UNMAPPED => Ok(Box::new(EmptyQuery)),
+            result => result,
+        }
+    }
+
+    fn clause_of(&self, kind: &str, body: &Value, budget: &Budget) -> Result<Box<dyn Query>> {
         match kind {
             "match_all" => Ok(Box::new(AllQuery)),
             "match_none" => Ok(Box::new(EmptyQuery)),
@@ -558,12 +670,13 @@ impl QueryBuilder {
                 let values = values
                     .as_array()
                     .ok_or_else(|| bad(format!("[terms] on [{field}] requires an array")))?;
-                if self.field(field)?.1 == FieldType::Date {
+                self.field(field)?;
+                if !self.in_dictionary(field)? || values.iter().any(is_network) {
                     let each = values.iter().map(|v| self.exact(field, v)).collect::<Result<Vec<_>>>()?;
                     return Ok(Box::new(BooleanQuery::union(each)));
                 }
-                let terms = values.iter().map(|v| self.term(field, v)).collect::<Result<Vec<_>>>()?;
-                Ok(Box::new(TermSetQuery::new(terms)))
+                let terms = values.iter().filter_map(|v| self.term(field, v).transpose());
+                Ok(Box::new(TermSetQuery::new(terms.collect::<Result<Vec<_>>>()?)))
             }
             "ids" => {
                 let values = body
@@ -583,13 +696,7 @@ impl QueryBuilder {
                     .get("field")
                     .and_then(Value::as_str)
                     .ok_or_else(|| bad("[exists] requires a [field] string"))?;
-                let (_, field_type) = self.field(name)?;
-                if field_type == FieldType::Text {
-                    return Err(bad(format!(
-                        "[exists] is not supported on text field [{name}]; use a keyword field"
-                    )));
-                }
-                Ok(Box::new(ExistsQuery::new(name.to_string(), false)))
+                self.exists(name)
             }
             "bool" => self.bool_query(body, budget),
             "query_string" | "simple_query_string" => self.query_string(body),
@@ -923,23 +1030,19 @@ impl QueryBuilder {
         let bounds = bounds
             .as_object()
             .ok_or_else(|| bad(format!("[range] on [{name}] requires an object of bounds")))?;
-        let (_, field_type) = self.field(name)?;
-        if field_type == FieldType::Text {
-            return Err(bad(format!("[range] is not supported on text field [{name}]")));
-        }
         let mut lower = Bound::Unbounded;
         let mut upper = Bound::Unbounded;
         for (key, value) in bounds {
             match key.as_str() {
-                "gte" => lower = Bound::Included(self.term(name, value)?),
-                "gt" => lower = Bound::Excluded(self.term(name, value)?),
-                "lte" => upper = Bound::Included(self.term(name, value)?),
-                "lt" => upper = Bound::Excluded(self.term(name, value)?),
+                "gte" => lower = Bound::Included(value),
+                "gt" => lower = Bound::Excluded(value),
+                "lte" => upper = Bound::Included(value),
+                "lt" => upper = Bound::Excluded(value),
                 "format" | "time_zone" | "boost" => {}
                 other => return Err(bad(format!("[range] does not support [{other}]"))),
             }
         }
-        Ok(Box::new(RangeQuery::new(lower, upper)))
+        self.between(name, lower, upper)
     }
 
     fn bool_query(&self, body: &Value, budget: &Budget) -> Result<Box<dyn Query>> {

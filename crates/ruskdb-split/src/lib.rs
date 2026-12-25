@@ -5,20 +5,29 @@
 //! hotcache of the bytes needed to open it, and a footer locating both.
 
 mod bundle;
+mod dates;
 mod deletes;
 mod directory;
+mod document;
+mod grow;
+mod infer;
 mod local;
 mod mapper;
 mod tokens;
+mod values;
 
 pub use bundle::{
     BuiltSplit, BuiltSplitFile, apply_deletes, build_split, build_split_file, unpack_split, unpack_split_file,
 };
+pub use dates::{DateFormat, parse_date_micros};
 pub use deletes::DeletedDocs;
 pub use directory::SplitDirectory;
+pub use document::{Built, NewFields};
+pub use grow::{complete_lengths, widest_schema};
 pub use local::{SplitCache, SplitCacheStats};
-pub use mapper::{DocMapper, ID_FIELD, SOURCE_FIELD, parse_date_micros};
+pub use mapper::{DocMapper, ID_FIELD, MappedField, SOURCE_FIELD, SystemFields};
 pub use tokens::TokenCounts;
+pub use values::{Reading, Scalar, ip_text, parse_ip};
 
 /// The error for a failed read through tantivy. Trouble with the bucket,
 /// which may pass, is told apart from trouble with the data.

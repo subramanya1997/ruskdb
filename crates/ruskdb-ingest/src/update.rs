@@ -18,8 +18,8 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use parking_lot::Mutex;
-use ruskdb_common::{Error, Result};
-use ruskdb_split::{DocMapper, read_error};
+use ruskdb_common::{Error, Problem, Result};
+use ruskdb_split::{Built, DocMapper, read_error};
 use tantivy::schema::Value as _;
 use tantivy::{DocAddress, Searcher, TantivyDocument};
 use tokio::sync::{Semaphore, oneshot};
@@ -183,7 +183,8 @@ async fn commit(ctx: &Arc<IndexerContext>, mut chains: Vec<Chain>) -> Results {
         }
     }
     for chain in chains {
-        let error = format!("[{}]: version conflict, others kept changing the document", chain.id);
+        let error =
+            Error::Conflict(format!("[{}]: version conflict, others kept changing the document", chain.id));
         let conflict = || Done { error: Some(error.clone()), ..Outcome::Conflict.into() };
         tell(&mut results, &chain, chain.steps.iter().map(|_| Ok(conflict())).collect());
     }
@@ -227,7 +228,8 @@ async fn run_round(
             searchers.insert(split.id.clone(), ctx.lookup.searcher(&ctx.index, split).await?);
         }
         let (ctx, draft) = (ctx.clone(), Mutex::default());
-        let worker = Arc::new(Worker { ctx, chains, places, searchers, returned, draft });
+        let worker =
+            Arc::new(Worker { mapper: ctx.mappers.now(), ctx, chains, places, searchers, returned, draft });
         let chunks =
             (0..worker.chains.len()).step_by(CHUNK).map(|start| {
                 let worker = worker.clone();
@@ -291,6 +293,7 @@ impl Returned {
 /// The part of a round that keeps cores busy.
 struct Worker {
     ctx: Arc<IndexerContext>,
+    mapper: Arc<DocMapper>,
     chains: Vec<Arc<Chain>>,
     /// Where the live documents of each chain's id are.
     places: Vec<Vec<Place>>,
@@ -310,7 +313,7 @@ impl Worker {
             // An index from before ids were unique may hold several. The
             // newest counts; writing deletes them all.
             let source = places.last().map(|place| self.source(place)).transpose()?;
-            let (done, end) = work_out(&self.ctx.mapper, chain, source, &self.returned, &mut multi_valued);
+            let (done, end) = work_out(&self.mapper, chain, source, &self.returned, &mut multi_valued);
             let kept = matches!(end, End::Kept);
             if let End::Written { doc, timestamp, bytes } = end {
                 source_bytes += bytes;
@@ -318,7 +321,7 @@ impl Worker {
                 let writer = {
                     let mut draft = self.draft.lock();
                     if draft.is_none() {
-                        *draft = Some(indexer::open(&self.ctx)?);
+                        *draft = Some(indexer::open(&self.ctx, &self.mapper)?);
                     }
                     draft.as_ref().expect("opened above").writer.clone()
                 };
@@ -343,8 +346,7 @@ impl Worker {
             segments.position(|s| s.segment_id().uuid_string() == place.segment).ok_or_else(gone)?;
         let address = DocAddress::new(ordinal as u32, place.doc);
         let doc: TantivyDocument = searcher.doc(address).map_err(read_error)?;
-        let source =
-            doc.get_first(self.ctx.mapper.source_field()).and_then(|v| v.as_str().map(str::to_owned));
+        let source = doc.get_first(self.mapper.source_field()).and_then(|v| v.as_str().map(str::to_owned));
         source.ok_or_else(|| Error::Index("a document without its source".into()))
     }
 }
@@ -429,15 +431,14 @@ fn work_out(
                     None => Ok(Outcome::Missing),
                 });
                 match next {
-                    Ok(Outcome::Missing) => Done {
-                        error: Some(format!("[{}]: document missing", chain.id)),
-                        ..Outcome::Missing.into()
-                    },
+                    Ok(Outcome::Missing) => {
+                        Done { error: Some(missing(&chain.id)), ..Outcome::Missing.into() }
+                    }
                     Ok(outcome) => {
                         let source = now.as_deref().filter(|_| update.return_source).map(str::to_owned);
                         Done { source, ..outcome.into() }
                     }
-                    Err(e) => Done { error: Some(e.to_string()), ..Outcome::Invalid.into() },
+                    Err(e) => Done { error: Some(e), ..Outcome::Invalid.into() },
                 }
             }
         });
@@ -447,15 +448,22 @@ fn work_out(
         (true, None) if existed => End::Removed,
         (true, None) => End::Kept,
         (true, Some(raw)) => match built.map_or_else(|| build(&raw), Ok) {
-            Ok((doc, timestamp)) => End::Written { doc, timestamp, bytes: raw.len() },
+            // Fields that only the document there was has, and the mapping
+            // still lacks, stay unindexed: those of the changes were added
+            // when they arrived.
+            Ok(Built { doc, timestamp, .. }) => End::Written { doc, timestamp, bytes: raw.len() },
             // Checked before it got here. If it fails all the same, none of
             // it has happened.
             Err(e) => {
-                let failed = || Done { error: Some(e.to_string()), ..Outcome::Invalid.into() };
+                let failed = || Done { error: Some(e.clone()), ..Outcome::Invalid.into() };
                 done.iter_mut().for_each(|done| *done = failed());
                 End::Kept
             }
         },
     };
     (done, end)
+}
+
+fn missing(id: &str) -> Error {
+    Problem::new(404, "document_missing_exception", format!("[{id}]: document missing")).into()
 }

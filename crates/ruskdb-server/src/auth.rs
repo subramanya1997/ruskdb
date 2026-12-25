@@ -177,7 +177,8 @@ pub fn required_role(method: &Method, path: &str) -> Option<Role> {
     if last == "_forcemerge" {
         return Some(Role::Admin);
     }
-    if last == "_bulk" {
+    // Refreshing changes nothing, but it is for those who write.
+    if matches!(last, "_bulk" | "_refresh" | "_flush") {
         return Some(Role::Write);
     }
     // Searching is a read even though clients send it as POST.
@@ -196,7 +197,25 @@ fn presented_key(request: &Request) -> Option<&str> {
     (scheme.eq_ignore_ascii_case("bearer") || scheme.eq_ignore_ascii_case("apikey")).then(|| key.trim())
 }
 
-pub async fn require_key(State(node): State<Node>, request: Request, next: Next) -> Response {
+/// Whether whoever sent a request may create indexes. Writing to one that
+/// does not exist creates it, but only then: a key for writing is no key for
+/// everything there might be.
+#[derive(Clone, Copy)]
+pub struct MayCreate(pub bool);
+
+impl<S: Send + Sync> axum::extract::FromRequestParts<S> for MayCreate {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _: &S,
+    ) -> Result<Self, Self::Rejection> {
+        // Not set where nobody has to show a key.
+        Ok(parts.extensions.get::<MayCreate>().copied().unwrap_or(MayCreate(true)))
+    }
+}
+
+pub async fn require_key(State(node): State<Node>, mut request: Request, next: Next) -> Response {
     let Some(keys) = &node.auth else { return next.run(request).await };
     let Some(needed) = required_role(request.method(), request.uri().path()) else {
         return next.run(request).await;
@@ -214,7 +233,10 @@ pub async fn require_key(State(node): State<Node>, request: Request, next: Next)
         None => None,
     };
     match granted {
-        Some(role) if role >= needed => next.run(request).await,
+        Some(role) if role >= needed => {
+            request.extensions_mut().insert(MayCreate(role >= Role::Admin));
+            next.run(request).await
+        }
         Some(_) => {
             ApiError(Error::Forbidden(format!("this key cannot do that; it needs the {needed:?} role")))
                 .into_response()

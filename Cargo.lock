@@ -2193,6 +2193,7 @@ dependencies = [
  "bytes",
  "memmap2",
  "parking_lot",
+ "regex",
  "ruskdb-analysis",
  "ruskdb-common",
  "ruskdb-storage",
