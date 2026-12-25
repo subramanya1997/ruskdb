@@ -141,6 +141,9 @@ impl Building<'_> {
                 Err(refused(format!("Field [{name}] of type [{kind}] does not support {clause} queries")))
             }
             _ if features.is_some() => Ok(()),
+            (FieldType::Binary, "term") if self.index.mapper.lookup(name).is_some() => {
+                Err(failed_to_create(format!("Cannot search on field [{name}] since it is a lookup field.")))
+            }
             (FieldType::Binary, "term") => Err(failed_to_create("Binary fields do not support searching")),
             (FieldType::Point, "range") if is_computed => Err(failed_to_create(format!(
                 "Runtime field [{name}] of type [geo_point] does not support range queries"

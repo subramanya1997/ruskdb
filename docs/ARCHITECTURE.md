@@ -825,6 +825,12 @@ document by document.
   rounded as a column would, and only `fields` shows them as the script has
   them. What aggregations find in a split is not kept for later requests when
   runtime fields are involved.
+- **`lookup` fields** (`ruskdb-search/src/service/elsewhere.rs`) are runtime
+  fields that show what documents of another index have, once a page of hits
+  is complete. Each different value they are found by takes one small search,
+  eight at a time. A request may cause 65,536 of them, through no more than
+  five lookups behind each other, and get 128 MiB from them. Answers with such
+  fields are not kept, as the other index may change.
 - **Fields with a script** (`ruskdb-split/src/scripted.rs`) are calculated when
   a document is indexed, right after its other fields are known, and stored
   like any other. A script may read a field that another one makes; then that

@@ -236,6 +236,11 @@ fn runtime_fields(mapper: &DocMapper) -> Fields {
         };
         fields.insert(field.name.clone(), found);
     }
+    for (name, lookup) in mapper.lookups() {
+        let kind = Kind::Lookup.name();
+        let found = Capability { kind, meta: lookup.meta.clone(), ..Capability::default() };
+        fields.insert(name.clone(), found);
+    }
     fields
 }
 

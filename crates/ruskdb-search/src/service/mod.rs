@@ -2,6 +2,7 @@
 
 mod capabilities;
 mod contexts;
+mod elsewhere;
 mod everywhere;
 mod failures;
 mod finish;
@@ -314,11 +315,14 @@ struct Moment<'a> {
     after: Option<&'a [SortValue]>,
     /// The splits of all indexes, where scores go by them together.
     everywhere: Option<&'a Everywhere<'a>>,
+    /// The lookups it is made for, if it is for any.
+    behind: Option<elsewhere::Behind<'a>>,
 }
 
 impl Moment<'_> {
     fn begin() -> Self {
-        Self { started: Instant::now(), now: crate::query::now(), after: None, everywhere: None }
+        let (started, now) = (Instant::now(), crate::query::now());
+        Self { started, now, after: None, everywhere: None, behind: None }
     }
 }
 
@@ -747,6 +751,10 @@ impl SearchService {
         for target in self.resolve(scope).await? {
             let found = self.inner.metastore.manifest_of(&target, &scope.expand, staleness).await?;
             let Some(manifest) = found else { continue };
+            // What lookups show changes with other indexes.
+            if manifest.config.mapping.runtime().any(|(_, field)| changes_with_time(field)) {
+                return Ok(None);
+            }
             out.push_str(&format!("{}@{};", target.index, state_of(&manifest)));
             if let Some(filter) = &target.filter {
                 if changes_with_time(filter) {

@@ -277,7 +277,9 @@ impl QueryBuilder {
         let keyed = || self.mapper.keyed(name).map(|keyed| (keyed.field.field, keyed.field.field_type));
         // Neither words nor numbers, so clauses for these do not go for it.
         let features = || self.mapper.feature_field(name).map(|field| (field.field, FieldType::Binary));
-        match self.mapper.field(name).or_else(keyed).or_else(features) {
+        // There is nothing at all of these.
+        let lookup = || self.mapper.lookup(name).map(|_| (self.mapper.source_field(), FieldType::Binary));
+        match self.mapper.field(name).or_else(keyed).or_else(features).or_else(lookup) {
             Some(field) => Ok(field),
             // What looks for a word in it knows better, see `constants`.
             None if is_constant(name) => Ok((self.mapper.id_field(), FieldType::Keyword)),
@@ -728,6 +730,8 @@ fn goes_by_time(request: &Value) -> bool {
                 // The cluster may allow their scripts no longer.
                 || key == "scripted_metric"
                 || (key.contains("script") && script_may_change(value))
+                // Shows what is in another index.
+                || (key == "type" && value == "lookup")
                 || is_inside(key, value, goes_by_time)
                 || goes_by_time(value)
         }),

@@ -42,7 +42,7 @@ pub use numbers::{
     Versions,
 };
 pub use ranges::{End, Span, ip_at, place_of_ip};
-pub use runtime::{FieldScript, RuntimeField};
+pub use runtime::{FieldScript, Lookup, RuntimeField};
 pub use scratch::ScratchDirectory;
 pub use scripted::{ScriptClock, Tally, as_precise, metadata};
 pub use series::{

@@ -281,6 +281,7 @@ impl SearchService {
             response.hits.retain(|_| each.next().unwrap_or(false));
             page.retain(is_whole);
         }
+        self.fill_lookups(&mut response.hits, moment.behind).await?;
         response.last = page.last().map(|(_, (_, hit))| hit.keys.clone());
         let rankings: Vec<&Ranking> = gathered.iter().map(|found| &found.ranking).collect();
         show_sort_values(&rankings, &page, &mut response.hits);

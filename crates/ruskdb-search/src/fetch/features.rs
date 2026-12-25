@@ -11,8 +11,11 @@ use crate::response::single;
 use crate::service::QueryContext;
 
 /// The error for whoever wants the values of such a field in columns.
-pub(crate) fn no_column(kind: Kind) -> String {
-    format!("[{}] fields do not support sorting, scripting or aggregating", kind.name())
+pub(crate) fn no_column(name: &str, kind: Kind) -> String {
+    match kind {
+        Kind::Lookup => format!("Fielddata is not supported on field [{name}] of type [lookup]"),
+        kind => format!("[{}] fields do not support sorting, scripting or aggregating", kind.name()),
+    }
 }
 
 /// Which of the fields that hold features to return.
