@@ -860,6 +860,31 @@ async fn the_words_of_a_document_are_told_with_where_they_are() {
         let (status, why) = api.refusal("POST", path, body.clone()).await;
         assert!(status == 400 && why.contains(reason), "{path} {body}: {status} {why}");
     }
+
+    // Without the source they are those of values that are stored by
+    // themselves.
+    let kept = |more: Value| {
+        let mut field = json!({ "type": "text" });
+        field.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        field
+    };
+    let vector = json!({ "term_vector": "yes" });
+    let sub = json!({ "store": true, "fields": { "k": kept(json!({})), "v": kept(vector.clone()) } });
+    let fields = json!({ "a": kept(vector), "b": kept(json!({})), "s": kept(sub) });
+    let document = json!({ "a": "red", "b": "red fox", "s": "blue fox" });
+    for (index, source) in [("none", json!({ "enabled": false })), ("part", json!({ "excludes": ["*"] }))] {
+        api.create(index, json!({ "mappings": { "_source": source, "properties": fields } })).await;
+        api.fill(index, &[vec![document.clone()]]).await;
+        let path = format!("/{index}/_termvectors/0?fields=");
+        for (named, wanted) in [("b,s", ["s"]), ("s.*", ["s.v"])] {
+            let answer = api.ok("GET", &format!("{path}{named}"), Value::Null).await;
+            let vectors = answer["term_vectors"].as_object().unwrap();
+            assert!(answer["found"] == true && vectors.keys().eq(&wanted), "{named}: {answer}");
+            assert!(vectors.values().all(|field| field["terms"]["blue"]["term_freq"] == 1), "{answer}");
+        }
+        let (status, why) = api.refusal("GET", &format!("{path}a"), Value::Null).await;
+        assert!(status == 400 && why.contains("term vectors of [a]"), "{why}");
+    }
 }
 
 #[tokio::test]
@@ -971,4 +996,59 @@ async fn searches_are_filled_in_from_templates() {
         let (status, why) = api.refusal("POST", path, body).await;
         assert!(status == 400 && why.contains(reason), "{path}: {status} {why}");
     }
+}
+
+#[tokio::test]
+async fn templates_are_called_by_name() {
+    let api = Api::new();
+    let documents: Vec<Value> = ["one", "two"].map(|t| json!({ "t": t })).to_vec();
+    api.index("s", json!({ "t": { "type": "text" } }), &documents).await;
+    let template = |source: Value| json!({ "script": { "lang": "mustache", "source": source } });
+    let by_word = json!({ "query": { "match": { "t": "{{word}}" } } });
+    api.ok("PUT", "/_scripts/by-word", template(by_word.clone())).await;
+    api.ok("PUT", "/_scripts/sum", json!({ "script": { "lang": "painless", "source": "1 + 1" } })).await;
+
+    let word = |word: &str| json!({ "word": word });
+    let filled = |word: &str| json!({ "query": { "match": { "t": word } } });
+    let body = json!({ "id": "by-word", "params": word("two") });
+    assert_eq!(ids(&api.search("/s/_search/template", body.clone()).await), ["1"]);
+    assert_eq!(api.ok("POST", "/_render/template", body.clone()).await["template_output"], filled("two"));
+    // The name in the URL goes before anything in the body, and there a
+    // template goes before a name.
+    let both = json!({ "id": "nothing", "source": { "size": 1 }, "params": word("one") });
+    let answer = api.ok("POST", "/_render/template/by-word", both.clone()).await;
+    assert_eq!(answer["template_output"], filled("one"));
+    assert_eq!(api.ok("POST", "/_render/template", both).await["template_output"], json!({ "size": 1 }));
+
+    let bodies = [
+        body,
+        json!({ "id": "nothing" }),
+        json!({ "id": "by-word", "params": word("one") }),
+        json!({ "id": "sum" }),
+    ];
+    let lines: String = bodies.iter().map(|body| format!("{{}}\n{body}\n")).collect();
+    let answer = api.ok("POST", "/s/_msearch/template", lines.into()).await;
+    let of = |n: usize| &answer["responses"][n];
+    assert_eq!([ids(of(0)), ids(of(2))], [["1"], ["0"]], "{answer}");
+    assert_eq!((&of(1)["status"], &of(3)["status"]), (&json!(404), &json!(400)), "{answer}");
+    assert_eq!(of(1)["error"]["reason"], "unable to find script [nothing] in cluster state");
+
+    let ranking = |id: &str| {
+        json!({
+            "requests": [{ "id": "q", "template_id": "t", "params": word("two"),
+                           "ratings": [{ "_index": "s", "_id": "1", "rating": 1 }] }],
+            "templates": [{ "id": "t", "template": { "id": id } }],
+            "metric": { "precision": {} },
+        })
+    };
+    assert_eq!(api.ok("POST", "/s/_rank_eval", ranking("by-word")).await["metric_score"], 1.0);
+    assert_eq!(api.refused("/s/_rank_eval", ranking("nothing")).await.0, 404);
+
+    // A template that has been replaced or removed is not used any more.
+    api.ok("PUT", "/_scripts/by-word", template(json!({ "size": 0 }))).await;
+    let call = json!({ "id": "by-word", "params": word("two") });
+    let answer = api.search("/s/_search/template", call.clone()).await;
+    assert_eq!((&answer["hits"]["total"]["value"], hits(&answer).len()), (&json!(2), 0));
+    api.ok("DELETE", "/_scripts/by-word", Value::Null).await;
+    assert_eq!(api.refused("/s/_search/template", call).await.0, 404);
 }

@@ -238,6 +238,7 @@ impl SearchRequest {
         if let Some(exclude) = params.flag("_source_exclude_vectors")? {
             self.source_filter.get_or_insert_default().exclude_vectors = Some(exclude);
         }
+        self.force_synthetic_source = params.flag("force_synthetic_source")?.unwrap_or(false);
         if let Some(names) = params.list("stored_fields") {
             self.stored_fields = Some(StoredFields::of(&names)?);
         }
@@ -282,9 +283,6 @@ impl SearchRequest {
     fn check_hints(&self, params: &Params) -> Result<()> {
         for name in ["request_cache", "ccs_minimize_roundtrips"] {
             params.flag(name)?;
-        }
-        if params.flag("force_synthetic_source")? == Some(true) {
-            return Err(Error::invalid("[force_synthetic_source] is not supported yet"));
         }
         if params.get("search_type").is_some() && !self.knn.is_empty() {
             return Err(Error::invalid(

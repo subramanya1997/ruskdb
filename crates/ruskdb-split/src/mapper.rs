@@ -19,7 +19,7 @@ use tantivy::store::{Compressor, ZstdCompressor};
 use tantivy::tokenizer::TokenizerManager;
 use tantivy::{IndexSettings, TantivyDocument};
 
-use crate::document::Tree;
+use crate::document::{Node, Tree};
 use crate::infer::{as_problem, check_templates};
 use crate::numbers::{IGNORED_FIELD, PLACE_FIELD, ROUTING_FIELD};
 use crate::values::{DATE_FORMAT, DATE_NANOS_FORMAT, Reading, Scalar};
@@ -78,6 +78,11 @@ pub struct MappedField {
     search_quote_analyzer: Option<Analyzer>,
     /// For keywords.
     pub(crate) normalizer: Option<Analyzer>,
+    /// For keywords: whether a synthetic source has the values as they were
+    /// given, and not as the normalizer made them.
+    pub(crate) keeps_original: bool,
+    /// The fields that get a copy of the values.
+    copy_to: Vec<String>,
 }
 
 impl MappedField {
@@ -114,6 +119,10 @@ impl MappedField {
         let Some(analyzer) = &self.index_analyzer else { return Ok(0) };
         let count = analyzer.count(text, self.counts_gaps).map_err(|why| why.to_string())?;
         i32::try_from(count).map(i64::from).map_err(|_| "too many words to count".into())
+    }
+
+    pub(crate) fn copies(&self) -> impl Iterator<Item = &str> {
+        self.copy_to.iter().map(String::as_str)
     }
 
     /// How the values are read.
@@ -356,6 +365,11 @@ impl Fields<'_> {
         }
         let above = || setting(self.config, "ignore_above");
         let limit = mapping.options.get("ignore_above").cloned().or_else(above);
+        // The normalizer that is built in only changes the case.
+        let skips_original = |normalizer: &Analyzer| {
+            mapping.flag("normalizer_skip_store_original_value", !normalizer.is_custom())
+        };
+        let targets = mapping.options.get("copy_to").and_then(Value::as_array);
         let field = MappedField {
             name: name.clone(),
             source: leaf.source.clone(),
@@ -382,6 +396,8 @@ impl Fields<'_> {
             index_analyzer,
             search_analyzer,
             search_quote_analyzer,
+            keeps_original: normalizer.as_ref().is_some_and(|normalizer| !skips_original(normalizer)),
+            copy_to: targets.into_iter().flatten().filter_map(|t| t.as_str().map(str::to_owned)).collect(),
             normalizer,
         };
         let parts = mapping.parts().map(|(part, what)| MappedField {
@@ -575,6 +591,12 @@ impl DocMapper {
     /// further than [`new`](Self::new), which has to take what there is.
     pub fn check(config: &IndexConfig) -> Result<()> {
         config.validate()?;
+        let source = config.mapping.options.get("_source");
+        let filters = |name: &str| source.is_some_and(|options| options.get(name).is_some());
+        if KeptSource::of(config) == KeptSource::Synthetic && (filters("includes") || filters("excludes")) {
+            let reason = "filtering the stored _source is incompatible with synthetic source";
+            return Err(mapping_error(format!("Failed to parse mapping: {reason}")));
+        }
         config.mapping.check_timestamp()?;
         Self::new(config).and_then(|_| check_templates(config)).map_err(|cause| {
             let cause = as_problem(cause);
@@ -684,6 +706,10 @@ impl DocMapper {
     /// `_source`.
     pub fn kept_source(&self) -> &KeptSource {
         &self.kept_source
+    }
+
+    pub(crate) fn root(&self) -> &Node {
+        &self.tree.root
     }
 
     /// The source of a document, if it is kept.

@@ -22,6 +22,9 @@ pub enum KeptSource {
     Whole,
     Nothing,
     Part(SourceFilter),
+    /// All of it, in the form that Elasticsearch gives a source it puts
+    /// together from the values of the fields.
+    Synthetic,
 }
 
 impl KeptSource {
@@ -34,9 +37,12 @@ impl KeptSource {
         let options = config.mapping.options.get("_source");
         let option = |name: &str| options.and_then(|options| options.get(name));
         let mode = config.settings.get("mapping.source.mode").and_then(Value::as_str);
-        let disabled = mode.is_some_and(|mode| mode.eq_ignore_ascii_case("disabled"));
-        if disabled || option("enabled") == Some(&Value::Bool(false)) {
+        let is = |name: &str| mode.is_some_and(|mode| mode.eq_ignore_ascii_case(name));
+        if is("disabled") || option("enabled") == Some(&Value::Bool(false)) {
             return Self::Nothing;
+        }
+        if is("synthetic") {
+            return Self::Synthetic;
         }
         let patterns = |name: &str| -> Vec<String> {
             let patterns = option(name).and_then(Value::as_array).into_iter().flatten();
@@ -53,10 +59,11 @@ impl KeptSource {
         }
     }
 
-    /// What is kept of a document given as JSON text.
+    /// What is kept of a document given as JSON text. The form of a synthetic
+    /// source is up to those who know its fields: here it is as given.
     pub fn apply<'a>(&self, raw: Cow<'a, str>) -> Result<Option<Cow<'a, str>>> {
         Ok(match self {
-            Self::Whole => Some(raw),
+            Self::Whole | Self::Synthetic => Some(raw),
             Self::Nothing => None,
             Self::Part(filter) => Some(String::from(Box::<str>::from(filter.apply_to_text(&raw)?)).into()),
         })

@@ -463,8 +463,28 @@ from the source, so that asking for `store` costs nothing. Only an index that
 leaves out some of the source holds them a second time, as JSON next to it,
 which `stored_fields` and `highlight` then read.
 
-`synthetic` is refused until it is done. `_source.mode` in a mapping has no
-effect but a warning, as in Elasticsearch 9.
+In the mode `synthetic` Elasticsearch stores no source and puts one together
+from the columns when it is asked for. RuskDB gives documents the same form,
+but does so while it indexes them, and stores the result like any other
+source. **That saves no space.** What a client sees is the same: objects
+instead of names with dots, lists of objects as one object with lists, no
+empty objects and nulls, and the values of a field the way its column has
+them. Numbers, dates and booleans are sorted; keywords, addresses, `binary`
+and `text` with a column or a keyword sub-field are sorted and lose repeats;
+a `float` has the digits that its precision has. All this happens only
+because a client asked for that mode: any other index returns what it was
+sent.
+
+What the fields could not give back stays as it was: values of fields that
+are not mapped or have no column, that are malformed or too long, that are
+copied to other fields, and those that `synthetic_source_keep` names. Such
+values are not marked, so an update of the document treats them like others.
+`force_synthetic_source` gives a source of any index this form when it is
+read. The form is made by `synthetic.rs` in `ruskdb-split`, from the document
+as it was parsed for indexing.
+
+`_source.mode` in a mapping has no effect but a warning, as in Elasticsearch
+9.
 
 ### Text analysis and synonyms
 

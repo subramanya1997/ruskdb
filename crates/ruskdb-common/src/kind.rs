@@ -159,6 +159,7 @@ impl Kind {
             "index_options",
             "meta",
             "normalizer",
+            "normalizer_skip_store_original_value",
             "norms",
             "null_value",
             "on_script_error",

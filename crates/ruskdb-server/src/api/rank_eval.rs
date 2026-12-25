@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use axum::Json;
 use axum::extract::{Path, State};
 use futures::StreamExt;
-use ruskdb_common::{Error, Problem, Result, java_text};
+use ruskdb_common::{Error, Problem, Result, StoredScripts, java_text};
 use ruskdb_search::{Params, SearchRequest, SearchResponse, SourceFilter};
 use serde_json::{Map, Value, json};
 
@@ -16,7 +16,7 @@ use self::metric::Metric;
 use super::ApiResult;
 use super::asked::Asked;
 use super::error::{describe, error_body};
-use super::search_templates::{fill, parse};
+use super::search_templates::{Place, library, parse};
 use crate::Node;
 
 /// Searches one request may carry.
@@ -62,7 +62,12 @@ struct Rated {
 }
 
 impl Rated {
-    fn from_json(value: &Value, templates: &HashMap<String, &Value>, k: usize) -> Result<Self> {
+    fn from_json(
+        value: &Value,
+        templates: &HashMap<String, Place>,
+        library: &StoredScripts,
+        k: usize,
+    ) -> Result<Self> {
         let (mut id, mut request, mut template, mut params) = (None, None, None, None);
         let (mut ratings, mut summary) = (None, Vec::new());
         for (name, value) in object("a rated request", value)? {
@@ -88,7 +93,7 @@ impl Rated {
                         "request [{id}] needs the template [{name}], which is not in [templates]"
                     ))
                 })?;
-                filled = parse(&fill(template, Some(params))?)?;
+                filled = parse(&template.fill(library, Some(params))?)?;
                 &filled
             }
             (Some(_), ..) => {
@@ -173,7 +178,7 @@ fn read_ratings(list: &[Value]) -> Result<HashMap<(String, String), i32>> {
 }
 
 /// Templates by the names that searches use.
-fn read_templates(list: &[Value]) -> Result<HashMap<String, &Value>> {
+fn read_templates(list: &[Value]) -> Result<HashMap<String, Place>> {
     let mut templates = HashMap::new();
     for value in list {
         let fields = object("a template", value)?;
@@ -184,7 +189,7 @@ fn read_templates(list: &[Value]) -> Result<HashMap<String, &Value>> {
         let template = object("[template]", fields.get("template").ok_or_else(|| missing("template"))?)?;
         for (name, value) in template {
             match name.as_str() {
-                "source" => {}
+                "source" | "id" => {}
                 "lang" if value == "mustache" => {}
                 "lang" => {
                     return Err(Error::invalid(format!("templates are in [mustache], not in [{value}]")));
@@ -192,7 +197,12 @@ fn read_templates(list: &[Value]) -> Result<HashMap<String, &Value>> {
                 other => return Err(unknown("template", other)),
             }
         }
-        templates.insert(java_text(id), template.get("source").ok_or_else(|| missing("source"))?);
+        let place = match (template.get("source"), template.get("id")) {
+            (Some(source), None) => Place::Here(source.clone()),
+            (None, Some(id)) => Place::Stored(java_text(id)),
+            _ => return Err(Error::invalid("a template needs either [source] or [id]")),
+        };
+        templates.insert(java_text(id), place);
     }
     Ok(templates)
 }
@@ -232,10 +242,15 @@ pub(super) async fn evaluate(State(node): State<Node>, Path(index): Path<String>
         let reason = format!("[requests] must have at least one search and at most {MAX_REQUESTS}");
         return Err(malformed("requests", Error::invalid(reason)).into());
     }
+    let called: Vec<&str> = templates.values().filter_map(Place::called).collect();
+    let library = &*library(&node, &called).await?;
+    for id in called {
+        library.find(id).map_err(Error::from)?;
+    }
     let mut rated = Vec::with_capacity(requests.len());
     for request in requests {
-        let mut one =
-            Rated::from_json(request, &templates, metric.k).map_err(|error| malformed("requests", error))?;
+        let one = Rated::from_json(request, &templates, library, metric.k);
+        let mut one = one.map_err(|error| malformed("requests", error))?;
         one.request.apply(&asked.params)?;
         rated.push(one);
     }
