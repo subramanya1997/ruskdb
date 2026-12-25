@@ -68,22 +68,32 @@ impl Bound {
                 query.weight(EnableScoring::disabled_from_searcher(searcher)).map_err(crate::leaf::err)?,
             ),
         };
+        self.aggs.iter().try_for_each(|agg| agg.prepare(split))?;
+        let unscored = || EnableScoring::disabled_from_searcher(searcher);
+        let beyond = match &self.everything {
+            Some(query) if self.aggs.iter().any(|agg| agg.global) => {
+                Some(query.weight(unscored()).map_err(crate::leaf::err)?)
+            }
+            _ => None,
+        };
         let alone = only_split && self.only_index && segments.len() == 1 && !self.request.wants_sketches;
         let budget = Budget::new();
         let per_segment = for_all(pool, &segments, |(ordinal, base, reader)| {
             let segment = Segment { reader, split, ordinal: *ordinal, base: *base, alone, budget: &budget };
-            self.segment(&segment, weight.as_deref(), scored)
+            self.segment(&segment, weight.as_deref(), scored, beyond.as_deref())
         })?;
         let count = per_segment.iter().map(|(count, _)| count).sum();
         let sets = per_segment.into_iter().map(|(_, parts)| parts).collect();
         Ok(Collected { count, parts: self.request.level.merge(sets)? })
     }
 
+    /// Aggregations that go past the query see what `beyond` finds.
     fn segment(
         &self,
         segment: &Segment<'_>,
         weight: Option<&dyn Weight>,
         scored: bool,
+        beyond: Option<&dyn Weight>,
     ) -> Result<(u64, Vec<Partial>)> {
         let mut pass = Pass { aggs: &self.aggs, global: false, segment, subs: None, count: 0 };
         match weight {
@@ -96,12 +106,9 @@ impl Bound {
             return Ok((count, own));
         }
         let mut pass = Pass { aggs: &self.aggs, global: true, segment, subs: None, count: 0 };
-        match &self.everything {
+        match beyond {
             None => pass.everything()?,
-            Some(query) => {
-                let scoring = EnableScoring::disabled_from_searcher(segment.split.searcher());
-                pass.matches(&*query.weight(scoring).map_err(crate::leaf::err)?, false)?;
-            }
+            Some(weight) => pass.matches(weight, false)?,
         }
         let global = pass.finish(true)?;
         let (mut own, mut global) = (own.into_iter(), global.into_iter());

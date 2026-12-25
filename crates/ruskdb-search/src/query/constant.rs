@@ -141,7 +141,7 @@ impl Weight for ConstantWeight {
 }
 
 /// Documents that all score the same, until that is not enough any more.
-pub(crate) fn first_of_same(
+fn first_of_same(
     docs: &mut dyn DocSet,
     score: Score,
     mut threshold: Score,

@@ -25,6 +25,7 @@ mod software_version;
 pub mod suggest;
 mod suggesters;
 mod term;
+mod texts;
 mod together;
 mod top;
 mod turn;

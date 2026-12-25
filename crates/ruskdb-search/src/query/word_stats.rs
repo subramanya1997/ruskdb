@@ -11,6 +11,7 @@ use tantivy::{DocId, DocSet, SegmentReader, TERMINATED, Term};
 
 use super::constant::ConstantQuery;
 use super::scripts::ScriptScoreQuery;
+use super::shingles::ShingledQuery;
 use super::similarity::FieldQuery;
 use crate::together::Segments;
 
@@ -45,6 +46,8 @@ fn collect(query: &dyn Query, words: &mut BTreeSet<Term>) {
     } else if let Some(query) = query.downcast_ref::<ConstantQuery>() {
         collect(query.inner(), words);
     } else if let Some(query) = query.downcast_ref::<FieldQuery>() {
+        collect(query.inner(), words);
+    } else if let Some(query) = query.downcast_ref::<ShingledQuery>() {
         collect(query.inner(), words);
     } else if let Some(query) = query.downcast_ref::<ScriptScoreQuery>() {
         collect(query.inner(), words);

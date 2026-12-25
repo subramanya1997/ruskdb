@@ -251,12 +251,16 @@ async fn no_best_hit_is_skipped() {
             doc["some"] = json!(text(&mut roll, 3 + i / 40));
         }
         doc["tags"] = json!([words[roll(3)], words[roll(8)]]);
+        doc["once"] = json!(text(&mut roll, 40));
+        doc["bits"] = json!(vec![true; 1 + roll(3)]);
         docs.push(doc);
     }
     let fields = json!({
         "all": { "type": "text" },
         "some": { "type": "text" },
         "flat": { "type": "text", "norms": false },
+        "once": { "type": "text", "index_options": "docs" },
+        "bits": { "type": "boolean" },
         "tags": { "type": "keyword" }
     });
     let cluster = TestCluster::new();
@@ -264,15 +268,18 @@ async fn no_best_hit_is_skipped() {
     let parts: Vec<&[Value]> = docs.chunks(1700).collect();
     index(&cluster, "parts", &fields, &parts).await;
     let mut queries = Vec::new();
-    for field in ["all", "some", "flat"] {
+    for field in ["all", "some", "flat", "once"] {
         for text in ["red", "cat", "pipe", "red pipe", "the dog of", "blue cat dog"] {
             queries.push(json!({ "match": { field: text } }));
             queries.push(json!({ "match": { field: { "query": text, "operator": "and" } } }));
-            queries.push(json!({ "match_phrase": { field: text } }));
+            if field != "once" {
+                queries.push(json!({ "match_phrase": { field: text } }));
+            }
         }
     }
     let tag = |word: &str| json!({ "term": { "tags": word } });
     queries.push(tag("red"));
+    queries.push(json!({ "term": { "bits": true } }));
     queries.push(json!({ "bool": { "should": [tag("red"), tag("pipe")] } }));
     queries.push(json!({ "bool": { "must": [tag("red"), tag("pipe")] } }));
     queries.push(json!({ "bool": { "should": [tag("green"), { "match": { "all": "pipe" } }] } }));
@@ -282,12 +289,142 @@ async fn no_best_hit_is_skipped() {
     for query in queries {
         // With room for every match nothing can be skipped.
         let body = json!({ "query": query, "size": 6000 });
-        let (mut all, total) = found(&cluster.search("whole", body).await.unwrap());
+        let (all, total) = found(&cluster.search("whole", body).await.unwrap());
         assert_eq!(all.len() as u64, total);
-        all.truncate(10);
         for index in ["whole", "parts"] {
             let body = json!({ "query": query, "size": 10, "track_total_hits": false });
-            assert_eq!(found(&cluster.search(index, body).await.unwrap()).0, all, "{index}: {query}");
+            let best = found(&cluster.search(index, body).await.unwrap()).0;
+            assert_eq!(best.len(), all.len().min(10));
+            // Scores that are added up in another order may differ a little.
+            for (own, first) in best.iter().zip(&all) {
+                let (_, score) = all.iter().find(|(id, _)| *id == own.0).unwrap();
+                for other in [score, &first.1] {
+                    assert!((own.1 - other).abs() <= 1e-5, "{index}: {query}: {own:?} {first:?} {score}");
+                }
+            }
         }
+    }
+}
+
+/// What the index does not hold as a word of its own is counted in all
+/// splits too.
+#[tokio::test(flavor = "multi_thread")]
+async fn shingles_are_counted_in_all_splits() {
+    let docs = by_topic(200);
+    let cluster = TestCluster::new();
+    for (name, parts) in [("whole", vec![&docs[..]]), ("parts", docs.chunks(30).collect())] {
+        let config = json!({ "name": name, "format": 3,
+            "analysis": {
+                "filter": { "pairs": { "type": "shingle", "max_shingle_size": 3 } },
+                "analyzer": { "pairs": { "tokenizer": "standard", "filter": ["lowercase", "pairs"] } },
+            },
+            "mapping": { "properties": { "title": { "type": "text", "analyzer": "pairs" } } },
+        });
+        cluster.create_index(serde_json::from_value::<IndexConfig>(config).unwrap()).await;
+        for docs in parts {
+            cluster.ingest_docs(name, docs).await.unwrap();
+        }
+    }
+    for query in [
+        json!({ "match": { "title": "copper pipe elbow" } }),
+        json!({ "match": { "title": { "query": "brass valve", "operator": "and" } } }),
+        json!({ "match_phrase": { "title": "copper pipe" } }),
+        json!({ "match_phrase": { "title": { "query": "nitrile glove", "slop": 2 } } }),
+    ] {
+        let body = json!({ "query": query, "size": 200 });
+        let expected = found(&cluster.search("whole", body.clone()).await.unwrap());
+        assert!(expected.1 > 3, "{body}");
+        assert_eq!(found(&cluster.search("parts", body.clone()).await.unwrap()), expected, "{body}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn aggregations_choose_words_among_all_splits() {
+    let cluster = TestCluster::new();
+    let doc = |word: &str| json!({ "title": word });
+    index(&cluster, "i", &fields(), &[&[doc("pumd")], &[doc("pumz")]]).await;
+    let first = json!({ "prefix": { "title": { "value": "pum", "rewrite": "top_terms_1" } } });
+    let body = json!({ "size": 0, "aggs": {
+        "one": { "filter": first },
+        "each": { "filters": { "filters": { "first": first, "all": { "match_all": {} } } } },
+        "all": { "global": {}, "aggs": { "one": { "filter": first } } },
+    } });
+    let counts = async || {
+        let aggs = cluster.search("i", body.clone()).await.unwrap().aggregations.unwrap();
+        ["/one/doc_count", "/each/buckets/first/doc_count", "/all/one/doc_count"]
+            .map(|path| aggs.pointer(path).unwrap().as_u64().unwrap())
+    };
+    for _ in 0..2 {
+        assert_eq!(counts().await, [1; 3]);
+    }
+    // Another word is the first now, and what was found before of no use.
+    cluster.ingest_docs("i", &[doc("puma"), doc("puma")]).await.unwrap();
+    for _ in 0..2 {
+        assert_eq!(counts().await, [2; 3]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_asked_beside_a_query_does_not_move_its_scores() {
+    let mut docs = by_topic(90);
+    for (i, doc) in docs.iter_mut().enumerate() {
+        doc["at"] = json!(format!("2026-01-0{}T00:00:00Z", 1 + i / 30));
+    }
+    let mut fields = fields();
+    fields["at"] = json!({ "type": "date" });
+    let config = json!({ "name": "days", "format": 3, "timestamp_field": "at",
+        "mapping": { "properties": fields } });
+    let cluster = TestCluster::new();
+    cluster.create_index(serde_json::from_value::<IndexConfig>(config).unwrap()).await;
+    for docs in docs.chunks(15) {
+        cluster.ingest_docs("days", docs).await.unwrap();
+    }
+    let query = json!({ "bool": {
+        "must": { "match": { "title": "copper pipe" } },
+        "filter": { "range": { "at": { "gte": "2026-01-01", "lt": "2026-01-02" } } },
+    } });
+    let mut body = json!({ "query": query, "size": 30 });
+    let alone = found(&cluster.search("days", body.clone()).await.unwrap());
+    assert!(alone.1 > 3);
+    body["aggs"] = json!({ "all": { "global": {}, "aggs": {
+        "gloves": { "filter": { "match": { "title": { "query": "glov", "fuzziness": 2 } } } },
+    } } });
+    let response = cluster.search("days", body.clone()).await.unwrap();
+    assert_eq!(found(&response), alone);
+    let aggs = response.aggregations.unwrap();
+    assert_eq!(aggs["all"]["doc_count"], 90);
+    assert!(aggs["all"]["gloves"]["doc_count"].as_u64().unwrap() > 5);
+
+    // The same explanation, whether the hits are scored or not.
+    body["aggs"] =
+        json!({ "top": { "top_hits": { "sort": [{ "brand": "asc" }], "explain": true, "size": 3 } } });
+    body["size"] = json!(0);
+    let aggs = cluster.search("days", body).await.unwrap().aggregations.unwrap();
+    for hit in aggs["top"]["hits"]["hits"].as_array().unwrap() {
+        let told = hit["_explanation"]["value"].as_f64().unwrap() as f32;
+        let id = hit["_id"].as_str().unwrap();
+        let (_, score) = alone.0.iter().find(|(own, _)| own == id).unwrap();
+        assert!((told - score).abs() < 1e-5, "{id}: {told} {score}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn groups_are_scored_like_the_hits_they_stand_for() {
+    let docs = by_topic(90);
+    let cluster = TestCluster::new();
+    let (some, others) = docs.split_at(30);
+    index(&cluster, "some", &fields(), &[some]).await;
+    index(&cluster, "others", &fields(), &[others]).await;
+    let body = json!({ "query": { "match": { "title": "copper pipe" } }, "size": 3,
+        "collapse": { "field": "brand", "inner_hits": { "name": "own", "size": 2 } } });
+    let mut request = SearchRequest::from_json(&body).unwrap();
+    let across = ("search_type".to_string(), "dfs_query_then_fetch".to_string());
+    request.apply(&Params::new([across])).unwrap();
+    let hits = cluster.search.search("some,others", &request).await.unwrap().hits;
+    assert!(hits.len() > 1);
+    for hit in hits {
+        let hit = serde_json::to_value(&hit).unwrap();
+        let first = &hit["inner_hits"]["own"]["hits"]["hits"][0];
+        assert_eq!((&first["_id"], &first["_score"]), (&hit["_id"], &hit["_score"]), "{hit}");
     }
 }

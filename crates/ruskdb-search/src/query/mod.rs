@@ -19,8 +19,11 @@ mod phrases;
 mod positions;
 pub(crate) mod ranges;
 pub(crate) mod regexp;
+pub(crate) mod same_word;
 pub(crate) mod scripts;
+pub(crate) mod shingles;
 pub(crate) mod similarity;
+mod steps;
 mod stretches;
 mod term_level;
 mod word_stats;
@@ -35,7 +38,7 @@ use ruskdb_split::{DocMapper, MappedField};
 use serde_json::{Map, Value};
 use tantivy::Term;
 use tantivy::query::{EmptyQuery, Query};
-use tantivy::schema::Field;
+use tantivy::schema::{Field, Schema};
 use tantivy::tokenizer::{TextAnalyzer, TokenizerManager};
 
 pub(crate) use self::constant::narrowed;
@@ -44,6 +47,7 @@ use self::mishap::Mishap;
 pub(crate) use self::options::{Fuzziness, ON_SHARDS, scalar_text};
 use self::options::{Options, illegal, not_yet, token, unfit, unreadable};
 use self::pattern::boosted;
+use self::positions::{PositionalQuery, Shape};
 use crate::scripts::Fields;
 use crate::together::Together;
 
@@ -204,11 +208,17 @@ impl QueryBuilder {
     }
 
     fn field(&self, name: &str) -> Result<(Field, FieldType)> {
-        match self.mapper.field(name) {
+        let keyed = || self.mapper.keyed(name).map(|keyed| (keyed.field.field, keyed.field.field_type));
+        match self.mapper.field(name).or_else(keyed) {
             Some(field) => Ok(field),
             None if NOT_SEARCHED.contains(&name) => Err(not_yet(format!("searching the field [{name}]"))),
             None => Err(Problem::bad(UNMAPPED, format!("no mapping found for field [{name}]")).into()),
         }
+    }
+
+    /// What holds the values of a field, or of a key of a flattened one.
+    fn mapped<'a>(&'a self, name: &'a str) -> Option<&'a MappedField> {
+        self.mapper.mapped(name).or_else(|| self.mapper.keyed(name).map(|keyed| keyed.field))
     }
 
     /// Whether the index knows where in a text field a word stands.
@@ -279,7 +289,7 @@ impl QueryBuilder {
             if pattern.contains('*') {
                 let fields = self.mapper.all().iter().filter(|field| glob_matches(pattern, &field.name));
                 fields.filter(|field| is_searched_by_pattern(field)).for_each(|field| add(&field.name));
-            } else if self.mapper.field(pattern).is_some() {
+            } else if self.mapper.field(pattern).is_some() || self.mapper.keyed(pattern).is_some() {
                 add(pattern);
             }
         }
@@ -370,9 +380,10 @@ impl QueryBuilder {
 
     /// A keyword value as it is indexed.
     fn keyword(&self, name: &str, text: String) -> String {
-        match self.mapper.normalizer(name) {
-            Some(normalizer) => normalizer.normalize(&text),
-            None => text,
+        match (self.mapper.normalizer(name), self.mapper.keyed(name)) {
+            (Some(normalizer), _) => normalizer.normalize(&text),
+            (None, Some(keyed)) => keyed.word(&text),
+            (None, None) => text,
         }
     }
 
@@ -425,7 +436,7 @@ impl QueryBuilder {
                         pieces.len()
                     }
                     Err(_) => 1,
-                    Ok(_) if self.mapper.mapped(name).is_some_and(|field| field.splits_queries) => 2,
+                    Ok(_) if self.mapped(name).is_some_and(|field| field.splits_queries) => 2,
                     Ok(_) => match self.only_term(name, value) {
                         Some(term) if plain => return CountPlan::Term(term),
                         _ => 1,
@@ -455,7 +466,8 @@ impl QueryBuilder {
                     Ok(_) if matches!(self.in_dictionary(name), Ok(true)) => {}
                     Ok(_) => return single_pass,
                 }
-                if values.iter().any(term_level::is_network) {
+                // Which documents have several values is not known of keys.
+                if values.iter().any(term_level::is_network) || self.mapper.keyed(name).is_some() {
                     return single_pass;
                 }
                 let terms = values.iter().filter_map(|v| self.term(name, v).transpose());
@@ -503,6 +515,23 @@ impl QueryBuilder {
     /// on `timestamp_field`, derived from `range` clauses that every hit
     /// must satisfy. Used to skip splits without opening them.
     /// Conservative: when in doubt it returns an unbounded side.
+    /// Whether scores may depend on how common words are. It says so unless
+    /// it is sure.
+    pub(crate) fn weighs_words(&self, dsl: &Value) -> bool {
+        let Ok((kind, body)) = single_entry(dsl, "query") else { return true };
+        let any = |clauses: &str| match body.get(clauses) {
+            None | Some(Value::Null) => false,
+            Some(Value::Array(all)) => all.iter().any(|clause| self.weighs_words(clause)),
+            Some(one) => self.weighs_words(one),
+        };
+        match kind {
+            _ if self.is_old() => true,
+            "match_all" | "match_none" | "constant_score" | "range" | "exists" | "ids" | "terms" => false,
+            "bool" => any("must") || any("should"),
+            _ => true,
+        }
+    }
+
     pub fn time_bounds(&self, dsl: &Value, timestamp_field: &str, now: i128) -> (Option<i64>, Option<i64>) {
         let Ok((kind, body)) = single_entry(dsl, "query") else {
             return (None, None);
@@ -799,6 +828,23 @@ impl Building<'_> {
         let found = self.index.mapper.analyzer(&name);
         found.map(Some).map_err(|_| unfit(format!("[{}] analyzer [{name}] not found", options.clause)))
     }
+}
+
+/// Whether a query is about where words stand.
+pub(crate) fn is_positional(query: &dyn Query) -> bool {
+    query.is::<PositionalQuery<phrases::Phrase>>()
+        || query.is::<PositionalQuery<intervals::Intervals>>()
+        || query.is::<PositionalQuery<shingles::ShingledWord>>()
+}
+
+/// What a query on where words stand asks for, as Lucene writes it.
+pub(crate) fn positions_text(query: &dyn Query, schema: &Schema) -> Option<String> {
+    fn text<S: Shape>(query: &dyn Query, schema: &Schema) -> Option<String> {
+        query.downcast_ref::<PositionalQuery<S>>().map(|query| query.shape().text(schema))
+    }
+    text::<phrases::Phrase>(query, schema)
+        .or_else(|| text::<intervals::Intervals>(query, schema))
+        .or_else(|| text::<shingles::ShingledWord>(query, schema))
 }
 
 fn unknown_clause(name: &str) -> Error {

@@ -15,13 +15,14 @@ use std::sync::Arc;
 use tantivy::fieldnorm::FieldNormReader;
 use tantivy::postings::{Postings, SegmentPostings};
 use tantivy::query::{EmptyScorer, EnableScoring, Explanation, Query, Scorer, Weight};
-use tantivy::schema::{Field, IndexRecordOption};
+use tantivy::schema::{Field, IndexRecordOption, Schema};
 use tantivy::{DocId, DocSet, Score, SegmentReader, TERMINATED, TantivyError, Term};
 
 use super::automaton::Matcher;
 use super::constant::no_match;
 use super::pattern::words;
 use super::similarity::{FieldStats, Similarity, lengths};
+use crate::describe::value_of;
 use crate::fuzzy::Near;
 use crate::phrase::catch_up;
 use crate::together::{Choice, Segments, Together};
@@ -48,6 +49,15 @@ pub(super) enum Wanted {
     },
 }
 
+/// One end of a range, and the bracket it has.
+fn end<'a>(bound: &'a Bound<String>, brackets: [&'a str; 2]) -> (&'a str, &'a str) {
+    match bound {
+        Bound::Included(word) => (word, brackets[0]),
+        Bound::Excluded(word) => (word, brackets[1]),
+        Bound::Unbounded => ("*", brackets[0]),
+    }
+}
+
 /// What to do about more words than there may be.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum TooMany {
@@ -56,6 +66,31 @@ pub(super) enum TooMany {
 }
 
 impl Wanted {
+    /// The words or the pattern, as Lucene writes them.
+    pub fn text(&self) -> String {
+        match self {
+            Self::These(terms) if terms.len() == 1 => value_of(&terms[0]),
+            Self::These(terms) => {
+                let words: Vec<String> = terms.iter().map(value_of).collect();
+                format!("({})", words.join(" "))
+            }
+            Self::Like { matcher, .. } => matcher.text.clone(),
+            Self::Near(near) => value_of(&near.term) + if near.reach.prefix { "*" } else { "~" },
+            Self::Between { lower, upper, .. } => {
+                let (from, open) = end(lower, ["[", "{"]);
+                let (to, close) = end(upper, ["]", "}"]);
+                format!("{open}{from} TO {to}{close}")
+            }
+        }
+    }
+
+    /// Shows the words, if no pattern stands for them.
+    pub fn typed<'a>(&'a self, visitor: &mut dyn FnMut(&'a Term, bool)) {
+        if let Self::These(terms) = self {
+            terms.iter().for_each(|term| visitor(term, true));
+        }
+    }
+
     /// The words there are.
     pub fn resolve(&self, segments: &Segments<'_>) -> tantivy::Result<Self> {
         let (mut found, most, too_many): (Vec<Term>, usize, TooMany) = match self {
@@ -244,6 +279,11 @@ pub(super) trait Pattern: Send + 'static {
     /// How often and how closely the words stand as asked in the document
     /// it is at. Zero if they never do.
     fn frequency(&mut self) -> Score;
+
+    /// Whether they ever do, which may be quicker to say.
+    fn matches(&mut self) -> bool {
+        self.frequency() > 0.0
+    }
 }
 
 /// What words are looked for and how they have to stand.
@@ -258,8 +298,14 @@ pub(super) trait Shape: Debug + Clone + Send + Sync + 'static {
     /// Whether there are patterns in it.
     fn is_open(&self) -> bool;
 
+    /// What it asks for, as Lucene writes it.
+    fn text(&self, schema: &Schema) -> String;
+
     /// The words of a resolved shape, each as often as it counts.
     fn terms(&self) -> Vec<Term>;
+
+    /// Shows the words that were asked for as they are.
+    fn typed<'a>(&'a self, visitor: &mut dyn FnMut(&'a Term, bool));
 
     fn open(&self, segment: &SegmentReader) -> tantivy::Result<Box<dyn Pattern>>;
 }
@@ -275,6 +321,10 @@ impl<S: Shape> PositionalQuery<S> {
         // Where every word is known there is nothing to choose.
         let resolved = if shape.is_open() { splits.choice() } else { Choice::default() };
         Box::new(Self { shape, resolved })
+    }
+
+    pub fn shape(&self) -> &S {
+        &self.shape
     }
 }
 
@@ -305,6 +355,10 @@ impl<S: Shape> Query for PositionalQuery<S> {
             }
         };
         Ok(Box::new(PositionalWeight { shape, rank }))
+    }
+
+    fn query_terms<'a>(&'a self, visitor: &mut dyn FnMut(&'a Term, bool)) {
+        self.shape.typed(visitor);
     }
 }
 
@@ -400,7 +454,10 @@ impl PositionalScorer {
     /// Goes on to a document that does match, unless this one does.
     fn settle(&mut self) -> DocId {
         while self.doc != TERMINATED {
-            self.frequency = self.pattern.frequency();
+            self.frequency = match self.ranked {
+                Ranked::Same(_) => f32::from(self.pattern.matches()),
+                _ => self.pattern.frequency(),
+            };
             if self.frequency > 0.0 {
                 break;
             }

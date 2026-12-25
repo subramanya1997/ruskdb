@@ -1,6 +1,6 @@
 //! Searching the splits of one index.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use tantivy::DocAddress;
 use tantivy::query::{BoostQuery, Query};
 
+use super::everywhere::Everywhere;
 use super::failures::Stop;
 use super::finish::limit_total;
 use super::vocabulary::TermsFromDictionary;
@@ -32,7 +33,7 @@ use crate::rescore::{self, Pass, Scoring};
 use crate::response::{SearchResponse, SearchStats};
 use crate::restrict::{IdHashes, Share, ShareBy};
 use crate::suggesters::Suggested;
-use crate::together::{Split, Together};
+use crate::together::Together;
 use crate::top::{self, Candidate};
 use crate::turn;
 
@@ -134,7 +135,7 @@ fn share(slice: &Slice, mapper: &DocMapper, hashes: &IdHashes) -> Result<Option<
         Some("_id") => return Ok(Some(share(ShareBy::Id(hashes.clone())))),
         Some(field) => field,
     };
-    match mapper.mapped(field) {
+    match mapper.holder(field).map(|(field, _)| field) {
         None => Err(illegal(format!("field {field} not found"))),
         Some(mapped) if mapped.fast && Held::of(mapped.kind).is_some_and(Held::is_number) => {
             Ok(Some(share(ShareBy::Column(field.to_string()))))
@@ -194,7 +195,7 @@ struct Plan {
 
 /// A search that finds only what an alias lets through. Scores stay the
 /// same.
-fn filtered(request: &SearchRequest, filter: &Value) -> SearchRequest {
+pub(super) fn filtered(request: &SearchRequest, filter: &Value) -> SearchRequest {
     let query = request.query.clone().unwrap_or_else(|| json!({ "match_all": {} }));
     let query = json!({ "bool": { "must": [query], "filter": [filter] } });
     SearchRequest { query: Some(query), ..request.clone() }
@@ -214,6 +215,8 @@ struct Job<'a> {
     after: Option<&'a [SortValue]>,
     only_index: bool,
     occasion: &'a Occasion,
+    /// The same for aggregations.
+    beside: &'a Occasion,
 }
 
 /// All that depends on a mapping and not yet on a split.
@@ -262,7 +265,7 @@ impl Job<'_> {
         let aggs = match self.aggs {
             Some(aggs) => {
                 let (number, filter) = (self.number as u64, self.filter);
-                let binding = aggs::Binding { index, number, ctx, filter, occasion };
+                let binding = aggs::Binding { index, number, ctx, filter, occasion: self.beside };
                 Some(Arc::new(aggs.bind(&binding, self.only_index)?))
             }
             None => None,
@@ -329,12 +332,13 @@ impl SearchService {
         let _turn = self.inner.slow_builds.acquire().await.map_err(Error::internal)?;
         let Job { number, only_index, .. } = job;
         let (ctx, asked, request) = (job.ctx.clone(), job.asked.clone(), job.request.clone());
-        let (filter, aggs, occasion) = (job.filter.cloned(), job.aggs.cloned(), job.occasion.clone());
+        let (filter, aggs) = (job.filter.cloned(), job.aggs.cloned());
+        let (occasion, beside) = (job.occasion.clone(), job.beside.clone());
         let after = job.after.map(<[SortValue]>::to_vec);
         let prepared = tokio::task::spawn_blocking(move || {
-            let (ctx, asked, request, occasion) = (&ctx, &asked, &request, &occasion);
+            let (ctx, asked, request, occasion, beside) = (&ctx, &asked, &request, &occasion, &beside);
             let (filter, aggs, after) = (filter.as_ref(), aggs.as_ref(), after.as_deref());
-            Job { ctx, number, asked, request, filter, aggs, after, only_index, occasion }.prepare()
+            Job { ctx, number, asked, request, filter, aggs, after, only_index, occasion, beside }.prepare()
         });
         prepared.await.map_err(join_err)?
     }
@@ -370,9 +374,24 @@ impl SearchService {
         let scripts = self.scripts_if(may_call).await?;
         let together = Arc::<Together>::default();
         let occasion = Occasion { now, scripts, mishap: mishap.clone(), together: together.clone() };
-        let (filter, only_index) = (part.filter.as_deref(), shortcuts);
-        let occasion = &occasion;
-        let job = Job { ctx: &ctx, number, asked, request, filter, aggs, after, only_index, occasion };
+        // Aggregations may look at splits that the query finds nothing in,
+        // and that have no say in what it finds and how it scores.
+        let beside = match aggs {
+            Some(aggs) if aggs.needs_all_splits => Occasion { together: Arc::default(), ..occasion.clone() },
+            _ => occasion.clone(),
+        };
+        let job = Job {
+            ctx: &ctx,
+            number,
+            asked,
+            request,
+            filter: part.filter.as_deref(),
+            aggs,
+            after,
+            only_index: shortcuts,
+            occasion: &occasion,
+            beside: &beside,
+        };
         let Prepared { plan, fetcher, sections, aggs } = self.prepare(job).await?;
         let mut profile = request.profile.then(|| {
             let schema = ctx.builder.mapper().schema();
@@ -470,7 +489,7 @@ impl SearchService {
         let limits = Limits { places: by_place.map(|slice| places(slice, end)), ..limits };
         splits.retain(|Placed { split, .. }| needs_all || overlaps(split.time_range, bounds));
         // A slice is a part of the same search, with the same scores.
-        let whole = splits.clone();
+        let everyone = splits.clone();
         if let Some(slice) = &limits.places {
             splits.retain(|Placed { places, .. }| slice.start < places.end && places.start < slice.end);
         }
@@ -493,7 +512,12 @@ impl SearchService {
         let only_split = splits.len() == 1;
         let whole_aggs: Option<String> = match (&request.aggs, &aggs) {
             (Some(json), Some(aggs))
-                if everything && top_k == 0 && limits.is_none() && !aggs.request.is_fleeting =>
+                if everything
+                    && top_k == 0
+                    && limits.is_none()
+                    && !aggs.request.is_fleeting
+                    // Which words count may change with the other splits.
+                    && !beside.together.is_needed() =>
             {
                 Some(format!("{json}{}{}", aggs.reading(), shortcuts && only_split))
             }
@@ -519,12 +543,14 @@ impl SearchService {
             _ => None,
         };
         let first_come = known_total.is_some() && whole_order(&ranking) && collapse.is_none();
-        let scored = (top_k > 0 && ranking.scores() && !(everything && ranking.keys.is_empty()))
+        let weighs_words = request.query.as_ref().is_some_and(|dsl| ctx.builder.weighs_words(dsl));
+        let wants_scores = (top_k > 0 && ranking.scores())
             || limits.min_score.is_some()
-            || !passes.is_empty()
-            || asked.explain
-            || asked.named_scores
             || aggs.as_ref().is_some_and(|aggs| aggs.needs_scores());
+        let explains = asked.explain
+            || asked.named_scores
+            || aggs.iter().flat_map(|aggs| aggs.request.sections()).any(|(_, section)| section.explain);
+        let scored = (weighs_words && wants_scores) || !passes.is_empty() || explains;
         let search = Arc::new(SplitSearch {
             service: self.clone(),
             index: index.to_string(),
@@ -534,6 +560,7 @@ impl SearchService {
             whole_aggs,
             opened: AtomicUsize::new(0),
             together: together.clone(),
+            scored,
             request: LeafRequest {
                 query,
                 hits_query,
@@ -550,14 +577,14 @@ impl SearchService {
                 floor: Default::default(),
             },
         });
-        if together.is_needed() || (scored && (whole.len() > 1 || everywhere.is_some())) {
-            let opening = Instant::now();
-            search.open_together(whole, everywhere.map(|all| (number, all))).await?;
-            if let Some(profile) = &mut profile {
-                profile.times.opening += opening.elapsed();
-            }
+        let opening = Instant::now();
+        let late = search.open_together(everyone, bounds, scored, (number, everywhere), &beside).await?;
+        if let Some(profile) = &mut profile {
+            profile.times.opening += opening.elapsed();
         }
-        let leaves: Vec<Leaf> = match time_sorted {
+        let (late, splits): (Vec<Placed>, Vec<Placed>) =
+            splits.into_iter().partition(|placed| late.contains(&placed.number));
+        let mut leaves: Vec<Leaf> = match time_sorted {
             Some(order) => order.search(&search, splits, top_k).await?,
             None if request.terminate_after.is_some() => search_first(&search, splits).await?,
             None if first_come => search_in_place(&search, splits, top_k).await?,
@@ -569,6 +596,7 @@ impl SearchService {
                     .await?
             }
         };
+        leaves.extend(late.into_iter().map(|placed| Leaf::late(placed.number)));
         found.timed_out = mishap.found_what_there_is().map_err(Stop::Index)?;
         stats.splits_searched = leaves.iter().filter(|leaf| leaf.found.is_some()).count();
         stats.splits_pruned = stats.splits_total - leaves.len();
@@ -661,6 +689,19 @@ struct Leaf {
     times: Times,
 }
 
+impl Leaf {
+    fn late(number: usize) -> Self {
+        Self { number, found: None, times: Times::default() }
+    }
+}
+
+/// Until when splits may be opened, so that there is time left to search
+/// them.
+pub(super) fn half_way(deadline: Option<Instant>) -> Option<Instant> {
+    let now = Instant::now();
+    deadline.map(|deadline| now + deadline.saturating_duration_since(now) / 2)
+}
+
 /// A search as it is run on every split of an index.
 struct SplitSearch {
     service: SearchService,
@@ -671,6 +712,8 @@ struct SplitSearch {
     whole_aggs: Option<String>,
     opened: AtomicUsize,
     together: Arc<Together>,
+    /// Whether scores go by how common words are.
+    scored: bool,
     request: LeafRequest,
 }
 
@@ -679,49 +722,77 @@ impl SplitSearch {
         self.mishap.is_set() || self.deadline.is_some_and(|deadline| Instant::now() >= deadline)
     }
 
-    /// Opens all splits and makes them known to each other. With `everywhere`
-    /// scores go by those of every index, of which this is the one with the
-    /// given number.
+    /// Opens splits and makes them known to each other, if a search has to
+    /// know: those within the time `bounds` of the query for what it finds and
+    /// how it scores, and all for aggregations. With `everywhere` scores go
+    /// by the splits of every index, of which this is the one with the given
+    /// number. Returns the numbers of those for which there was no time.
     async fn open_together(
         self: &Arc<Self>,
         splits: Vec<Placed>,
-        everywhere: Option<(usize, &[Vec<Arc<Split>>])>,
-    ) -> Result<()> {
+        bounds: (Option<i64>, Option<i64>),
+        scored: bool,
+        (number, everywhere): (usize, Option<&Everywhere<'_>>),
+        beside: &Occasion,
+    ) -> Result<HashSet<usize>> {
         let inner = &self.service.inner;
-        let opening = splits.into_iter().map(|placed| self.clone().open(placed));
-        let open: Vec<Option<OpenSplit>> = futures::stream::iter(opening)
+        let everywhere = everywhere.filter(|_| scored);
+        let is_part = |placed: &Placed| overlaps(placed.split.time_range, bounds);
+        let several = splits.iter().filter(|placed| is_part(placed)).nth(1).is_some();
+        let for_query = self.together.is_needed() || everywhere.is_some() || (scored && several);
+        let for_aggs = !Arc::ptr_eq(&self.together, &beside.together) && beside.together.is_needed();
+        if !for_query && !for_aggs {
+            return Ok(HashSet::new());
+        }
+        let until = half_way(self.deadline);
+        let wanted = splits.into_iter().filter(|placed| for_aggs || is_part(placed));
+        let opening = wanted.map(|placed| {
+            let (number, is_part) = (placed.number, is_part(&placed));
+            async move { Ok::<_, Error>((number, is_part, self.clone().open(placed, until).await?)) }
+        });
+        let open: Vec<(usize, bool, Option<OpenSplit>)> = futures::stream::iter(opening.collect::<Vec<_>>())
             .buffered(inner.config.split_concurrency.max(1))
             .try_collect()
             .await?;
-        // Without the time to open them all there is none to search them.
-        let Some(open) = open.into_iter().collect::<Option<Vec<OpenSplit>>>() else { return Ok(()) };
-        let is_local = open.iter().all(|open| open.directory.is_local());
+        let late = open.iter().filter(|(_, _, open)| open.is_none()).map(|(number, ..)| *number).collect();
+        let open: Vec<(bool, OpenSplit)> =
+            open.into_iter().filter_map(|(_, is_part, open)| Some((is_part, open?))).collect();
+        let is_local = open.iter().all(|(_, open)| open.directory.is_local());
         let pool = if is_local { &inner.pool } else { &inner.io_pool };
-        let mut splits: Vec<Arc<Split>> = open.iter().map(|open| open.stats.split().clone()).collect();
-        let mut others = Vec::new();
-        if let Some((own, all)) = everywhere {
-            // All of its own, as the other indexes know nothing of pruning.
-            if !all[own].is_empty() {
-                splits.clone_from(&all[own]);
-            }
-            others
-                .extend(all.iter().enumerate().filter(|(at, _)| *at != own).flat_map(|(_, all)| all.clone()));
+        let split = |open: &OpenSplit| open.stats.split().clone();
+        if for_query {
+            let own = open.iter().filter(|(is_part, _)| *is_part).map(|(_, open)| split(open)).collect();
+            let (own, others) = match everywhere {
+                Some(all) => all.splits(&self.service, number, &self.opened).await?,
+                None => (own, Vec::new()),
+            };
+            self.together.open(own, others, pool.clone(), self.mishap.clone());
         }
-        self.together.open(splits, others, pool.clone());
-        Ok(())
+        if for_aggs {
+            let all = open.iter().map(|(_, open)| split(open)).collect();
+            beside.together.open(all, Vec::new(), pool.clone(), self.mishap.clone());
+        }
+        Ok(late)
     }
 
     /// An open split with what the query needs from it at hand, unless it is
     /// too late.
-    async fn open(self: Arc<Self>, placed: Placed) -> Result<Option<OpenSplit>> {
-        if self.is_late() {
+    async fn open(self: Arc<Self>, placed: Placed, until: Option<Instant>) -> Result<Option<OpenSplit>> {
+        if self.is_late() || until.is_some_and(|until| Instant::now() >= until) {
             return Ok(None);
         }
         let schema = self.ctx.builder.mapper().schema();
         let open = self.service.reader(&self.index, &placed.split, schema, &self.opened).await?;
         if !open.directory.is_local() {
             let (search, blocking) = (self.clone(), open.clone());
-            self.service.compute(move || search.warm_up(&blocking, &placed.split.id)).await?;
+            let read = move || {
+                search.warm_up(&blocking, &placed.split.id);
+                if search.scored {
+                    blocking.stats.split().read_statistics(&*search.request.query).map_err(leaf::err)?;
+                }
+                Ok::<_, Error>(())
+            };
+            self.service.compute(read).await??;
         }
         Ok(Some(open))
     }
@@ -751,7 +822,7 @@ impl SplitSearch {
     async fn run_first(self: Arc<Self>, placed: Placed, first: Option<u64>) -> Result<Leaf> {
         let Placed { number, split, places } = placed;
         if self.is_late() {
-            return Ok(Leaf { number, found: None, times: Times::default() });
+            return Ok(Leaf::late(number));
         }
         let started = Instant::now();
         let inner = self.service.inner.clone();
@@ -953,7 +1024,7 @@ async fn search_in_place(
 
 /// Whether a split with `range` could hold documents within `bounds`. A split
 /// with no recorded range is never pruned.
-fn overlaps(range: Option<(i64, i64)>, bounds: (Option<i64>, Option<i64>)) -> bool {
+pub(super) fn overlaps(range: Option<(i64, i64)>, bounds: (Option<i64>, Option<i64>)) -> bool {
     let Some((min, max)) = range else { return true };
     bounds.0.is_none_or(|lo| max >= lo) && bounds.1.is_none_or(|hi| min <= hi)
 }

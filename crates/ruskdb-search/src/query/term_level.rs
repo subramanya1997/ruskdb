@@ -3,7 +3,7 @@
 use std::ops::{Bound, RangeBounds};
 
 use ruskdb_common::{Error, FieldType, Kind, Part, Problem, Result};
-use ruskdb_split::{ID_FIELD, Scalar, ip_text, parse_ip};
+use ruskdb_split::{ID_FIELD, Scalar, ip_text, parse_ip, value_range};
 use serde_json::{Map, Value};
 use tantivy::query::{
     AllQuery, BooleanQuery, EmptyQuery, ExistsQuery, InvertedIndexRangeQuery, Query, RangeQuery, TermSetQuery,
@@ -12,7 +12,7 @@ use tantivy::schema::{Field, IndexRecordOption};
 use tantivy::{DateTime, Term};
 
 use super::automaton::{
-    DEFAULT_STATES, Effort, MOST_STATES, Matcher, TooComplex, any_case, prefix, states_of, wildcard,
+    self, DEFAULT_STATES, Effort, MOST_STATES, Matcher, TooComplex, any_case, prefix, states_of, wildcard,
 };
 use super::constant::ConstantQuery;
 use super::options::{
@@ -85,7 +85,7 @@ impl QueryBuilder {
     /// Whether the values of a field can be looked up. If not, they are found
     /// by going through the column, or not at all, which is an error.
     pub(super) fn in_dictionary(&self, name: &str) -> Result<bool> {
-        let Some(mapped) = self.mapper.mapped(name) else { return Ok(true) };
+        let Some(mapped) = self.mapped(name) else { return Ok(true) };
         if !mapped.indexed && !mapped.fast {
             return Err(failed_to_create(format!(
                 "Cannot search on field [{name}] since it is not indexed nor has doc values."
@@ -98,10 +98,8 @@ impl QueryBuilder {
     /// Whether finding a value in this field says anything about how good a
     /// match is. It does for words and flags, not for numbers.
     fn is_weighed(&self, name: &str) -> bool {
-        let weighed = matches!(
-            self.mapper.field(name),
-            Some((_, FieldType::Text | FieldType::Keyword | FieldType::Boolean))
-        );
+        let weighed =
+            matches!(self.field(name), Ok((_, FieldType::Text | FieldType::Keyword | FieldType::Boolean)));
         self.is_old() || (weighed && name != ID_FIELD && self.is_scored(name))
     }
 
@@ -115,6 +113,13 @@ impl QueryBuilder {
     pub(super) fn exists(&self, name: &str) -> Result<Box<dyn Query>> {
         if name == ID_FIELD {
             return Ok(Box::new(AllQuery));
+        }
+        if let Some(keyed) = self.mapper.keyed(name) {
+            self.in_dictionary(name)?;
+            let (first, after) = value_range(keyed.key);
+            let term = |text: &str| Term::from_field_text(keyed.field.field, text);
+            let any = RangeQuery::new(Bound::Included(term(&first)), Bound::Excluded(term(&after)));
+            return Ok(self.unweighed(Box::new(any)));
         }
         let mut each: Vec<Box<dyn Query>> = Vec::new();
         if super::NOT_SEARCHED.contains(&name) {
@@ -231,13 +236,15 @@ impl Building<'_> {
         }
         let text = scalar_text(value)?;
         self.whole_words(name, "term")?;
-        let matcher = self.compile(states_of(&text), |effort| any_case(&text, effort))?;
+        let key = self.index.mapper.keyed(name).map(|keyed| keyed.word("")).unwrap_or_default();
+        let states = states_of(&text).saturating_add(states_of(&key));
+        let matcher = self.compile(states, |effort| any_case(&key, &text, false, effort))?;
         self.by_pattern(name, field, matcher, Rewrite::Constant)
     }
 
     /// The type of a field as its mapping has it.
     pub(super) fn type_name(&self, name: &str) -> &'static str {
-        self.index.mapper.mapped(name).map_or("keyword", |mapped| mapped.reading().kind.name())
+        self.index.mapped(name).map_or("keyword", |mapped| mapped.reading().kind.name())
     }
 
     /// Values from `lower` to `upper`, on a field that holds no dates.
@@ -263,9 +270,16 @@ impl Building<'_> {
                 [false, true].into_iter().filter(|flag| within.contains(flag)).map(Value::Bool).collect();
             return self.any_of(name, &values);
         }
+        let ends = self.index.mapper.keyed(name).map(|keyed| value_range(keyed.key));
         let bound = |bound: Bound<&Value>, is_upper: bool| -> Result<Option<Bound<Term>>> {
             let (value, inclusive) = match bound {
-                Bound::Unbounded => return Ok(Some(Bound::Unbounded)),
+                Bound::Unbounded => {
+                    return Ok(Some(match &ends {
+                        None => Bound::Unbounded,
+                        Some((_, after)) if is_upper => Bound::Excluded(Term::from_field_text(field, after)),
+                        Some((first, _)) => Bound::Included(Term::from_field_text(field, first)),
+                    }));
+                }
                 Bound::Included(value) => (value, true),
                 Bound::Excluded(value) => (value, false),
             };
@@ -513,7 +527,12 @@ impl Building<'_> {
         rewrite: Rewrite,
     ) -> Result<Box<dyn Query>> {
         let field = self.index.field(name)?.0;
-        let matcher = self.compile(states_of(text), |effort| prefix(text, any_case, effort))?;
+        let key = self.index.mapper.keyed(name).map(|keyed| keyed.word("")).unwrap_or_default();
+        let matcher = self.compile(states_of(text), |effort| match text.strip_prefix(&key) {
+            // The case of the key counts all the same.
+            Some(value) if any_case => automaton::any_case(&key, value, true, effort),
+            _ => prefix(text, false, effort),
+        })?;
         self.by_pattern(name, field, matcher, rewrite)
     }
 

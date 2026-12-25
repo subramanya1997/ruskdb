@@ -21,10 +21,14 @@ use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use ruskdb_common::Result;
 use tantivy::query::{Bm25StatisticsProvider, EnableScoring, Query, Weight};
 use tantivy::schema::Field;
-use tantivy::{DocAddress, DocId, Score, SegmentReader, Term};
+use tantivy::{DocAddress, DocId, Score, Searcher, SegmentReader, Term};
 
 use crate::leaf::{SplitStats, err, for_all};
-use crate::query::similarity::FieldStats;
+use crate::phrase::PrunedPhraseQuery;
+use crate::query::constant::ConstantQuery;
+use crate::query::is_positional;
+use crate::query::similarity::{FieldQuery, FieldStats};
+use crate::term::CachedTermQuery;
 
 /// What rounding may add to a sum of scores that are added in another order.
 const ROUNDING: Score = 1.0 - 1e-5;
@@ -62,6 +66,7 @@ pub(crate) fn best(
     floor: Option<&Floor>,
 ) -> Result<Vec<(Score, DocAddress)>> {
     let searcher = split.searcher();
+    let is_exact = compares_documents(query, searcher);
     let noting = Noting { split, fields: RefCell::default() };
     let scoring = EnableScoring::enabled_from_statistics_provider(&noting, searcher);
     let weight = query.weight(scoring).map_err(err)?;
@@ -70,11 +75,24 @@ pub(crate) fn best(
     let averages = fields.map(average).collect::<tantivy::Result<Vec<_>>>().map_err(err)?;
     let segments: Vec<(u32, &SegmentReader)> = (0..).zip(searcher.segment_readers()).collect();
     let found = for_all(pool, &segments, |(number, segment)| {
-        let hits = best_of(&*weight, segment, k, slack(segment, &averages)?, floor);
+        let slack = if is_exact { 1.0 } else { slack(segment, &averages)? };
+        let hits = best_of(&*weight, segment, k, slack, floor);
         let hits = hits.map_err(err)?.into_iter();
         Ok(hits.map(|hit| (hit.score, DocAddress::new(*number, hit.doc))).collect::<Vec<_>>())
     })?;
     Ok(found.into_iter().flatten().collect())
+}
+
+/// Whether the best matches of a query are found by what single documents can
+/// score at most, and not by what is known of blocks of them.
+fn compares_documents(query: &dyn Query, searcher: &Searcher) -> bool {
+    if let Some(query) = query.downcast_ref::<FieldQuery>() {
+        return compares_documents(query.inner(), searcher);
+    }
+    if let Some(query) = query.downcast_ref::<CachedTermQuery>() {
+        return !query.skips(searcher);
+    }
+    query.is::<PrunedPhraseQuery>() || query.is::<ConstantQuery>() || is_positional(query)
 }
 
 /// Remembers the fields whose lengths have a part in the scores.

@@ -15,17 +15,19 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 use parking_lot::{Mutex, RwLock};
 use rayon::prelude::*;
 use ruskdb_common::Result;
 use ruskdb_split::TokenCounts;
-use tantivy::query::Bm25StatisticsProvider;
-use tantivy::schema::Field;
+use tantivy::query::{Bm25StatisticsProvider, Query};
+use tantivy::schema::{Field, Schema};
 use tantivy::{Searcher, SegmentReader, Term};
 
 use crate::fetch::SystemColumns;
-use crate::query::similarity::documents_with;
+use crate::query::mishap::Mishap;
+use crate::query::similarity::{FieldStats, documents_with};
 
 /// Term statistics remembered per term.
 const MAX_CACHED_TERMS: usize = 100_000;
@@ -68,6 +70,30 @@ impl Split {
         }
         let columns = SystemColumns::open(self.searcher.segment_readers())?;
         Ok(self.system.get_or_init(|| columns))
+    }
+
+    /// How many documents have a field, as indexes that score together count
+    /// them. Those of older formats do not know better than all of them.
+    fn documents_with(&self, field: Field) -> tantivy::Result<u64> {
+        let schema = self.searcher.schema();
+        match self.names {
+            Some(names) => self.doc_freq(&Term::from_field_text(names, schema.get_field_name(field))),
+            None if schema.get_field_entry(field).is_fast() => documents_with(&self.searcher, field),
+            None => self.total_num_docs(),
+        }
+    }
+
+    /// Reads what the scores of a query go by, so that it is known.
+    pub fn read_statistics(&self, query: &dyn Query) -> tantivy::Result<()> {
+        let mut terms = Vec::new();
+        query.query_terms(&mut |term, _| terms.push(term));
+        let mut fields: Vec<Field> = terms.iter().map(|term| term.field()).collect();
+        fields.sort_unstable();
+        fields.dedup();
+        for field in fields {
+            FieldStats::new(&self.searcher, self, field)?;
+        }
+        terms.into_iter().try_for_each(|term| self.doc_freq(term).map(|_| ()))
     }
 
     /// The field with a column that `term` is the name of. Documents do not
@@ -129,18 +155,16 @@ pub(crate) struct Together {
 }
 
 struct Open {
-    splits: Vec<Arc<Split>>,
-    /// Those of other indexes whose words count as well.
-    others: Vec<Arc<Split>>,
-    /// For looking into many segments at a time.
-    pool: Arc<rayon::ThreadPool>,
-    doc_freqs: RwLock<HashMap<Term, u64>>,
-    tokens: RwLock<HashMap<Field, u64>>,
+    /// The splits of the index itself.
+    own: Sum,
+    /// The same with those of other indexes whose words count as well.
+    all: Option<Sum>,
+    mishap: Mishap,
 }
 
 impl fmt::Debug for Together {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} splits", self.open.get().map_or(0, |open| open.splits.len()))
+        write!(f, "{} splits", self.open.get().map_or(0, |open| open.own.splits.len()))
     }
 }
 
@@ -159,66 +183,101 @@ impl Together {
     }
 
     /// Makes the splits known to each other, before any of them is searched.
-    pub fn open(&self, splits: Vec<Arc<Split>>, others: Vec<Arc<Split>>, pool: Arc<rayon::ThreadPool>) {
-        let (doc_freqs, tokens) = Default::default();
+    /// Scores go by those of other indexes too if there are any. Whatever
+    /// takes long ends when `mishap` says so.
+    pub fn open(
+        &self,
+        splits: Vec<Arc<Split>>,
+        others: Vec<Arc<Split>>,
+        pool: Arc<rayon::ThreadPool>,
+        mishap: Mishap,
+    ) {
+        let all = (!others.is_empty()).then(|| Sum::of(splits.clone(), others, pool.clone()));
         // Opening them twice comes to the same.
-        let _ = self.open.set(Open { splits, others, pool, doc_freqs, tokens });
+        let _ = self.open.set(Open { own: Sum::of(splits, Vec::new(), pool), all, mishap });
     }
 
     /// What scores in the split of `searcher` go by.
     pub fn statistics<'a>(&'a self, searcher: &'a Searcher) -> &'a dyn Bm25StatisticsProvider {
-        match self.open.get() {
-            Some(open) => open,
-            None => searcher,
-        }
+        self.known().unwrap_or(searcher)
     }
 
     /// The same, where they are known to be open.
     pub fn known(&self) -> Option<&dyn Bm25StatisticsProvider> {
-        self.open.get().map(|open| open as &dyn Bm25StatisticsProvider)
+        self.open.get().map(|open| open.all.as_ref().unwrap_or(&open.own) as &dyn Bm25StatisticsProvider)
     }
 
     /// Something to be worked out from the words of all splits.
     pub fn choice<T>(self: &Arc<Self>) -> Choice<T> {
         self.need();
+        self.for_scores()
+    }
+
+    /// The same for what only has a part in scores, for which the splits are
+    /// opened together anyway.
+    pub fn for_scores<T>(self: &Arc<Self>) -> Choice<T> {
         Choice { together: self.clone(), made: Arc::default() }
     }
 }
 
-impl Open {
-    /// The sum over all splits, of which those of another index are asked
-    /// about their field of the same name and kind.
-    fn sum(
+/// Statistics of several splits, added up.
+struct Sum {
+    splits: Vec<Arc<Split>>,
+    /// Those of other indexes.
+    others: Vec<Arc<Split>>,
+    /// For looking into many segments at a time.
+    pool: Arc<rayon::ThreadPool>,
+    doc_freqs: RwLock<HashMap<Term, u64>>,
+    tokens: RwLock<HashMap<Field, u64>>,
+}
+
+impl Sum {
+    fn of(splits: Vec<Arc<Split>>, others: Vec<Arc<Split>>, pool: Arc<rayon::ThreadPool>) -> Self {
+        Self { splits, others, pool, doc_freqs: Default::default(), tokens: Default::default() }
+    }
+
+    fn schema(&self) -> Option<Schema> {
+        self.splits.first().map(|split| split.searcher.schema().clone())
+    }
+
+    /// The field of another index with the same name and the same kind of
+    /// words as this one.
+    fn like(&self, field: Field, other: &Split) -> Option<Field> {
+        let (own, schema) = (self.schema()?, other.searcher.schema());
+        let entry = own.get_field_entry(field);
+        let field = schema.get_field(entry.name()).ok()?;
+        let theirs = schema.get_field_entry(field);
+        let same = theirs.field_type().value_type() == entry.field_type().value_type();
+        (theirs.is_indexed() && same).then_some(field)
+    }
+
+    /// Adds up what `own` says of each split of the index and `theirs` of
+    /// each of another. Mostly they know, but it may have to be read from a
+    /// bucket.
+    fn add(
         &self,
-        field: Field,
-        count: &dyn Fn(&Split, Field) -> tantivy::Result<u64>,
+        own: impl Fn(&Split) -> tantivy::Result<u64> + Sync,
+        theirs: impl Fn(&Split) -> tantivy::Result<u64> + Sync,
     ) -> tantivy::Result<u64> {
-        let mut sum = 0;
-        for split in &self.splits {
-            sum += count(split, field)?;
+        if self.others.is_empty() {
+            return self.splits.iter().map(|split| own(split)).sum();
         }
-        let Some(first) = self.splits.first() else { return Ok(sum) };
-        let entry = first.searcher.schema().get_field_entry(field);
-        for split in &self.others {
-            let schema = split.searcher.schema();
-            if let Ok(field) = schema.get_field(entry.name())
-                && let theirs = schema.get_field_entry(field)
-                && theirs.is_indexed()
-                && theirs.field_type().value_type() == entry.field_type().value_type()
-            {
-                sum += count(split, field)?;
-            }
-        }
-        Ok(sum)
+        self.pool.install(|| {
+            let own = self.splits.par_iter().map(|split| own(split));
+            own.chain(self.others.par_iter().map(|split| theirs(split))).try_reduce(|| 0, |a, b| Ok(a + b))
+        })
     }
 }
 
-impl Bm25StatisticsProvider for Open {
+impl Bm25StatisticsProvider for Sum {
     fn total_num_tokens(&self, field: Field) -> tantivy::Result<u64> {
         if let Some(tokens) = self.tokens.read().get(&field) {
             return Ok(*tokens);
         }
-        let tokens = self.sum(field, &|split, field| split.total_num_tokens(field))?;
+        let tokens = self.add(
+            |split| split.total_num_tokens(field),
+            |other| self.like(field, other).map_or(Ok(0), |field| other.total_num_tokens(field)),
+        )?;
         self.tokens.write().insert(field, tokens);
         Ok(tokens)
     }
@@ -231,14 +290,22 @@ impl Bm25StatisticsProvider for Open {
         if let Some(doc_freq) = self.doc_freqs.read().get(term) {
             return Ok(*doc_freq);
         }
-        let word = term.value();
-        let doc_freq =
-            self.sum(term.field(), &|split, field| match (field == term.field(), word.as_str()) {
-                (true, _) => split.doc_freq(term),
-                // The same field has another number there.
-                (false, Some(word)) => split.doc_freq(&Term::from_field_text(field, word)),
-                (false, None) => Ok(0),
-            })?;
+        let value = term.value();
+        let word = value.as_str();
+        let is_name = self.splits.first().is_some_and(|split| split.names == Some(term.field()));
+        let theirs = |other: &Split| match word {
+            Some(name) if is_name => {
+                let own = self.schema().and_then(|schema| schema.get_field(name).ok());
+                let field = own.and_then(|field| self.like(field, other));
+                field.map_or(Ok(0), |field| other.documents_with(field))
+            }
+            // The same field has another number there.
+            Some(word) => self
+                .like(term.field(), other)
+                .map_or(Ok(0), |field| other.doc_freq(&Term::from_field_text(field, word))),
+            None => Ok(0),
+        };
+        let doc_freq = self.add(|split| split.doc_freq(term), theirs)?;
         self.doc_freqs.write().insert(term.clone(), doc_freq);
         Ok(doc_freq)
     }
@@ -280,16 +347,23 @@ impl<T> Choice<T> {
     ) -> tantivy::Result<Arc<T>> {
         let Some(open) = self.together.open.get() else {
             let readers = searcher.segment_readers().iter().collect();
-            return choose(&Segments { readers, pool: None }).map(Arc::new);
+            return choose(&Segments { readers, searcher, open: None }).map(Arc::new);
         };
-        let readers = open.splits.iter().flat_map(|split| split.searcher.segment_readers()).collect();
-        let segments = Segments { readers, pool: Some(&open.pool) };
+        let splits = &open.own.splits;
+        let readers = splits.iter().flat_map(|split| split.searcher.segment_readers()).collect();
+        let segments = Segments { readers, searcher, open: Some(open) };
         // While a thread of the pool waits for others, it takes up other
-        // work, which may ask for the same. So it neither keeps nor waits
-        // for the lock.
+        // work, which may ask for the same. So it does not wait for the
+        // lock, nor keep it while it works.
         if rayon::current_thread_index().is_some() {
-            let made = self.made.try_lock().and_then(|made| made.clone());
-            return made.map_or_else(|| choose(&segments).map(Arc::new), Ok);
+            if let Some(made) = self.made.try_lock().and_then(|made| made.clone()) {
+                return Ok(made);
+            }
+            let chosen = Arc::new(choose(&segments)?);
+            if let Some(mut made) = self.made.try_lock() {
+                made.get_or_insert_with(|| chosen.clone());
+            }
+            return Ok(chosen);
         }
         let mut made = self.made.lock();
         if let Some(made) = &*made {
@@ -304,7 +378,9 @@ impl<T> Choice<T> {
 /// The segments that words are looked for in.
 pub(crate) struct Segments<'a> {
     readers: Vec<&'a SegmentReader>,
-    pool: Option<&'a rayon::ThreadPool>,
+    /// Of the split that is searched.
+    searcher: &'a Searcher,
+    open: Option<&'a Open>,
 }
 
 impl<'a> Segments<'a> {
@@ -312,16 +388,29 @@ impl<'a> Segments<'a> {
         self.readers.iter().copied()
     }
 
+    /// One of the splits they are of.
+    pub fn searcher(&self) -> &'a Searcher {
+        self.searcher
+    }
+
+    /// The statistics of all these segments and no others.
+    pub fn statistics(&self) -> &'a dyn Bm25StatisticsProvider {
+        self.open.map_or(self.searcher, |open| &open.own)
+    }
+
     /// Does `work` in each segment, in several at a time if they are those
-    /// of several splits. The thread keeps its turn at the cores, as the
+    /// of several splits. Once the time of the search is up, it leaves out
+    /// the rest: nothing more will be found with what they say. The thread keeps its turn at the cores, as the
     /// others that have one may be waiting for what this comes to.
     pub fn each<R: Send>(
         &self,
         work: impl Fn(&SegmentReader) -> tantivy::Result<R> + Sync + Send,
     ) -> tantivy::Result<Vec<R>> {
-        match self.pool {
-            Some(pool) => pool.install(|| self.readers.par_iter().map(|reader| work(reader)).collect()),
-            None => self.readers.iter().map(|reader| work(reader)).collect(),
-        }
+        let Some(open) = self.open else { return self.readers.iter().map(|reader| work(reader)).collect() };
+        let in_time = |reader: &&SegmentReader| {
+            open.mishap.look_at(Instant::now());
+            (!open.mishap.is_set()).then(|| work(reader))
+        };
+        open.own.pool.install(|| self.readers.par_iter().filter_map(in_time).collect())
     }
 }

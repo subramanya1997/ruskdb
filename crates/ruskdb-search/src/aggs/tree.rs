@@ -164,6 +164,12 @@ pub(crate) trait Bound: Send + Sync {
         true
     }
 
+    /// Does once for a split what would otherwise be done for each of its
+    /// segments.
+    fn prepare(&self, _: &SplitStats) -> Result<()> {
+        Ok(())
+    }
+
     fn collector(&self, segment: &Segment<'_>, subs: Subs) -> Result<Box<dyn Collector>>;
 }
 
@@ -173,6 +179,13 @@ pub(crate) struct BoundAgg {
     pub global: bool,
     pub what: Box<dyn Bound>,
     pub subs: Vec<BoundAgg>,
+}
+
+impl BoundAgg {
+    pub fn prepare(&self, split: &SplitStats) -> Result<()> {
+        self.what.prepare(split)?;
+        self.subs.iter().try_for_each(|sub| sub.prepare(split))
+    }
 }
 
 /// What the name of a type stands for.

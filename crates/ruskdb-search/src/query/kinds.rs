@@ -13,9 +13,11 @@ use tantivy_common::BitSet;
 
 use super::automaton::Matcher;
 use super::constant::{ConstantQuery, no_match};
-use super::full_text::{Typed, side_by_side};
+use super::full_text::Typed;
 use super::options::{failed_to_create, not_yet};
 use super::pattern::{PatternQuery, Rewrite};
+use super::shingles::ShingledPhrase;
+use super::steps::side_by_side;
 use super::{Building, QueryBuilder};
 use crate::phrase::PrunedPhraseQuery;
 
@@ -90,6 +92,11 @@ impl Building<'_> {
 
     /// Refuses a clause that would have to look at several words at once.
     pub(super) fn whole_words(&self, name: &str, clause: &str) -> Result<()> {
+        if matches!(clause, "wildcard" | "regexp" | "fuzzy") && self.index.mapper.keyed(name).is_some() {
+            return Err(failed_to_create(format!(
+                "[{clause}] queries are not currently supported on keyed [flattened] fields."
+            )));
+        }
         match self.index.part(name) {
             None => Ok(()),
             Some(_) => Err(not_yet(format!("[{clause}] on the field [{name}]"))),
@@ -151,7 +158,9 @@ impl Building<'_> {
     ) -> Result<Box<dyn Query>> {
         let field = self.index.field(name)?.0;
         let complete = if prefix_last { steps.len().saturating_sub(1) } else { steps.len() };
-        let mut each = side_by_side(&steps[..complete], field, size, size);
+        let mut each = side_by_side(&steps[..complete], field, (size, size), |words| {
+            ShingledPhrase::single(words, self.splits())
+        });
         if prefix_last && let Some(first) = steps.len().checked_sub(size) {
             let mut words = Vec::with_capacity(size);
             let mut expected = None;
@@ -185,7 +194,9 @@ impl Building<'_> {
         if self.index.is_old() || self.index.in_dictionary(name)? {
             return Ok(PatternQuery::boxed(field, matcher, rewrite, self.splits()));
         }
-        Ok(ConstantQuery::boxed(Box::new(ColumnPattern { name: name.into(), matcher: matcher.into() }), 1.0))
+        // That of a key is in the column with all of them.
+        let name = self.index.mapper.keyed(name).map_or(name, |keyed| keyed.field.stored_as.as_str()).into();
+        Ok(ConstantQuery::boxed(Box::new(ColumnPattern { name, matcher: matcher.into() }), 1.0))
     }
 }
 

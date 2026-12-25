@@ -27,12 +27,35 @@ use tantivy::query::{Bm25Weight, EmptyScorer, EnableScoring, Explanation, Query,
 use tantivy::schema::{IndexRecordOption, Schema};
 use tantivy::{DocId, DocSet, Score, Searcher, SegmentReader, TERMINATED, TantivyError, Term};
 
-use crate::query::constant::first_of_same;
 use crate::query::similarity::{FieldStats, with_field_stats};
 
 /// Where a term's postings are in a segment, or that it has none.
 static POSTINGS: LazyLock<moka::sync::Cache<(SegmentId, Term), Option<TermInfo>>> =
     LazyLock::new(|| moka::sync::Cache::builder().max_capacity(2_000_000).build());
+
+fn term_info(segment: &SegmentReader, term: &Term) -> tantivy::Result<Option<TermInfo>> {
+    let key = (segment.segment_id(), term.clone());
+    if let Some(known) = POSTINGS.get(&key) {
+        return Ok(known);
+    }
+    let field = term.field();
+    let found = match crate::words::Words::at_hand(segment.segment_id(), field) {
+        Some(words) => words.term_info(term.serialized_value_bytes()),
+        None => segment.inverted_index(field)?.get_term_info(term)?,
+    };
+    POSTINGS.insert(key, found.clone());
+    Ok(found)
+}
+
+/// The postings of a term in a segment, if it has any.
+pub(crate) fn postings(
+    segment: &SegmentReader,
+    term: &Term,
+    option: IndexRecordOption,
+) -> tantivy::Result<Option<SegmentPostings>> {
+    let Some(info) = term_info(segment, term)? else { return Ok(None) };
+    Ok(Some(segment.inverted_index(term.field())?.read_postings_from_terminfo(&info, option)?))
+}
 
 #[derive(Clone)]
 pub(crate) struct CachedTermQuery {
@@ -64,12 +87,18 @@ impl CachedTermQuery {
     pub(crate) fn term(&self) -> &Term {
         &self.term
     }
+
+    /// Whether tantivy finds the best matches, by what it knows of blocks of
+    /// postings.
+    pub(crate) fn skips(&self, searcher: &Searcher) -> bool {
+        !self.always && can_skip(searcher, &self.term)
+    }
 }
 
 impl Query for CachedTermQuery {
     fn weight(&self, enable_scoring: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
         let (similarity, scoring) = match enable_scoring {
-            EnableScoring::Enabled { searcher, .. } if !self.always && can_skip(searcher, &self.term) => {
+            EnableScoring::Enabled { searcher, .. } if self.skips(searcher) => {
                 let query = TermQuery::new(self.term.clone(), self.option);
                 return with_field_stats(enable_scoring, self.term.field(), |scoring| query.weight(scoring));
             }
@@ -82,9 +111,9 @@ impl Query for CachedTermQuery {
         };
         // Frequencies are only for scoring.
         let option = if scoring { self.option } else { IndexRecordOption::Basic };
-        let is_flat = scoring && !kept(enable_scoring.schema(), &self.term).has_freq();
-        let flat = is_flat.then(|| similarity.score(FieldNormReader::fieldnorm_to_id(1), 1));
-        Ok(Box::new(CachedTermWeight { term: self.term.clone(), option, similarity, scoring, flat }))
+        let once = scoring && !kept(enable_scoring.schema(), &self.term).has_freq();
+        let at_most = once.then(|| similarity.score(FieldNormReader::fieldnorm_to_id(1), 1));
+        Ok(Box::new(CachedTermWeight { term: self.term.clone(), option, similarity, scoring, at_most }))
     }
 
     fn query_terms<'a>(&'a self, visitor: &mut dyn FnMut(&'a Term, bool)) {
@@ -109,30 +138,16 @@ struct CachedTermWeight {
     option: IndexRecordOption,
     similarity: Bm25Weight,
     scoring: bool,
-    /// The score of every match, if they all have the same.
-    flat: Option<Score>,
+    /// What no match scores better than, where it is not known how often
+    /// they hold the word. Without lengths, or if no document has more than
+    /// one value, it is the score of every match.
+    at_most: Option<Score>,
 }
 
 impl CachedTermWeight {
-    fn term_info(&self, reader: &SegmentReader) -> tantivy::Result<Option<TermInfo>> {
-        let key = (reader.segment_id(), self.term.clone());
-        if let Some(known) = POSTINGS.get(&key) {
-            return Ok(known);
-        }
-        let field = self.term.field();
-        let found = match crate::words::Words::at_hand(reader.segment_id(), field) {
-            Some(words) => words.term_info(self.term.serialized_value_bytes()),
-            None => reader.inverted_index(field)?.get_term_info(&self.term)?,
-        };
-        POSTINGS.insert(key, found.clone());
-        Ok(found)
-    }
-
     fn term_scorer(&self, reader: &SegmentReader, boost: Score) -> tantivy::Result<Option<CachedTermScorer>> {
-        let Some(term_info) = self.term_info(reader)? else { return Ok(None) };
-        let field = self.term.field();
-        let postings = reader.inverted_index(field)?.read_postings_from_terminfo(&term_info, self.option)?;
-        let norms = match (self.scoring, reader.fieldnorms_readers().get_field(field)?) {
+        let Some(postings) = postings(reader, &self.term, self.option)? else { return Ok(None) };
+        let norms = match (self.scoring, reader.fieldnorms_readers().get_field(self.term.field())?) {
             (true, Some(norms)) => norms,
             _ => FieldNormReader::constant(reader.max_doc(), 1),
         };
@@ -162,7 +177,7 @@ impl Weight for CachedTermWeight {
     fn count(&self, reader: &SegmentReader) -> tantivy::Result<u32> {
         match reader.alive_bitset() {
             Some(alive) => Ok(self.scorer(reader, 1.0)?.count(alive)),
-            None => Ok(self.term_info(reader)?.map_or(0, |info| info.doc_freq)),
+            None => Ok(term_info(reader, &self.term)?.map_or(0, |info| info.doc_freq)),
         }
     }
 
@@ -172,23 +187,22 @@ impl Weight for CachedTermWeight {
         reader: &SegmentReader,
         callback: &mut dyn FnMut(DocId, Score) -> Score,
     ) -> tantivy::Result<()> {
-        let mut scorer = self.scorer(reader, 1.0)?;
-        match self.flat {
-            Some(score) => first_of_same(&mut *scorer, score, threshold, callback),
-            None => each_above(&mut *scorer, threshold, callback),
-        }
+        let at_most = self.at_most.unwrap_or(Score::INFINITY);
+        each_above(&mut *self.scorer(reader, 1.0)?, at_most, threshold, callback);
         Ok(())
     }
 }
 
-/// Documents that score better than the threshold, which rises.
+/// Documents that score better than the threshold, which rises, until none
+/// can any more.
 fn each_above(
     scorer: &mut dyn Scorer,
+    at_most: Score,
     mut threshold: Score,
     callback: &mut dyn FnMut(DocId, Score) -> Score,
 ) {
     let mut doc = scorer.doc();
-    while doc != TERMINATED {
+    while doc != TERMINATED && at_most > threshold {
         let score = scorer.score();
         if score > threshold {
             threshold = callback(doc, score);

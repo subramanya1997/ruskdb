@@ -20,8 +20,7 @@ use tantivy::query::{
     Bm25StatisticsProvider, BooleanQuery, BooleanWeight, BoostQuery, DisjunctionMaxCombiner,
     DisjunctionMaxQuery, EmptyQuery, EnableScoring, FuzzyTermQuery, Occur, Query, Weight,
 };
-use tantivy::schema::Field;
-use tantivy::schema::IndexRecordOption;
+use tantivy::schema::{Field, IndexRecordOption};
 use tantivy::{Searcher, SegmentReader, TantivyError, Term};
 
 use crate::together::{Choice, Segments, Together};
@@ -293,61 +292,12 @@ impl Query for ScoredFuzzyQuery {
     }
 }
 
-/// Several tokens that stand for the same word of a query: a word and the
-/// phrases or prefixes an analyzer emits in its place. A document scores by
-/// the best of them, each scored as if it were as common as the most common
-/// one, as Elasticsearch does for tokens at one position.
-#[derive(Debug, Clone)]
-pub(crate) struct SameWordQuery {
-    terms: Vec<Term>,
-}
-
-impl SameWordQuery {
-    pub(crate) fn new(terms: Vec<Term>) -> Self {
-        Self { terms }
-    }
-
-    pub(crate) fn terms(&self) -> &[Term] {
-        &self.terms
-    }
-
-    fn any(&self) -> Vec<Box<dyn Query>> {
-        let exact =
-            |term: &Term| crate::term::CachedTermQuery::boxed(term.clone(), IndexRecordOption::WithFreqs);
-        self.terms.iter().map(exact).collect()
-    }
-}
-
-impl Query for SameWordQuery {
-    fn weight(&self, enable_scoring: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
-        let EnableScoring::Enabled { searcher, statistics_provider } = enable_scoring else {
-            return DisjunctionMaxQuery::new(self.any()).weight(enable_scoring);
-        };
-        let mut doc_freq = 0;
-        for term in &self.terms {
-            doc_freq = doc_freq.max(statistics_provider.doc_freq(term)?);
-        }
-        let Some(field) = self.terms.first().map(Term::field) else {
-            return EmptyQuery.weight(enable_scoring);
-        };
-        let blended = SameFrequency { inner: statistics_provider, field, doc_freq };
-        let enable_scoring = EnableScoring::Enabled { searcher, statistics_provider: &blended };
-        DisjunctionMaxQuery::new(self.any()).weight(enable_scoring)
-    }
-
-    fn query_terms<'a>(&'a self, visitor: &mut dyn FnMut(&'a Term, bool)) {
-        for term in &self.terms {
-            visitor(term, false);
-        }
-    }
-}
-
 /// Index statistics in which every word of a field is as common as
 /// `doc_freq`.
-struct SameFrequency<'a> {
-    inner: &'a dyn Bm25StatisticsProvider,
-    field: Field,
-    doc_freq: u64,
+pub(crate) struct SameFrequency<'a> {
+    pub inner: &'a dyn Bm25StatisticsProvider,
+    pub field: Field,
+    pub doc_freq: u64,
 }
 
 impl Bm25StatisticsProvider for SameFrequency<'_> {

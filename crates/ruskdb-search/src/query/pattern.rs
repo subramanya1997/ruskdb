@@ -92,6 +92,11 @@ impl PatternQuery {
         self.field
     }
 
+    /// The pattern as it was written.
+    pub fn text(&self) -> &str {
+        &self.matcher.text
+    }
+
     fn some(&self, searcher: &Searcher) -> tantivy::Result<Box<dyn Query>> {
         let limit = self.rewrite.limit() + 1;
         let words = self.chosen.of(searcher, |segments| words(segments, self.field, &self.matcher, limit))?;
