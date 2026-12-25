@@ -256,6 +256,9 @@ async fn aliases_and_patterns_can_be_boosted() {
     let body = json!({ "indices_boost": [{ "nix": 5 }] });
     assert_eq!(api.refused("/one/_search", body.clone()).await.0, 404);
     api.search("/one/_search?ignore_unavailable=true", body).await;
+    let body = json!({ "indices_boost": [{ "nix": 5 }, { "far:one": 2 }] });
+    let (status, reason) = api.refusal("POST", "/one/_search?ignore_unavailable=true", body).await;
+    assert!(status == 400 && reason.contains("remote indices were requested: [far:one]"), "{reason}");
 }
 
 #[tokio::test]
