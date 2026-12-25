@@ -81,6 +81,8 @@ pub struct SearchRequest {
     /// The request says itself whether to return the source.
     pub source_asked: bool,
     pub stored_fields: Option<StoredFields>,
+    /// Show sources in the form of synthetic ones, however they are kept.
+    pub force_synthetic_source: bool,
     pub fields: Vec<FieldAsked>,
     pub docvalue_fields: Vec<FieldAsked>,
     /// Whether to return all that is known about a document besides its JSON,
@@ -142,6 +144,7 @@ impl Default for SearchRequest {
             source_filter: None,
             source_asked: false,
             stored_fields: None,
+            force_synthetic_source: false,
             fields: Vec::new(),
             docvalue_fields: Vec::new(),
             about: false,

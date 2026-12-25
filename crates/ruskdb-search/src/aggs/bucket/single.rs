@@ -85,8 +85,8 @@ impl Aggregation for Single {
         matches!(self, Single::Global)
     }
 
-    fn check(&self, agg: &Agg, parent: Option<&Agg>) -> Result<()> {
-        match parent {
+    fn check(&self, agg: &Agg, above: &[&Agg]) -> Result<()> {
+        match above.last() {
             Some(parent) if self.is_global() => Err(refused(format!(
                 "Aggregation [{}] cannot have a global sub-aggregation [{}]. Global aggregations can only be defined \
                  as top level aggregations",
@@ -136,7 +136,7 @@ impl Bound for BoundMissing {
 }
 
 /// Has one bucket for each of the parent, with the same number.
-struct OneBucket<F> {
+pub(crate) struct OneBucket<F> {
     subs: Subs,
     counts: Vec<u64>,
     buckets: Vec<u32>,
@@ -146,7 +146,7 @@ struct OneBucket<F> {
 }
 
 impl<F: FnMut(&Block<'_>, &mut [u32]) + Send + 'static> OneBucket<F> {
-    fn boxed(subs: Subs, sift: F) -> Box<dyn Collector> {
+    pub fn boxed(subs: Subs, sift: F) -> Box<dyn Collector> {
         Box::new(Self { subs, counts: Vec::new(), buckets: Vec::new(), sift })
     }
 }

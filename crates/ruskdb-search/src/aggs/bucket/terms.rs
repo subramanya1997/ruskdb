@@ -88,6 +88,10 @@ pub(crate) fn parse_hints(options: &Options<'_>) -> Result<()> {
             "Unknown `execution_hint`: [{hint}], expected any of [map, global_ordinals]"
         )));
     }
+    parse_mode(options)
+}
+
+pub(crate) fn parse_mode(options: &Options<'_>) -> Result<()> {
     if let Some(mode) = options.text("collect_mode")?
         && !matches!(mode, "depth_first" | "breadth_first")
     {
@@ -223,6 +227,10 @@ impl Aggregation for Terms {
         self.sizes.floor() == 0
     }
 
+    fn least(&self) -> u64 {
+        self.sizes.floor()
+    }
+
     fn bind(&self, binding: &Binding<'_>, agg: &Agg) -> Result<Box<dyn Bound>> {
         let order = Order::resolve(&self.order, &agg.subs)?;
         let values = self.source.bind(binding, Accepts::Anything, "terms")?;
@@ -271,27 +279,18 @@ impl Bound for BoundTerms {
         self.values.shape()
     }
 
-    fn collector(&self, segment: &Segment<'_>, mut subs: Subs) -> Result<Box<dyn Collector>> {
+    fn collector(&self, segment: &Segment<'_>, subs: Subs) -> Result<Box<dyn Collector>> {
         let column = self.values.open(segment.reader)?;
         let allowed = self.filter.allowed(&column, &self.values.format)?;
-        let cut = self.sizes.cut(&self.order, segment.alone);
-        let possible =
-            column.codes().or_else(|| column.bounds().map(|(least, most)| (most - least).saturating_add(1)));
-        let many = possible.is_some_and(|possible| possible > cut as u64);
-        if subs.is_heavy() && many && !self.order.needs_subs() {
-            subs.defer(segment.budget);
-        }
-        Ok(Box::new(TermsCollector {
-            counter: Counter::new(column, allowed, subs, segment.budget),
-            order: self.order.clone(),
-            cut,
-            shard_size: self.sizes.shard_size,
-            zeros: self.zeros.then(|| segment.reader.max_doc()),
-        }))
+        let zeros = self.zeros.then(|| segment.reader.max_doc());
+        TermsCollector::boxed(column.possible(), &self.order, &self.sizes, segment, subs, zeros, |subs| {
+            Counter::new(column, allowed, subs, segment.budget)
+        })
     }
 }
 
-struct TermsCollector {
+/// Counts values, and tells of the first of them.
+pub(crate) struct TermsCollector {
     counter: Counter,
     order: Order,
     cut: usize,
@@ -477,6 +476,26 @@ impl Collector for TermsCollector {
 }
 
 impl TermsCollector {
+    /// `possible` is how many different values there can be. `zeros` is how
+    /// many documents there are, if values that none of the query has are
+    /// wanted.
+    pub fn boxed(
+        possible: u64,
+        order: &Order,
+        sizes: &Sizes,
+        segment: &Segment<'_>,
+        mut subs: Subs,
+        zeros: Option<DocId>,
+        counter: impl FnOnce(Subs) -> Counter,
+    ) -> Result<Box<dyn Collector>> {
+        let cut = sizes.cut(order, segment.alone);
+        if subs.is_heavy() && possible > cut as u64 && !order.needs_subs() {
+            subs.defer(segment.budget);
+        }
+        let (counter, order, shard_size) = (counter(subs), order.clone(), sizes.shard_size);
+        Ok(Box::new(Self { counter, order, cut, shard_size, zeros }))
+    }
+
     fn parts(&mut self, wanted: Vec<Vec<Counted>>, cuts: Vec<(u64, u64)>) -> Result<Vec<Partial>> {
         let groups = self.counter.groups(wanted)?;
         let part = |(buckets, (other, error)): (Vec<(Key, Group)>, (u64, u64))| match buckets.is_empty() {

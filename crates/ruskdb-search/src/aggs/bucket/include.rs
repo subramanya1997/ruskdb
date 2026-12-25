@@ -244,9 +244,9 @@ impl Filter {
             }
             return Ok(Allowed::Part { held: column.held(), part, parts });
         }
-        let address = |ip: u128| match column.foreign() {
-            Some((code, Key::Address(foreign))) if *foreign == ip => Some(*code),
-            _ => column.code_of_address(ip).filter(|(_, exact)| *exact).map(|(code, _)| code),
+        let address = |ip: u128| {
+            let (code, exact) = column.code_of_address(ip);
+            exact.then_some(code)
         };
         let raws = |rule: &Option<Rule>| match rule {
             Some(Rule::Values(values)) => self.raws(values, column.held(), format, &address).map(Some),
@@ -268,7 +268,7 @@ impl Filter {
                 let mut stream = words.dictionary().stream().map_err(read_error)?;
                 while stream.advance() {
                     if i64::from(murmur(stream.key())).rem_euclid(parts) == part {
-                        bits.set(stream.term_ord(), true);
+                        bits.set(column.code_of_ord(stream.term_ord()), true);
                     }
                 }
             }
@@ -279,10 +279,7 @@ impl Filter {
                 None => {}
                 Some(Rule::Values(values)) => {
                     for value in values {
-                        let word = java_text(value);
-                        if let Some(code) =
-                            words.dictionary().term_ord(word.as_bytes()).map_err(read_error)?
-                        {
+                        if let (code, true) = column.code_of_word(&java_text(value))? {
                             bits.set(code, on);
                         }
                     }
@@ -291,7 +288,7 @@ impl Filter {
                     let pattern = compile(pattern)?;
                     let mut stream = words.dictionary().search(&pattern).into_stream().map_err(read_error)?;
                     while stream.advance() {
-                        bits.set(stream.term_ord(), on);
+                        bits.set(column.code_of_ord(stream.term_ord()), on);
                     }
                 }
             }
