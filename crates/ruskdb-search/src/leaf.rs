@@ -79,7 +79,11 @@ impl SplitStats {
         Ok(self.system.get_or_init(|| columns))
     }
 
-    fn run<C: tantivy::collector::Collector>(&self, query: &dyn Query, collector: &C) -> Result<C::Fruit> {
+    pub fn run<C: tantivy::collector::Collector>(
+        &self,
+        query: &dyn Query,
+        collector: &C,
+    ) -> Result<C::Fruit> {
         let search = || self.searcher.search_with_statistics_provider(query, collector, self).map_err(err);
         // One segment is searched right here.
         if self.searcher.segment_readers().len() > 1 { turn::on_pool(search) } else { search() }

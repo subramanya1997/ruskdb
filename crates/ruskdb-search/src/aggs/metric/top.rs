@@ -585,6 +585,10 @@ impl Partial {
                 let subs = keyed.buckets.iter_mut().flat_map(|(_, group)| &mut group.subs);
                 subs.for_each(|part| part.each_found(with));
             }
+            Partial::Clusters(clusters) => {
+                let subs = clusters.iter_mut().flat_map(|cluster| &mut cluster.group.subs);
+                subs.for_each(|part| part.each_found(with));
+            }
             _ => {}
         }
     }

@@ -6,7 +6,7 @@ mod records;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
@@ -64,6 +64,8 @@ pub(crate) struct Task {
     pub progress: Arc<dyn Progress>,
     /// Why it is to end early, once it is.
     cancelled: watch::Sender<Option<&'static str>>,
+    /// Its work is done, and what has come of it is being kept.
+    settling: AtomicBool,
     ended: watch::Sender<bool>,
 }
 
@@ -161,6 +163,7 @@ impl Tasks {
             started_ms: now_ms(),
             progress,
             cancelled: watch::Sender::new(None),
+            settling: AtomicBool::new(false),
             ended: watch::Sender::new(false),
         }
     }

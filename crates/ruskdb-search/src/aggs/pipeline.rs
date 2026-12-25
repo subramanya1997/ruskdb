@@ -452,6 +452,20 @@ fn key_text(bucket: &Bucket) -> String {
     }
 }
 
+/// What a path that ends in `property` finds in the last bucket it leads to.
+fn inside(bucket: &Bucket, property: Option<&str>, path: &Path, parent: &str) -> Result<Option<f64>> {
+    match property {
+        None => Err(no_number("Bucket", parent)),
+        Some("_count" | "doc_count") => Ok(Some(bucket.count as f64)),
+        Some("_key") => Ok(bucket.key.number()),
+        // `sales.price` is another way to write `sales>price`.
+        Some(name) => {
+            let path = Path { property: None, ..path.clone() };
+            resolve(bucket, &[(name.to_owned(), None)], &path, parent)
+        }
+    }
+}
+
 /// The number a path leads to from a bucket of `parent`. `None` if there is
 /// nothing there, which is not the same as what is no number.
 fn resolve(
@@ -463,11 +477,7 @@ fn resolve(
     let property = path.property.as_deref();
     let (mut count, mut subs, mut within) = (bucket.count, &bucket.subs, bucket);
     if steps.is_empty() {
-        return match property {
-            Some("_count" | "doc_count") => Ok(Some(count as f64)),
-            Some("_key") => Ok(bucket.key.number()),
-            _ => Err(no_number("Bucket", parent)),
-        };
+        return inside(bucket, property, path, parent);
     }
     for (at, (name, key)) in steps.iter().enumerate() {
         let last = at + 1 == steps.len();
@@ -507,8 +517,8 @@ fn resolve(
                 };
                 if last {
                     return match property {
-                        None | Some("_count") => Ok(Some(found.count as f64)),
-                        _ => Err(no_number("Bucket", name)),
+                        None => Ok(Some(found.count as f64)),
+                        property => inside(found, property, path, name),
                     };
                 }
                 found

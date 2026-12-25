@@ -14,6 +14,7 @@ mod local;
 mod mapper;
 mod numbers;
 mod scratch;
+mod synthetic;
 mod tokens;
 mod values;
 mod written;

@@ -1,12 +1,13 @@
 //! `_msearch`: several searches in one request.
 
+use std::borrow::Cow;
 use std::time::Instant;
 
 use axum::extract::{Path, State};
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
 use futures::StreamExt;
-use ruskdb_common::{Error, Problem};
+use ruskdb_common::{Error, Problem, StoredScripts};
 use ruskdb_metastore::Expand;
 use ruskdb_search::{Params, Responses, Scope, SearchRequest, SearchResponse, View};
 use serde::Serialize;
@@ -15,6 +16,7 @@ use serde_json::{Value, json};
 use super::asked::{Asked, expand};
 use super::contexts::check_point_in_time;
 use super::error::{classify, error_body};
+use super::search_templates::{Templated, library};
 use super::{ApiResult, json_body};
 use crate::Node;
 
@@ -81,6 +83,21 @@ struct Answers<'a> {
     responses: Responses<'a>,
 }
 
+/// `POST /_msearch/template`: the same with templates.
+pub(super) async fn templates_all(state: State<Node>, asked: Asked) -> ApiResult<Response> {
+    templates(state, Path("_all".to_string()), asked).await
+}
+
+/// `POST /{index}/_msearch/template`.
+pub(super) async fn templates(
+    State(node): State<Node>,
+    Path(index): Path<String>,
+    asked: Asked,
+) -> ApiResult<Response> {
+    let read = |line| Ok(Body::Template(Templated::from_json(&json_body(str::as_bytes(line))?, None)?));
+    answer(&node, &index, &asked, read).await
+}
+
 /// `POST /{index}/_msearch`. The body is pairs of lines: a header naming
 /// the index (`{"index": "a,b"}`, or `{}` for the one in the path) and a
 /// search body. The searches run at the same time; each gets its own
@@ -90,7 +107,23 @@ pub(super) async fn msearch(
     Path(index): Path<String>,
     asked: Asked,
 ) -> ApiResult<Response> {
+    answer(&node, &index, &asked, |line| Ok(Body::Search(line))).await
+}
+
+/// What the second line of a pair holds.
+enum Body<'a> {
+    Search(&'a str),
+    Template(Templated),
+}
+
+async fn answer<'a>(
+    node: &Node,
+    index: &str,
+    asked: &'a Asked,
+    read: impl Fn(&'a str) -> Result<Body<'a>, Error>,
+) -> ApiResult<Response> {
     let started = Instant::now();
+
     asked.allow(&[Params::INDICES, OPTIONS])?;
     let params = &asked.params;
     let at_once = match params.int("max_concurrent_searches")? {
@@ -114,8 +147,15 @@ pub(super) async fn msearch(
     if lines.len() / 2 > MAX_MSEARCH {
         return Err(Error::invalid(format!("[_msearch] takes at most {MAX_MSEARCH} searches")).into());
     }
+    let bodies = lines.chunks(2).map(|pair| read(pair[1])).collect::<Result<Vec<_>, Error>>()?;
+    let called = bodies.iter().filter_map(|body| match body {
+        Body::Search(_) => None,
+        Body::Template(template) => template.place.called(),
+    });
+    let library = &*library(node, &called.collect::<Vec<_>>()).await?;
+    let pairs = lines.chunks(2).zip(bodies);
     let searches: Vec<_> =
-        lines.chunks(2).map(|pair| search(&node, &index, params, pair[0], pair[1])).collect();
+        pairs.map(|(pair, body)| search(node, index, params, library, pair[0], body)).collect();
     let results: Vec<Result<SearchResponse, Error>> =
         futures::stream::iter(searches).buffered(at_once).collect().await;
     let view = View { more: vec![("status", json!(200))] };
@@ -136,8 +176,9 @@ async fn search(
     node: &Node,
     index: &str,
     params: &Params,
+    library: &StoredScripts,
     header: &str,
-    body: &str,
+    body: Body<'_>,
 ) -> Result<SearchResponse, Error> {
     let header = json_body(header.as_bytes())?;
     let mut target = index.to_string();
@@ -168,6 +209,10 @@ async fn search(
             },
         }
     }
+    let body = match body {
+        Body::Search(body) => Cow::Borrowed(body),
+        Body::Template(template) => Cow::Owned(template.search(library)?),
+    };
     if body.trim().is_empty() {
         return Err(Error::invalid("the line after a header must hold a search"));
     }

@@ -86,6 +86,8 @@ pub struct SearchRequest {
     /// The request says itself whether to return the source.
     pub source_asked: bool,
     pub stored_fields: Option<StoredFields>,
+    /// Show sources in the form of synthetic ones, however they are kept.
+    pub force_synthetic_source: bool,
     pub fields: Vec<FieldAsked>,
     pub docvalue_fields: Vec<FieldAsked>,
     pub script_fields: Vec<ScriptField>,
@@ -148,6 +150,7 @@ impl Default for SearchRequest {
             source_filter: None,
             source_asked: false,
             stored_fields: None,
+            force_synthetic_source: false,
             fields: Vec::new(),
             docvalue_fields: Vec::new(),
             script_fields: Vec::new(),
