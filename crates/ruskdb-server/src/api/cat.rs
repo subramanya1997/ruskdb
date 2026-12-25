@@ -115,7 +115,12 @@ const STATISTICS: &[(&str, &str, &str, &str)] = &[
     ("bulk.total_size_in_bytes", "btsi,bulkTotalSizeInBytes", "bulk", "total_size_in_bytes"),
     ("bulk.avg_time", "bati,bulkAvgTime", "bulk", "avg_time_in_millis"),
     ("bulk.avg_size_in_bytes", "basi,bulkAvgSizeInBytes", "bulk", "avg_size_in_bytes"),
+    ("dense_vector.value_count", "dvc,denseVectorCount", "dense_vector", "value_count"),
+    ("sparse_vector.value_count", "svc,sparseVectorCount", "sparse_vector", "value_count"),
 ];
+
+/// The last so many are told of indexes and shards, not of nodes.
+const NOT_OF_NODES: usize = 2;
 
 const STATISTIC: &str = "as in the statistics of the same name";
 
@@ -665,6 +670,7 @@ pub(super) async fn nodes(
 ) -> ApiResult<Response> {
     let mut all = columns(NODES);
     all.extend(statistics_columns(false));
+    all.truncate(all.len() - NOT_OF_NODES);
     let rows = async || {
         let who = &node.identity;
         let machine = machine::look();
@@ -697,6 +703,7 @@ pub(super) async fn nodes(
             who.name.clone().into(),
         ];
         row.extend(statistics(&Wanted::everything().describe(&node.tally_all().await?), false));
+        row.truncate(row.len() - NOT_OF_NODES);
         Ok(vec![row])
     };
     show(&params, &headers, all, rows).await

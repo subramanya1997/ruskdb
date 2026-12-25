@@ -10,6 +10,8 @@ use ruskdb_server::{Node, NodeConfig, api};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
+#[path = "vectors/counts.rs"]
+mod counts;
 #[path = "vectors/features.rs"]
 mod features;
 #[path = "vectors/left_out.rs"]

@@ -1,6 +1,6 @@
 //! Merges small splits into larger ones and deletes retired split objects.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -8,7 +8,7 @@ use ruskdb_common::{Error, Result};
 use ruskdb_metastore::{Metastore, RetiredSplit, SplitMeta, deletes_key, now_ms, split_key};
 use ruskdb_split::{
     Part, ScratchDirectory, SegmentTable, SegmentVectors, SplitCache, TokenCounts, Versions, apply_deletes,
-    build_split_file, complete_lengths, join_vectors, unpack_split_file, widest_schema,
+    build_split_file, complete_lengths, count_vectors, join_vectors, unpack_split_file, widest_schema,
 };
 use ruskdb_storage::Storage;
 use tantivy::directory::Directory;
@@ -114,7 +114,9 @@ pub async fn merge_splits(
 
     let bundle = dir.path().join("split.bundle");
     let dropped = deleted.clone();
-    let built = tokio::task::spawn_blocking(move || {
+    let of_vectors: BTreeSet<String> =
+        inputs.iter().flat_map(|split| split.vectors.keys()).cloned().collect();
+    let (built, vectors) = tokio::task::spawn_blocking(move || {
         let err = |e: &dyn std::fmt::Display| Error::Index(e.to_string());
         // Every split's segment files now sit side by side (names are unique
         // UUIDs); write one meta.json that lists all of their segments.
@@ -232,7 +234,8 @@ pub async fn merge_splits(
             }
         }
         counts.write(&scratch)?;
-        build_split_file(&scratch, &bundle)
+        let vectors = count_vectors(&index, of_vectors.iter().map(String::as_str))?;
+        Ok::<_, Error>((build_split_file(&scratch, &bundle)?, vectors))
     })
     .await
     .map_err(Error::internal)??;
@@ -259,6 +262,7 @@ pub async fn merge_splits(
         deletes: None,
         first_seq_no: 0,
         versions: None,
+        vectors,
     };
     let expected: u64 = inputs.iter().map(|s| s.num_docs).sum();
     if output.num_docs != expected {

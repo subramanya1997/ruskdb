@@ -905,6 +905,9 @@ An index without vectors has no such file, and nothing looks for one.
   from the file of vectors, whatever the source has, once for a request before
   anything else is done. An alias with a filter gives those of the documents
   that match it.
+- **How many** vectors a split has in each field is in its entry in the
+  manifest, for `_stats`, `_nodes/stats`, `_cluster/stats` and `_cat`, which
+  need not open any split. Deleted documents count until a merge drops them.
 - **Sources** leave vectors out unless a request asks for them
   (`index.mapping.exclude_source_vectors`). They are kept as they were
   written, so nothing is lost to rounding when a document is updated or

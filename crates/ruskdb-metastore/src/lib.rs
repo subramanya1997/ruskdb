@@ -26,7 +26,7 @@ mod pins;
 pub mod registry;
 pub mod streams;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -96,6 +96,10 @@ pub struct SplitMeta {
     pub first_seq_no: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub versions: Option<VersionsMeta>,
+    /// How many of its documents, deleted ones included, have a vector in
+    /// each field that is for vectors.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vectors: BTreeMap<String, u64>,
 }
 
 /// Which documents of a split have another version than 1, by their place
@@ -842,6 +846,7 @@ mod tests {
             deletes: None,
             first_seq_no: 0,
             versions: None,
+            vectors: BTreeMap::new(),
         }
     }
 

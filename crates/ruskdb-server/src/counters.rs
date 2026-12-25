@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
 
 use parking_lot::{Mutex, RwLock};
-use ruskdb_common::{Error, Result};
+use ruskdb_common::{DenseVector, Error, Result};
 use ruskdb_ingest::{Action, DocInput, ItemResult, Outcome, Terms};
 use ruskdb_metastore::{Expand, Manifest};
 use ruskdb_search::Scope;
@@ -31,6 +31,10 @@ counted! {
     DeletedDocs,
     Splits,
     Bytes,
+    /// Those that can be searched for.
+    DenseVectors,
+    DenseVectorBytes,
+    SparseVectors,
     // Operations of writes.
     Indexed,
     IndexMicros,
@@ -360,6 +364,19 @@ impl Node {
             (Count::BytesMergedNow, merges.running_bytes),
         ] {
             tally[count] = n;
+        }
+        let vectors = manifest.splits.iter().flat_map(|split| &split.vectors);
+        for (field, n) in vectors {
+            let Some(mapping) = manifest.config.mapping.get(field) else { continue };
+            match DenseVector::of(mapping) {
+                Some(vector) if vector.indexed => {
+                    tally[Count::DenseVectors] += n;
+                    let each = vector.space().map_or(0, |space| space.bytes() as u64);
+                    tally[Count::DenseVectorBytes] += n * each;
+                }
+                Some(_) => {}
+                None => tally[Count::SparseVectors] += n,
+            }
         }
         tally
     }

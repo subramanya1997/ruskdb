@@ -128,6 +128,11 @@ impl SegmentVectors {
         Ok(Self { fields: header.fields.into_iter().map(field).collect::<Result<_>>()? })
     }
 
+    /// How many there are in each field.
+    pub(super) fn counts(&self) -> impl Iterator<Item = (&str, usize)> {
+        self.fields.iter().map(|field| (&*field.header.name, field.header.count))
+    }
+
     pub fn field(&self, name: &str) -> Option<&FieldVectors> {
         self.fields.iter().find(|field| field.header.name == name)
     }
