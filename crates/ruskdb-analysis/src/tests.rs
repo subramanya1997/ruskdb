@@ -417,7 +417,6 @@ fn several_values_and_every_step() {
     assert!(analyzer.analyze(&long, &few).unwrap_err().to_string().contains("maximum of [3]"));
 }
 
-/// A short request must not be able to use up the memory of a node.
 #[test]
 fn words_are_counted_without_being_made() {
     let r = registry(json!({
@@ -442,6 +441,7 @@ fn words_are_counted_without_being_made() {
     }
 }
 
+/// A short request must not be able to use up the memory of a node.
 #[test]
 fn a_flood_of_tokens_is_refused() {
     let r = Registry::for_requests(&AnalysisConfig::default(), GramLimits { ngram: 100_000, shingle: 3 })
