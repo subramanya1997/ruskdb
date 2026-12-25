@@ -251,6 +251,14 @@ async fn pipelines_decide_whether_and_where_a_document_is_written() {
     let copy = json!({ "source": { "index": "logs" }, "dest": { "index": "copy", "pipeline": "marks" } });
     assert_eq!(api.ok("POST", "/_reindex?refresh=true", copy).await["created"], 2);
     assert_eq!(api.ok("GET", "/copy/_doc/1", Value::Null).await["_source"]["copied"], true);
+    // Scripts can say where to through `metadata()` alone.
+    let script = "metadata().id += '-' + metadata().index; metadata().routing = 'r'; \
+        metadata().version = 7; metadata().index = 'moved'";
+    let dest = json!({ "index": "elsewhere", "version_type": "external" });
+    let moved = json!({ "source": { "index": "copy" }, "dest": dest, "script": { "source": script } });
+    assert_eq!(api.ok("POST", "/_reindex?refresh=true", moved).await["created"], 2);
+    let there = api.ok("GET", "/moved/_doc/1-copy?routing=r", Value::Null).await;
+    assert_eq!((&there["_version"], &there["_routing"]), (&json!(7), &json!("r")));
     let again = api.ok("POST", "/logs/_update_by_query?pipeline=marks", Value::Null).await;
     assert_eq!((&again["updated"], &again["failures"]), (&json!(2), &json!([])));
     assert_eq!(api.ok("GET", DOC, Value::Null).await["_source"]["copied"], true);

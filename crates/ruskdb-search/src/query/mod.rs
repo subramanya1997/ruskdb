@@ -10,6 +10,7 @@ mod compound;
 pub(crate) mod constant;
 mod dates;
 mod full_text;
+pub(crate) mod functions;
 mod intervals;
 mod kinds;
 pub(crate) mod mishap;
@@ -25,11 +26,13 @@ pub(crate) mod shingles;
 pub(crate) mod similarity;
 mod steps;
 mod stretches;
+mod strings;
 mod term_level;
 mod vectors;
 mod word_stats;
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::ops::Bound;
 use std::sync::Arc;
 
@@ -43,6 +46,7 @@ use tantivy::schema::{Field, Schema};
 use tantivy::tokenizer::{TextAnalyzer, TokenizerManager};
 
 pub(crate) use self::constant::{everything_scored, narrowed, no_match};
+use self::functions::Numbering;
 use self::kinds::is_searched_by_pattern;
 use self::mishap::Mishap;
 pub(crate) use self::options::{
@@ -83,21 +87,48 @@ struct Settings {
     max_regex_length: usize,
     /// Values of a `terms` clause.
     max_terms_count: usize,
+    /// What query strings search if they do not say.
+    default_fields: Vec<String>,
+    /// Whether they let a field have no value like what is looked for.
+    lenient: bool,
     /// Whether a field that is not mapped is one nobody has a value in,
     /// rather than a mistake.
     takes_unmapped: bool,
 }
 
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            max_regex_length: 1000,
+            max_terms_count: 65_536,
+            default_fields: vec!["*".to_string()],
+            lenient: false,
+            takes_unmapped: true,
+        }
+    }
+}
+
 impl Settings {
     fn of(config: &IndexConfig) -> Self {
+        let defaults = Self::default();
         let number = |name: &str, default: usize| {
             let value = config.settings.get(name);
             let number = value.and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()));
             number.map_or(default, |n| n as usize)
         };
+        let default_fields = match config.settings.get("query.default_field") {
+            Some(Value::String(names)) => names.split(',').map(|name| name.trim().to_string()).collect(),
+            Some(Value::Array(names)) => {
+                names.iter().filter_map(|name| Some(name.as_str()?.to_string())).collect()
+            }
+            _ => defaults.default_fields,
+        };
+        let lenient = config.settings.get("query_string.lenient");
         Self {
-            max_regex_length: number("max_regex_length", 1000).min(MAX_REGEX_LENGTH),
-            max_terms_count: number("max_terms_count", 65_536),
+            max_regex_length: number("max_regex_length", defaults.max_regex_length).min(MAX_REGEX_LENGTH),
+            max_terms_count: number("max_terms_count", defaults.max_terms_count),
+            default_fields,
+            lenient: lenient.is_some_and(|value| value == true || value == "true"),
             takes_unmapped: config
                 .settings
                 .get("query.parse.allow_unmapped_fields")
@@ -108,24 +139,6 @@ impl Settings {
 
 /// However an index is set up.
 const MAX_REGEX_LENGTH: usize = 10_000;
-
-/// True when `name` matches `pattern`, where `*` stands for any characters.
-fn glob_matches(pattern: &str, name: &str) -> bool {
-    let mut parts = pattern.split('*');
-    let first = parts.next().unwrap_or("");
-    let Some(mut rest) = name.strip_prefix(first) else { return false };
-    let parts: Vec<&str> = parts.collect();
-    for (i, part) in parts.iter().enumerate() {
-        if i + 1 == parts.len() {
-            return rest.ends_with(part);
-        }
-        match rest.find(part) {
-            Some(at) => rest = &rest[at + part.len()..],
-            None => return false,
-        }
-    }
-    rest.is_empty()
-}
 
 /// The one entry of an object: `{"match": {...}}`.
 pub(crate) fn single_entry<'a>(value: &'a Value, what: &str) -> Result<(&'a str, &'a Value)> {
@@ -184,8 +197,7 @@ pub(crate) struct Span {
 
 impl QueryBuilder {
     pub fn new(mapper: DocMapper) -> Self {
-        let settings = Settings { max_regex_length: 1000, max_terms_count: 65_536, takes_unmapped: true };
-        Self::with_settings(mapper, "", settings)
+        Self::with_settings(mapper, "", Settings::default())
     }
 
     /// For an index as it is set up.
@@ -240,6 +252,11 @@ impl QueryBuilder {
         }
     }
 
+    /// Whether there is anything to search under a name.
+    fn is_known(&self, name: &str) -> bool {
+        self.mapper.field(name).is_some() || self.mapper.keyed(name).is_some()
+    }
+
     /// What holds the values of a field, or of a key of a flattened one.
     fn mapped<'a>(&'a self, name: &'a str) -> Option<&'a MappedField> {
         self.mapper.mapped(name).or_else(|| self.mapper.keyed(name).map(|keyed| keyed.field))
@@ -288,7 +305,7 @@ impl QueryBuilder {
                 return Err(illegal(format!("[fields] must be a list of field names, got {other}")));
             }
         };
-        let mut out: Vec<(String, f32)> = Vec::new();
+        let mut asked: Vec<(&str, f32)> = Vec::with_capacity(items.len());
         for item in items {
             let text = item.as_str().ok_or_else(|| {
                 illegal(format!("[fields] entries must be strings, but found {}", token(item)))
@@ -304,17 +321,35 @@ impl QueryBuilder {
                 },
                 None => (text, 1.0),
             };
-            // A field named twice keeps its first boost.
-            let mut add = |name: &str| {
-                if !out.iter().any(|(seen, _)| seen == name) {
-                    out.push((name.to_string(), boost));
+            match asked.iter_mut().find(|(seen, _)| *seen == pattern) {
+                // The last boost counts.
+                Some((_, before)) if !self.is_old() => *before = boost,
+                _ => asked.push((pattern, boost)),
+            }
+        }
+        let mut out: Vec<(String, f32)> = Vec::new();
+        let mut places: HashMap<&str, usize> = HashMap::new();
+        for (pattern, boost) in asked {
+            let by_name = !pattern.contains('*');
+            if self.mapper.mapped(pattern).is_none() && self.is_known(pattern) {
+                // Fields every document has, such as `_id`, or a key of a
+                // flattened one.
+                out.push((pattern.to_string(), boost));
+                continue;
+            }
+            for field in self.mapper.matching(pattern) {
+                if !by_name && !is_searched_by_pattern(field) {
+                    continue;
                 }
-            };
-            if pattern.contains('*') {
-                let fields = self.mapper.all().iter().filter(|field| glob_matches(pattern, &field.name));
-                fields.filter(|field| is_searched_by_pattern(field)).for_each(|field| add(&field.name));
-            } else if self.mapper.field(pattern).is_some() || self.mapper.keyed(pattern).is_some() {
-                add(pattern);
+                match places.get(field.name.as_str()) {
+                    // Older formats go by the first that names a field.
+                    Some(_) if self.is_old() => {}
+                    Some(place) => out[*place].1 *= boost,
+                    None => {
+                        places.insert(&field.name, out.len());
+                        out.push((field.name.clone(), boost));
+                    }
+                }
             }
         }
         Ok(out)
@@ -630,12 +665,19 @@ pub fn changes_with_time(request: &Value) -> bool {
         Value::String(text) => says_now(text),
         Value::Array(items) => items.iter().any(changes_with_time),
         Value::Object(object) => object.iter().any(|(key, value)| {
-            (key == "random_score" && value.get("seed").is_none())
+            (key == "random_score" && value.get("seed").is_none_or(Value::is_null))
+                || (matches!(key.as_str(), "gauss" | "exp" | "linear") && lacks_origin(value))
                 || (key.contains("script") && script_may_change(value))
                 || changes_with_time(value)
         }),
         _ => false,
     }
+}
+
+/// Whether a decay function goes by how long ago something was.
+fn lacks_origin(decay: &Value) -> bool {
+    let lacks = |field: &Value| field.is_object() && field.get("origin").is_none_or(Value::is_null);
+    decay.as_object().is_some_and(|decay| decay.values().any(lacks))
 }
 
 /// Whether a script may give another answer the next time: one that is stored
@@ -683,6 +725,8 @@ pub(crate) struct Occasion {
     pub splits: Splits,
     /// What is known about its `knn` clauses.
     pub nearest: Clauses,
+    /// The numbers of documents, if anything goes by them.
+    pub numbering: Numbering,
 }
 
 impl Occasion {
@@ -742,6 +786,7 @@ const CLAUSES: &[&str] = &[
     "dense_vector",
     "dis_max",
     "exists",
+    "function_score",
     "fuzzy",
     "ids",
     "intervals",
@@ -805,13 +850,7 @@ impl Building<'_> {
     /// Accounts for so many more clauses.
     fn count(&self, more: usize) -> Result<()> {
         self.clauses.set(self.clauses.get() + more);
-        if self.clauses.get() > MAX_CLAUSES {
-            return Err(unfit(format!(
-                "failed to create query: Query contains too many nested clauses; maxClauseCount is set to \
-                 {MAX_CLAUSES}"
-            )));
-        }
-        Ok(())
+        if self.clauses.get() > MAX_CLAUSES { Err(too_many_clauses()) } else { Ok(()) }
     }
 
     fn clause_of(&self, kind: &str, body: &Value) -> Result<Box<dyn Query>> {
@@ -826,6 +865,7 @@ impl Building<'_> {
             "dis_max" => self.dis_max(body),
             "constant_score" => self.constant_score(body),
             "boosting" => self.boosting(body),
+            "function_score" => self.function_score(body),
             "bool" => self.bool_clause(body),
             "term" => self.term_clause(body),
             "terms" => self.terms(body),
@@ -841,7 +881,8 @@ impl Building<'_> {
             "intervals" => self.intervals(body),
             "knn" => self.knn(body),
             "dense_vector" => self.dense_vector(body),
-            "query_string" | "simple_query_string" => self.query_string(body),
+            "query_string" => self.query_string(body),
+            "simple_query_string" => self.simple_query_string(body),
             other if NOT_YET.contains(&other) => Err(not_yet(format!("query [{other}]"))),
             other => Err(unknown_clause(other)),
         }
@@ -872,7 +913,7 @@ impl Building<'_> {
 pub(crate) fn is_positional(query: &dyn Query) -> bool {
     query.is::<PositionalQuery<phrases::Phrase>>()
         || query.is::<PositionalQuery<intervals::Intervals>>()
-        || query.is::<PositionalQuery<shingles::ShingledWord>>()
+        || query.is::<shingles::ShingledWord>()
 }
 
 /// What a query on where words stand asks for, as Lucene writes it.
@@ -880,9 +921,13 @@ pub(crate) fn positions_text(query: &dyn Query, schema: &Schema) -> Option<Strin
     fn text<S: Shape>(query: &dyn Query, schema: &Schema) -> Option<String> {
         query.downcast_ref::<PositionalQuery<S>>().map(|query| query.shape().text(schema))
     }
-    text::<phrases::Phrase>(query, schema)
-        .or_else(|| text::<intervals::Intervals>(query, schema))
-        .or_else(|| text::<shingles::ShingledWord>(query, schema))
+    text::<phrases::Phrase>(query, schema).or_else(|| text::<intervals::Intervals>(query, schema))
+}
+
+fn too_many_clauses() -> Error {
+    unfit(format!(
+        "failed to create query: Query contains too many nested clauses; maxClauseCount is set to {MAX_CLAUSES}"
+    ))
 }
 
 fn unknown_clause(name: &str) -> Error {

@@ -44,7 +44,6 @@ UNIXPATH (?:/[\w%!$@:.,+~-]*)+
 WINPATH (?:[A-Za-z]+:|\\)(?:\\[^\\?*]*)+
 TTY /dev/(?:pts|tty(?:[pq])?)(?:\w+)?/?[0-9]*
 URIPROTO [A-Za-z][A-Za-z0-9+.-]+
-URIHOST %{IPORHOST}(?::%{POSINT})?
 URIPATH (?:/[A-Za-z0-9$.+!*'(){},~:;=@#%&_-]*)+
 URIPARAM \?[A-Za-z0-9$.+!*'|(){},~@#%&/=:;_?\-\[\]<>]*
 URIPATHPARAM %{URIPATH}(?:%{URIPARAM})?

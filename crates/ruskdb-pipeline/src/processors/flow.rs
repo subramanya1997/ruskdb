@@ -14,21 +14,32 @@ use crate::run::{Failed, Flow, Run};
 use crate::template::Text;
 use crate::value::{Map, Value};
 
-/// Leaves a document out, or leaves the pipeline.
+/// Leaves a document out.
 #[derive(Debug)]
-struct End(Flow);
+struct Drop;
 
 pub fn drop(_: &mut Options, _: &mut Making) -> Made {
-    Ok(Box::new(End(Flow::Drop)))
+    Ok(Box::new(Drop))
 }
+
+impl Processor for Drop {
+    fn run(&self, _: &mut Document, _: &mut Run) -> Result<Flow, Failed> {
+        Ok(Flow::Drop)
+    }
+}
+
+/// Leaves the pipeline.
+#[derive(Debug)]
+struct Terminate;
 
 pub fn terminate(_: &mut Options, _: &mut Making) -> Made {
-    Ok(Box::new(End(Flow::Done)))
+    Ok(Box::new(Terminate))
 }
 
-impl Processor for End {
-    fn run(&self, _: &mut Document, _: &mut Run) -> Result<Flow, Failed> {
-        Ok(self.0)
+impl Processor for Terminate {
+    fn run(&self, document: &mut Document, _: &mut Run) -> Result<Flow, Failed> {
+        document.terminated = true;
+        Ok(Flow::Next)
     }
 }
 

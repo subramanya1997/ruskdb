@@ -46,7 +46,10 @@ impl Fields {
     /// The column of a field and how it is held, unless it is a vector, and
     /// what scripts take it for, or why its values cannot be read document by
     /// document.
-    fn find<'a>(&'a self, name: &'a str) -> Result<Option<(Option<InColumn<'a>>, FieldKind)>, String> {
+    pub(crate) fn find<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> Result<Option<(Option<InColumn<'a>>, FieldKind)>, String> {
         match name {
             "_index" | IGNORED_FIELD => {
                 return Ok(Some((Some((name.into(), Held::Text)), FieldKind::Keyword)));
@@ -62,7 +65,7 @@ impl Fields {
                 return Err(format!("Fielddata is not supported on field [{name}] of type [{name}]"));
             }
             "_seq_no" | "_version" | "_primary_term" => {
-                return Err(format!("the field [{name}] cannot be read by scripts yet"));
+                return Err(format!("the field [{name}] cannot be read document by document yet"));
             }
             _ => {}
         }
@@ -79,7 +82,7 @@ impl Fields {
         match Held::of(field).filter(|_| field.fast) {
             Some(held) => match kind_of(field) {
                 Some(kind) => Ok(Some((Some((column, held)), kind))),
-                None => Err(format!("the range field [{name}] cannot be read by scripts yet")),
+                None => Err(format!("the range field [{name}] cannot be read document by document yet")),
             },
             None if field.field_type == FieldType::Text => Err(format!(
                 "Fielddata is disabled on [{name}] in [{}]. Text fields are not optimised for operations that \
