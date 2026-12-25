@@ -260,7 +260,9 @@ pub(super) fn all_found(asked: SearchRequest, wrong: &mut Vec<String>) -> Result
         slice: asked.slice.map(|mut slice| {
             // The other slices are asked for on their own, when documents may
             // have been moved. Only what they are called stays the same.
-            slice.field.get_or_insert_with(|| "_id".into());
+            if slice.field.as_deref().is_none_or(|field| field == "_seq_no") {
+                slice.field = Some("_id".into());
+            }
             slice
         }),
         timeout: asked.timeout,
@@ -392,6 +394,9 @@ mod tests {
         let slice = json!({ "slice": { "id": 0, "max": 2 }, "size": 3, "max_docs": "4" });
         let asked = read(Kind::Update, &[], slice).unwrap();
         assert_eq!(asked.search.slice.unwrap().field.as_deref(), Some("_id"));
+        let by_place = json!({ "slice": { "field": "_seq_no", "id": 0, "max": 2 } });
+        let by_place = read(Kind::Update, &[], by_place).unwrap();
+        assert_eq!(by_place.search.slice.unwrap().field.as_deref(), Some("_id"));
         assert_eq!((asked.search.size, asked.options.max_docs), (3, Some(4)));
 
         let refused =

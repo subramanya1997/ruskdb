@@ -24,6 +24,7 @@ mod write;
 use std::sync::Arc;
 
 use ruskdb_common::{Error, Result};
+use ruskdb_search::Scope;
 use tokio::task::JoinHandle;
 
 pub(crate) use request::{Kind, Request, per_second};
@@ -63,6 +64,11 @@ pub(crate) enum Begun {
 
 pub(crate) async fn start(node: &Node, request: Request, opaque_id: Option<String>) -> Result<Begun> {
     let (about, waits) = (about(&request, opaque_id), request.options.wait);
+    // Whoever waits is told by the first search.
+    if let (false, Some(query)) = (waits, &request.search.query) {
+        let scope = Scope { expression: &request.indexes, expand: request.expand };
+        node.search.check_form(scope, query).await?;
+    }
     let operation = Arc::new(Operation::new(request));
     let registered = node.tasks.begin(&node.identity.id, about, operation.clone())?;
     let (task, own) = (registered.clone(), node.clone());

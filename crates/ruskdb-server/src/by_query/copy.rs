@@ -121,7 +121,7 @@ fn target(mut body: Map<String, Value>, require_alias: bool, wrong: &mut Vec<Str
         None => Routing::Keep,
         Some(routing) => match (routing.as_str(), routing.strip_prefix('=')) {
             ("keep", _) => Routing::Keep,
-            ("discard", _) => Routing::Discard,
+            ("discard", _) | (_, Some("")) => Routing::Discard,
             (_, Some(routing)) => Routing::Set(routing.to_string()),
             _ => {
                 wrong.push("routing must be unset, [keep], [discard] or [=<some new value>]".into());

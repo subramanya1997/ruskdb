@@ -13,7 +13,7 @@ use super::request::{Copies, Kind};
 use super::response::{Failure, Tally};
 use super::run::{LARGE, Run};
 use crate::api::{describe, replicas};
-use crate::streams::check_write;
+use crate::streams::admit;
 
 /// What has become of a page.
 pub(super) struct Written {
@@ -82,12 +82,13 @@ impl Run {
                     continue;
                 }
             };
-            for doc in docs {
-                match to.within.as_ref().map(|within| (within, check_write(within, &doc))) {
-                    Some((within, Err(error))) => {
-                        written.fail_all(&within.stream, [doc.id], &error, proceed);
+            for mut doc in docs {
+                match admit(&name, &to, &mut doc) {
+                    Ok(()) => by_index.entry(to.index.to_string()).or_default().push(doc),
+                    Err(error) => {
+                        let name = to.within.as_ref().map_or(&name, |within| &within.stream);
+                        written.fail_all(name, [doc.id], &error, proceed);
                     }
-                    _ => by_index.entry(to.index.to_string()).or_default().push(doc),
                 }
             }
         }
@@ -124,7 +125,7 @@ impl Run {
         match &request.kind {
             Kind::Copy(target) => self.node.index_to_write(name, target.goal(), request.may_create).await,
             // Documents that stay where they are.
-            _ => Ok(Destination { index: Cow::Owned(name.to_string()), within: None }),
+            _ => Ok(Destination { index: Cow::Owned(name.to_string()), within: None, routing: None }),
         }
     }
 

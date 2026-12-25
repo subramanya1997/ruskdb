@@ -282,10 +282,76 @@ async fn copies_documents_between_indexes() {
     }
     let to_alias = copy(from, json!({ "index": "e" }));
     assert_eq!(api.refused("POST", "/_reindex?require_alias=true", to_alias).await.0, 404);
+
+    // There is no task for a query that means nothing.
+    let bad = json!({ "query": { "nope": {} } });
+    let (status, why) = api.refused("POST", "/a/_delete_by_query?wait_for_completion=false", bad).await;
+    assert_eq!((status, why.as_str()), (400, "unknown query [nope]"));
 }
 
 /// The source loses and gains documents on another node, which also merges
 /// it, while it is copied slowly.
+/// The same goes for documents that are written one by one.
+#[tokio::test(flavor = "multi_thread")]
+async fn targets_have_a_say_in_what_is_written() {
+    let api = Api::new();
+    let copy = |dest: Value| json!({ "source": { "index": "a" }, "dest": dest });
+    for (id, routing) in [("1", ""), ("2", "?routing=r"), ("3", "?routing=other")] {
+        api.ok("PUT", &format!("/a/_doc/{id}{routing}"), json!({ "n": 1 })).await;
+    }
+
+    // An alias that says how to route.
+    api.ok("PUT", "/b", json!({ "aliases": { "to-b": { "index_routing": "r" } } })).await;
+    let (status, answer) = api.call("POST", "/_reindex", copy(json!({ "index": "to-b" }))).await;
+    assert_eq!((status, counted(&answer, ["created"])), (400, [2]), "{answer}");
+    let [failure] = &answer["failures"].as_array().unwrap()[..] else { panic!("{answer}") };
+    let why = "Alias [to-b] has index routing associated with it [r], and was provided with routing value \
+               [other], rejecting operation";
+    assert_eq!((&failure["index"], &failure["id"]), (&json!("to-b"), &json!("3")));
+    assert_eq!(failure["cause"]["reason"], why);
+    let lines = "{\"index\":{\"_id\":\"4\"}}\n{}\n{\"delete\":{\"_id\":\"1\",\"routing\":\"other\"}}\n";
+    let answer = api.ok("POST", "/to-b/_bulk", lines.into()).await;
+    assert_eq!(answer["items"][1]["delete"]["error"]["reason"], why, "{answer}");
+    let lines = "{\"index\":{\"_id\":\"6\"}}\n{}\n{\"index\":{\"_id\":\"7\",\"routing\":\"r\"}}\n{}\n";
+    let answer = api.ok("POST", "/to-b/_bulk?routing=other", lines.into()).await;
+    assert_eq!(answer["items"][0]["index"]["error"]["reason"], why, "{answer}");
+    let several = json!({ "index_routing": "r,s" });
+    let refused = api.refused("PUT", "/b/_alias/to-b", several).await;
+    assert_eq!(refused, (400, "alias [to-b] has several index routing values associated with it".into()));
+    api.ok("POST", "/to-b/_update/5", json!({ "doc": {}, "doc_as_upsert": true })).await;
+    assert_eq!(api.refused("PUT", "/to-b/_doc/6?routing=other", json!({})).await, (400, why.into()));
+    for id in [1, 2, 4, 5, 7] {
+        let found = api.ok("GET", &format!("/b/_doc/{id}?routing=r"), Value::Null).await;
+        assert_eq!(found["_routing"], "r", "{found}");
+    }
+    let answer = api.ok("POST", "/_reindex", copy(json!({ "index": "c", "routing": "=" }))).await;
+    assert_eq!(counted(&answer, ["created"]), [3]);
+    assert_eq!(api.ok("GET", "/c/_doc/3", Value::Null).await.get("_routing"), None);
+
+    // One that leads nowhere, whether or not there is something to copy.
+    let nowhere = json!({ "actions": [
+        { "add": { "index": "b", "alias": "both" } }, { "add": { "index": "c", "alias": "both" } },
+    ] });
+    api.ok("POST", "/_aliases", nowhere).await;
+    let mut body = copy(json!({ "index": "both" }));
+    body["source"]["query"] = json!({ "term": { "n": 99 } });
+    let (status, why) = api.refused("POST", "/_reindex", body).await;
+    assert!(status == 400 && why.contains("no write index is defined for alias [both]"), "{why}");
+
+    // An index whose mapping must stay as it is.
+    let fixed = json!({
+        "settings": { "index.blocks.metadata": true }, "mappings": { "properties": { "m": { "type": "long" } } },
+    });
+    api.ok("PUT", "/fixed", fixed).await;
+    let (status, answer) = api.call("POST", "/_reindex", copy(json!({ "index": "fixed" }))).await;
+    assert_eq!((status, counted(&answer, ["created"])), (403, [0]), "{answer}");
+    assert_eq!(answer["failures"][0]["cause"]["type"], "cluster_block_exception", "{answer}");
+    let lines = "{\"index\":{}}\n{\"m\":1}\n{\"index\":{}}\n{\"n\":1}\n{\"index\":{}}\n{\"m\":2}\n";
+    let answer = api.ok("POST", "/fixed/_bulk", lines.into()).await;
+    let status = |n: usize| answer["items"][n]["index"]["status"].as_u64().unwrap();
+    assert_eq!([status(0), status(1), status(2)], [201, 403, 201], "{answer}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn copies_the_source_as_it_was() {
     let bucket = tempfile::tempdir().unwrap();

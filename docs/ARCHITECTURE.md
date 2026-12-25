@@ -360,11 +360,14 @@ other write.
   document once and to none that is written meanwhile, its own included. Pages
   follow the order in which documents are stored, and each begins where the
   last one ended, without looking at what is before. If files of the snapshot
-  are gone, the operation fails; it never leaves documents out.
+  are gone, the operation fails; it never leaves documents out. The snapshot is
+  held for two minutes at a time, so only operations that take longer than a
+  few minutes need a pin in the bucket.
 - **Writing.** Deletions and updates carry the sequence number of the document
   that was found. If another writer was faster, on whatever node, that is a
-  version conflict and the document stays as it is. An index that was deleted
-  and created again under the same name is not touched.
+  version conflict and the document stays as it is. They also carry the uuid of
+  the index, so one that was deleted and created again under the same name is
+  not touched, even if the node that writes has not heard of it yet.
 - **Speed.** A write is answered with a commit of its index, so a page at a
   time would mean a page per commit. The first page is written alone. If all
   goes well, the next come in rounds of 4 pages, each of up to 10,000

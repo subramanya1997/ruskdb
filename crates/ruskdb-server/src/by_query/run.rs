@@ -1,6 +1,7 @@
 //! Going through the documents that an operation is about.
 
 use std::collections::HashMap;
+use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Duration;
@@ -36,9 +37,9 @@ const ROUND_OF_DELETIONS: u32 = 10;
 const AT_ONCE: usize = 2;
 /// Failures that are told one by one, if a page does not have more documents.
 const FAILURES: usize = 1000;
-/// The longest time between two searches before the snapshot is to be held
-/// for longer.
-const PAUSE: Duration = Duration::from_secs(300);
+/// How long the snapshot is held at a time. Operations that need it for a
+/// few minutes only leave nothing behind in the bucket.
+const HOLD: Duration = Duration::from_secs(120);
 
 /// An operation, with how far it has come.
 pub(super) struct Operation {
@@ -115,7 +116,8 @@ impl Operation {
         }
     }
 
-    /// Copies must not end up among what is being copied.
+    /// Copies must have somewhere to go, and not end up among what is being
+    /// copied.
     async fn check_target(&self, node: &Node, snapshot: &Snapshot) -> Result<()> {
         let Kind::Copy(target) = &self.request.kind else { return Ok(()) };
         match node.index_to_write(&target.index, target.goal(), false).await.map(|to| to.index) {
@@ -123,8 +125,9 @@ impl Operation {
                 let reason = format!("reindex cannot write into an index its reading from [{index}]");
                 Err(request::failed(&[reason]))
             }
-            Err(error) if target.require_alias => Err(error),
-            // If there is something wrong with it, every document will say so.
+            Err(error) if target.require_alias || node.is_alias(&target.index).await? => Err(error),
+            // If there is something wrong with the name, every document will
+            // say so.
             _ => Ok(()),
         }
     }
@@ -132,7 +135,7 @@ impl Operation {
     pub async fn run(self: &Arc<Self>, node: Node, task: Arc<Task>) -> Result<Response> {
         let started = Instant::now();
         let scope = Scope { expression: &self.request.indexes, expand: self.request.expand };
-        let snapshot = node.search.snapshot(scope, PAUSE).await?;
+        let snapshot = node.search.snapshot(scope, HOLD).await?;
         self.check_target(&node, &snapshot).await?;
         // As many as there are slices, but half of the cores at most.
         let cores = std::thread::available_parallelism().map_or(1, |cores| cores.get());
@@ -145,7 +148,11 @@ impl Operation {
             scripts: Semaphore::new(self.slices.len().min(cores.div_ceil(2))),
             stop_scripts: Arc::default(),
         });
-        let parts = futures::future::join_all(self.slices.iter().map(|part| run.go_through(part))).await;
+        let parts = futures::future::join_all(self.slices.iter().map(|part| run.go_through(part)));
+        let parts = tokio::select! {
+            parts = parts => parts,
+            never = run.keep_snapshot() => match never {},
+        };
         parts.into_iter().collect::<Result<()>>()?;
         Ok(Response {
             took: started.elapsed(),
@@ -276,6 +283,15 @@ impl Run {
         }
     }
 
+    /// Holds on to the snapshot while nothing is read, however long that is.
+    async fn keep_snapshot(&self) -> Infallible {
+        loop {
+            tokio::time::sleep(HOLD / 5).await;
+            // Whoever still wants to read is told then.
+            let _ = self.node.search.keep_snapshot(&self.snapshot).await;
+        }
+    }
+
     /// Lets as much time pass since a page was begun as its documents are to
     /// take, while pages are being written. That ends early if one fails.
     async fn pause(&self, part: &Part, docs: usize, begun: Instant, under_way: &mut UnderWay) -> Result<()> {
@@ -288,7 +304,6 @@ impl Run {
                 Some(written) = under_way.writes.join_next() => {
                     self.take_in(part, under_way, written.map_err(Error::internal)??);
                 }
-                () = tokio::time::sleep(PAUSE / 5) => self.node.search.keep_snapshot(&self.snapshot).await?,
             }
         }
         part.throttle.stop();
@@ -374,7 +389,10 @@ impl Pages {
         let mut hits = found.hits;
         hits.truncate(size);
         self.seen += hits.len() as u64;
-        self.over = hits.is_empty() || self.seen >= total;
+        self.over = self.seen >= total;
+        if hits.is_empty() && !self.over {
+            return Err(Error::internal(format!("found {} documents of {total} only", self.seen)));
+        }
         if let Some(last) = hits.last() {
             self.search.search_after = Some(last.sort.clone());
         }
