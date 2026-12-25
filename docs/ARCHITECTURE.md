@@ -729,6 +729,9 @@ changes. Instead:
 - Where some of the ways to say a word take several words, a document counts by
   the best of them. Elasticsearch adds them up. On a real product catalogue
   that found fewer of the products searched for, so this difference stays.
+- A `minimum_should_match` is not applied to a single typed word, also if it
+  has synonyms of several words. Elasticsearch then takes it for one optional
+  clause, and finds nothing with a minimum of two.
 
 **How long a text is.** Scores weigh a word by the length of the text it is in,
 which is counted as Elasticsearch counts it, with one difference. Where an
@@ -746,6 +749,18 @@ Elasticsearch; only for shingles of very common words is it estimated how many
 documents hold them. `match` adds to that a fifth of the score of each typed
 shingle's phrase, which Elasticsearch does not: without it a query of nothing
 but `match` clauses found fewer products of the same catalogue.
+
+Some more is different where a field has shingles, and finds more:
+
+- `fuzziness` applies to every typed word. Elasticsearch only looks for words
+  near the last one, as all others share their place with a shingle.
+- Where a stop word was dropped before the shingles were made, the index does
+  not know what stood there. A typed shingle with such a gap finds documents
+  with any word in it, or none.
+- On a field that keeps its words, a pattern without a space goes by these
+  alone, and not by the shingles too.
+- `wildcard`, `regexp`, `fuzzy`, `range` and `term` without regard to case are
+  refused where only the shingles could answer them. `prefix` is not.
 
 The rest of what a search product expects, by milestone:
 

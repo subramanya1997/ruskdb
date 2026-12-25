@@ -13,7 +13,7 @@ use ruskdb_script::Asked;
 use ruskdb_split::DocMapper;
 use serde_json::{Value, json};
 use tantivy::DocAddress;
-use tantivy::query::{BooleanQuery, BoostQuery, Query};
+use tantivy::query::{BooleanQuery, Query};
 
 use super::everywhere::Everywhere;
 use super::failures::Stop;
@@ -28,6 +28,7 @@ use crate::knn::NearestQuery;
 use crate::leaf::{self, CountPlan, Known, LeafRequest, LeafResponse, Limits, Separate};
 use crate::profile::{Profile, Times};
 use crate::query::mishap::{Abandoned, Mishap};
+use crate::query::telling::Boosted;
 use crate::query::{Built, Occasion, boosted, calls_stored_scripts, everything_scored, narrowed};
 use crate::ranking::{Absent, By, Held, Key, Ranking, SortValue};
 use crate::request::{Rescore, SearchRequest, Slice, TrackTotal};
@@ -320,7 +321,7 @@ impl Job<'_> {
         let queries = Queries::build(ctx, request, self.nearest, self.occasion);
         let Queries { mut query, post_filter, passes, named } = queries.map_err(Stop::of_query)?;
         if let Some((_, boost)) = request.indices_boost.iter().find(|(name, _)| name == index) {
-            query = Box::new(BoostQuery::new(query, *boost));
+            query = Boosted::boxed(query, *boost);
         }
         let hits_query = post_filter.map(|filter| narrowed(query.box_clone(), filter));
         // Documents asked for by id are as many as there are ids.

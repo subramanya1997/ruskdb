@@ -313,6 +313,12 @@ impl Analyzer {
         }
     }
 
+    /// How many words were dropped after the last one that is left.
+    pub fn dropped_at_end(&self, text: &str) -> usize {
+        let tokens = self.all_words(text, false).0;
+        tokens.end.saturating_sub(tokens.list.last().map_or(0, |token| token.position + 1))
+    }
+
     /// For a keyword field: the whole value as one normalized string. The
     /// limit on the length of a word is not for these, as nothing would be
     /// left of a longer value.

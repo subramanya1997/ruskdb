@@ -9,6 +9,7 @@ pub(crate) mod automaton;
 mod compound;
 pub(crate) mod constant;
 mod dates;
+mod flags;
 mod full_text;
 pub(crate) mod functions;
 mod geo;
@@ -31,6 +32,7 @@ mod stretches;
 mod strings;
 pub(crate) mod telling;
 mod term_level;
+mod typed_shingles;
 mod vectors;
 mod word_stats;
 
@@ -50,13 +52,14 @@ use tantivy::tokenizer::{TextAnalyzer, TokenizerManager};
 
 pub(crate) use self::constant::{everything_scored, narrowed, no_match};
 use self::functions::Numbering;
-use self::kinds::is_searched_by_pattern;
+use self::kinds::{Shingling, is_searched_by_pattern};
 use self::mishap::Mishap;
 pub(crate) use self::options::{ON_SHARDS, Options, illegal, not_yet, on_shard, scalar_text, unreadable};
 use self::options::{token, unfit};
 pub(crate) use self::pattern::boosted;
 use self::positions::{PositionalQuery, Shape, Wanted};
 use self::telling::Named;
+use self::typed_shingles::Shingles;
 pub(crate) use self::vectors::{Clauses, in_filter};
 use crate::knn::refused;
 use crate::scripts::{Fields, Splits};
@@ -477,7 +480,9 @@ impl QueryBuilder {
                     Ok((_, FieldType::Text)) if !matches!(self.in_dictionary(name), Ok(true)) => 2,
                     Ok((field, FieldType::Text)) => {
                         let pieces = scalar_text(value).map(|t| self.pieces(name, &t)).unwrap_or_default();
-                        let as_indexed = self.mapper.index_expansion(name).is_none();
+                        let as_indexed = self.mapper.index_expansion(name).is_none()
+                            && Shingling::between(self.shingles(name), self.searched_shingles(name))
+                                .is_none();
                         if let ([Piece::Word { text, .. }], true, true) = (&pieces[..], plain, as_indexed) {
                             return CountPlan::Term(Term::from_field_text(field, text));
                         }
@@ -531,7 +536,7 @@ impl QueryBuilder {
 
     /// The one term that finds `value`, if there is one.
     fn only_term(&self, name: &str, value: &Value) -> Option<Term> {
-        if self.part(name).is_some() {
+        if self.part(name).is_some() || self.is_shingle(name, value) {
             return None;
         }
         match (self.in_dictionary(name), self.term(name, value)) {
@@ -938,6 +943,7 @@ impl Building<'_> {
 pub(crate) fn is_positional(query: &dyn Query) -> bool {
     query.is::<PositionalQuery<phrases::Phrase>>()
         || query.is::<PositionalQuery<intervals::Intervals>>()
+        || query.is::<PositionalQuery<Shingles>>()
         || query.is::<shingles::ShingledWord>()
 }
 
@@ -946,7 +952,9 @@ pub(crate) fn positions_text(query: &dyn Query, schema: &Schema) -> Option<Strin
     fn text<S: Shape>(query: &dyn Query, schema: &Schema) -> Option<String> {
         query.downcast_ref::<PositionalQuery<S>>().map(|query| query.shape().text(schema))
     }
-    text::<phrases::Phrase>(query, schema).or_else(|| text::<intervals::Intervals>(query, schema))
+    text::<phrases::Phrase>(query, schema)
+        .or_else(|| text::<intervals::Intervals>(query, schema))
+        .or_else(|| text::<Shingles>(query, schema))
 }
 
 fn too_many_clauses() -> Error {

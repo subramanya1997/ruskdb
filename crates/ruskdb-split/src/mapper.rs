@@ -102,6 +102,11 @@ pub struct MappedField {
 }
 
 impl MappedField {
+    /// Whether its values are those of an object's keys.
+    pub fn is_flattened(&self) -> bool {
+        self.flat.is_some()
+    }
+
     /// A column of words that no mapping mentions.
     pub(crate) fn of_words(config: &IndexConfig, name: &str, field: Field) -> Result<Self> {
         Ok(Self {
