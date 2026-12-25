@@ -146,6 +146,9 @@ fn of_object(object: &Map<String, Value>, rules: Rules) -> Result<Point, String>
         return Err(format!("field [{unknown}] not supported - must be one of: {known}"));
     }
     let [lon, lat, height, kind, coordinates] = KNOWN.map(|key| object.get(key));
+    if kind.is_some_and(|kind| !kind.is_string()) {
+        return Err("[type] must be a string".into());
+    }
     match (lat, lon, coordinates) {
         (Some(_), Some(_), Some(_)) => Err("fields matching more than one point format".into()),
         (Some(lat), Some(lon), None) => {
@@ -157,8 +160,7 @@ fn of_object(object: &Map<String, Value>, rules: Rules) -> Result<Point, String>
         (_, _, Some(coordinates)) => {
             match kind {
                 Some(Value::String(kind)) if kind.eq_ignore_ascii_case("point") => {}
-                Some(Value::String(_)) => return Err("[type] for geo_point can only be 'Point'".into()),
-                Some(_) => return Err("[type] must be a string".into()),
+                Some(_) => return Err("[type] for geo_point can only be 'Point'".into()),
                 None => return Err("Required [type]".into()),
             }
             of_list(coordinates.as_array().ok_or("[coordinates] must be an array")?, rules)
@@ -225,6 +227,8 @@ mod tests {
             json!("POINT Z (-71.34 41.12 5)"),
             json!({ "type": "Point", "coordinates": [-71.34, 41.12] }),
             json!({ "type": "point", "coordinates": ["-71.34", 41.12, 7], "lat": 1 }),
+            // Of no use here.
+            json!({ "lat": 41.12, "lon": -71.34, "type": "x" }),
         ] {
             assert_eq!(read_point(&value, Rules::default()), Ok(Point::new(41.12, -71.34)), "{value}");
         }
@@ -272,6 +276,9 @@ mod tests {
             json!({ "lat": null, "lon": 2 }),
             json!({ "lat": 1, "lon": 2, "type": "Point", "coordinates": [1, 2] }),
             json!({ "type": "Point" }),
+            json!({ "lat": 1, "lon": 2, "type": 5 }),
+            json!({ "lat": 1, "lon": 2, "type": null }),
+            json!({ "type": ["Point"], "coordinates": [1, 2] }),
             json!({ "coordinates": [1, 2] }),
             json!({ "type": "LineString", "coordinates": [[1, 2], [3, 4]] }),
             json!("1,2,3,4"),
