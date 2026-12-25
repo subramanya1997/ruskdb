@@ -33,7 +33,7 @@ pub(crate) enum Clauses {
 
 impl QueryBuilder {
     /// The one for the nested objects of a level that is further in.
-    fn at(&self, level: usize) -> Option<&Self> {
+    pub(super) fn at(&self, level: usize) -> Option<&Self> {
         self.inside(self.paths.get(level)?).map(|builder| &**builder)
     }
 
@@ -352,6 +352,10 @@ impl<'a> Building<'a> {
     /// All that have a vector and match the filters, however far away they
     /// are.
     fn compared(&self, knn: &Knn) -> Result<Box<dyn Query>> {
+        // A filter may be about the documents, too.
+        if self.root.level().is_some() && !knn.filter.is_empty() {
+            return Err(not_yet("[filter] of vectors in nested objects here"));
+        }
         let building = self.filtering(&self.place)?;
         let filters = knn.filter.iter().map(|filter| building.clause(filter).map_err(in_filter));
         let filters = filters.collect::<Result<Vec<_>>>()?;

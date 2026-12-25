@@ -683,6 +683,24 @@ impl QueryBuilder {
         self.built(Building::new(self, occasion, &spent), dsl)
     }
 
+    /// The same for the nested objects of a level that is further in.
+    pub(crate) fn build_among(
+        &self,
+        level: Option<usize>,
+        dsl: &Value,
+        occasion: &Occasion,
+    ) -> Result<Built> {
+        let spent = Spent::new(false);
+        let building = Building::new(self, occasion, &spent);
+        let building = match level.and_then(|level| self.at(level)) {
+            Some(index) => {
+                building.at(index, Place { level, around: None, scopes: level.into_iter().collect() })
+            }
+            None => building,
+        };
+        self.built(building, dsl)
+    }
+
     /// A filter for the vectors at a place.
     pub(crate) fn build_filter(&self, dsl: &Value, place: &Place, occasion: &Occasion) -> Result<Built> {
         let spent = Spent::new(false);

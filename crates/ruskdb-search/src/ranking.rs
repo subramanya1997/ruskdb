@@ -754,7 +754,8 @@ impl Within {
             let Some(level) = inner.level() else { return Err(no_objects(&one.path)) };
             // What is in objects that do not count does not count.
             let outer = filter.take().map(|around| InsideQuery { around, from, level });
-            let own = one.filter.as_ref().map(|filter| inner.build_on(filter, occasion)).transpose()?;
+            let own = one.filter.as_ref().map(|filter| builder.build_among(Some(level), filter, occasion));
+            let own = own.transpose()?;
             filter = match (outer, own.map(|own| own.query)) {
                 (None, own) => own.map(Arc::from),
                 (Some(outer), None) => Some(Arc::new(outer)),
