@@ -113,12 +113,15 @@ fn from_object(object: &Map) -> Option<Round> {
     }
 }
 
+/// Puts the corners of a polygon down.
+type Writer = fn(&[(f64, f64)]) -> Value;
+
 impl Circle {
     /// The sides it takes for none to be too far from the circle.
     fn sides(&self, radius: f64) -> usize {
         let sides = (std::f64::consts::TAU / (1.0 - self.error / radius).acos()).ceil();
         // An error larger than the circle leaves no number at all.
-        sides.max(4.0).min(MOST_SIDES) as usize
+        if sides.is_nan() { 4 } else { sides.clamp(4.0, MOST_SIDES) as usize }
     }
 
     /// The corners of the polygon, the first of them again at the end.
@@ -190,7 +193,7 @@ impl Processor for Circle {
             Ok(value) => value,
             Err(why) => return Err(why.into()),
         };
-        let (round, write): (_, fn(&[(f64, f64)]) -> Value) = match value {
+        let (round, write): (_, Writer) = match value {
             Value::Str(text) => (from_text(text), as_text),
             Value::Map(object) => (from_object(object), as_object),
             _ => {
