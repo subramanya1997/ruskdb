@@ -13,8 +13,8 @@ mod units;
 
 pub use area::{Area, Block, Lies};
 pub use distance::{EARTH_RADIUS, Origin, haversine, plane_distance};
-pub use geohash::{geohash, geohash_corners, point_of_geohash};
-pub use grid::{GridError, geohash_block, tile_block};
+pub use geohash::{geohash, geohash_corners, geohash_number, name_of_geohash, point_of_geohash};
+pub use grid::{GridError, geohash_block, tile_block, tile_of};
 pub use point::{Point, wrapped};
 pub use polygon::Polygon;
 pub use read::{Rules, is_point_list, points_in, read_point, read_unchecked};

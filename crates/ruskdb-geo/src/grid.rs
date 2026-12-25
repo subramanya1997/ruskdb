@@ -46,6 +46,14 @@ fn tiles_to_lat(lat: f64, tiles: u32) -> u32 {
     ((from_north * f64::from(tiles)).floor() as u32).min(tiles - 1)
 }
 
+/// The tile that a point is counted to, as `x` and `y`. Beyond the last
+/// latitude that is the one next to it, though [`tile_block`] has it end
+/// there.
+pub fn tile_of(point: Point, zoom: u32) -> (u32, u32) {
+    let tiles = 1 << zoom.min(MAX_ZOOM);
+    (tiles_to_lon(point.lon, tiles), tiles_to_lat(point.lat, tiles))
+}
+
 /// The points on a tile, `zoom/x/y`.
 pub fn tile_block(text: &str) -> Result<Area, GridError> {
     let parts: Vec<Option<i32>> = text.split('/').take(4).map(|part| part.parse().ok()).collect();
@@ -146,6 +154,22 @@ mod tests {
         }
         for unknown in ["30/0/0", "-1/0/0", "1/2/0", "1/-1/0", "0/0/1"] {
             assert!(matches!(tile_block(unknown), Err(GridError::Unknown(_))), "{unknown}");
+        }
+    }
+
+    /// As Elasticsearch 9.6 counts them.
+    #[test]
+    fn every_point_is_counted_to_a_tile() {
+        for (lat, lon, tile) in [
+            (90.0, 0.0, (2, 0)),
+            (85.05, 0.0, (2, 0)),
+            (0.0, 0.0, (2, 2)),
+            (0.0, 180.0, (3, 2)),
+            (0.0, -180.0, (0, 2)),
+            (-85.06, 0.0, (2, 3)),
+            (-90.0, 10.0, (2, 3)),
+        ] {
+            assert_eq!(tile_of(Point::of_held(Point::new(lat, lon).held()), 2), tile, "{lat} {lon}");
         }
     }
 

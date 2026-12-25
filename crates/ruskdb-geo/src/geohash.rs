@@ -11,9 +11,18 @@ const MOST_LETTERS: usize = 12;
 
 /// The cell with so many letters, 12 at most, that a point lies in.
 pub fn geohash(point: Point, letters: usize) -> String {
-    let bits = interleaved(point.held());
-    let letter = |at: usize| LETTERS[(bits >> (59 - 5 * at)) as usize & 31];
-    (0..letters.min(MOST_LETTERS)).map(|at| char::from(letter(at))).collect()
+    name_of_geohash(geohash_number(point.held(), letters), letters)
+}
+
+/// The same as a number, five bits for each letter, of what a column holds.
+#[inline]
+pub fn geohash_number(held: i64, letters: usize) -> u64 {
+    interleaved(held) >> (64 - 5 * letters.clamp(1, MOST_LETTERS))
+}
+
+pub fn name_of_geohash(number: u64, letters: usize) -> String {
+    let letters = letters.clamp(1, MOST_LETTERS);
+    (0..letters).rev().map(|at| char::from(LETTERS[(number >> (5 * at)) as usize & 31])).collect()
 }
 
 /// The bits of the longitude and the latitude that a name gives, with how
