@@ -17,7 +17,7 @@ async fn a_bad_field_does_not_keep_a_line_of_a_log_out() {
     let properties = json!({ "l": { "type": "long" }, "i": { "type": "ip" }, "k": { "type": "keyword" } });
     let body = json!({ "settings": { "mode": "logsdb" }, "mappings": { "properties": properties } });
     api.ok("PUT", "/l", body).await;
-    let mapping = &api.get("/l/_mapping").await["l"]["mappings"];
+    let mapping = &api.get("/l/_mapping").await["l"]["mappings"].clone();
     assert_eq!(mapping["_data_stream_timestamp"], json!({ "enabled": true }));
     assert_eq!(mapping["properties"]["@timestamp"], json!({ "type": "date", "ignore_malformed": false }));
 
@@ -31,6 +31,9 @@ async fn a_bad_field_does_not_keep_a_line_of_a_log_out() {
     assert_eq!(hit["fields"], json!({ "i": ["::1"], "k": ["short"] }));
     assert_eq!(hit["_source"], line);
 
+    let again = json!({ "properties": { "@timestamp": { "type": "date" } } });
+    api.ok("PUT", "/l/_mapping", again).await;
+    assert_eq!(&api.get("/l/_mapping").await["l"]["mappings"], mapping);
     // These are documents like others, but for their time.
     api.ok("POST", "/l/_update/1?refresh", json!({ "doc": { "l": 5 } })).await;
     assert_eq!(api.ok("POST", "/l/_count", json!({ "query": { "term": { "l": 5 } } })).await["count"], 1);

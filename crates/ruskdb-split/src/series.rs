@@ -158,13 +158,7 @@ pub fn complete(config: &mut IndexConfig) {
             config.mapping.properties.insert(TIMESTAMP.to_owned(), FieldMapping::new(Kind::Date));
         }
     }
-    // Leaving out times that cannot be read is fine for all other fields.
-    if config.mapping.wants_timestamp() && config.is_set("mapping.ignore_malformed") {
-        let time = config.mapping.properties.get_mut(TIMESTAMP);
-        if let Some(time) = time.filter(|time| matches!(time.kind, Kind::Date | Kind::DateNanos)) {
-            time.options.entry("ignore_malformed".to_owned()).or_insert(Value::Bool(false));
-        }
-    }
+    config.settle_time();
 }
 
 /// Has an index that does not say which fields it routes by do so by all the

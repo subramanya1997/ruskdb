@@ -254,6 +254,17 @@ impl IndexConfig {
         self.replace_mapping(mapping).map(|()| true)
     }
 
+    /// Has times that cannot be read refused where every document needs one,
+    /// also if other fields leave out what they cannot read.
+    pub fn settle_time(&mut self) {
+        if self.mapping.wants_timestamp() && self.is_set("mapping.ignore_malformed") {
+            let time = self.mapping.properties.get_mut(TIMESTAMP);
+            if let Some(time) = time.filter(|time| matches!(time.kind, Kind::Date | Kind::DateNanos)) {
+                time.options.entry("ignore_malformed").or_insert(Value::Bool(false));
+            }
+        }
+    }
+
     fn replace_mapping(&mut self, mapping: Mapping) -> Result<()> {
         if !self.can_grow() {
             return Err(Error::invalid(format!(
@@ -277,6 +288,7 @@ impl IndexConfig {
             return Err(Problem::bad("illegal_argument_exception", reason).into());
         }
         self.mapping = mapping;
+        self.settle_time();
         self.settle();
         Ok(())
     }
