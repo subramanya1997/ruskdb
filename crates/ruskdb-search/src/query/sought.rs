@@ -29,6 +29,7 @@ use super::phrases::{Loose, Phrase, each_exact, few_repeats};
 use super::positions::{PositionalQuery, Wanted};
 use super::same_word::SameWordQuery;
 use super::scripts::ScriptScoreQuery;
+use super::shingles::{ShingledPhrase, ShingledQuery, ShingledWord};
 use super::similarity::FieldQuery;
 use super::stretches::Stretch;
 use super::telling::{BegunQuery, BestOf, Boosted, Named};
@@ -432,6 +433,13 @@ impl Making<'_> {
         if let Some(inner) = query.downcast_ref::<FieldQuery>() {
             return self.node(inner.inner(), named, weight, known);
         }
+        // Shingles are made of words that are marked anyway.
+        if let Some(shingled) = query.downcast_ref::<ShingledQuery>() {
+            return self.node(shingled.inner(), named, weight, known);
+        }
+        if let Some(shingled) = query.downcast_ref::<ShingledPhrase>() {
+            return self.node(shingled.inner(), named, weight, known);
+        }
         if let Some(blended) = query.downcast_ref::<Blended>() {
             return self.node(blended.inner(), named, weight, known);
         }
@@ -601,6 +609,9 @@ impl Making<'_> {
             places.push((at as i64, Test::Near(ScoredFuzzyQuery::prefix(last))));
             self.tests += 1;
             return Some(Looks::Phrase(places, slop));
+        }
+        if let Some(PositionalQuery(shingled)) = query.downcast_ref::<PositionalQuery<ShingledWord>>() {
+            return self.word(&shingled.word, named);
         }
         if let Some(PositionalQuery(phrase)) = query.downcast_ref::<PositionalQuery<Phrase>>() {
             let has = match self.on {
@@ -976,6 +987,10 @@ fn likeness(near: &ScoredFuzzyQuery, word: &str) -> f32 {
         return 1.0;
     }
     let letters = typed.chars().count().min(word.chars().count());
+    // A few letters more or less are nothing to such a word.
+    if letters > 200 {
+        return 1.0;
+    }
     1.0 - edit_distance(typed, word) as f32 / letters.max(1) as f32
 }
 

@@ -4,7 +4,7 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 use std::hash::Hash;
 
-use tantivy::schema::Field;
+use tantivy::schema::{Field, Schema};
 use tantivy::{DocId, Score, Searcher, SegmentReader, TantivyError, Term};
 
 use super::positions::{Pattern, Shape, Wanted, Words, seek_all};
@@ -34,9 +34,27 @@ pub(super) struct Phrase {
     pub field: Field,
     pub places: Vec<Place>,
     pub slop: u32,
+    /// How often it counts where it stands exactly so.
+    pub times: u32,
 }
 
 impl Shape for Phrase {
+    fn text(&self, schema: &Schema) -> String {
+        let mut text = String::new();
+        let mut next = self.places.iter().map(|place| place.offset).min().unwrap_or(0);
+        for place in &self.places {
+            // Places where a word was left out. What a description may have
+            // of them is limited, as its length is.
+            let left_out = place.offset.saturating_sub(next).min(100);
+            (0..left_out).for_each(|_| text.push_str("? "));
+            text.push_str(&place.words.text());
+            text.push(' ');
+            next = place.offset + 1;
+        }
+        let slop = if self.slop > 0 { format!("~{}", self.slop) } else { String::new() };
+        format!("{}:\"{}\"{slop}", schema.get_field_name(self.field), text.trim_end())
+    }
+
     fn field(&self) -> Option<Field> {
         Some(self.field)
     }
@@ -48,11 +66,17 @@ impl Shape for Phrase {
         if self.slop > 0 {
             few_repeats(&sets)?;
         }
-        Ok(Self { field: self.field, places, slop: self.slop })
+        Ok(Self { field: self.field, places, slop: self.slop, times: self.times })
     }
 
     fn terms(&self) -> Vec<Term> {
         self.places.iter().flat_map(|place| place.words.terms()).cloned().collect()
+    }
+
+    fn typed<'a>(&'a self, visitor: &mut dyn FnMut(&'a Term, bool)) {
+        for place in &self.places {
+            place.words.typed(visitor);
+        }
     }
 
     fn open(&self, segment: &SegmentReader) -> tantivy::Result<Box<dyn Pattern>> {
@@ -76,6 +100,7 @@ impl Shape for Phrase {
             positions: vec![Vec::new(); words.len()],
             words,
             loose: Loose::new(offsets, of, repeats(&sets), i64::from(self.slop)),
+            times: self.times,
         }))
     }
 }
@@ -131,6 +156,7 @@ struct PhrasePattern {
     /// Where they stand in the current document.
     positions: Vec<Vec<u32>>,
     loose: Loose,
+    times: u32,
 }
 
 impl PhrasePattern {
@@ -153,7 +179,7 @@ impl Pattern for PhrasePattern {
     fn at_most(&self) -> Score {
         let counts = self.words.iter().map(|one| (u64::from(one.words.frequency()), one.places as u64));
         match self.loose.slop {
-            0 => counts.map(|(count, _)| count).min().unwrap_or(0) as Score,
+            0 => (counts.map(|(count, _)| count).min().unwrap_or(0) * u64::from(self.times)) as Score,
             // Every match uses up one occurrence of a word at one place.
             _ => counts.map(|(count, places)| count * places).sum::<u64>() as Score,
         }
@@ -162,7 +188,10 @@ impl Pattern for PhrasePattern {
     fn frequency(&mut self) -> Score {
         self.read();
         match self.loose.slop {
-            0 => exact(&self.positions, &self.loose.of, &self.loose.offsets, usize::MAX) as Score,
+            0 => {
+                let found = exact(&self.positions, &self.loose.of, &self.loose.offsets, usize::MAX);
+                (found * self.times as usize) as Score
+            }
             _ => self.loose.frequency(&self.positions, Score::INFINITY),
         }
     }

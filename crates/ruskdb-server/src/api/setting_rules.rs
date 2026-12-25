@@ -51,6 +51,7 @@ pub const RULES: &[Rule] = &[
     rule("gc_deletes", "60s", Time, Always),
     rule("hidden", "false", Flag, Always),
     rule("highlight.max_analyzed_offset", "1000000", Number(1), Always),
+    rule("highlight.max_number_of_fragments", "10000", Number(1), Always),
     rule("load_fixed_bitset_filters_eagerly", "true", Flag, WhenClosed),
     rule("mapping.array_objects.limit", "50000", Number(1), Always),
     rule("mapping.coerce", "true", Flag, WhenClosed),

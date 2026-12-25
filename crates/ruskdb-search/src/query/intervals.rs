@@ -14,7 +14,7 @@ use ruskdb_analysis::{Analyzer, Piece};
 use ruskdb_common::{FieldType, Problem, Result};
 use serde_json::{Map, Value};
 use tantivy::query::{EmptyQuery, Query};
-use tantivy::schema::Field;
+use tantivy::schema::{Field, Schema};
 use tantivy::{Score, Searcher, SegmentReader, TantivyError, Term};
 
 use super::automaton::{DEFAULT_STATES, prefix, states_of, wildcard};
@@ -68,6 +68,42 @@ enum Source {
 }
 
 impl Source {
+    /// How Lucene writes it.
+    fn text(&self) -> String {
+        let several = |name: &str, sources: &[Source]| {
+            let each: Vec<String> = sources.iter().map(Source::text).collect();
+            format!("{name}({})", each.join(","))
+        };
+        match self {
+            Self::Words(words) => words.text(),
+            Self::Ordered(sources) => several("ORDERED", sources),
+            Self::Adjacent(sources) => several("BLOCK", sources),
+            Self::Unordered(sources) => several("UNORDERED", sources),
+            Self::Any(sources) => several("or", sources),
+            Self::Repeated(source, times) => format!("REPEAT({},{times})", source.text()),
+            Self::After(source, places) => format!("EXTEND({},{places},0)", source.text()),
+            Self::Close(source, gaps) => format!("MAXGAPS/{gaps}({})", source.text()),
+            Self::Filtered { source, relation, wanted, other } => {
+                let not = if *wanted { "" } else { "NOT_" };
+                let relation = format!("{relation:?}").to_uppercase();
+                format!("{not}{relation}({},{})", source.text(), other.text())
+            }
+        }
+    }
+
+    fn field(&self) -> Option<Field> {
+        match self {
+            Self::Words(Wanted::These(terms)) => terms.first().map(Term::field),
+            Self::Words(Wanted::Like { field, .. } | Wanted::Between { field, .. }) => Some(*field),
+            Self::Words(Wanted::Near(near)) => Some(near.term().field()),
+            Self::Ordered(all) | Self::Adjacent(all) | Self::Unordered(all) | Self::Any(all) => {
+                all.iter().find_map(Self::field)
+            }
+            Self::Repeated(source, _) | Self::After(source, _) | Self::Close(source, _) => source.field(),
+            Self::Filtered { source, .. } => source.field(),
+        }
+    }
+
     fn nothing() -> Self {
         Self::Words(Wanted::These(Vec::new()))
     }
@@ -260,6 +296,23 @@ impl Source {
             Self::Filtered { source, other, .. } => {
                 source.each_mut(visit)?;
                 other.each_mut(visit)
+            }
+        }
+    }
+
+    fn typed<'a>(&'a self, visitor: &mut dyn FnMut(&'a Term, bool)) {
+        match self {
+            Self::Words(words) => words.typed(visitor),
+            Self::Ordered(sources)
+            | Self::Adjacent(sources)
+            | Self::Unordered(sources)
+            | Self::Any(sources) => sources.iter().for_each(|source| source.typed(visitor)),
+            Self::Repeated(source, _) | Self::After(source, _) | Self::Close(source, _) => {
+                source.typed(visitor)
+            }
+            Self::Filtered { source, other, .. } => {
+                source.typed(visitor);
+                other.typed(visitor);
             }
         }
     }
@@ -489,6 +542,11 @@ impl Intervals {
 }
 
 impl Shape for Intervals {
+    fn text(&self, schema: &Schema) -> String {
+        let field = self.source.field().map_or("", |field| schema.get_field_name(field));
+        format!("{field}:{}", self.source.text())
+    }
+
     fn field(&self) -> Option<Field> {
         self.field
     }
@@ -517,6 +575,10 @@ impl Shape for Intervals {
         };
         self.source.clone().each_mut(&mut add).expect("adding a word cannot fail");
         terms.into_iter().collect()
+    }
+
+    fn typed<'a>(&'a self, visitor: &mut dyn FnMut(&'a Term, bool)) {
+        self.source.typed(visitor);
     }
 
     fn open(&self, segment: &SegmentReader) -> tantivy::Result<Box<dyn Pattern>> {
@@ -594,15 +656,16 @@ impl Building<'_> {
     /// The field that a rule is about, or none if it is not mapped.
     fn field_of(&self, name: &str, options: &Options<'_>) -> Result<Option<(String, Field)>> {
         let name = options.text("use_field")?.unwrap_or_else(|| name.to_string());
-        let Some((field, field_type)) = self.index.mapper.field(&name) else {
-            return self.index.field(&name).map(|_| None).or_else(|error| match error {
-                ruskdb_common::Error::Problem(problem) if problem.kind == super::UNMAPPED => Ok(None),
-                error => Err(error),
-            });
+        let (field, field_type) = match self.index.field(&name) {
+            Err(ruskdb_common::Error::Problem(problem)) if problem.kind == super::UNMAPPED => {
+                return Ok(None);
+            }
+            field => field?,
         };
         if field_type != FieldType::Text {
+            let holder = self.index.mapped(&name).map_or(&name, |field| &field.name);
             return Err(failed_to_create(format!(
-                "Can only use interval queries on text fields - not on [{name}] which is of type [{}]",
+                "Can only use interval queries on text fields - not on [{holder}] which is of type [{}]",
                 self.type_name(&name)
             )));
         }

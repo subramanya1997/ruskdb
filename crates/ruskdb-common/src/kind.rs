@@ -100,7 +100,7 @@ impl Kind {
     pub fn field_type(self) -> Option<FieldType> {
         Some(match self {
             Kind::Text | Kind::MatchOnlyText | Kind::SearchAsYouType => FieldType::Text,
-            Kind::Keyword => FieldType::Keyword,
+            Kind::Keyword | Kind::Flattened => FieldType::Keyword,
             Kind::Long | Kind::Integer | Kind::Short | Kind::Byte | Kind::TokenCount => FieldType::Long,
             Kind::UnsignedLong => FieldType::UnsignedLong,
             Kind::Double | Kind::Float | Kind::HalfFloat | Kind::ScaledFloat => FieldType::Double,
@@ -129,6 +129,14 @@ impl Kind {
     /// Whether it holds other fields.
     pub fn is_object(self) -> bool {
         matches!(self, Kind::Object | Kind::Nested | Kind::Passthrough)
+    }
+
+    /// Whether a field of this type can hold the values that some keys of a
+    /// flattened field have.
+    pub(crate) fn fits_key(self) -> bool {
+        use Kind::*;
+        matches!(self, Keyword | ConstantKeyword | Wildcard | Text | Ip | Boolean | Date | DateNanos)
+            || (self.is_numeric() && self != TokenCount)
     }
 
     /// Whether its values can be read from a column unless a mapping says
@@ -296,6 +304,21 @@ impl Kind {
                 "synthetic_source_keep",
             ],
             Kind::Keyword => KEYWORD,
+            Kind::Flattened => &[
+                "depth_limit",
+                "doc_values",
+                "eager_global_ordinals",
+                "ignore_above",
+                "index",
+                "index_options",
+                "meta",
+                "null_value",
+                "preserve_leaf_arrays",
+                "similarity",
+                "split_queries_on_whitespace",
+                "synthetic_source_keep",
+                "time_series_dimensions",
+            ],
             Kind::Date | Kind::DateNanos => DATE,
             Kind::Boolean | Kind::Ip => SIMPLE,
             Kind::Binary => &["copy_to", "doc_values", "fields", "meta", "store", "synthetic_source_keep"],

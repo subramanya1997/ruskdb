@@ -324,6 +324,17 @@ async fn targets_have_a_say_in_what_is_written() {
         let found = api.ok("GET", &format!("/b/_doc/{id}?routing=r"), Value::Null).await;
         assert_eq!(found["_routing"], "r", "{found}");
     }
+    assert_eq!(api.ok("GET", "/to-b/_doc/4", Value::Null).await["found"], true);
+    for (method, path) in [("GET", "_doc/4"), ("GET", "_source/4"), ("GET", "_termvectors/4")] {
+        let path = format!("/to-b/{path}?routing=other");
+        assert_eq!(api.refused(method, &path, Value::Null).await, (400, why.into()), "{path}");
+    }
+    let all = json!({ "query": { "match_all": {} } });
+    assert_eq!(api.refused("POST", "/to-b/_explain/4?routing=other", all).await, (400, why.into()));
+    let docs = json!({ "docs": [{ "_id": "4" }, { "_id": "4", "routing": "other" }] });
+    let answer = api.ok("POST", "/to-b/_mget", docs).await;
+    assert_eq!(answer["docs"][0]["found"], true, "{answer}");
+    assert_eq!(answer["docs"][1]["error"]["reason"], why, "{answer}");
     let answer = api.ok("POST", "/_reindex", copy(json!({ "index": "c", "routing": "=" }))).await;
     assert_eq!(counted(&answer, ["created"]), [3]);
     assert_eq!(api.ok("GET", "/c/_doc/3", Value::Null).await.get("_routing"), None);

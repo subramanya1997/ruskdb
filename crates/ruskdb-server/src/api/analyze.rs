@@ -11,7 +11,7 @@ use serde::ser::{Serialize, SerializeMap, Serializer};
 use serde_json::Value;
 use serde_json::value::RawValue;
 
-use super::options::Params;
+use super::options::{Params, only_known};
 use super::{ApiError, settings};
 use crate::Node;
 
@@ -43,7 +43,7 @@ async fn run(
     params: Params,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    check_params(&path, &params)?;
+    only_known(&path, &params, &["index"])?;
     let request = Request::parse(&body)?;
     request.validate(index.is_some())?;
     let config = match index {
@@ -60,21 +60,6 @@ async fn run(
     let work = tokio::task::spawn_blocking(move || request.answer(config.as_ref()));
     let answer = work.await.map_err(Error::internal)??;
     Ok(([("content-type", "application/json")], answer).into_response())
-}
-
-fn check_params(path: &str, params: &Params) -> Result<()> {
-    let known = ["index", "pretty", "human", "error_trace", "filter_path", "format"];
-    let mut others: Vec<String> = params
-        .keys()
-        .filter(|name| !known.contains(&name.as_str()))
-        .map(|name| format!("[{name}]"))
-        .collect();
-    others.sort();
-    if others.is_empty() {
-        return Ok(());
-    }
-    let word = if others.len() == 1 { "parameter" } else { "parameters" };
-    Err(Error::invalid(format!("request [{path}] contains unrecognized {word}: {}", others.join(", "))))
 }
 
 const PARSE_EXCEPTION: &str = "x_content_parse_exception";

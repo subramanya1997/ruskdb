@@ -20,8 +20,10 @@ tower-http = { version = "0.6", features = ["decompression-gzip", "decompression
 ruskdb-analysis.workspace = true
 ruskdb-common.workspace = true
 ruskdb-dates.workspace = true
+ruskdb-extract.workspace = true
 ruskdb-ingest.workspace = true
 ruskdb-metastore.workspace = true
+ruskdb-pipeline.workspace = true
 ruskdb-script.workspace = true
 ruskdb-search.workspace = true
 ruskdb-split.workspace = true

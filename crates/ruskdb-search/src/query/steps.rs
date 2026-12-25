@@ -10,7 +10,6 @@ use super::Building;
 use super::full_text::Matching;
 use super::same_word::SameWordQuery;
 use super::telling::{BegunQuery, BestOf};
-use super::term_level::union;
 use crate::fuzzy::{MAX_EXPANSIONS, ScoredFuzzyQuery};
 use crate::phrase::PrunedPhraseQuery;
 use crate::term::CachedTermQuery;
@@ -132,7 +131,9 @@ impl Finder<'_, '_> {
 impl Building<'_> {
     /// What was typed at one place: a word, or any of those that stand for
     /// it as if they were the same one. If some of the ways to say it take
-    /// several words, a document counts by all it has.
+    /// several words, a document counts by the best it has. Elasticsearch
+    /// adds them up, which puts documents that say one thing in many ways
+    /// before those that say more of what was asked for.
     pub(super) fn step(
         &self,
         finder: &Finder<'_, '_>,
@@ -167,13 +168,18 @@ impl Building<'_> {
         }
         if begun && !phrases.is_empty() && matching.synonyms_as_phrases {
             let typed = self.typed_step(finder.field, step, Some(MAX_EXPANSIONS), true)?;
-            return Ok(union(typed.ways.into_iter().map(|way| self.placed(finder.field, way, 0)).collect()));
+            let ways = typed.ways.into_iter().map(|way| self.placed(finder.field, way, 0));
+            return Ok(BestOf::boxed(ways.collect(), 0.0));
         }
         // The beginning of a word is taken as it is typed.
         let edits = |word: &str| if begun { 0 } else { matching.fuzziness.edits(word) };
         let word = |word: &str| finder.word(word, edits(word), begun);
         let phrases = phrases.into_iter().map(|words| finder.phrase(words, word));
-        Ok(union(words.iter().copied().map(word).chain(phrases).collect()))
+        let mut each: Vec<_> = words.iter().copied().map(word).chain(phrases).collect();
+        Ok(match each.len() {
+            1 => each.remove(0),
+            _ => BestOf::boxed(each, 0.0),
+        })
     }
 }
 
@@ -222,12 +228,12 @@ pub(super) fn written_out(steps: Vec<Vec<Piece>>) -> Vec<Vec<Piece>> {
 
 /// Phrases of `min` to `max` adjacent typed words, for analyzers that make
 /// them. The index holds words and positions, so a phrase token is found as
-/// those words side by side.
+/// those words side by side, which `query` looks for.
 pub(super) fn side_by_side(
     steps: &[Vec<Piece>],
     field: Field,
-    min: usize,
-    max: usize,
+    (min, max): (usize, usize),
+    query: impl Fn(Vec<(usize, Term)>) -> Box<dyn Query>,
 ) -> Vec<Box<dyn Query>> {
     let mut out: Vec<Box<dyn Query>> = Vec::new();
     let mut run: Vec<(usize, &str)> = Vec::new();
@@ -236,7 +242,7 @@ pub(super) fn side_by_side(
             for size in min.max(2)..=max.min(run.len() - start) {
                 let terms = run[start..start + size].iter().enumerate();
                 let terms = terms.map(|(at, (_, text))| (at, Term::from_field_text(field, text)));
-                out.push(Box::new(PrunedPhraseQuery::new(terms.collect())));
+                out.push(query(terms.collect()));
             }
         }
         run.clear();

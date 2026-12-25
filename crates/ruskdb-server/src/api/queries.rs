@@ -15,6 +15,7 @@ use super::asked::Asked;
 use super::error::describe;
 use super::search::only_query;
 use crate::Node;
+use crate::streams::routed;
 
 /// An error and what caused it, in one line.
 fn in_a_line(error: &Problem) -> String {
@@ -128,6 +129,9 @@ pub(super) async fn explain(
     let query = query_of(&asked)?.flatten().ok_or_else(|| failed(&["query is missing"]))?;
     let staleness = node.config.search.manifest_staleness;
     let index = node.metastore.index_to_read(&name, staleness).await?;
+    let own = node.metastore.routing_of(&name, staleness).await?;
+    let given = asked.params.get("routing").filter(|routing| !routing.is_empty());
+    routed(&name, own.as_ref(), given.map(str::to_owned))?;
     // Neither a list nor a pattern.
     node.metastore.manifest(&index, staleness).await?;
     // An alias says which documents it is about, so it is searched by name.

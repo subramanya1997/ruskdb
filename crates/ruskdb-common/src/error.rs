@@ -74,10 +74,12 @@ const FOREIGN: &[&str] = &[
     "index_out_of_bounds_exception",
     "input_coercion_exception",
     "json_parse_exception",
+    "key_parse",
     "mustache_exception",
     "named_object_not_found_exception",
     "null_pointer_exception",
     "number_format_exception",
+    "pattern_parse",
     "runtime_exception",
     "unsupported_operation_exception",
     "x_content_parse_exception",
@@ -156,6 +158,8 @@ impl Problem {
     fn roots(&self) -> Vec<&Problem> {
         match self.failed_shards() {
             Some(failed) => failed.iter().map(|shard| shard.reason.root()).collect(),
+            // It came up where there are no shards.
+            None if self.kind == ALL_SHARDS_FAILED => Vec::new(),
             None => vec![self.root()],
         }
     }

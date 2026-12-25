@@ -187,7 +187,7 @@ impl SearchService {
     pub(super) async fn terms_from_dictionary(
         &self,
         index: &str,
-        manifest: &Manifest,
+        manifest: &Arc<Manifest>,
         plan: TermsFromDictionary,
         typed_keys: bool,
         mut stats: SearchStats,

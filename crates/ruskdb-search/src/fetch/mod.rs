@@ -20,6 +20,7 @@ use crate::highlight::{Highlighter, Place};
 use crate::leaf::{SplitStats, err};
 use crate::profile::{Clock, Step};
 use crate::query::Occasion;
+use crate::query::mishap::Mishap;
 use crate::query::sought::Holds;
 use crate::request::{SearchRequest, SourceFilter, StoredFields};
 use crate::rescore::{self, Scoring};
@@ -66,6 +67,8 @@ pub(crate) struct Fetcher {
     named: Vec<(String, Box<dyn Query>)>,
     named_scores: bool,
     highlighter: Option<Highlighter>,
+    /// Told what goes wrong with a hit, which fails its index only.
+    mishap: Mishap,
     /// Measures the steps, if somebody wants to know.
     pub clock: Option<Clock>,
 }
@@ -146,6 +149,7 @@ impl Fetcher {
                 Some(spec) => Some(Highlighter::new(ctx, spec, request.query.as_ref(), occasion)?),
                 None => None,
             },
+            mishap: occasion.mishap.clone(),
             clock: request.profile.then(Clock::default),
         })
     }
@@ -364,8 +368,14 @@ impl Fetcher {
         let held = self.timed(Step::Source, || Held::new(raw, apart));
         if let Some(highlighter) = &self.highlighter {
             let place = Place { index: &self.index, doc };
-            hit.highlight =
-                self.timed(Step::Highlight, || highlighter.highlight(&self.ctx, &held, place, holds))?;
+            let found = self.timed(Step::Highlight, || highlighter.highlight(&self.ctx, &held, place, holds));
+            hit.highlight = match found {
+                Err(Error::Problem(problem)) => {
+                    self.mishap.set(*problem);
+                    return Ok(());
+                }
+                found => found?,
+            };
         }
         if self.fields.reads_source() {
             (hit.fields, hit.ignored_values) =

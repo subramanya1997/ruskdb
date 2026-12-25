@@ -133,7 +133,7 @@ fn share(slice: &Slice, mapper: &DocMapper, hashes: &IdHashes) -> Result<Option<
         Some("_id") => return Ok(Some(share(ShareBy::Id(hashes.clone())))),
         Some(field) => field,
     };
-    match mapper.mapped(field) {
+    match mapper.holder(field).map(|(field, _)| field) {
         None => Err(illegal(format!("field {field} not found"))),
         Some(mapped) if mapped.fast && Held::of(mapped.kind).is_some_and(Held::is_number) => {
             Ok(Some(share(ShareBy::Column(field.to_string()))))
@@ -262,7 +262,11 @@ impl Job<'_> {
             Some(aggs) => {
                 let (number, filter) = (self.number as u64, self.filter);
                 let binding = aggs::Binding { index, number, ctx, filter, occasion };
-                Some(Arc::new(aggs.bind(&binding, self.only_index)?))
+                let mut bound = aggs.bind(&binding, self.only_index)?;
+                if self.request.profile {
+                    bound.measure();
+                }
+                Some(Arc::new(bound))
             }
             None => None,
         };
@@ -443,7 +447,10 @@ impl SearchService {
             limit_total(&mut response, request, false);
             if let Some(profile) = &mut profile {
                 profile.times.aggregating = started.elapsed().saturating_sub(profile.times.planning);
-                let shard = profile.show(&inner.config.node, index, None);
+                let mut shard = profile.show(&inner.config.node, index, None);
+                if let Some(aggs) = &aggs {
+                    shard["aggregations"] = aggs.counted_in(profile.times.aggregating);
+                }
                 response.profile = Some(json!({ "shards": [shard] }));
             }
             return Ok(Outcome::Done(Box::new(response)));
@@ -488,7 +495,11 @@ impl SearchService {
         let only_split = splits.len() == 1;
         let whole_aggs: Option<String> = match (&request.aggs, &aggs) {
             (Some(json), Some(aggs))
-                if everything && top_k == 0 && limits.is_none() && !aggs.request.is_fleeting =>
+                if everything
+                    && top_k == 0
+                    && limits.is_none()
+                    && !aggs.request.is_fleeting
+                    && !request.profile =>
             {
                 Some(format!("{json}{}{}", aggs.reading(), shortcuts && only_split))
             }

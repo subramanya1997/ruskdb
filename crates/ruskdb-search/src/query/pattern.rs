@@ -82,6 +82,11 @@ impl PatternQuery {
         &self.matcher
     }
 
+    /// The pattern as it was written.
+    pub fn text(&self) -> &str {
+        &self.matcher.text
+    }
+
     fn some(&self, searcher: &Searcher) -> tantivy::Result<Box<dyn Query>> {
         let words = words(searcher, self.field, &self.matcher, self.rewrite.limit() + 1)?;
         combined(words, self.rewrite)

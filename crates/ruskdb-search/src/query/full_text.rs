@@ -24,6 +24,7 @@ use super::pattern::{PatternQuery, Rewrite, boosted};
 use super::phrases::{Phrase, Place};
 use super::positions::{PositionalQuery, TooMany, Wanted};
 use super::same_word::SameWordQuery;
+use super::shingles::{ShingledPhrase, ShingledQuery, ShingledWord, Sizes, runs};
 use super::similarity::FieldQuery;
 use super::steps::{Finder, side_by_side, steps, written_out};
 use super::telling::{BegunQuery, BestOf, Boosted};
@@ -53,6 +54,60 @@ pub(super) const WORD_OPTIONS: &[&str] = &[
     "lenient",
     "auto_generate_synonyms_phrase_query",
 ];
+
+fn as_phrase(words: Vec<(usize, Term)>) -> Box<dyn Query> {
+    Box::new(PrunedPhraseQuery::new(words))
+}
+
+/// The shingles an analyzer makes beside the words themselves.
+fn shingles_beside_words(expansion: Option<Expansion>) -> Option<Sizes> {
+    match expansion {
+        Some(Expansion::Shingle { min, max, unigrams: true }) => Some(Sizes { min, max }),
+        _ => None,
+    }
+}
+
+/// Longer shingles add nothing to the score of a word.
+const LONGEST_SHINGLE: usize = 16;
+
+/// The word of the first step with the shingles that begin with it, if any.
+fn shingled_word(field: Field, steps: &[Vec<Piece>], sizes: Sizes) -> Option<Box<dyn Query>> {
+    let mut words: Vec<Term> = Vec::new();
+    let mut expected = None;
+    for step in steps.iter().take(sizes.max.min(LONGEST_SHINGLE)) {
+        match &step[..] {
+            [Piece::Word { position, text }] if expected.is_none_or(|at| at == *position) => {
+                words.push(Term::from_field_text(field, text));
+                expected = Some(position + 1);
+            }
+            _ => break,
+        }
+    }
+    if sizes.within(words.len()) == 0 {
+        return None;
+    }
+    let next = words.split_off(1);
+    Some(Box::new(PositionalQuery(ShingledWord { word: words.remove(0), next, min: sizes.min })))
+}
+
+/// Words in these places and the shingles of all that are neighbours, if
+/// there are any.
+fn shingled_phrase(field: Field, words: &Way, sizes: Sizes, slop: u32) -> Option<Box<dyn Query>> {
+    let term = |(at, words): &(usize, Wanted)| match words {
+        Wanted::These(terms) if terms.len() == 1 => Some((*at, terms[0].clone())),
+        _ => None,
+    };
+    let terms = words.iter().map(term).collect::<Option<Vec<_>>>()?;
+    let runs = runs(&terms);
+    if runs.iter().all(|run| sizes.within(*run) == 0) {
+        return None;
+    }
+    // An exact phrase counts once for each shingle in its first place too.
+    let times = if slop == 0 { 1 + sizes.within(runs[0]) as u32 } else { 1 };
+    let place = |(at, words): &(usize, Wanted)| Place { offset: *at as u32, words: words.clone() };
+    let phrase = Phrase { field, places: words.iter().map(place).collect(), slop, times };
+    Some(ShingledPhrase::boxed(terms, sizes, Box::new(PositionalQuery(phrase))))
+}
 
 /// How the words of a text are looked for.
 #[derive(Clone)]
@@ -193,7 +248,7 @@ impl Building<'_> {
         }
         // Everything else is one value, unless the clause brings its own
         // idea of what a word is.
-        let splits = self.index.mapper.mapped(name).is_some_and(|field| field.splits_queries);
+        let splits = self.index.mapped(name).is_some_and(|field| field.splits_queries);
         let words = match &matching.analyzer {
             Some(analyzer) => analyzer.words(&scalar_text(value)?).into_iter().map(|t| t.text).collect(),
             None if splits => scalar_text(value)?.split_whitespace().map(str::to_string).collect(),
@@ -207,6 +262,7 @@ impl Building<'_> {
                     self.starting(name, text, false, Rewrite::Constant)
                 }
                 FieldType::Keyword if edits > 0 => {
+                    self.whole_words(name, "fuzzy")?;
                     let text = self.index.keyword(name, text);
                     Ok(matching.near(Term::from_field_text(field, &text), edits))
                 }
@@ -294,19 +350,36 @@ impl Building<'_> {
             });
             return self.together(words.collect::<Result<_>>()?, matching);
         }
-        // Indexed as phrases only: the typed words count only side by side.
-        if let Some(Expansion::Shingle { min, max, unigrams: false }) = index_expansion {
-            let wanted = match search_expansion {
-                Some(Expansion::Shingle { min: typed_min, max: typed_max, .. }) => {
-                    side_by_side(&steps, field, min.max(typed_min), max.min(typed_max))
+        // Indexed or searched as phrases only: the typed words count only
+        // side by side.
+        let phrases_only = |expansion| matches!(expansion, Some(Expansion::Shingle { unigrams: false, .. }));
+        if phrases_only(index_expansion) || (!self.index.is_old() && phrases_only(search_expansion)) {
+            let wanted = match (index_expansion, search_expansion) {
+                (
+                    Some(Expansion::Shingle { min, max, .. }),
+                    Some(Expansion::Shingle { min: typed_min, max: typed_max, .. }),
+                ) => {
+                    let sizes = (min.max(typed_min), max.min(typed_max));
+                    match self.index.is_old() {
+                        true => side_by_side(&steps, field, sizes, as_phrase),
+                        false => side_by_side(&steps, field, sizes, ShingledPhrase::single),
+                    }
                 }
                 _ => Vec::new(),
             };
-            return Ok(match wanted.len() {
-                0 => Box::new(EmptyQuery),
-                _ => Box::new(BooleanQuery::new(wanted.into_iter().map(|q| (occur, q)).collect())),
+            if wanted.is_empty() {
+                return Ok(Box::new(EmptyQuery));
+            }
+            let query = Box::new(BooleanQuery::new(wanted.into_iter().map(|q| (occur, q)).collect()));
+            return Ok(match shingles_beside_words(index_expansion).filter(|_| !self.index.is_old()) {
+                Some(sizes) => ShingledQuery::boxed(field, sizes, query),
+                None => query,
             });
         }
+        // Typed words that stand side by side in a document count for more,
+        // as their shingles would have.
+        let sizes = shingles_beside_words(index_expansion).filter(|_| !self.index.is_old());
+        let shared = sizes.zip(shingles_beside_words(search_expansion)).map(|(a, b)| a.shared(b));
         let finder = Finder {
             field,
             matching,
@@ -320,21 +393,36 @@ impl Building<'_> {
         } else {
             let steps = written_out(steps.clone());
             let last = steps.len().saturating_sub(1);
-            let each = steps.into_iter().enumerate();
-            each.map(|(n, step)| self.step(&finder, step, n == last)).collect::<Result<Vec<_>>>()?
+            let shingled = |n: usize| shingled_word(field, &steps[n..], shared?);
+            let shingled: Vec<_> = (0..steps.len()).map(shingled).collect();
+            let each = steps.into_iter().enumerate().zip(shingled);
+            each.map(|((n, step), shingled)| {
+                let plain = self.step(&finder, step, n == last)?;
+                Ok(match shingled {
+                    Some(word) if matching.fuzziness == Fuzziness::Exact => word,
+                    Some(word) => BestOf::boxed(vec![word, plain], 0.0),
+                    None => plain,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?
         };
         let clauses: Vec<Box<dyn Query>> =
             clauses.into_iter().map(|clause| self.index.scored(name, clause)).collect();
         let nothing = clauses.is_empty();
         let query = self.together(clauses, matching)?;
+        let query = match sizes {
+            Some(sizes) => ShingledQuery::boxed(field, sizes, query),
+            None => query,
+        };
         // Indexed as words and phrases, and searched the same way: typed
-        // words that stand side by side in a document count for more, as
-        // their phrase tokens would have. They select nothing on their own.
+        // words that stand side by side in a document count for more still.
+        // Elasticsearch leaves it at their phrase tokens, but this finds more
+        // of what was meant. They select nothing on their own.
         let adjacent = match (index_expansion, search_expansion) {
             (
                 Some(Expansion::Shingle { min, max, unigrams: true }),
                 Some(Expansion::Shingle { min: typed_min, max: typed_max, .. }),
-            ) => side_by_side(&steps, field, min.max(typed_min), max.min(typed_max)),
+            ) => side_by_side(&steps, field, (min.max(typed_min), max.min(typed_max)), as_phrase),
             _ => Vec::new(),
         };
         if nothing || adjacent.is_empty() {
@@ -439,12 +527,27 @@ impl Building<'_> {
         if typed.is_empty() {
             return Ok(self.nothing_typed(all_if_empty));
         }
+        let index_expansion = self.index.mapper.index_expansion(name);
+        let sizes = shingles_beside_words(index_expansion).filter(|_| !self.index.is_old());
+        let long = |query| match sizes {
+            Some(sizes) => ShingledQuery::boxed(field, sizes, query),
+            None => query,
+        };
         if plain {
             let word = |step: Typed| step.ways.into_iter().flatten().map(move |(_, words)| (step.at, words));
-            return Ok(self.placed(field, typed.into_iter().flat_map(word).collect(), slop));
+            let words: Way = typed.into_iter().flat_map(word).collect();
+            let expansion = match analyzer {
+                Some(analyzer) => analyzer.expansion(),
+                None => self.index.mapper.search_expansion(name),
+            };
+            let shared = sizes.zip(shingles_beside_words(expansion)).map(|(a, b)| a.shared(b));
+            if let Some(phrase) = shared.and_then(|sizes| shingled_phrase(field, &words, sizes, slop)) {
+                return Ok(long(phrase));
+            }
+            return Ok(long(self.placed(field, words, slop)));
         }
         if slop == 0 {
-            return self.any_spelling(field, typed);
+            return Ok(long(self.any_spelling(field, typed)?));
         }
         // Every way to write all of it is a loose phrase of its own.
         let typed = self.typed(field, pieces, begun, true)?;
@@ -465,7 +568,7 @@ impl Building<'_> {
             let ways = |path| step.ways.iter().map(|way| longer(path, way)).collect::<Vec<_>>();
             all = all.iter().flat_map(ways).collect();
         }
-        Ok(union(all.into_iter().map(|(_, path)| self.placed(field, path, slop)).collect()))
+        Ok(long(union(all.into_iter().map(|(_, path)| self.placed(field, path, slop)).collect())))
     }
 
     /// Words that stand in these places.
@@ -491,7 +594,12 @@ impl Building<'_> {
             return Box::new(PrunedPhraseQuery::new(terms));
         }
         let place = |(at, words)| Place { offset: at as u32, words };
-        Box::new(PositionalQuery(Phrase { field, places: words.into_iter().map(place).collect(), slop }))
+        Box::new(PositionalQuery(Phrase {
+            field,
+            places: words.into_iter().map(place).collect(),
+            slop,
+            times: 1,
+        }))
     }
 
     /// What was typed, step by step, with all the ways to write each. The
@@ -620,8 +728,9 @@ impl Building<'_> {
     ) -> Result<Box<dyn Query>> {
         let (field, field_type) = self.index.field(name)?;
         if field_type != FieldType::Text {
+            let holder = self.index.mapped(name).map_or(name, |field| &field.name);
             return Err(failed_to_create(format!(
-                "Can only use phrase prefix queries on text fields - not on [{name}] which is of type [{}]",
+                "Can only use phrase prefix queries on text fields - not on [{holder}] which is of type [{}]",
                 self.type_name(name)
             )));
         }
@@ -744,10 +853,14 @@ impl Building<'_> {
         };
         let parsed = parse_query_string(&text)?;
         let mut named = names;
-        fields_named(&parsed, &mut named);
+        fields_named(&parsed, false, &mut named);
         // The parser would only see the lower ends of ranges.
-        if let Some(name) = named.into_iter().find(|name| self.ends(name).is_some()) {
+        if let Some(name) = named.iter().find(|name| self.ends(name).is_some()) {
             return Err(not_yet(format!("[query_string] on the range field [{name}]")));
+        }
+        fields_named(&parsed, true, &mut named);
+        if let Some(name) = named.iter().find(|name| mapper.keyed(name).is_some()) {
+            return Err(not_yet(format!("[query_string] on [{name}], a key of a flattened field")));
         }
         let mut parser = QueryParser::new(mapper.schema().clone(), defaults, mapper.tokenizers().clone());
         if conjunction(&options, "default_operator")? {

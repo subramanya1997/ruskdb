@@ -6,11 +6,10 @@ kstem.txt
 stopwords/
     See stopwords/LICENSE.txt.
 
-ascii-folding.txt, classic-letters.txt, html-entities.txt, indic-letters.txt,
-top-level-domains.txt
+ascii-folding.txt, classic-letters.txt, indic-letters.txt, top-level-domains.txt
     Tables taken from the compiled classes of Apache Lucene's analysis-common
-    module: ASCIIFoldingFilter, ClassicTokenizer, HTMLStripCharFilter,
-    IndicNormalizer and UAX29URLEmailTokenizer.
+    module: ASCIIFoldingFilter, ClassicTokenizer, IndicNormalizer and
+    UAX29URLEmailTokenizer.
     Copyright The Apache Software Foundation, Apache License 2.0.
 
 portuguese.rslp, galician.rslp

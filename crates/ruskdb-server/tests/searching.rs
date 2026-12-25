@@ -1052,3 +1052,156 @@ async fn templates_are_called_by_name() {
     api.ok("DELETE", "/_scripts/by-word", Value::Null).await;
     assert_eq!(api.refused("/s/_search/template", call).await.0, 404);
 }
+
+/// A document with two values and an index beside it whose field has no
+/// offsets. The first holds texts up to `limit` for short enough.
+async fn with_marks(limit: usize) -> Api {
+    let api = Api::new();
+    let vectors = json!({ "type": "text", "term_vector": "with_positions_offsets" });
+    let mut body = vectors.clone();
+    body["fields"] = json!({ "spaced": vectors });
+    body["fields"]["spaced"]["analyzer"] = "whitespace".into();
+    let fields = json!({ "title": { "type": "text" }, "tag": { "type": "keyword" }, "body": body });
+    let settings = json!({ "highlight": { "max_analyzed_offset": limit, "max_number_of_fragments": 20 } });
+    api.create("a", json!({ "settings": { "index": settings }, "mappings": { "properties": fields } })).await;
+    let texts = [
+        "Quick brown foxes. They jump over the lazy dog. A quick dog sleeps.",
+        "The dog is brown, and quick.",
+    ];
+    api.fill("a", &[vec![json!({ "title": "A <ball> valve", "tag": "ball valve", "body": texts })]]).await;
+    api.create("b", mapping(json!({ "body": { "type": "text" } }))).await;
+    api.fill("b", &[vec![json!({ "body": format!("A dog. {}", "No more. ".repeat(10)) })]]).await;
+    api
+}
+
+/// The answers are those of Elasticsearch 9.6.
+#[tokio::test]
+async fn what_matches_is_marked() {
+    let api = with_marks(100).await;
+    let body = |text: &str| json!({ "match": { "body": text } });
+    let both = body("quick dog");
+    let phrase = json!({ "match_phrase": { "body": "quick dog" } });
+    let nested = json!({ "bool": { "must": [body("brown"), { "match": { "title": "absent" } }] } });
+    let nested = json!({ "bool": { "should": [nested, body("sleeps")] } });
+    let of = |options: Value| json!({ "fields": { "body": options } });
+    let cases = [
+        // Whole sentences, as many as fit.
+        (
+            &both,
+            of(json!({})),
+            json!({ "body": [
+                "<em>Quick</em> brown foxes. They jump over the lazy <em>dog</em>. A <em>quick</em> <em>dog</em> sleeps.",
+                "The <em>dog</em> is brown, and <em>quick</em>.",
+            ] }),
+        ),
+        (
+            &both,
+            json!({ "order": "score", "number_of_fragments": 2, "fields": { "body": { "fragment_size": 20 } } }),
+            json!({ "body": ["A <em>quick</em> <em>dog</em> sleeps.", "<em>quick</em>."] }),
+        ),
+        (
+            &both,
+            of(json!({ "boundary_scanner": "word", "fragment_size": 12, "number_of_fragments": 2 })),
+            json!({ "body": ["<em>Quick</em>", "<em>dog</em>"] }),
+        ),
+        // A phrase is one thing, unless every word counts as itself.
+        (&phrase, of(json!({})), json!({ "body": ["A <em>quick dog</em> sleeps."] })),
+        (
+            &phrase,
+            of(json!({ "type": "plain", "fragment_size": 20 })),
+            json!({ "body": [" lazy dog. A <em>quick</em> <em>dog</em> sleeps."] }),
+        ),
+        (
+            &phrase,
+            of(json!({ "type": "fvh", "fragment_size": 20 })),
+            json!({ "body": ["dog. A <em>quick dog</em> sleeps"] }),
+        ),
+        // Of a clause that does not match as a whole, nothing is marked.
+        (&nested, of(json!({})), json!({ "body": ["A quick dog <em>sleeps</em>."] })),
+        (
+            &nested,
+            of(json!({ "type": "plain", "fragment_size": 30 })),
+            json!({ "body": [
+                "Quick <em>brown</em> foxes. They jump",
+                " over the lazy dog. A quick dog <em>sleeps</em>.", "The dog is <em>brown</em>, and quick.",
+            ] }),
+        ),
+        (
+            &both,
+            json!({ "encoder": "html", "require_field_match": false, "number_of_fragments": 1, "fields": {
+                "title": { "highlight_query": { "match": { "body": "valve" } } }, "tag": {},
+                "body": { "fragment_size": 10, "highlight_query": { "match": { "title": "lazy" } } },
+            } }),
+            json!({ "title": ["A &lt;ball&gt; <em>valve</em>"], "body": ["over the <em>lazy</em>"] }),
+        ),
+        (
+            &both,
+            json!({ "fields": {
+                "title": { "no_match_size": 8 },
+                "body": { "no_match_size": 25, "highlight_query": body("absent") },
+            } }),
+            json!({ "title": ["A <ball>"], "body": ["Quick brown foxes. They jump"] }),
+        ),
+        (
+            &json!({ "bool": { "should": [{ "match": { "body.spaced": "dog." } }, body("brown")] } }),
+            json!({ "pre_tags": ["["], "post_tags": ["]"], "fields": { "body": { "matched_fields": ["body.spaced"] } } }),
+            json!({ "body": [
+                "Quick [brown] foxes. They jump over the lazy [dog.] A quick dog sleeps.",
+                "The dog is [brown], and quick.",
+            ] }),
+        ),
+        (
+            &both,
+            json!({ "tags_schema": "styled", "fields": {
+                "body": { "type": "fvh", "number_of_fragments": 1, "fragment_size": 18, "order": "score" },
+            } }),
+            json!({ "body": ["lazy <em class=\"hlt2\">dog</em>. A <em class=\"hlt1\">quick</em> dog"] }),
+        ),
+        (
+            &json!({ "prefix": { "tag": "ball" } }),
+            json!({ "fields": { "t*": {} } }),
+            json!({ "tag": ["<em>ball valve</em>"] }),
+        ),
+    ];
+    for (query, options, expected) in cases {
+        let answer = api.search("/a/_search", json!({ "query": query, "highlight": options })).await;
+        assert_eq!(hits(&answer)[0]["highlight"], expected, "{query} {options}");
+    }
+}
+
+#[tokio::test]
+async fn an_index_that_cannot_be_highlighted_fails_alone() {
+    let api = with_marks(60).await;
+    let of = |options: Value| json!({ "query": { "match": { "body": "dog" } }, "highlight": { "fields": { "body": options } } });
+    for (options, expected) in [
+        (json!({ "type": "fvh" }), "should be indexed with term vector"),
+        (json!({ "type": "nope" }), "unknown highlighter type [nope] for the field [body]"),
+        (json!({ "boundary_scanner": "chars" }), "Invalid boundary scanner type: chars"),
+        (json!({ "number_of_fragments": 10_001 }), "The number of fragments requested"),
+    ] {
+        let (status, answer) = api.refused("/b/_search", of(options)).await;
+        let error = &answer["error"];
+        assert_eq!((status, &error["type"]), (400, &json!("search_phase_execution_exception")));
+        let cause = &error["root_cause"][0];
+        assert_eq!(cause["type"], "illegal_argument_exception");
+        assert!(cause["reason"].as_str().unwrap().contains(expected), "{answer}");
+    }
+
+    let answer = api.search("/a,b/_search", of(json!({ "type": "fvh" }))).await;
+    assert_eq!((ids(&answer), &answer["_shards"]["failed"]), (vec!["0".to_string()], &json!(1)), "{answer}");
+    assert_eq!(answer["_shards"]["failures"][0]["index"], "b");
+
+    // A text beyond the limit of its index is refused, unless its offsets
+    // are known or only its beginning is asked for.
+    let plain = json!({ "type": "plain" });
+    let (status, answer) = api.refused("/a/_search", of(plain.clone())).await;
+    let reason = answer["error"]["root_cause"][0]["reason"].as_str().unwrap().to_string();
+    assert!(status == 400 && reason.contains("[index.highlight.max_analyzed_offset] limit [60]"), "{answer}");
+    let mut begun = plain;
+    begun["max_analyzed_offset"] = 50.into();
+    for options in [json!({}), begun] {
+        let answer = api.search("/a/_search", of(options)).await;
+        let first = hits(&answer)[0]["highlight"]["body"][0].as_str().unwrap().to_string();
+        assert!(first.contains("lazy <em>dog</em>"), "{answer}");
+    }
+}
