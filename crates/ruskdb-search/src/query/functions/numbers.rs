@@ -33,7 +33,7 @@ enum Place {
 /// The values of the documents of a segment.
 pub(super) enum From {
     Column(Values),
-    Made(Reader),
+    Made(Box<Reader>),
     Kept(SegmentNumbers, bool),
 }
 
@@ -42,7 +42,7 @@ impl FieldColumn {
         let unread = |error: Error| TantivyError::InternalError(error.to_string());
         Ok(match &self.place {
             Place::Column(name) => From::Column(Values::open(segment, name, self.held).map_err(unread)?),
-            Place::Runtime(field) => From::Made(field.on(segment)),
+            Place::Runtime(field) => From::Made(field.on(segment).into()),
             Place::Apart(fields) => {
                 let numbers = fields.numbers.of(segment);
                 let numbers = numbers.ok_or_else(|| unread(Error::internal("numbers that nobody read")))?;

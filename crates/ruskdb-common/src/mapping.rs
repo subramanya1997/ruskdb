@@ -926,6 +926,9 @@ impl Mapping {
             }
             Some(field) if field.flag("store", false) => refuse("has disallowed attributes: [store]"),
             Some(field) if !field.fields.is_empty() => refuse("has disallowed attributes: [fields]"),
+            Some(field) if field.options.contains_key("script") => {
+                refuse("has disallowed attributes: [script]")
+            }
             Some(_) => Ok(()),
         }
     }

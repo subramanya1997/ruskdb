@@ -806,6 +806,9 @@ impl DocMapper {
             if field.held_apart {
                 draft.hold_apart(&field.name, value.show(&field.reading.format))?;
             }
+            if field.dimension {
+                draft.dimensions.add(field.name.as_str().into(), value);
+            }
             // A word that is there twice would only make the field longer.
             if let Scalar::Text(word) = value
                 && draft.repeats(field.field, word, draft.counts[number])

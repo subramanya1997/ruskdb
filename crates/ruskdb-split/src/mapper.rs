@@ -824,6 +824,7 @@ impl DocMapper {
         let settled = settled.collect::<Result<Vec<(&String, Value)>>>()?;
         let mut runtime = BTreeMap::clone(&self.runtime);
         for (name, field) in define(settled.iter().map(|(name, field)| (*name, field)))? {
+            self.check_shadow(&name)?;
             runtime.insert(name.clone(), MappedField::computed(&name, field, self.source));
         }
         Ok(Self { runtime: Arc::new(runtime), ..self.clone() })

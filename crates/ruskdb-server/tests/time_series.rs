@@ -40,6 +40,46 @@ async fn filled() -> Api {
     api
 }
 
+/// Dimensions can be made by scripts, and then say as much about a document as
+/// others. Nothing can take their place.
+#[tokio::test(flavor = "multi_thread")]
+async fn scripts_make_dimensions() {
+    let api = filled().await;
+    let properties = json!({
+        "host": { "type": "keyword", "time_series_dimension": true },
+        "cpu": { "type": "long", "time_series_dimension": true, "script": "emit(params._source.core)" },
+        "load": { "type": "double", "time_series_metric": "gauge" },
+    });
+    let mapping = json!({ "settings": settings(), "mappings": { "properties": properties } });
+    api.ok("PUT", "/s", mapping.clone()).await;
+    let document = json!({ "@timestamp": "2024-01-01T10:00:00Z", "host": "a", "core": 0 });
+    let first = api.ok("POST", "/s/_doc?refresh", document.clone()).await;
+    assert_eq!(first["_id"], FIRST);
+    let mut other = document.clone();
+    other["core"] = json!(1);
+    assert_eq!(api.ok("POST", "/s/_doc?refresh", other).await["result"], "created");
+
+    let hiding = async |name: &str| {
+        let kind = json!({ "type": "keyword" });
+        let search = json!({ "runtime_mappings": { name: kind } });
+        let mapping = json!({ "runtime": { name: kind } });
+        (
+            refused(&api, "POST", "/s/_search", search).await.1,
+            refused(&api, "PUT", "/s/_mapping", mapping).await.1,
+        )
+    };
+    let shadow = |name, what| format!("Field [{name}] attempted to shadow a time_series_{what}");
+    assert_eq!(hiding("cpu").await, (shadow("cpu", "dimension"), shadow("cpu", "dimension")));
+    assert_eq!(hiding("load").await, (shadow("load", "metric"), shadow("load", "metric")));
+    let of_path = "runtime fields may not match [routing_path] but [host] matched".to_string();
+    assert_eq!(hiding("host").await, (of_path, shadow("host", "dimension")));
+
+    let mut routed = mapping;
+    routed["settings"]["routing_path"] = json!(["host", "cpu"]);
+    let (_, reason) = refused(&api, "PUT", "/t", routed).await;
+    assert!(reason.ends_with("without the [script] parameter. [cpu] has a [script] parameter."), "{reason}");
+}
+
 /// The status and the reason of an error.
 async fn refused(api: &Api, method: &str, path: &str, body: Value) -> (u16, String) {
     let (status, answer) = api.call(method, path, body).await;
