@@ -29,7 +29,6 @@ impl SearchService {
         let searches = sections.map(|(at, group, section)| async move {
             let inner = SearchRequest {
                 query: Some(group_query(request, &collapse.field, group)),
-                min_score: request.min_score,
                 all_or_nothing: request.all_or_nothing,
                 ..section.request.clone()
             };

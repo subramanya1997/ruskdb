@@ -140,6 +140,11 @@ impl Fetcher {
         if let Some(raw) = text(mapper.source_field()) {
             self.read_source(raw, &mut hit)?;
         }
+        // What `fields` shows is not shown again as `docvalue_fields` would.
+        let from_source: Vec<String> = match self.columns.is_empty() {
+            true => Vec::new(),
+            false => hit.fields.keys().cloned().collect(),
+        };
         if mapper.system_fields().is_some() && self.with_id {
             let system = split.system_columns()?;
             let at = address.segment_ord as usize;
@@ -167,7 +172,7 @@ impl Fetcher {
                 hit.fields.insert(name.clone(), values.into());
             }
         }
-        for column in &self.columns {
+        for column in self.columns.iter().filter(|column| !from_source.contains(&column.name)) {
             let values = opened.show(segment, column, doc, numbers)?;
             if !values.is_empty() {
                 hit.fields.insert(column.name.clone(), values.into());

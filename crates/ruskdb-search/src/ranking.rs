@@ -76,7 +76,8 @@ impl SortValue {
                 (Some(a), Some(b)) => a.cmp(&b),
                 (Some(a), None) => whole_and_double(a, number(other)),
                 (None, Some(b)) => whole_and_double(b, number(self)).reverse(),
-                (None, None) => number(self).partial_cmp(&number(other)).unwrap_or(Ordering::Equal),
+                // Below zero comes minus zero.
+                (None, None) => number(self).total_cmp(&number(other)),
             },
         }
     }
