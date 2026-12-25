@@ -50,6 +50,9 @@ impl Copies {
     }
 
     pub fn carry(&self, from: &Frame<'_>, to: &mut Frame<'_>) {
+        for (number, other) in &self.numbers {
+            to.carry_counts(*other, from, *number);
+        }
         for (field, value) in from.doc.field_values() {
             let Some((other, once)) = self.fields[field.field_id() as usize] else { continue };
             match (once, value.as_str(), value.as_pre_tokenized_text()) {

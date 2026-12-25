@@ -314,8 +314,8 @@ impl Planned {
         };
         let has_offsets = option(ctx, field, "index_options") == "offsets"
             || option(ctx, field, "term_vector").contains("offsets");
-        // Elsewhere, Elasticsearch looks into an index of the words that it
-        // is to find, in which there are none that exclude a document.
+        // Elsewhere, Elasticsearch looks for the field in an index of the words
+        // that it is to find, in which there are none that exclude a document.
         let granted = Granted { matches: !is_own && !query.by_words, is_included: !has_offsets };
         let by_clause = ctx.config.settings.get("highlight.weight_matches_mode.enabled");
         let by_clause = by_clause.is_none_or(|value| *value != Value::Bool(false) && *value != "false");

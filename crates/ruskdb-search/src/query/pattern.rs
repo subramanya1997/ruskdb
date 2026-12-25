@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use ruskdb_common::Result;
-use tantivy::query::{AutomatonWeight, BooleanQuery, EmptyQuery, EnableScoring, Query, Weight};
+use tantivy::query::{BooleanQuery, EmptyQuery, EnableScoring, Query, Weight};
 use tantivy::schema::{Field, IndexRecordOption};
 use tantivy::{Searcher, SegmentReader, TantivyError, Term};
 
@@ -14,6 +14,7 @@ use super::distance;
 use super::functions::FunctionScoreQuery;
 use super::options::failed_to_create;
 use super::scripts::ScriptScoreQuery;
+use super::sums::PatternWeight;
 use super::telling::Boosted;
 use crate::features::FeatureQuery;
 use crate::fuzzy::Blended;
@@ -162,7 +163,7 @@ fn combined(words: &[(Term, u64)], rewrite: Rewrite) -> tantivy::Result<Box<dyn 
 
 impl Query for PatternQuery {
     fn weight(&self, scoring: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
-        let all = || Box::new(AutomatonWeight::<Matcher>::new(self.field, self.matcher.clone()));
+        let all = || Box::new(PatternWeight { field: self.field, matcher: self.matcher.clone() });
         match (self.rewrite, scoring.searcher()) {
             (Rewrite::Constant, _) | (_, None) => Ok(all()),
             // Which words count matters even if their scores do not.
@@ -175,6 +176,10 @@ impl Query for PatternQuery {
 pub(crate) fn boosted(query: Box<dyn Query>, boost: f32) -> Box<dyn Query> {
     if boost == 1.0 || query.is::<EmptyQuery>() {
         return query;
+    }
+    // Those of some queries are only in part multiplied by their boost.
+    if boost == 0.0 {
+        return ConstantQuery::boxed(query, 0.0);
     }
     if let Some(constant) = query.downcast_ref::<ConstantQuery>() {
         return constant.boosted(boost);

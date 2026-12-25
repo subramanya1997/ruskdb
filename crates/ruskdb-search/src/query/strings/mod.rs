@@ -358,7 +358,7 @@ impl Asked<'_> {
                 return Ok(Some(Made::One(starting(self.folded(name, text)?)?)));
             }
             // All words but the last are whole.
-            let pieces = self.building.pieces_of(name, text, self.matching.analyzer.as_ref());
+            let pieces = self.building.pieces_of(name, text, self.matching.analyzer.as_ref())?;
             let mut places: Vec<(usize, Vec<String>)> = Vec::new();
             for piece in pieces {
                 let (position, words) = match piece {

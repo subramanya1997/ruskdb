@@ -35,6 +35,9 @@ enum Engine {
     /// The same for texts that do not end in a line break. `$` has a meaning
     /// before one that the plain expression cannot have.
     Almost(regex::Regex, Program),
+    /// The same unless a match ends behind the line break that a text ends
+    /// in. No line begins there, but the plain expression finds one.
+    Lines(regex::Regex, Program),
     Stepped(Program),
 }
 
@@ -47,17 +50,19 @@ impl Expression {
             room += program.room();
             Ok::<_, String>(program)
         };
-        let engine = match (is_plain(&parsed.node, flavour), asks_for_last_line(&parsed.node)) {
-            (false, _) => Engine::Stepped(program()?),
-            (true, last_line) => {
-                let program = last_line.then(&mut program).transpose()?;
-                let (regex, size) = plain(&parsed, flavour)?;
-                room += size;
-                match program {
-                    Some(program) => Engine::Almost(regex, program),
-                    None => Engine::Plain(regex),
-                }
-            }
+        let engine = if is_plain(&parsed.node, flavour) {
+            let (regex, size) = plain(&parsed, flavour)?;
+            let engine = if asks_for(&parsed.node, Assert::LastLineEnd) {
+                Engine::Almost(regex, program()?)
+            } else if asks_for(&parsed.node, Assert::LineStart) {
+                Engine::Lines(regex, program()?)
+            } else {
+                Engine::Plain(regex)
+            };
+            room += size;
+            engine
+        } else {
+            Engine::Stepped(program()?)
         };
         let syntax::Parsed { groups, warnings, .. } = parsed;
         Ok(Expression { source: source.to_string(), groups, engine, room, warnings })
@@ -84,7 +89,7 @@ impl Expression {
 
     fn engine(&self, text: &str) -> Result<&regex::Regex, &Program> {
         match &self.engine {
-            Engine::Plain(regex) => Ok(regex),
+            Engine::Plain(regex) | Engine::Lines(regex, _) => Ok(regex),
             Engine::Almost(regex, program) => {
                 let breaks = ['\n', '\r', '\u{85}', '\u{2028}', '\u{2029}'];
                 if text.ends_with(breaks) { Err(program) } else { Ok(regex) }
@@ -95,6 +100,7 @@ impl Expression {
 
     pub fn is_match(&self, text: &str) -> Result<bool, TooManySteps> {
         match self.engine(text) {
+            Ok(_) if self.at_last_line(text).is_some() => Ok(self.captures(text)?.is_some()),
             Ok(regex) => Ok(regex.is_match(text)),
             Err(program) => Ok(program.find(text, 0, &mut STEPS.clone())?.is_some()),
         }
@@ -110,10 +116,24 @@ impl Expression {
             Ok(regex) => regex,
             Err(program) => return program.find(text, from, steps),
         };
-        Ok(regex.captures_at(text, from).map(|found| {
-            let groups = 0..self.groups.len();
-            groups.map(|group| found.get(group).map(|place| (place.start(), place.end()))).collect()
-        }))
+        let Some(found) = regex.captures_at(text, from) else { return Ok(None) };
+        if let (Some(program), Some(whole)) = (self.at_last_line(text), found.get(0))
+            && whole.end() == text.len()
+        {
+            // What the plain expression has not found before is not there.
+            return program.find(text, whole.start(), steps);
+        }
+        let groups = 0..self.groups.len();
+        let place = |group| found.get(group).map(|place| (place.start(), place.end()));
+        Ok(Some(groups.map(place).collect()))
+    }
+
+    /// What decides about matches that end where this text does.
+    fn at_last_line(&self, text: &str) -> Option<&Program> {
+        match &self.engine {
+            Engine::Lines(_, program) if text.ends_with('\n') => Some(program),
+            _ => None,
+        }
     }
 
     /// Calls something with each match, one after the other as Java finds
@@ -311,12 +331,11 @@ fn is_plain(node: &Node, flavour: Flavour) -> bool {
     }
 }
 
-/// Whether it depends on a line break at the end of the text.
-fn asks_for_last_line(node: &Node) -> bool {
+fn asks_for(node: &Node, wanted: Assert) -> bool {
     match node {
-        Node::Assert(assert) => *assert == Assert::LastLineEnd,
-        Node::All(nodes) | Node::Any(nodes) => nodes.iter().any(asks_for_last_line),
-        Node::Repeat { node, .. } | Node::Group(_, node) => asks_for_last_line(node),
+        Node::Assert(assert) => *assert == wanted,
+        Node::All(nodes) | Node::Any(nodes) => nodes.iter().any(|node| asks_for(node, wanted)),
+        Node::Repeat { node, .. } | Node::Group(_, node) => asks_for(node, wanted),
         _ => false,
     }
 }
@@ -535,23 +554,12 @@ mod tests {
             let text: String = (0..random(7)).map(|_| ["a", "b", "é", " ", "\n"][random(5)]).collect();
             for flavour in [Flavour::Java, Flavour::Ruby] {
                 let Ok(parsed) = syntax::parse(&source, flavour) else { continue };
-                if !is_plain(&parsed.node, flavour)
-                    || (asks_for_last_line(&parsed.node) && text.ends_with('\n'))
-                {
+                let expression = Expression::new(&source, flavour).unwrap();
+                if expression.engine(&text).is_err() {
                     continue;
                 }
-                // The same place at the end of the text, but not the same
-                // meaning: Ruby has no line there.
-                if flavour == Flavour::Ruby && text.ends_with('\n') {
-                    continue;
-                }
-                let (regex, _) = plain(&parsed, flavour).unwrap();
-                let expected = regex.captures(&text).map(|found| {
-                    found
-                        .iter()
-                        .map(|place| place.map(|place| (place.start(), place.end())))
-                        .collect::<Vec<_>>()
-                });
+                let expected = expression.captures(&text).unwrap();
+                assert_eq!(expression.is_match(&text), Ok(expected.is_some()), "{source} in {text:?}");
                 let stepped = Program::new(&parsed, flavour).unwrap().find(&text, 0, &mut STEPS.clone());
                 let whole = |places: &Places| places[0];
                 assert_eq!(
@@ -563,5 +571,45 @@ mod tests {
             }
         }
         assert!(compared > 1000, "{compared}");
+    }
+
+    #[test]
+    fn no_line_begins_behind_the_last_line_break() {
+        let ruby = |source: &str, text: &str| {
+            let found = Expression::new(source, Flavour::Ruby).unwrap().captures(text).unwrap();
+            found.and_then(|places| places[0])
+        };
+        assert_eq!(ruby("^$", "a\n"), None);
+        assert_eq!(ruby("^$", "a\nb\n"), None);
+        assert_eq!(ruby(r"^\s*$", "abc\n"), None);
+        assert_eq!(ruby("^$", "a\n\n"), Some((2, 2)));
+        assert_eq!(ruby("^$", ""), Some((0, 0)));
+        assert_eq!(ruby("^b*|$", "a\n"), Some((0, 0)));
+        assert_eq!(ruby(r"\n(^|c*)", "ab\n"), Some((2, 3)));
+        assert_eq!(ruby(r"a\n^", "a\n"), None);
+        // However long the text before it is.
+        assert_eq!(ruby("^$", &("a".repeat(3_000_000) + "\n")), None);
+    }
+
+    #[test]
+    fn flags_hold_for_the_rest_of_a_group_in_ruby() {
+        let whole = |source: &str, flavour, text: &str| {
+            let found = Expression::new(source, flavour).unwrap().captures(text).unwrap();
+            found.and_then(|places| places[0]).map(|(from, to)| text[from..to].to_string())
+        };
+        for (source, text, in_ruby, in_java) in [
+            ("^(?i)error|warn", "a WARN", None, Some("WARN")),
+            ("^(?i)error|warn", "Error", Some("Error"), Some("Error")),
+            ("^(?i)error|warn", "WARN", Some("WARN"), Some("WARN")),
+            ("x(?:a(?i)b|c)d", "xaCd", Some("xaCd"), None),
+            ("x(?:a(?i)b|c)d", "xaBD", None, None),
+            ("a(?i)b|(?-i)c|d", "ad", Some("ad"), Some("d")),
+            ("a(?i)b|(?-i)c|d", "aC", None, None),
+        ] {
+            assert_eq!(whole(source, Flavour::Ruby, text).as_deref(), in_ruby, "{source} in {text}");
+            let java = whole(source, Flavour::Java, text);
+            assert_eq!(java.as_deref(), in_java, "{source} in {text}");
+        }
+        assert!(Expression::new(&"(?i)".repeat(5000), Flavour::Ruby).is_err());
     }
 }

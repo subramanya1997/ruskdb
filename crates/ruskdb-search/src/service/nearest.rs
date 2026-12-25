@@ -21,10 +21,12 @@ use super::lookups::{self, Taken};
 use super::{Moment, OpenSplit, Part, QueryContext, Scope, SearchService, join_err};
 use crate::describe::Described;
 use crate::features::{Ask, Tally};
+use crate::highlight::HighlightSpec;
 use crate::knn::{self, Best, Findings, Found, Given, Knn, Lookup, Nearest, Needs, Sought, Unit};
 use crate::limits;
 use crate::profile::Effort;
 use crate::query::mishap::{Abandoned, Mishap};
+use crate::query::wrapper::unwrap_all;
 use crate::query::{Built, Clauses, Occasion, calls_stored_scripts, in_filter, narrowed};
 use crate::request::{FieldAsked, Rescore, Retriever, SearchRequest};
 use crate::response::Hit;
@@ -425,7 +427,7 @@ impl SearchService {
                 if part.gone.is_some() {
                     return Ok(Hits::default());
                 }
-                let ctx = &self.context(&part.manifest)?;
+                let ctx = &self.context(&part.manifest).await?;
                 let (scripts, mishap) = (scripts.clone(), Mishap::with_deadline(deadline));
                 let _work = Abandoned(mishap.clone());
                 let filters = knn.filter.iter().chain(part.filter.as_deref());
@@ -511,19 +513,21 @@ impl SearchService {
             .any(|knn| matches!(knn.vector, Given::Lookup(_)) || knn.filter.iter().any(lookups::asks));
         let in_rescore = request.rescore.iter().filter_map(Rescore::query).any(lookups::asks);
         let in_query = asks(&request.query) || asks(&request.post_filter) || asks(&request.aggs);
-        if !in_sections && !in_rescore && !in_query {
+        let in_highlight = request.highlight.iter().flat_map(HighlightSpec::queries).any(lookups::asks);
+        if !in_sections && !in_rescore && !in_query && !in_highlight {
             return Ok(None);
         }
         let mut request = request.clone();
         for knn in &mut request.knn {
             if let Given::Lookup(lookup) = &knn.vector {
-                knn.vector = Given::Vector(self.look_up(lookup, expand, taken).await?);
+                knn.vector = Given::Vector(self.look_up(lookup, taken).await?);
             }
         }
         let filters = request.knn.iter_mut().flat_map(|knn| &mut knn.filter);
         let queries = request.query.iter_mut().chain(&mut request.post_filter).chain(&mut request.aggs);
         let passes = request.rescore.iter_mut().filter_map(Rescore::query_mut);
-        for dsl in filters.chain(queries).chain(passes) {
+        let marked = request.highlight.iter_mut().flat_map(HighlightSpec::queries_mut);
+        for dsl in filters.chain(queries).chain(passes).chain(marked) {
             self.fill_in(dsl, expand, taken).await?;
         }
         Ok(Some(request))
@@ -540,11 +544,12 @@ impl SearchService {
     }
 
     async fn fill_in(&self, dsl: &mut Value, expand: Expand, taken: &mut Taken) -> Result<()> {
+        unwrap_all(dsl);
         self.fill_terms(dsl, expand, taken).await?;
         // One may be in the filter of another.
         while knn::asks_lookup(dsl) {
             for (clause, lookup) in knn::lookups(dsl)? {
-                let vector = self.look_up(&lookup, expand, taken).await?;
+                let vector = self.look_up(&lookup, taken).await?;
                 clause.remove("query_vector_builder");
                 clause.insert("query_vector".into(), vector);
             }
@@ -564,18 +569,25 @@ impl SearchService {
     }
 
     /// The vector a document has in a field, whether or not its source has
-    /// it.
-    async fn look_up(&self, lookup: &Lookup, expand: Expand, taken: &mut Taken) -> Result<Value> {
+    /// it. What the search allows of names of indexes is not about this one.
+    async fn look_up(&self, lookup: &Lookup, taken: &mut Taken) -> Result<Value> {
         taken.one_more()?;
         let Lookup { index, id, path, .. } = lookup;
         let missing = |what: String| {
             let reason = format!("{what} for lookup query vector builder.");
             Error::from(Problem::new(404, LOOKUP_FAILED, reason))
         };
-        // An alias may hide the document, so it is looked for by the name
-        // that was given, if that stands for one index only.
-        let one = self.only_index(index, expand).await?;
-        let hit = self.with_column(one, Lookup::clone(lookup), expand).await?;
+        // It is one name, though it may stand for several indexes. The first
+        // that has the document counts.
+        if index.is_empty() {
+            let reason = "Invalid index name [], expression cannot be empty";
+            return Err(Problem::bad("invalid_index_name_exception", reason).into());
+        }
+        if index.contains(',') {
+            return Err(Error::NotFound(format!("index [{index}]")));
+        }
+        self.see_latest(index.into(), taken).await?;
+        let hit = self.with_column(Lookup::clone(lookup)).await?;
         let hit =
             hit.ok_or_else(|| missing(format!("Document with id [{id}] not found in index [{index}]")))?;
         match hit.fields.get(path).and_then(|values| values.get(0)) {
@@ -592,18 +604,22 @@ impl SearchService {
         }
     }
 
-    /// A document with the values of the field it is looked up for, which is
-    /// in the index `one`. Boxed, as this is a search within a search.
-    fn with_column(
-        &self,
-        one: String,
-        Lookup { index, id, path, .. }: Lookup,
-        expand: Expand,
-    ) -> BoxFuture<'static, Result<Option<Hit>>> {
+    /// Makes the searches of a request see the latest of these indexes.
+    async fn see_latest(&self, scope: Scope<'_>, taken: &mut Taken) -> Result<()> {
+        let mut targets = self.resolve(scope).await?;
+        targets.retain(|target| taken.up_to_date.insert(target.index.clone()));
+        let (metastore, expand) = (&self.inner.metastore, &scope.expand);
+        let asked = targets.into_iter().map(|target| async move {
+            metastore.manifest_of(&target, expand, Duration::ZERO).await.map(drop)
+        });
+        futures::stream::iter(asked).buffer_unordered(REMOTE_UNITS).try_collect().await
+    }
+
+    /// A document with the values of the field it is looked up for. Boxed, as
+    /// this is a search within a search.
+    fn with_column(&self, Lookup { index, id, path, .. }: Lookup) -> BoxFuture<'static, Result<Option<Hit>>> {
         let service = self.clone();
         async move {
-            // This is what makes the search see the latest.
-            service.inner.metastore.manifest(&one, Duration::ZERO).await?;
             let request = SearchRequest {
                 size: 1,
                 query: Some(json!({ "ids": { "values": [id] } })),
@@ -611,8 +627,7 @@ impl SearchService {
                 docvalue_fields: vec![FieldAsked { name: path, format: None, include_unmapped: false }],
                 ..SearchRequest::default()
             };
-            let found = service.search(Scope { expression: &index, expand }, &request).await?;
-            Ok(found.hits.into_iter().next())
+            Ok(service.search(&index, &request).await?.hits.into_iter().next())
         }
         .boxed()
     }

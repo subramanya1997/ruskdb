@@ -19,10 +19,12 @@ use tokio::sync::Semaphore;
 use crate::api::settings;
 use crate::auth::KeyStore;
 use crate::by_query;
-use crate::cluster::{Transient, bucket_rule, metric_rules};
-use crate::counters::AllCounters;
+use crate::cluster::{Transient, aggregation_rules, metric_rules};
+use crate::connections::Connections;
+use crate::counters::{AllCounters, Volume};
 use crate::identity::Identity;
 use crate::pipelines::Workshop;
+use crate::synonyms;
 use crate::tasks::Tasks;
 use crate::templates::Content;
 use crate::warnings;
@@ -87,7 +89,7 @@ impl NodeConfig {
 
 /// A server. Cheap to clone, which every request does several times.
 #[derive(Clone)]
-pub struct Node(Arc<Parts>);
+pub struct Node(pub(crate) Arc<Parts>);
 
 impl Deref for Node {
     type Target = Parts;
@@ -108,6 +110,9 @@ pub struct Parts {
     pub config: Arc<NodeConfig>,
     pub identity: Arc<Identity>,
     pub(crate) counters: AllCounters,
+    pub(crate) volume: Volume,
+    /// Those of clients, if they come through [`Connections::of`].
+    pub connections: Arc<Connections>,
     /// Settings of the cluster that are forgotten when the node stops.
     pub(crate) transient: Transient,
     /// What takes a while and is going on.
@@ -116,6 +121,7 @@ pub struct Parts {
     pub(crate) workshop: Arc<Workshop>,
     /// Turns at holding a page of documents, for what goes through many.
     pub(crate) pages: Arc<Semaphore>,
+    pub(crate) synonyms: synonyms::Care,
     /// Old indexes of data streams that could not be deleted when this node
     /// last tried, or whose streams could not go on.
     pub(crate) stuck: Mutex<BTreeSet<String>>,
@@ -130,11 +136,12 @@ pub struct Parts {
 /// long as the versions of the indexes it searched stand; the versions are
 /// part of the key, together with which index of that name it was, and stale
 /// entries simply stop being asked for.
-pub type ResultCache = moka::sync::Cache<(String, String, bytes::Bytes), bytes::Bytes>;
+pub type ResultCache = moka::sync::Cache<CacheKey, bytes::Bytes>;
+pub type CacheKey = (String, String, bytes::Bytes);
 
 /// How long the files of a deleted index stay for searches and merges that
 /// were running when it was deleted.
-const SWEEP_GRACE: Duration = Duration::from_secs(300);
+pub(crate) const SWEEP_GRACE: Duration = Duration::from_secs(300);
 
 /// Where the web console is served, which would hide an index.
 pub(crate) fn check_not_console(name: &str) -> Result<()> {
@@ -165,12 +172,12 @@ impl Node {
         let transient = Transient::default();
         let staleness = config.search.manifest_staleness;
         search.restrict_metrics(metric_rules(&metastore, &transient, staleness));
-        search.limit_buckets(bucket_rule(&metastore, &transient, staleness));
+        search.rule_aggregations(aggregation_rules(&metastore, &transient, staleness));
         let auth = config.admin_key.as_deref().map(|key| Arc::new(KeyStore::new(storage.clone(), key)));
         let results = (config.result_cache_bytes > 0).then(|| {
             moka::sync::Cache::builder()
                 .max_capacity(config.result_cache_bytes)
-                .weigher(|key: &(String, String, bytes::Bytes), value: &bytes::Bytes| {
+                .weigher(|key: &CacheKey, value: &bytes::Bytes| {
                     (key.0.len() + key.1.len() + key.2.len() + value.len() + 64).min(u32::MAX as usize) as u32
                 })
                 .build()
@@ -184,10 +191,13 @@ impl Node {
             config: Arc::new(config),
             identity,
             counters: AllCounters::default(),
+            volume: Volume::default(),
+            connections: Arc::default(),
             transient,
             tasks: Tasks::default(),
             workshop: Arc::default(),
             pages: Arc::new(Semaphore::new(by_query::PAGES)),
+            synonyms: synonyms::Care::default(),
             stuck: Mutex::default(),
             announced: Mutex::default(),
             results,
@@ -210,8 +220,11 @@ impl Node {
         // document arrives.
         settings::check_analysis(&config)?;
         ruskdb_split::DocMapper::check(&config)?;
-        self.check_aliases(&config, &aliases)?;
+        ruskdb_split::DocMapper::check_analyzers(&config)?;
+        self.check_aliases(&config, &aliases).await?;
+        self.pin_synonyms(&mut config).await?;
         let manifest = self.metastore.create_index(config).await?;
+        let manifest = self.catch_up(manifest).await?;
         self.settle_aliases(&manifest, &aliases).await?;
         let config = &manifest.config;
         tracing::info!(index = %config.name, "index created");
@@ -231,6 +244,12 @@ impl Node {
     /// Whether this node has heard of the index, and not of its deletion.
     pub(crate) fn is_known(&self, index: &str) -> bool {
         self.metastore.cached(index).is_some_and(|manifest| !manifest.deleted)
+    }
+
+    /// Whether nothing keeps an index from being used, as far as this node
+    /// has heard.
+    pub(crate) fn is_usable(&self, index: &str) -> bool {
+        self.metastore.cached(index).is_none_or(|manifest| manifest.config.unusable.is_none())
     }
 
     /// Writes documents. An index that does not exist is created, if there is
@@ -322,9 +341,15 @@ impl Node {
             tracing::warn!(%error, "could not look through the records of tasks");
         }
         self.counters.retain(|name| self.is_known(name));
+        let sets = self.metastore.synonym_sets(Duration::ZERO).await?;
         for name in self.metastore.list_names().await? {
             let removed = match self.metastore.manifest(&name, Duration::MAX).await {
-                Ok(_) => self.metastore.remove_ended_pins(&name).await.map(|()| 0),
+                Ok(manifest) => {
+                    if let Err(error) = self.follow_synonyms(&manifest, &sets).await {
+                        tracing::warn!(index = name, %error, "index goes on with the synonyms it has");
+                    }
+                    self.metastore.remove_ended_pins(&name).await.map(|()| 0)
+                }
                 Err(Error::NotFound(_)) => self.metastore.purge(&name, SWEEP_GRACE).await,
                 Err(e) => Err(e),
             };
@@ -335,7 +360,8 @@ impl Node {
                 Err(error) => tracing::warn!(index = name, %error, "could not look for leftovers"),
             }
         }
-        Ok(())
+        // After the pins that have ended, which name some as well.
+        self.sweep_synonyms().await
     }
 
     /// The current manifest, read fresh from the bucket.

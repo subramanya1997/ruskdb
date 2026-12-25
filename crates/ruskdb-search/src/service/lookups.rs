@@ -2,7 +2,7 @@
 //! values of its `terms` clauses. Vectors are taken care of in
 //! [`nearest`](super::nearest), within the same limits.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,6 +16,7 @@ use super::{Scope, SearchService};
 use crate::fetch::values_at;
 use crate::knn;
 use crate::query::lookups::{TermsLookup, asks_terms, terms_lookups};
+use crate::query::wrapper::has_wrapped;
 use crate::request::SourceFilter;
 use crate::response::Hit;
 
@@ -29,11 +30,13 @@ pub(super) struct Taken {
     lookups: usize,
     bytes: usize,
     terms: HashMap<TermsLookup, Arc<Vec<Value>>>,
+    /// The indexes whose latest state has been asked for.
+    pub up_to_date: HashSet<String>,
 }
 
 impl Taken {
     pub fn nothing() -> Self {
-        Self { lookups: 0, bytes: 0, terms: HashMap::new() }
+        Self { lookups: 0, bytes: 0, terms: HashMap::new(), up_to_date: HashSet::new() }
     }
 
     /// Accounts for one more document.
@@ -57,9 +60,10 @@ impl Taken {
     }
 }
 
-/// Whether there is anything to look up.
+/// Whether there is anything to look up, or a query that has to be taken out
+/// of its wrapper to know.
 pub(super) fn asks(dsl: &Value) -> bool {
-    knn::asks_lookup(dsl) || asks_terms(dsl)
+    has_wrapped(dsl) || knn::asks_lookup(dsl) || asks_terms(dsl)
 }
 
 impl SearchService {

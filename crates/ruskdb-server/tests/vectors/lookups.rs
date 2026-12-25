@@ -92,6 +92,59 @@ async fn an_alias_hides_what_its_filter_hides() {
     }
 }
 
+/// Where a name stands for several indexes, the first that has the document
+/// counts, whatever it has of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_name_may_stand_for_several_indexes() {
+    let api = Api::new();
+    for name in ["a", "b", "c"] {
+        api.ok("PUT", &format!("/{name}"), index(json!({ "excludes": ["v"] }))).await;
+    }
+    api.ok("PUT", "/d", json!({})).await;
+    for (path, document) in [
+        ("a/_doc/both", json!({ "v": [1, 1] })),
+        ("b/_doc/both", json!({ "v": [5, 5] })),
+        ("b/_doc/b", json!({ "v": [5, 5] })),
+        ("a/_doc/half", json!({ "n": 1 })),
+        ("b/_doc/half", json!({ "v": [5, 5] })),
+        ("c/_doc/1", json!({ "v": [1, 1] })),
+        ("c/_doc/5", json!({ "v": [5, 5] })),
+        ("d/_doc/d", json!({ "n": 1 })),
+    ] {
+        api.ok("PUT", &format!("/{path}?refresh=true"), document).await;
+    }
+    let add = |index: &str, alias: &str| json!({ "add": { "index": index, "alias": alias } });
+    let hides = json!({ "add": { "index": "a", "alias": "hides", "filter": { "term": { "n": 7 } } } });
+    let actions = json!([add("a", "two"), add("b", "two"), hides, add("b", "hides")]);
+    api.ok("POST", "/_aliases", json!({ "actions": actions })).await;
+
+    for (name, id, nearest) in
+        [("two", "b", "5"), ("two", "both", "1"), ("*", "b", "5"), ("*", "both", "1"), ("hides", "both", "5")]
+    {
+        let near = clause(name, id, "v");
+        for body in [near.clone(), json!({ "query": near })] {
+            assert_eq!(api.found("/c", &body).await, [(nearest.into(), 1.0)], "{name} {id}");
+        }
+    }
+    let of = "for lookup query vector builder.";
+    for (name, id, why) in [
+        ("two", "half", format!("Field [v] not found in document with id [half] {of}")),
+        ("*", "d", format!("Field [v] not found in document with id [d] {of}")),
+        ("two", "d", format!("Document with id [d] not found in index [two] {of}")),
+        ("e*", "b", format!("Document with id [b] not found in index [e*] {of}")),
+        ("a,b", "b", "no such index [a,b]".into()),
+        ("gone", "b", "no such index [gone]".into()),
+    ] {
+        // The options are about the names in the path.
+        for path in ["/c/_search", "/c/_search?ignore_unavailable=true", "/c/_search?allow_no_indices=false"]
+        {
+            assert_eq!(refused(&api, path, clause(name, id, "v")).await, (404, why.clone()), "{path}");
+        }
+    }
+    let (status, why) = refused(&api, "/c/_search", clause("", "b", "v")).await;
+    assert!(status == 400 && why.contains("cannot be empty"), "{why}");
+}
+
 /// Queries are sound with a vector that is still to be looked up, wherever
 /// they are only looked at first.
 #[tokio::test(flavor = "multi_thread")]

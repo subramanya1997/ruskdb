@@ -149,6 +149,35 @@ async fn deletes_and_updates_what_a_query_finds() {
     assert_eq!(counted(&nothing, ["total", "batches"]), [0, 0]);
 }
 
+/// A least score decides what is deleted, and it is that of the search, for
+/// which it matters how common a word is in the whole index.
+#[tokio::test(flavor = "multi_thread")]
+async fn deletes_by_the_scores_that_the_search_shows() {
+    let api = Api::new();
+    for split in 0..5 {
+        let line = |n: usize| {
+            let text = if n % 40 < 4 + 6 * split { "quick fox" } else { "slow fox" };
+            format!("{{\"index\":{{\"_id\":\"{n}\"}}}}\n{{\"t\":\"{text}\"}}\n")
+        };
+        let lines: String = (split * 40..(split + 1) * 40).map(line).collect();
+        api.ok("POST", "/a/_bulk", Value::String(lines)).await;
+    }
+    let least = |score: f64| {
+        json!({ "query": { "function_score": {
+            "query": { "match": { "t": "quick" } }, "functions": [{ "weight": 1 }], "min_score": score
+        } } })
+    };
+    let best = api.ok("POST", "/a/_search", least(0.0)).await["hits"]["max_score"].as_f64().unwrap();
+    for (least, found) in [(least(best + 0.1), 0), (least(best - 0.1), 80)] {
+        let hits = api.ok("POST", "/a/_search", least.clone()).await;
+        assert_eq!(hits["hits"]["total"]["value"], found);
+        assert_eq!(api.count("a", least["query"].clone()).await, found);
+        let answer = api.ok("POST", "/a/_delete_by_query", least).await;
+        assert_eq!(counted(&answer, ["total", "deleted"]), [found, found]);
+        assert_eq!(api.count("a", all()["query"].clone()).await, 200 - found);
+    }
+}
+
 /// Another node changes documents all the time while they are being updated
 /// and deleted. Whoever changes a document last has the last word, and
 /// nobody's change is lost.

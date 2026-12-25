@@ -19,7 +19,7 @@ use serde_json::value::RawValue;
 
 use super::{MAX_TRIES, name_today};
 use crate::Node;
-use crate::api::{describe, settings};
+use crate::api::{EMPTY_ID, describe, settings};
 use crate::cluster::KEEPS_FAILURES;
 
 /// How often to look again when others change the same store.
@@ -28,8 +28,6 @@ const MAX_ROUNDS: usize = 5;
 /// What the mapping of a failure store was made by. A later one may have
 /// more fields.
 const VERSION: &str = "1";
-
-const NO_ROUTING: &str = "routing_missing_exception";
 
 /// A document that was not taken.
 #[derive(Debug)]
@@ -44,9 +42,63 @@ pub(crate) struct Refused {
     pub error: Error,
     /// The processor that failed, if it was one.
     pub at: Option<FailedAt>,
-    /// Whether it is the document that is to blame, or the index. Otherwise
-    /// it may be sent again, and is not kept.
-    pub for_good: bool,
+    /// Whether the error is that of this document alone. One that all share
+    /// that were sent together is about none of them.
+    pub own: bool,
+}
+
+/// What is to become of a document that was not taken, by the reason.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Fate {
+    /// It would be the same next time: the mapping, a pipeline or somebody
+    /// who has closed the index to documents does not want it. This is what
+    /// failure stores are for.
+    Keep,
+    /// Nothing is wrong with it, or somebody else was faster. Whoever sent it
+    /// has to know, as they may send it again.
+    Return,
+    /// It is the request that is wrong, and nothing about the document has
+    /// been found out yet.
+    Refuse,
+}
+
+/// The one place that says so for every error a write can end with. What is
+/// kept is answered as if it had been written, so all that is not known to be
+/// about the document goes back to the client.
+pub(crate) fn fate_of(error: &Error, own: bool) -> Fate {
+    match error {
+        Error::InvalidRequest(why) if !own || why == EMPTY_ID => Fate::Refuse,
+        Error::InvalidRequest(_) => Fate::Keep,
+        Error::NotFound(_) | Error::AlreadyExists(_) | Error::Unauthorized(_) | Error::Forbidden(_) => {
+            Fate::Refuse
+        }
+        Error::Conflict(_)
+        | Error::Unavailable(_)
+        | Error::Storage(_)
+        | Error::Index(_)
+        | Error::Internal(_) => Fate::Return,
+        Error::Problem(problem) => match (problem.kind, problem.status) {
+            // A block that somebody has set. The one that a full disk leads to
+            // has another status, as it goes away.
+            ("cluster_block_exception", 403) => Fate::Keep,
+            (
+                "action_request_validation_exception"
+                | "index_closed_exception"
+                | "resource_already_exists_exception"
+                | "routing_missing_exception"
+                | "security_exception",
+                _,
+            ) => Fate::Refuse,
+            ("illegal_argument_exception", _) if problem.reason == EMPTY_ID => Fate::Refuse,
+            // Those above, once they have been described.
+            ("internal_exception" | "storage_exception", _) => Fate::Return,
+            (_, 408 | 409 | 413 | 429 | 502..=504) => Fate::Return,
+            (_, 401 | 403 | 404) => Fate::Refuse,
+            _ if !own => Fate::Refuse,
+            // A processor may fail with 500.
+            _ => Fate::Keep,
+        },
+    }
 }
 
 /// Where a document that was not taken has ended up.
@@ -69,6 +121,8 @@ enum Store {
     NotEnabled,
     /// The data stream.
     Of(String),
+    /// One that this document is to create.
+    OfNew(String),
 }
 
 #[derive(Serialize)]
@@ -125,7 +179,7 @@ fn trace(problem: &Problem) -> String {
 impl Refused {
     /// Why the document is no JSON, if it is none. Then it cannot be put into
     /// any.
-    pub fn malformed(&self) -> Option<Problem> {
+    fn malformed(&self) -> Option<Problem> {
         let raw = self.input.raw.trim_ascii();
         if raw.is_empty() { None } else { read(raw).err().map(|why| why.of(raw)) }
     }
@@ -221,26 +275,27 @@ impl Node {
         let now = instant(i128::from(now_ms()) * 1_000_000, 3);
         let mut stores: HashMap<&str, Result<Store>> = HashMap::new();
         let mut out = Vec::with_capacity(refused.len());
-        let mut to_write: HashMap<String, (Vec<usize>, Vec<DocInput>)> = HashMap::new();
+        // Whether the stream is yet to be created, and what goes there.
+        let mut to_write: HashMap<String, (bool, Vec<usize>, Vec<DocInput>)> = HashMap::new();
         for (place, refused) in refused.iter().enumerate() {
             out.push(Kept::No);
-            // Who writes to an index that requires a routing has to know it.
-            let lacks_routing =
-                matches!(&refused.error, Error::Problem(problem) if problem.kind == NO_ROUTING);
-            if lacks_routing || !matches!(refused.input.action, Action::Create | Action::Index) {
+            let fate = fate_of(&refused.error, refused.own);
+            if fate == Fate::Refuse || !matches!(refused.input.action, Action::Create | Action::Index) {
                 continue;
             }
             let store = match stores.entry(&refused.name) {
                 Entry::Occupied(known) => known.into_mut(),
                 Entry::Vacant(place) => place.insert(self.store_of(&refused.name, creates).await),
             };
-            match store {
+            match &*store {
                 Ok(Store::None) => {}
                 Ok(Store::NotEnabled) => out[place] = Kept::NotEnabled,
-                Ok(Store::Of(_)) if !refused.for_good => {}
-                Ok(Store::Of(stream)) => match refused.text(&now) {
+                _ if fate == Fate::Return => {}
+                Ok(store @ (Store::Of(stream) | Store::OfNew(stream))) => match refused.text(&now) {
                     Ok(raw) => {
-                        let (places, docs) = to_write.entry(stream.clone()).or_default();
+                        let is_new = matches!(store, Store::OfNew(_));
+                        let group = to_write.entry(stream.clone());
+                        let (_, places, docs) = group.or_insert((is_new, Vec::new(), Vec::new()));
                         places.push(place);
                         docs.push(DocInput { raw, action: Action::Create, ..DocInput::default() });
                     }
@@ -249,8 +304,8 @@ impl Node {
                 Err(error) => out[place] = Kept::Failed(error.clone()),
             }
         }
-        for (stream, (places, docs)) in to_write {
-            match self.write_failures(&stream, docs).await {
+        for (stream, (is_new, places, docs)) in to_write {
+            match self.write_failures(&stream, is_new, docs).await {
                 Ok((index, items)) => {
                     for (place, mut item) in places.into_iter().zip(items) {
                         out[place] = match (item.outcome, item.error.take()) {
@@ -278,8 +333,9 @@ impl Node {
         if let Some(within) = to.within {
             let streams = self.metastore.streams(staleness).await?;
             let Some(stream) = streams.get(&within.stream) else { return Ok(Store::None) };
-            // It was to be written to the store itself.
-            if within.direct && stream.failures.indexes.iter().any(|backing| backing.index == to.index) {
+            // Whoever names an index of a stream is about to change a document
+            // that they know, and has to hear that it is as it was.
+            if within.direct {
                 return Ok(Store::None);
             }
             return Ok(match self.keeps_failures(&within.stream, stream.failures.options.as_ref()).await? {
@@ -302,11 +358,18 @@ impl Node {
         if !creates {
             return Ok(Store::None);
         }
-        self.create_automatically(&templates, &to.index, true).await?;
-        Ok(Store::Of(to.index.into_owned()))
+        Ok(Store::OfNew(to.index.into_owned()))
     }
 
-    async fn write_failures(&self, stream: &str, docs: Vec<DocInput>) -> Result<(String, Vec<ItemResult>)> {
+    async fn write_failures(
+        &self,
+        stream: &str,
+        is_new: bool,
+        docs: Vec<DocInput>,
+    ) -> Result<(String, Vec<ItemResult>)> {
+        if is_new {
+            self.create_automatically(&*self.templates().await?, stream, true).await?;
+        }
         let index = self.failures_go_to(stream).await?;
         let items = self.write(&index, docs.into(), false).await?;
         Ok((index, items))
@@ -349,12 +412,89 @@ impl Node {
     }
 }
 
-/// Whether an index takes nothing because somebody wants that.
-pub(crate) fn is_blocked(error: &Error) -> bool {
-    matches!(error, Error::Problem(problem) if problem.kind == "cluster_block_exception")
-}
-
 /// The error of a document that was not kept either.
 pub(crate) fn with_suppressed(error: &Error, other: &Error) -> Problem {
     describe(error).with("suppressed", vec![json!(describe(other))])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Everything that a write can end with.
+    #[test]
+    fn only_what_is_wrong_with_a_document_is_kept() {
+        let text = || "x".to_string();
+        let problem = |status, kind| Error::from(Problem::new(status, kind, "x"));
+        let named = |error: Error, own| {
+            // One that is missing here needs a decision.
+            match &error {
+                Error::NotFound(_)
+                | Error::AlreadyExists(_)
+                | Error::InvalidRequest(_)
+                | Error::Unauthorized(_)
+                | Error::Forbidden(_)
+                | Error::Conflict(_)
+                | Error::Unavailable(_)
+                | Error::Storage(_)
+                | Error::Index(_)
+                | Error::Internal(_)
+                | Error::Problem(_) => {}
+            }
+            let fate = fate_of(&error, own);
+            // It is the same if somebody has described the error before.
+            let described = Error::from(describe(&error));
+            let as_described = fate_of(&described, own);
+            assert_eq!(as_described == Fate::Keep, fate == Fate::Keep, "{error}");
+            fate
+        };
+        for error in [
+            Error::invalid("no value for a field that needs one"),
+            problem(400, "document_parsing_exception"),
+            problem(400, "strict_dynamic_mapping_exception"),
+            problem(400, "illegal_argument_exception"),
+            problem(400, "script_exception"),
+            problem(400, "timestamp_error"),
+            problem(500, "fail_processor_exception"),
+            problem(500, "illegal_state_exception"),
+        ] {
+            assert_eq!(named(error.clone(), true), Fate::Keep, "{error}");
+            // If all have the same, nobody has looked at them.
+            assert_eq!(named(error.clone(), false), Fate::Refuse, "{error}");
+        }
+        for own in [true, false] {
+            for error in [
+                Error::Conflict(text()),
+                Error::Unavailable(text()),
+                Error::Storage(text()),
+                Error::Index(text()),
+                Error::internal("x"),
+                problem(409, "version_conflict_engine_exception"),
+                problem(429, "circuit_breaking_exception"),
+                problem(429, "es_rejected_execution_exception"),
+                problem(503, "unavailable_shards_exception"),
+                problem(504, "timeout_exception"),
+                // The disk is full.
+                problem(429, "cluster_block_exception"),
+            ] {
+                assert_eq!(named(error.clone(), own), Fate::Return, "{error}");
+            }
+            for error in [
+                Error::NotFound(text()),
+                Error::AlreadyExists(text()),
+                Error::Unauthorized(text()),
+                Error::Forbidden(text()),
+                Error::invalid(EMPTY_ID),
+                problem(400, "routing_missing_exception"),
+                problem(400, "index_closed_exception"),
+                problem(400, "action_request_validation_exception"),
+                problem(404, "index_not_found_exception"),
+                problem(403, "security_exception"),
+            ] {
+                assert_eq!(named(error.clone(), own), Fate::Refuse, "{error}");
+            }
+            // Elasticsearch keeps what an index must not take.
+            assert_eq!(named(problem(403, "cluster_block_exception"), own), Fate::Keep);
+        }
+    }
 }

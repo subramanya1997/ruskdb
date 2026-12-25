@@ -73,9 +73,7 @@ impl<'a> Dictionary<'a> {
         let docs = readers.iter().map(|reader| u64::from(reader.max_doc())).sum();
         let mut counts = TokenCounts::default();
         for searcher in searchers {
-            if !searcher.schema().get_field_entry(field).has_fieldnorms() {
-                counts.extend(TokenCounts::of_index(searcher.index())?);
-            }
+            counts.extend(TokenCounts::of_index(searcher.index())?);
         }
         let open = |reader: &&SegmentReader| {
             let inverted = reader.inverted_index(field).map_err(err)?;

@@ -17,6 +17,23 @@ pub(crate) const BLOCK: usize = 1024;
 /// This is also what splits may tell of at once.
 pub const MAX_BUCKETS: usize = 65_536;
 
+/// What the settings of the cluster say about aggregations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AggregationRules {
+    /// How many buckets an answer may have. There are never more than
+    /// [`MAX_BUCKETS`].
+    pub most_buckets: usize,
+    /// Whether the dictionary of a field may tell how many documents have
+    /// each of its words, so that none of these is looked at.
+    pub reads_counts: bool,
+}
+
+impl Default for AggregationRules {
+    fn default() -> Self {
+        Self { most_buckets: MAX_BUCKETS, reads_counts: true }
+    }
+}
+
 /// Memory the collectors of one request may hold at a time.
 const MAX_BYTES: u64 = 500 << 20;
 

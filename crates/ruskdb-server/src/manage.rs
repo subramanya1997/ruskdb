@@ -6,10 +6,12 @@ use std::time::Duration;
 
 use ruskdb_common::{Error, IndexConfig, Mapping, Result};
 use ruskdb_metastore::{Access, Expand, Manifest};
+use ruskdb_split::DocMapper;
 use serde_json::Value;
 
 use crate::Node;
 use crate::api::settings::Update;
+use crate::synonyms::Trouble;
 use crate::warnings::{DYNAMIC_TEMPLATES, about_doubles};
 
 /// What can be forbidden by hand.
@@ -52,9 +54,17 @@ impl Node {
                 return Err(Error::Conflict(String::new()));
             }
             // Refused before it is there to stay.
-            match manifest.config.mapping == before.mapping {
-                true => ruskdb_split::DocMapper::new(&manifest.config).map(|_| ()),
-                false => ruskdb_split::DocMapper::check(&manifest.config),
+            let config = &manifest.config;
+            if config.mapping == before.mapping && config.analysis == before.analysis {
+                return DocMapper::new(config).map(|_| ());
+            }
+            // An index may be from before this was refused.
+            if DocMapper::check_analyzers(&before).is_ok() {
+                DocMapper::check_analyzers(config)?;
+            }
+            match config.mapping == before.mapping {
+                true => DocMapper::new(config).map(|_| ()),
+                false => DocMapper::check(config),
             }
         });
         match committed.await {
@@ -101,12 +111,18 @@ impl Node {
         let indexes = self.to_change(expression, expand).await?;
         update.check(&indexes, reopen)?;
         for index in &indexes {
-            self.reconfigure(index, |config| update.make(config, preserve)).await?;
+            let edit = |config: &mut IndexConfig| update.make(config, preserve);
+            match reopen && !index.config.closed {
+                true => self.repin(index, None, Trouble::Stops, edit).await?,
+                false => self.reconfigure(index, edit).await?,
+            };
         }
         Ok(())
     }
 
     /// Opens or closes indexes. Returns those that were not like that yet.
+    /// One that is opened searches with the newest synonyms, and may turn out
+    /// not to be usable with them.
     pub async fn set_closed(&self, expression: &str, expand: &Expand, closed: bool) -> Result<Vec<String>> {
         let mut changed = Vec::new();
         for index in self.to_change(expression, expand).await? {
@@ -114,7 +130,11 @@ impl Node {
                 config.closed = closed;
                 Ok(())
             };
-            if self.reconfigure(&index, edit).await? {
+            let done = match index.config.closed && !closed {
+                true => self.repin(&index, None, Trouble::Stops, edit).await?,
+                false => self.reconfigure(&index, edit).await?,
+            };
+            if done {
                 changed.push(index.config.name.clone());
             }
         }

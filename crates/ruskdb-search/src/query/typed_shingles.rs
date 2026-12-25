@@ -9,15 +9,17 @@
 
 use std::collections::BTreeMap;
 
+use tantivy::fieldnorm::FieldNormReader;
 use tantivy::query::Bm25StatisticsProvider;
 use tantivy::schema::{Field, Schema};
 use tantivy::{DocId, Score, SegmentReader, TERMINATED, Term};
 
 use super::full_text::Typed;
 use super::phrases::{Loose, few_repeats};
-use super::positions::{Pattern, Shape, Wanted, Words, seek_all};
-use super::shingles::{ENOUGH_LOOKED_AT, MOST_ASKED, Made, held_in, tokens_in};
-use super::similarity::{FieldStats, Similarity, idf};
+use super::places::{Detail, Words};
+use super::positions::{Pattern, Shape, Wanted, seek_all};
+use super::shingles::{ENOUGH_LOOKED_AT, MOST_ASKED, Made, held_in, lengths_by_shingles, tokens_in};
+use super::similarity::{FieldStats, Similarity, idf, lengths};
 use crate::describe::value_of;
 use crate::together::Segments;
 
@@ -111,6 +113,12 @@ impl Start {
 /// Stands for a dropped word.
 pub(super) const FILLER: &str = "_";
 
+impl Typed {
+    pub fn is_one_word(&self) -> bool {
+        word(self).is_some()
+    }
+}
+
 /// What was typed in one step, if no way to write it takes several words.
 fn word(step: &Typed) -> Option<&Wanted> {
     match (step.length, &step.ways[..]) {
@@ -157,6 +165,67 @@ pub(super) fn starts(steps: &[Typed], end: usize, typed: Made, indexed: Made) ->
         }
     }
     out
+}
+
+/// Words side by side that are one or more words of a field with shingles.
+/// Each of these takes up one place, however many it is made of.
+pub(super) struct Run {
+    /// How far into the typed text.
+    pub at: usize,
+    /// How far into the run each is. None if no document can have it.
+    pub words: Vec<(usize, Wanted)>,
+    /// How many words of the field they may be.
+    pub tokens: Vec<usize>,
+    /// How few would say the same, if they could.
+    pub fewest: usize,
+}
+
+impl From<Start> for Run {
+    fn from(start: Start) -> Self {
+        let words = if start.is_empty() { Vec::new() } else { start.words };
+        Self { at: start.at, words, tokens: vec![1], fewest: 1 }
+    }
+}
+
+/// What stands for a text that takes up so many places, where shingles are
+/// looked for one by one. One that is longer than the shortest goes over the
+/// place where the next begins, so there all of the text stays together. Only
+/// its last word can then be a long one: after it nothing else follows in the
+/// next place.
+pub(super) fn runs(steps: &[Typed], end: usize, typed: Made, indexed: Made) -> Vec<Run> {
+    let words: Option<Vec<(usize, &Wanted)>> =
+        steps.iter().map(|step| Some((step.at, word(step)?))).collect();
+    let words = words.unwrap_or_default();
+    let shortest = if typed.words { 1 } else { typed.sizes.min };
+    let (first, end) = match (words.first(), words.last()) {
+        (Some((first, _)), Some((last, _))) if typed.words => (*first, last + 1),
+        (Some((first, _)), _) => (first.saturating_sub(shortest - 1), end),
+        _ => return Vec::new(),
+    };
+    let places = (end - first + 1).saturating_sub(shortest);
+    // How many places a longer shingle goes over.
+    let longer = typed.sizes.min.max(shortest + 1) + 1 - shortest..=typed.sizes.max + 1 - shortest;
+    if places < *longer.start() || longer.is_empty() {
+        return starts(steps, end, typed, indexed).into_iter().map(Run::from).collect();
+    }
+    let has = |goes_over: usize| indexed.has(shortest + goes_over - 1);
+    let last = longer.clone().rev().filter(|last| *last <= places).chain([1]);
+    let last = last.filter(|last| has(*last) && (*last == places || has(1)));
+    let tokens: Vec<usize> = last.map(|last| places + 1 - last).collect();
+    let mut fewest = vec![0; places + 1];
+    for place in 1..=places {
+        let others = longer.clone().take_while(|over| *over <= place).map(|over| fewest[place - over]);
+        fewest[place] = 1 + others.chain([fewest[place - 1]]).min().unwrap_or(0);
+    }
+    vec![Run {
+        at: first,
+        words: match tokens.is_empty() {
+            false => words.into_iter().map(|(at, word)| (at - first, word.clone())).collect(),
+            true => Vec::new(),
+        },
+        tokens,
+        fewest: fewest[places],
+    }]
 }
 
 /// Shingles in a field: any of those that begin in one place, or some of
@@ -253,6 +322,13 @@ impl Shape for Shingles {
         Ok(Self { places, ..self.clone() })
     }
 
+    fn lengths(&self, segment: &SegmentReader, field: Field) -> tantivy::Result<FieldNormReader> {
+        match self.made.words {
+            true => lengths(segment, field),
+            false => lengths_by_shingles(segment, field, self.made.sizes.min),
+        }
+    }
+
     fn similarity(&self, segments: &Segments<'_>) -> tantivy::Result<Option<Similarity>> {
         let stats = FieldStats::new(segments.searcher(), segments.statistics(), self.field)?;
         let tokens = tokens_in(segments, self.field, self.made.sizes)?;
@@ -274,14 +350,19 @@ impl Shape for Shingles {
                 break;
             }
             counted += 1;
-            // What occurs nowhere counts nothing, as for words.
-            let held = held.into_iter().filter(|held| *held > 0);
-            worth += held.map(|held| idf(held.min(docs), docs)).sum::<Score>();
+            let weigh = |held: u64| idf(held.min(docs), docs);
+            worth += match held.iter().max() {
+                // In a single place they are ways to write the same.
+                Some(most) if self.places.len() == 1 => weigh(*most),
+                // What occurs nowhere counts nothing, as for words.
+                _ => held.into_iter().filter(|held| *held > 0).map(weigh).sum(),
+            };
         }
         // The rest of a very long phrase is taken to be like its beginning.
         let worth = worth * asked.len() as Score / counted.max(1) as Score;
         let average = all.max(1) as Score / docs.max(1) as Score;
-        let fewer = if self.made.words { 0 } else { self.made.sizes.min as u32 - 1 };
+        let lengths = segments.searcher().schema().get_field_entry(self.field).has_fieldnorms();
+        let fewer = if self.made.words || !lengths { 0 } else { self.made.sizes.min as u32 - 1 };
         Ok(Some(Similarity::shortened(worth, average, fewer)))
     }
 
@@ -303,7 +384,8 @@ impl Shape for Shingles {
         let mut from = shortest;
         for size in only.each.iter().skip(1) {
             let words = only.words[from..size.words].iter();
-            let words = words.map(|(at, words)| Ok((*at as u32, Words::open(segment, words.terms())?)));
+            let words =
+                words.map(|(at, words)| Ok((*at as u32, Words::open(segment, words, Detail::Places)?)));
             longer.push(words.collect::<tantivy::Result<Vec<_>>>()?);
             from = size.words;
         }
@@ -359,7 +441,8 @@ struct SideBySide {
 
 impl SideBySide {
     fn open(segment: &SegmentReader, words: &[(usize, Wanted)]) -> tantivy::Result<Self> {
-        let words = words.iter().map(|(at, words)| Ok((*at as u32, Words::open(segment, words.terms())?)));
+        let words =
+            words.iter().map(|(at, words)| Ok((*at as u32, Words::open(segment, words, Detail::Places)?)));
         let mut words = words.collect::<tantivy::Result<Vec<_>>>()?;
         words.sort_by_key(|(_, words)| words.size());
         Ok(Self { words, read: Vec::new() })

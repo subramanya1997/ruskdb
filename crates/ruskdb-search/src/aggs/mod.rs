@@ -33,8 +33,8 @@ use ruskdb_common::Result;
 use serde_json::Value;
 
 pub(crate) use answer::{Answers, Style};
-pub use block::MAX_BUCKETS;
 pub(crate) use block::check_buckets;
+pub use block::{AggregationRules, MAX_BUCKETS};
 pub(crate) use collect::{Bound, Collected, Place};
 pub(crate) use compare::{Comparison, Loaded, Lookup};
 pub(crate) use metric::top::{Found, hit_json};

@@ -160,6 +160,7 @@ mod tests {
             deletes: Some(deletes),
             first_seq_no: 3,
             versions: Some(VersionsMeta::Listed(versions)),
+            vectors: Default::default(),
         };
         let add = |manifest: &mut Manifest| {
             manifest.splits.push(split.clone());

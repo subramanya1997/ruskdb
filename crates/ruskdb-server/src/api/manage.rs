@@ -99,8 +99,9 @@ pub(super) async fn open(
 ) -> ApiResult {
     check_waiting(&params)?;
     node.require_names(&index).await?;
-    node.set_closed(&index, &expand(&params, OPEN_OR_CLOSED)?, false).await?;
-    Ok(Json(json!({ "acknowledged": true, "shards_acknowledged": true })))
+    let opened = node.set_closed(&index, &expand(&params, OPEN_OR_CLOSED)?, false).await?;
+    let usable = opened.iter().all(|index| node.is_usable(index));
+    Ok(Json(json!({ "acknowledged": true, "shards_acknowledged": usable })))
 }
 
 fn read_block(name: &str) -> Result<Block, Error> {

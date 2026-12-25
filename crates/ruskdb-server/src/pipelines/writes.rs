@@ -131,9 +131,6 @@ pub(crate) enum End {
 pub(crate) struct Failure {
     pub error: Error,
     pub at: Option<FailedAt>,
-    /// Whether it would be the same again. Otherwise the request was too
-    /// much, or what the document needs was not to be had.
-    pub for_good: bool,
 }
 
 /// A document between two pipelines.
@@ -391,14 +388,14 @@ impl Moving {
         (self.place, Arrived { name: self.name, input: self.input, executed: self.executed, end })
     }
 
-    fn fail(mut self, problem: Problem, for_good: bool) -> (usize, Arrived) {
+    fn fail(mut self, error: Error) -> (usize, Arrived) {
         if let Some(counting) = &mut self.counting {
             counting.failed = true;
         }
         if let Some(original) = self.original.take() {
             *self.text() = original;
         }
-        let failure = Failure { error: problem.into(), at: self.failed_at.take(), for_good };
+        let failure = Failure { error, at: self.failed_at.take() };
         self.arrive(End::Fail(failure))
     }
 }
@@ -435,9 +432,11 @@ fn condition(document: &Document, before: Option<Condition>) -> Result<Option<Co
 }
 
 /// Runs pipelines over documents one after the other. Returns those that are
-/// done, and those that go on to another index.
+/// done, and those that go on to another index. `alone` is for a document
+/// that has all the time and room for itself.
 fn run_all(
     moving: Vec<Moving>,
+    alone: bool,
     book: &Book,
     until: Instant,
     gone: Arc<AtomicBool>,
@@ -458,7 +457,11 @@ fn run_all(
         };
         arrived.push(match end {
             Ok(end) => document.arrive(end),
-            Err(why) => document.fail(why, !run.is_spent()),
+            // With fewer others it may get through.
+            Err(why) if run.is_spent() && !alone => {
+                document.fail(Problem::new(429, "es_rejected_execution_exception", why.reason).into())
+            }
+            Err(why) => document.fail(why.into()),
         });
     }
     (arrived, on)
@@ -536,13 +539,14 @@ impl Node {
             }
         }
         let until = Instant::now() + MAX_TIME;
+        let alone = moving.len() == 1;
         let waiting = Waiting::default();
         while !moving.is_empty() {
             let names = moving.iter().flat_map(|document| document.plan.names());
             let stored = names.filter(|name| !instead.pipelines.contains_key(*name));
             let book = Book { instead: instead.pipelines.clone(), ..self.book(stored).await? };
             let gone = waiting.gone();
-            let running = tokio::task::spawn_blocking(move || run_all(moving, &book, until, gone));
+            let running = tokio::task::spawn_blocking(move || run_all(moving, alone, &book, until, gone));
             let (done, on) = running.await.map_err(Error::internal)?;
             done.into_iter().for_each(|(place, document)| arrived[place] = Some(document));
             moving = Vec::with_capacity(on.len());
@@ -555,7 +559,7 @@ impl Node {
                 let own = match &known[&document.name] {
                     Ok(own) => own,
                     Err(error) => {
-                        let (place, failed) = document.fail(describe(error), false);
+                        let (place, failed) = document.fail(error.clone());
                         arrived[place] = Some(failed);
                         continue;
                     }
@@ -597,7 +601,7 @@ impl Node {
             let Unfinished { id, routing, raw, .. } = document.clone();
             let input = DocInput { id: Some(id), routing, raw, ..DocInput::default() };
             let moving = Moving::new(0, Sent { name: index.clone(), input, plan: plan.clone() });
-            let (arrived, _) = run_all(vec![moving], &book, Instant::now() + MAX_TIME, Arc::default());
+            let (arrived, _) = run_all(vec![moving], true, &book, Instant::now() + MAX_TIME, Arc::default());
             let after = match arrived.into_iter().next().map(|(_, document)| document) {
                 Some(Arrived { end: End::Fail(failure), .. }) => return Err(failure.error),
                 Some(Arrived { end: End::Drop, .. }) => Finished::Nothing,
