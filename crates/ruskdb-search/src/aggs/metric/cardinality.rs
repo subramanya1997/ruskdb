@@ -91,7 +91,7 @@ impl Bound for BoundCardinality {
     }
 
     fn collector(&self, segment: &Segment<'_>, _: Subs) -> Result<Box<dyn Collector>> {
-        let column = self.values.open(segment.reader)?;
+        let column = self.values.open(segment)?;
         let (fetched, lease, precision) = (Fetched::default(), Lease::new(segment.budget), self.precision);
         let (held, codes) = (column.held(), column.codes());
         Ok(match codes {

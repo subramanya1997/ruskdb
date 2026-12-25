@@ -101,6 +101,7 @@ impl SearchService {
             let search = SearchRequest {
                 size: 0,
                 query: lookup.query.clone(),
+                runtime_mappings: request.runtime_mappings.clone(),
                 timeout: request.timeout,
                 all_or_nothing: request.all_or_nothing,
                 ..SearchRequest::default()

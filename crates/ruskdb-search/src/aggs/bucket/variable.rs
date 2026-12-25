@@ -208,7 +208,7 @@ impl Bound for BoundVariable {
     }
 
     fn collector(&self, segment: &Segment<'_>, mut subs: Subs) -> Result<Box<dyn Collector>> {
-        let column = self.values.open(segment.reader)?;
+        let column = self.values.open(segment)?;
         // Which buckets there will be is clear only at the end.
         subs.defer(segment.budget);
         let held = column.held();

@@ -12,6 +12,7 @@ mod collect;
 mod column;
 mod compare;
 mod decimal;
+mod made;
 mod metric;
 mod moving;
 mod options;
@@ -60,11 +61,15 @@ pub(crate) struct Request {
     /// Whether the answer for a split can change although its documents do
     /// not: with time, or with the splits before it.
     pub is_fleeting: bool,
+    /// The fields whose values it reads, and maybe others.
+    fields: Vec<String>,
 }
 
 impl Request {
     pub fn parse(json: &Value) -> Result<Self> {
-        Ok(Self::of(tree::parse(json)?, crate::query::changes_with_time(json)))
+        let mut fields = Vec::new();
+        named_fields(json, &mut fields);
+        Ok(Self { fields, ..Self::of(tree::parse(json)?, crate::query::changes_with_time(json)) })
     }
 
     fn of(level: Level, mut is_fleeting: bool) -> Self {
@@ -77,7 +82,7 @@ impl Request {
             needs_all_splits |= agg.what.needs_all_splits();
             wants_sketches |= agg.subs.pipelines.iter().any(|sub| sub.kind == "cumulative_cardinality");
         });
-        Self { level, count, has_hits, needs_all_splits, wants_sketches, is_fleeting }
+        Self { level, count, has_hits, needs_all_splits, wants_sketches, is_fleeting, fields: Vec::new() }
     }
 
     /// Looks up the fields in an index, `only_index` if it is the only one.
@@ -95,7 +100,10 @@ impl Request {
             Some(filter) => Some(binding.ctx.builder.build_on(filter, binding.occasion)?.query),
             None => None,
         };
-        Ok(Bound { request: self.clone(), aggs, everything, shapes, only_index })
+        let mapper = binding.ctx.builder.mapper();
+        let is_runtime = |name: &String| mapper.mapped(name).is_some_and(|field| field.runtime.is_some());
+        let makes_values = self.fields.iter().any(is_runtime);
+        Ok(Bound { request: self.clone(), aggs, everything, shapes, only_index, makes_values })
     }
 
     /// Joins what splits or indexes have found.
@@ -160,7 +168,32 @@ impl Request {
     }
 }
 
+/// What `field` and `fields` say, anywhere in the aggregations.
+fn named_fields(json: &Value, out: &mut Vec<String>) {
+    match json {
+        Value::Array(items) => items.iter().for_each(|item| named_fields(item, out)),
+        Value::Object(object) => {
+            for (key, value) in object {
+                match (key.as_str(), value) {
+                    ("field", Value::String(name)) => out.push(name.clone()),
+                    ("fields", Value::Array(names)) => {
+                        out.extend(names.iter().filter_map(Value::as_str).map(String::from));
+                    }
+                    _ => named_fields(value, out),
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 impl Bound {
+    /// Whether the answer for a split can change although its documents do
+    /// not. Scripts may look at the clock, and at other fields.
+    pub fn is_fleeting(&self) -> bool {
+        self.request.is_fleeting || self.makes_values
+    }
+
     /// The order of the documents an aggregation returns.
     pub fn ranking(&self, number: usize) -> Option<&Ranking> {
         self.shapes.get(number)?.ranking.as_deref()

@@ -8,6 +8,7 @@ use tantivy::SegmentReader;
 use super::answer::{Answer, Answers, Finishing};
 use super::block::{Budget, Collector, Subs};
 use super::bucket::significant::Wanted;
+use super::made::Sight;
 use super::options::{Options, closest, refused, token, unparsable};
 use super::partial::Partial;
 use super::pipeline::Pipeline;
@@ -49,6 +50,7 @@ pub(crate) struct Segment<'a> {
     /// Whether no other segment takes part in the request.
     pub alone: bool,
     pub budget: &'a std::sync::Arc<Budget>,
+    pub sight: &'a Sight<'a>,
 }
 
 /// What numbers an answer has.

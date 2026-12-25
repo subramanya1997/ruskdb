@@ -492,7 +492,7 @@ impl SearchService {
         let only_split = splits.len() == 1;
         let whole_aggs: Option<String> = match (&request.aggs, &aggs) {
             (Some(json), Some(aggs))
-                if everything && top_k == 0 && limits.is_none() && !aggs.request.is_fleeting =>
+                if everything && top_k == 0 && limits.is_none() && !aggs.is_fleeting() =>
             {
                 Some(format!("{json}{}{}", aggs.reading(), shortcuts && only_split))
             }

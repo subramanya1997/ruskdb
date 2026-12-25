@@ -410,7 +410,7 @@ impl Bound for BoundComposite {
 
     fn collector(&self, segment: &Segment<'_>, mut subs: Subs) -> Result<Box<dyn Collector>> {
         let part = |source: &BoundSource| -> Result<Part> {
-            let column = source.values.open(segment.reader)?;
+            let column = source.values.open(segment)?;
             let part = match &source.steps {
                 None => Part::values(column),
                 Some(steps) => {

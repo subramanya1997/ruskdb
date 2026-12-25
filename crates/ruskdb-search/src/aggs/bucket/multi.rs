@@ -136,7 +136,7 @@ impl Bound for BoundMulti {
     }
 
     fn collector(&self, segment: &Segment<'_>, subs: Subs) -> Result<Box<dyn Collector>> {
-        let open = |field: &Values| Ok(Part::values(field.open(segment.reader)?));
+        let open = |field: &Values| Ok(Part::values(field.open(segment)?));
         let parts = self.fields.iter().map(open).collect::<Result<_>>()?;
         let tuples = Tuples::new(parts, segment.reader.max_doc(), segment.budget)?;
         let codes = tuples.width;

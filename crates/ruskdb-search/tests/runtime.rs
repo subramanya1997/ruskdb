@@ -190,6 +190,68 @@ async fn runtime_fields_are_shown() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn runtime_fields_are_aggregated() {
+    let trips = trips().await;
+    let aggregated = async |query: Value, aggs: Value| {
+        let body = json!({ "size": 0, "query": query, "aggs": aggs });
+        trips.search("trips", body).await.unwrap().aggregations.unwrap()
+    };
+    let all = json!({ "match_all": {} });
+    let aggs = json!({
+        "seasons": { "terms": { "field": "season" }, "aggs": { "fast": { "max": { "field": "pace" } } } },
+        "words": { "value_count": { "field": "season" } },
+        "slow": { "missing": { "field": "pace" } },
+        "notes": { "terms": { "field": "note", "missing": 0 } },
+        "steps": { "histogram": { "field": "pace", "interval": 10 } },
+    });
+    // Twice, as what is known of whole splits may be kept.
+    for _ in 0..2 {
+        let found = aggregated(all.clone(), aggs.clone()).await;
+        let seasons = json!([
+            { "key": "any", "doc_count": 4, "fast": { "value": 20.0 } },
+            { "key": "autumn", "doc_count": 2, "fast": { "value": 20.0 } },
+            { "key": "spring", "doc_count": 2, "fast": { "value": 5.0 } },
+        ]);
+        assert_eq!(found["seasons"]["buckets"], seasons);
+        assert_eq!(found["words"], json!({ "value": 8 }));
+        assert_eq!(found["slow"], json!({ "doc_count": 1 }));
+        let notes = json!([
+            { "key": 0, "doc_count": 2 }, { "key": 3, "doc_count": 1 }, { "key": 5, "doc_count": 1 },
+            { "key": 7, "doc_count": 1 },
+        ]);
+        assert_eq!(found["notes"]["buckets"], notes);
+        let steps = json!([
+            { "key": 0.0, "doc_count": 1 }, { "key": 10.0, "doc_count": 1 }, { "key": 20.0, "doc_count": 1 },
+        ]);
+        assert_eq!(found["steps"]["buckets"], steps);
+    }
+    let aggs = json!({
+        "pace": { "avg": { "field": "pace" } },
+        "all": { "global": {}, "aggs": { "pace": { "sum": { "field": "pace" } } } },
+        "more": { "significant_terms": { "field": "season", "min_doc_count": 1 } },
+    });
+    let found = aggregated(json!({ "match": { "text": "coast" } }), aggs).await;
+    assert_eq!(found["pace"], json!({ "value": 5.0 }));
+    assert_eq!(found["all"]["pace"], json!({ "value": 37.5 }));
+    assert_eq!(found["more"]["buckets"][0]["key"], "spring");
+    assert_eq!(found["more"]["buckets"][0]["bg_count"], 2);
+}
+
+/// A script may well fail for documents that nobody asks about.
+#[tokio::test(flavor = "multi_thread")]
+async fn aggregations_fail_with_the_values_they_need() {
+    let trips = trips().await;
+    let runtime = json!({ "km_only": { "type": "long", "script": "emit(doc['km'].value)" } });
+    let most = json!({ "most": { "max": { "field": "km_only" } } });
+    let with = |aggs: Value| json!({ "size": 0, "runtime_mappings": runtime, "aggs": aggs });
+    let why = failure(&trips, with(most.clone())).await;
+    assert!(why.starts_with("A document doesn't have a value for a field!"), "{why}");
+    let known = json!({ "known": { "filter": { "exists": { "field": "km" } }, "aggs": most } });
+    let found = trips.search("trips", with(known)).await.unwrap().aggregations.unwrap();
+    assert_eq!(found["known"], json!({ "doc_count": 3, "most": { "value": 40.0 } }));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn requests_replace_fields_of_the_mapping() {
     let trips = trips().await;
     let runtime =

@@ -264,12 +264,22 @@ impl Aggregation for TopMetrics {
             return Err(failed(refused("only supported on numeric fields")));
         }
         let format = match &ranking.keys[0].by {
-            By::Column(_) => Source::of_field(name).bind(binding, Accepts::Anything, "top_metrics")?.format,
+            By::Column(_) | By::Computed(..) => {
+                Source::of_field(name).bind(binding, Accepts::Anything, "top_metrics")?.format
+            }
             _ => Format::Plain,
         };
         let metrics =
             self.metrics.iter().map(|source| source.bind(binding, Accepts::Anything, "top_metrics"));
-        let metrics = metrics.collect::<Result<_>>()?;
+        let metrics = metrics.collect::<Result<Vec<Values>>>()?;
+        let is_made = |values: &&Values| values.computed.is_some() && values.codes_words();
+        if let Some(Values { column: Some(name), kind: Some(kind), .. }) = metrics.iter().find(is_made) {
+            return Err(refused(format!(
+                "top_metrics can only collect bytes that have segment ordinals but Field [{name}] of type [{}] \
+                 does not",
+                kind.name()
+            )));
+        }
         Ok(Box::new(BoundTop {
             ranking: ranking.into(),
             format,
@@ -368,11 +378,7 @@ impl Bound for BoundTop {
             keys => keys.iter().map(open).collect::<Result<_>>()?,
         };
         let metrics = self.metrics.iter().map(|values| {
-            Ok(Metric {
-                column: values.open(segment.reader)?,
-                held: values.held,
-                format: values.format.clone(),
-            })
+            Ok(Metric { column: values.open(segment)?, held: values.held, format: values.format.clone() })
         });
         let metrics = metrics.collect::<Result<_>>()?;
         Ok(match self.ranking.keys.iter().any(ranking::Key::is_worded) {

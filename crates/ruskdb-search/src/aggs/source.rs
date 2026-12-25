@@ -7,16 +7,17 @@ use ruskdb_common::{FieldType, Kind, Problem, Result, java_text};
 use ruskdb_dates::{DateFormat, TimeZone};
 use ruskdb_split::{Reading, parse_ip};
 use serde_json::Value;
-use tantivy::SegmentReader;
 
 use super::bucket::histogram::Limits;
 use super::bucket::range::Range;
 use super::column::{Column, Filler};
 use super::decimal::Decimal;
 use super::options::{Options, no_number, not_yet, refused};
+use super::tree::Segment;
 use super::value::{Format, Held};
 use crate::query::Occasion;
 use crate::ranking::Ranking;
+use crate::scripts::Computed;
 use crate::service::QueryContext;
 
 /// The index an aggregation is about to run on.
@@ -62,6 +63,8 @@ pub(crate) struct Source {
 pub(crate) struct Values {
     /// None if the index has no such field.
     pub column: Option<String>,
+    /// If it is a runtime field.
+    pub computed: Option<Computed>,
     pub kind: Option<Kind>,
     /// As the column holds them, and as they are to be read.
     pub stored: Held,
@@ -172,7 +175,7 @@ impl Source {
             "_index" if matches!(accepts, Accepts::Anything | Accepts::Presence | Accepts::Words) => {
                 let filler = Some(Filler::Text(binding.index.to_owned()));
                 let (stored, held, format) = (Held::Word, Held::Word, Format::Plain);
-                return Ok(Values { column: None, kind: None, stored, held, filler, format });
+                return Ok(Values { column: None, computed: None, kind: None, stored, held, filler, format });
             }
             "_id" => return Err(refused("Fielddata access on the _id field is disallowed")),
             "_routing" | "_source" => {
@@ -187,9 +190,6 @@ impl Source {
             return self.bind_unmapped(accepts, zone);
         };
         let mapped = mapper.mapped(name);
-        if mapped.is_some_and(|field| field.runtime.is_some()) {
-            return Err(not_yet(format!("[{agg}] of the runtime field [{name}]")));
-        }
         if mapped.map_or(field_type == FieldType::Text, |field| !field.fast) {
             return Err(crate::ranking::no_column(mapper, binding.index, name));
         }
@@ -277,7 +277,9 @@ impl Source {
             _ => Format::Plain,
         };
         let (filler, read) = self.filler(held, &format)?;
-        Ok(Values { column: Some(name.to_owned()), kind, stored: held, held: read, filler, format })
+        let computed = Computed::of(name, binding.ctx.builder.fields(), &binding.occasion.mishap);
+        let column = Some(name.to_owned());
+        Ok(Values { column, computed, kind, stored: held, held: read, filler, format })
     }
 
     /// The same for histograms of a field whose values are ranges, with how
@@ -322,7 +324,8 @@ impl Source {
             Format::Plain
         };
         let column = Some(name.to_owned());
-        let values = Values { column, kind: Some(field.kind), stored: held, held, filler: None, format };
+        let (computed, kind) = (None, Some(field.kind));
+        let values = Values { column, computed, kind, stored: held, held, filler: None, format };
         Ok(Some((values, ends.clone())))
     }
 
@@ -344,7 +347,7 @@ impl Source {
             _ => Format::Plain,
         };
         let (filler, read) = self.filler(held, &format)?;
-        Ok(Values { column: None, kind: None, stored: held, held: read, filler, format })
+        Ok(Values { column: None, computed: None, kind: None, stored: held, held: read, filler, format })
     }
 
     /// What stands in for missing values, and how the column has to be read
@@ -425,13 +428,23 @@ pub(crate) fn parse_number(value: &Value, format: &Format) -> Result<f64> {
 }
 
 impl Values {
-    pub fn open(&self, segment: &SegmentReader) -> Result<Column> {
-        Column::open(segment, self.column.as_deref(), self.stored, self.held, self.filler.as_ref())
+    pub fn open(&self, segment: &Segment<'_>) -> Result<Column> {
+        let column = match (&self.computed, &self.column) {
+            (Some(field), _) => segment.sight.column(field, self.stored, segment.reader, segment.budget)?,
+            (None, Some(name)) => Column::stored(segment.reader, name, self.stored)?,
+            (None, None) => Column::empty(segment.reader.max_doc(), self.stored),
+        };
+        column.read_as(self.held, self.filler.as_ref())
     }
 
     /// Whether there may be anything to see.
     pub fn is_unmapped(&self) -> bool {
         self.column.is_none() && self.filler.is_none()
+    }
+
+    /// Whether its values are numbers of words or addresses.
+    pub fn codes_words(&self) -> bool {
+        matches!(self.stored, Held::Word | Held::Address)
     }
 
     pub fn shape(&self) -> Shape {
