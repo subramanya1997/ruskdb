@@ -2,7 +2,7 @@
 
 use ruskdb_common::{FieldType, Problem, Result, java_text};
 use ruskdb_geo::{Area, Block, GridError, Point, Polygon, geohash_block, geohash_corners, is_point_list};
-use ruskdb_geo::{metres_of, read_unchecked, tile_block};
+use ruskdb_geo::{metres_of, point_of_geohash, read_unchecked, tile_block};
 use ruskdb_split::MappedField;
 use serde_json::{Map, Value};
 use tantivy::query::{EmptyQuery, Query};
@@ -46,6 +46,30 @@ fn not_created(before: &str, why: String) -> ruskdb_common::Error {
 
 fn failed_to_create(why: String) -> ruskdb_common::Error {
     not_created("failed to create query: ", why)
+}
+
+/// Where a circle has its centre. Unlike elsewhere, an object may name a cell.
+fn centre(field: &str, value: &Value) -> Result<Point> {
+    let given = match value {
+        Value::Object(given) => given,
+        Value::Number(number) => return Ok(asked_point(&Value::String(number.to_string()))?),
+        value => return Ok(asked_point(value)?),
+    };
+    if !given.keys().all(|key| matches!(&**key, "lat" | "lon" | "geohash")) {
+        return Err(unsupported("geo_distance", field));
+    }
+    let mut others = given.clone();
+    match others.remove("geohash") {
+        None | Some(Value::Null) => Ok(asked_point(&Value::Object(others))?),
+        // The later one would count, and their order is not known here.
+        Some(_) if !others.is_empty() => {
+            Err(not_yet("[geo_distance] with a [geohash] beside [lat] or [lon]"))
+        }
+        Some(cell) => {
+            let cell = scalar_text(&cell).map_err(|_| unsupported("geo_distance", field))?;
+            Ok(point_of_geohash(&cell).map_err(no_point)?)
+        }
+    }
 }
 
 /// The one field that a clause names beside its options.
@@ -171,14 +195,7 @@ impl Building<'_> {
         let Some((name, value)) = field_beside(&options, &KNOWN)? else {
             return Err(illegal("fieldName must not be null or empty"));
         };
-        let value = match value {
-            Value::Number(number) => &Value::String(number.to_string()),
-            Value::Object(point) if !point.keys().all(|key| matches!(&**key, "lat" | "lon" | "geohash")) => {
-                return Err(unsupported("geo_distance", name));
-            }
-            value => value,
-        };
-        let mut centre = asked_point(value)?;
+        let mut centre = centre(name, value)?;
         if beyond != Beyond::IsRefused {
             centre = around(centre)?;
         } else if let Some((what, value)) = off_the_earth(centre) {
@@ -408,6 +425,9 @@ impl Sides {
         // Going over a pole, a corner gets to the other side of the earth.
         let north_west = around(Point::new(top, if is_all { 0.0 } else { left }))?;
         let south_east = around(Point::new(bottom, if is_all { 0.0 } else { right }))?;
+        if north_west.lat < south_east.lat {
+            return Err(failed_to_create("max y cannot be less than min y".into()));
+        }
         let (west, east) = if is_all { (-180.0, 180.0) } else { (north_west.lon, south_east.lon) };
         Ok((Point::new(south_east.lat, west), Point::new(north_west.lat, east)))
     }

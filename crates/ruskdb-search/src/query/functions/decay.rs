@@ -3,7 +3,7 @@
 
 use std::fmt;
 
-use ruskdb_common::Result;
+use ruskdb_common::{Error, Problem, Result};
 use ruskdb_geo::{Origin, Point, metres_of};
 use serde_json::{Map, Value};
 use tantivy::{DocId, SegmentReader};
@@ -11,7 +11,7 @@ use tantivy::{DocId, SegmentReader};
 use super::numbers::{FieldColumn, Numbers};
 use crate::aggs::java_double;
 use crate::geo::{Points, around, asked_point};
-use crate::query::options::{Options, failed_to_create, illegal, scalar_text, unreadable};
+use crate::query::options::{Options, failed_to_create, illegal, on_shard, scalar_text, unreadable};
 use crate::query::{Building, dates};
 use crate::request::time_value;
 
@@ -100,6 +100,11 @@ fn millis(key: &str, value: &Value) -> Result<f64> {
     Ok(time.map_or(-1.0, |time| time.as_nanos() as f64 / 1e6))
 }
 
+/// Other indexes that are searched may have the field.
+fn unknown(field: &str) -> Error {
+    on_shard(Problem::bad("parsing_exception", format!("unknown field [{field}]")))
+}
+
 /// A length in metres, which is what a number without a unit means.
 fn metres(key: &str, value: &Value) -> Result<f64> {
     let text = scalar_text(value).map_err(|_| failed_to_create(format!("[{key}] is not a length")))?;
@@ -120,7 +125,7 @@ impl Building<'_> {
         let Some((name, given)) = about else {
             return Err(unreadable("malformed score function score parameters."));
         };
-        let field = self.field_column(name)?.ok_or_else(|| unreadable(format!("unknown field [{name}]")))?;
+        let field = self.field_column(name)?.ok_or_else(|| unknown(name))?;
         if !field.is_number() && !field.is_point() {
             return Err(failed_to_create(format!(
                 "field [{name}] is of type [{}], but only numeric types are supported.",
@@ -180,7 +185,7 @@ impl Building<'_> {
     /// milliseconds.
     fn moment(&self, name: &str, value: &Value) -> Result<f64> {
         let field = self.index.mapper.mapped(name);
-        let field = field.ok_or_else(|| unreadable(format!("unknown field [{name}]")))?;
+        let field = field.ok_or_else(|| unknown(name))?;
         Ok(dates::beginning(field, value, self.now)?.div_euclid(1_000_000) as f64)
     }
 }

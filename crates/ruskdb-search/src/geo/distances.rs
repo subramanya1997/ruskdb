@@ -145,22 +145,17 @@ impl Distances {
 
 /// The same for those who only want the nearest documents: how far away the
 /// others are is not worked out.
-pub(crate) struct Nearest<'a> {
-    distances: &'a Distances,
+#[derive(Default)]
+pub(crate) struct Nearest {
     /// Everything that is nearer than a distance is in the area, and maybe
     /// some more.
     within: Option<(f64, Area)>,
 }
 
-impl<'a> Nearest<'a> {
-    pub fn new(distances: &'a Distances) -> Self {
-        Self { distances, within: None }
-    }
-
+impl Nearest {
     /// Infinite for documents that are farther away than `worst`.
     #[inline]
-    pub fn of(&mut self, doc: DocId, worst: Option<f64>) -> Option<f64> {
-        let distances = self.distances;
+    pub fn of(&mut self, distances: &Distances, doc: DocId, worst: Option<f64>) -> Option<f64> {
         let (Some(worst), Some((origin, column)), false) = (worst, distances.single(), distances.is_plane)
         else {
             return distances.of(doc);

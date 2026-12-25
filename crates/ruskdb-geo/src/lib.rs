@@ -18,6 +18,6 @@ pub use geohash::{geohash, geohash_corners, geohash_number, name_of_geohash, poi
 pub use grid::{GridError, geohash_block, tile_block, tile_of};
 pub use point::{Point, wrapped};
 pub use polygon::Polygon;
-pub use read::{Rules, is_point_list, points_in, read_point, read_unchecked};
+pub use read::{NOT_NUMBERS, Rules, is_point_list, points_in, read_point, read_unchecked};
 pub use sieve::Sieve;
 pub use units::{metres_in, metres_of};
