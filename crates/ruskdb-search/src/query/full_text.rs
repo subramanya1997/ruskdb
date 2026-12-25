@@ -530,16 +530,10 @@ impl Building<'_> {
     /// last word may only be the beginning of one, and then stands for so
     /// many.
     pub(super) fn typed(&self, field: Field, pieces: Vec<Piece>, begun: Option<usize>) -> Result<Vec<Typed>> {
-        let mut steps = steps(pieces);
-        let last = steps.pop();
-        let mut out = Vec::with_capacity(steps.len() + 1);
-        for step in steps {
-            out.push(self.typed_step(field, step, None)?);
-        }
-        if let Some(last) = last {
-            out.push(self.typed_step(field, last, begun)?);
-        }
-        Ok(out)
+        let steps = written_out(steps(pieces));
+        let last = steps.len().saturating_sub(1);
+        let typed = |(n, step)| self.typed_step(field, step, begun.filter(|_| n == last));
+        steps.into_iter().enumerate().map(typed).collect()
     }
 
     fn typed_step(&self, field: Field, step: Vec<Piece>, begun: Option<usize>) -> Result<Typed> {
@@ -563,10 +557,10 @@ impl Building<'_> {
                     at = position;
                     short.push(text);
                 }
-                Piece::Any { position, alternatives } => {
-                    at = position;
-                    // The words after it go on from what was typed.
-                    length = alternatives.first().and_then(|way| way.last()).map_or(1, |(at, _)| at + 1);
+                Piece::Any { position, length: typed, mut alternatives } => {
+                    (at, length) = (position, typed);
+                    // Whichever of them was typed, it is the same step.
+                    alternatives.sort_unstable();
                     for mut way in alternatives {
                         if let [(0, _)] = &way[..] {
                             short.extend(way.pop().map(|(_, text)| text));
@@ -589,6 +583,8 @@ impl Building<'_> {
         }
         self.count(short.len() + ways.iter().map(Vec::len).sum::<usize>())?;
         if !short.is_empty() {
+            short.sort_unstable();
+            short.dedup();
             let words = match begun {
                 Some(most) => beginning(&short.iter().map(String::as_str).collect::<Vec<_>>(), most)?,
                 None => Wanted::These(short.iter().map(|text| Term::from_field_text(field, text)).collect()),
@@ -811,6 +807,31 @@ fn steps(pieces: Vec<Piece>) -> Vec<Vec<Piece>> {
         previous = Some(position);
     }
     steps
+}
+
+/// The same steps with what a rule replaced in only one way written out,
+/// as if it had been typed like this.
+fn written_out(steps: Vec<Vec<Piece>>) -> Vec<Vec<Piece>> {
+    let mut out = Vec::with_capacity(steps.len());
+    let (mut more, mut less) = (0, 0);
+    for mut step in steps {
+        for piece in &mut step {
+            let (Piece::Word { position, .. } | Piece::Any { position, .. }) = piece;
+            *position = *position + more - less;
+        }
+        match &step[..] {
+            [Piece::Any { position, length, alternatives }] if alternatives.len() == 1 => {
+                let word = |(at, text): &(usize, String)| {
+                    vec![Piece::Word { position: position + at, text: text.clone() }]
+                };
+                out.extend(alternatives[0].iter().map(word));
+                more += alternatives[0].last().map_or(0, |(at, _)| at + 1);
+                less += length;
+            }
+            _ => out.push(step),
+        }
+    }
+    out
 }
 
 /// The text of a piece, when it is a single word.
