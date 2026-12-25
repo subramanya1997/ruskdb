@@ -1,17 +1,20 @@
 //! Values of the documents of a page read from columns.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 
 use ruskdb_common::{Kind, Problem, Result};
 use ruskdb_dates::DateFormat;
 use ruskdb_geo::Point;
 use ruskdb_split::{
-    DocNumbers, IGNORED_FIELD, Names, ROUTING_FIELD, Reading, Span, base64_text, ip_text, read_error,
+    DocNumbers, IGNORED_FIELD, Names, ROUTING_FIELD, Reading, SegmentVectors, Span, base64_text, ip_text,
+    read_error,
 };
+use ruskdb_vector::Numbers;
 use serde_json::Value;
 use tantivy::columnar::{BytesColumn, Column};
 use tantivy::index::SegmentId;
-use tantivy::{DateTime, DocId, SegmentReader};
+use tantivy::{DateTime, DocId, Searcher, SegmentReader};
 
 use crate::aggs::java_double;
 use crate::decimal::DecimalFormat;
@@ -114,9 +117,9 @@ impl ColumnAsked {
         }
         let mut columns = Vec::new();
         for (field, name, column) in mapper.holders(&asked.name) {
-            let held = Held::of(field.kind).filter(|_| field.fast);
+            let held = Held::of(field).filter(|_| field.fast);
             let held = held.ok_or_else(|| no_column(mapper, index, name))?;
-            let is_date = matches!(held, Held::Millis | Held::Nanos) || field.kind == Kind::DateRange;
+            let is_date = held.is_date() || field.kind == Kind::DateRange;
             let format = match asked.format.as_deref().filter(|format| *format != "use_field_mapping") {
                 None if is_date => Format::Date(date_format(ctx, name, field.kind)?),
                 None => Format::Plain,
@@ -149,7 +152,8 @@ pub(crate) enum Values {
     Long(Column<i64>),
     Unsigned(Column<u64>),
     Boolean(Column<bool>),
-    Date(Column<DateTime>),
+    /// With how many nanoseconds each number in it counts for.
+    Date(Column<DateTime>, i64),
     Double(Column<f64>),
     Ip(Column<std::net::Ipv6Addr>),
     Text(Texts),
@@ -165,7 +169,10 @@ impl Values {
             Held::Int | Held::Long => columns.column_opt(name).map_err(err)?.map(Self::Long),
             Held::Unsigned => columns.column_opt(name).map_err(err)?.map(Self::Unsigned),
             Held::Boolean => columns.column_opt(name).map_err(err)?.map(Self::Boolean),
-            Held::Millis | Held::Nanos => columns.column_opt(name).map_err(err)?.map(Self::Date),
+            Held::Millis | Held::OldMillis | Held::Nanos => {
+                let column = columns.column_opt(name).map_err(err)?;
+                column.map(|column| Self::Date(column, held.nanos_per_count()))
+            }
             Held::Double | Held::Float => columns.column_opt(name).map_err(err)?.map(Self::Double),
             Held::Ip => columns.column_opt(name).map_err(err)?.map(Self::Ip),
             Held::Text => Texts::open(segment, name)?.map(Self::Text),
@@ -206,9 +213,10 @@ impl Values {
             Self::Boolean(column) => {
                 sorted(column.values_for_doc(doc)).into_iter().map(Value::from).collect()
             }
-            Self::Date(column) => {
-                let nanos = sorted(column.values_for_doc(doc).map(DateTime::into_timestamp_nanos));
-                nanos.into_iter().map(|nanos| show_date(nanos, format)).collect()
+            Self::Date(column, unit) => {
+                let counts = sorted(column.values_for_doc(doc).map(DateTime::into_timestamp_nanos));
+                let nanos = |count: i64| i128::from(count) * i128::from(*unit);
+                counts.into_iter().map(|count| show_date(nanos(count), format)).collect()
             }
             Self::Double(column) => {
                 let mut numbers: Vec<f64> = column.values_for_doc(doc).collect();
@@ -257,10 +265,10 @@ fn sorted<T: Ord>(values: impl Iterator<Item = T>) -> Vec<T> {
     values
 }
 
-pub(crate) fn show_date(nanos: i64, format: &Format) -> Value {
+pub(crate) fn show_date(nanos: i128, format: &Format) -> Value {
     match format {
-        Format::Date(format) => format.format(nanos.into(), None).map_or(Value::Null, Value::from),
-        _ => nanos.div_euclid(1_000_000).into(),
+        Format::Date(format) => format.format(nanos, None).map_or(Value::Null, Value::from),
+        _ => i64::try_from(nanos.div_euclid(1_000_000)).map_or(Value::Null, Value::from),
     }
 }
 
@@ -268,17 +276,34 @@ pub(crate) fn show_date(nanos: i64, format: &Format) -> Value {
 #[derive(Default)]
 pub(crate) struct Opened {
     columns: HashMap<(SegmentId, String), Values>,
+    vectors: HashMap<SegmentId, SegmentVectors>,
     runs: Vec<(SegmentId, Ready, Run)>,
 }
 
 impl Opened {
     pub fn get(&mut self, segment: &SegmentReader, name: &str, held: Held) -> Result<&Values> {
         match self.columns.entry((segment.segment_id(), name.to_string())) {
-            std::collections::hash_map::Entry::Occupied(found) => Ok(found.into_mut()),
-            std::collections::hash_map::Entry::Vacant(free) => {
-                Ok(free.insert(Values::open(segment, name, held)?))
-            }
+            Entry::Occupied(found) => Ok(found.into_mut()),
+            Entry::Vacant(free) => Ok(free.insert(Values::open(segment, name, held)?)),
         }
+    }
+
+    /// The vector a document has in a field.
+    pub fn vector(
+        &mut self,
+        searcher: &Searcher,
+        segment: &SegmentReader,
+        field: &str,
+        doc: DocId,
+    ) -> Result<Option<Numbers>> {
+        let id = segment.segment_id();
+        let vectors = match self.vectors.entry(id) {
+            Entry::Occupied(found) => found.into_mut(),
+            Entry::Vacant(free) => {
+                free.insert(SegmentVectors::open(searcher.index().directory(), &id.uuid_string())?)
+            }
+        };
+        vectors.field(field).map_or(Ok(None), |field| field.of(doc))
     }
 
     pub fn run(&mut self, script: &Ready, segment: &SegmentReader) -> &mut Run {

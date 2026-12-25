@@ -10,6 +10,7 @@ use tantivy::schema::{Field, Schema, Type};
 
 use crate::fuzzy::ScoredFuzzyQuery;
 use crate::geo::WithinQuery;
+use crate::knn::{NearestQuery, VectorQuery};
 use crate::phrase::PrunedPhraseQuery;
 use crate::query::constant::ConstantQuery;
 use crate::query::pattern::PatternQuery;
@@ -201,6 +202,12 @@ fn with_parts(query: &dyn Query, schema: &Schema) -> Described {
     }
     if let Some(text) = positions_text(query, schema) {
         return Described::new("PhraseQuery", text);
+    }
+    if let Some(VectorQuery { sought, .. }) = query.downcast_ref() {
+        return Described::new("KnnVectorQuery", format!("KnnVectorQuery [field={}]", sought.field));
+    }
+    if query.is::<NearestQuery>() {
+        return Described::new("KnnScoreDocQuery", "KnnScoreDocQuery");
     }
     if let Some(query) = query.downcast_ref::<FieldQuery>() {
         return describe(query.inner(), schema);

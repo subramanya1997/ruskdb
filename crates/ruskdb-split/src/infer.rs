@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::RangeInclusive;
 
 use regex::Regex;
 use ruskdb_common::{
@@ -17,10 +18,14 @@ use crate::document::{no_object, not_an_object, unreadable};
 use crate::flattened::{Flat, each_value};
 use crate::mapper::{DocMapper, ignores_malformed, reading, takes_anything};
 use crate::values::parse_double;
+use crate::vectors::{self, VectorField};
 
 /// Strings in one of these formats are dates, unless the mapping says
 /// otherwise.
 const DATES: &[&str] = &["strict_date_optional_time", "yyyy/MM/dd HH:mm:ss||yyyy/MM/dd||epoch_millis"];
+
+/// Lists of this many numbers, all of them with decimals, are vectors.
+const VECTOR_LENGTHS: RangeInclusive<usize> = 128..=4096;
 
 /// The rules an index has for new fields.
 pub(crate) struct Inference {
@@ -325,6 +330,18 @@ impl Inference {
         Ok(templated.unwrap_or(default))
     }
 
+    /// The field of vectors that a list is a value of, if it is one: because a
+    /// template says so, or because it looks like one.
+    fn vector(&self, path: &str, name: &str, items: &[Value]) -> Result<Option<FieldMapping>> {
+        let Some(first @ Value::Number(_)) = items.first() else { return Ok(None) };
+        let detected = self.detect(first).0;
+        if let Some(field) = self.templated(path, name, detected, detected)? {
+            return Ok(Some(field).filter(|field| field.kind == Kind::DenseVector));
+        }
+        let looks_like_one = VECTOR_LENGTHS.contains(&items.len()) && items.iter().all(|item| item.is_f64());
+        looks_like_one.then(|| FieldMapping::new(Kind::DenseVector).with_dims(items.len(), path)).transpose()
+    }
+
     /// The type of a value as templates call it, and what it becomes if none
     /// of them applies.
     fn detect(&self, value: &Value) -> (&'static str, FieldMapping) {
@@ -397,13 +414,16 @@ impl Finder<'_, '_> {
             self.ignored.insert(path.into());
             return Ok(());
         }
+        let mut vector = None;
         if let Value::Array(items) = value {
-            // Only for points it matters what a list is as a whole.
+            vector = self.rules.vector(&path, key, items)?;
+            // Otherwise only for points it matters what a list is as a whole.
             let kind = match fields.get(key) {
                 Some(known) => Some(known.kind),
                 None => self.rules.templated(&path, key, "object", "object")?.map(|field| field.kind),
             };
-            if kind != Some(Kind::GeoPoint) || items.is_empty() {
+            let is_point = kind == Some(Kind::GeoPoint) && !items.is_empty();
+            if vector.is_none() && !is_point {
                 return items.iter().try_for_each(|item| self.add(fields, parent, key, item));
             }
         }
@@ -418,7 +438,7 @@ impl Finder<'_, '_> {
                 }
                 let found = match room {
                     Some(0) => None,
-                    _ => Some(self.rules.field(&path, key, value)?),
+                    _ => Some(vector.map_or_else(|| self.rules.field(&path, key, value), Ok)?),
                 };
                 let fits = |field: &FieldMapping| room.is_none_or(|room| field.num_fields() <= room);
                 let Some(field) = found.filter(fits) else {
@@ -448,6 +468,9 @@ impl Finder<'_, '_> {
     /// Refuses the document if the new field could not take this value. The
     /// field would be there to stay without a document that has it.
     fn check(&self, field: &FieldMapping, path: &str, value: &Value) -> Result<()> {
+        if let Some(field) = VectorField::new(path, field) {
+            return vectors::take(&field, self.id, value).map(|_| ());
+        }
         let sure = match (field.kind.field_type(), value) {
             // Refused, but not for the value.
             (None, _) => true,

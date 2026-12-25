@@ -37,6 +37,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value", "float_roundtrip"] }
 tantivy = { version = "0.27", features = ["quickwit", "zstd-compression"] }
 bytes = "1"
+crc32fast = "1"
 futures = "0.3"
 # The version tantivy itself is built with.
 tantivy-common = "0.27"

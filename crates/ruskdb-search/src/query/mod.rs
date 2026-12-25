@@ -27,6 +27,7 @@ pub(crate) mod similarity;
 mod steps;
 mod stretches;
 mod term_level;
+mod vectors;
 mod word_stats;
 
 use std::cell::{Cell, RefCell};
@@ -42,14 +43,19 @@ use tantivy::query::{EmptyQuery, Query};
 use tantivy::schema::{Field, Schema};
 use tantivy::tokenizer::{TextAnalyzer, TokenizerManager};
 
-pub(crate) use self::constant::narrowed;
+pub(crate) use self::constant::{everything_scored, narrowed, no_match};
 use self::kinds::is_searched_by_pattern;
 use self::mishap::Mishap;
-pub(crate) use self::options::{Fuzziness, ON_SHARDS, illegal, on_shard, scalar_text};
-use self::options::{Options, not_yet, token, unfit, unreadable};
-use self::pattern::boosted;
+pub(crate) use self::options::{
+    Fuzziness, ON_SHARDS, Options, illegal, not_yet, on_shard, scalar_text, unreadable,
+};
+use self::options::{token, unfit};
+pub(crate) use self::pattern::boosted;
 use self::positions::{PositionalQuery, Shape};
-use crate::scripts::Fields;
+pub(crate) use self::vectors::{Clauses, in_filter};
+use crate::knn::refused;
+use crate::scripts::{Fields, Splits};
+use crate::together::Together;
 
 /// Clauses in all of a query, and words a pattern may stand for where each
 /// is looked up on its own. Elasticsearch's limit depends on its memory.
@@ -78,6 +84,9 @@ struct Settings {
     max_regex_length: usize,
     /// Values of a `terms` clause.
     max_terms_count: usize,
+    /// Whether a field that is not mapped is one nobody has a value in,
+    /// rather than a mistake.
+    takes_unmapped: bool,
 }
 
 impl Settings {
@@ -90,6 +99,10 @@ impl Settings {
         Self {
             max_regex_length: number("max_regex_length", 1000).min(MAX_REGEX_LENGTH),
             max_terms_count: number("max_terms_count", 65_536),
+            takes_unmapped: config
+                .settings
+                .get("query.parse.allow_unmapped_fields")
+                .is_none_or(|value| value.as_bool() != Some(false) && value.as_str() != Some("false")),
         }
     }
 }
@@ -172,7 +185,8 @@ pub(crate) struct Span {
 
 impl QueryBuilder {
     pub fn new(mapper: DocMapper) -> Self {
-        Self::with_settings(mapper, "", Settings { max_regex_length: 1000, max_terms_count: 65_536 })
+        let settings = Settings { max_regex_length: 1000, max_terms_count: 65_536, takes_unmapped: true };
+        Self::with_settings(mapper, "", settings)
     }
 
     /// For an index as it is set up.
@@ -211,7 +225,13 @@ impl QueryBuilder {
         let keyed = || self.mapper.keyed(name).map(|keyed| (keyed.field.field, keyed.field.field_type));
         match self.mapper.field(name).or_else(keyed) {
             Some(field) => Ok(field),
+            None if self.mapper.vector(name).is_some() => {
+                Err(refused(format!("Field [{name}] of type [dense_vector] doesn't support term queries")))
+            }
             None if NOT_SEARCHED.contains(&name) => Err(not_yet(format!("searching the field [{name}]"))),
+            None if !self.settings.takes_unmapped => {
+                Err(unfit(format!("No field mapping can be found for the field with name [{name}]")))
+            }
             None => Err(Problem::bad(UNMAPPED, format!("no mapping found for field [{name}]")).into()),
         }
     }
@@ -515,6 +535,23 @@ impl QueryBuilder {
     /// on `timestamp_field`, derived from `range` clauses that every hit
     /// must satisfy. Used to skip splits without opening them.
     /// Conservative: when in doubt it returns an unbounded side.
+    /// Whether scores may depend on how common words are. It says so unless
+    /// it is sure.
+    pub(crate) fn weighs_words(&self, dsl: &Value) -> bool {
+        let Ok((kind, body)) = single_entry(dsl, "query") else { return true };
+        let any = |clauses: &str| match body.get(clauses) {
+            None | Some(Value::Null) => false,
+            Some(Value::Array(all)) => all.iter().any(|clause| self.weighs_words(clause)),
+            Some(one) => self.weighs_words(one),
+        };
+        match kind {
+            _ if self.is_old() => true,
+            "match_all" | "match_none" | "constant_score" | "range" | "exists" | "ids" | "terms" => false,
+            "bool" => any("must") || any("should"),
+            _ => true,
+        }
+    }
+
     pub fn time_bounds(&self, dsl: &Value, timestamp_field: &str, now: i128) -> (Option<i64>, Option<i64>) {
         let Ok((kind, body)) = single_entry(dsl, "query") else {
             return (None, None);
@@ -560,7 +597,10 @@ impl QueryBuilder {
         let range = body.as_object().map(|map| Options::of("range", map));
         let range = range.and_then(|options| dates::range(field, &options, now, self.is_old()).ok());
         let micros = |bound: Bound<i64>| match bound {
-            Bound::Included(nanos) | Bound::Excluded(nanos) => Some(nanos.div_euclid(1000)),
+            Bound::Included(count) | Bound::Excluded(count) => {
+                let micros = field.reading().date_of_count(count).div_euclid(1000);
+                Some(micros.clamp(i64::MIN.into(), i64::MAX.into()) as i64)
+            }
             Bound::Unbounded => None,
         };
         range.map_or((None, None), |(lower, upper)| (micros(lower), micros(upper)))
@@ -633,6 +673,12 @@ pub(crate) struct Occasion {
     pub scripts: Arc<StoredScripts>,
     /// What is told if something goes wrong when the query runs.
     pub mishap: Mishap,
+    /// The splits it is run on.
+    pub together: Arc<Together>,
+    /// Where scripts find what is not in a column.
+    pub splits: Splits,
+    /// What is known about its `knn` clauses.
+    pub nearest: Clauses,
 }
 
 impl Occasion {
@@ -653,6 +699,13 @@ struct Building<'a> {
     named: RefCell<Vec<(String, Box<dyn Query>)>>,
 }
 
+impl Building<'_> {
+    /// Those the query is run on.
+    fn splits(&self) -> &Arc<Together> {
+        &self.occasion.together
+    }
+}
+
 /// Fields every document has in Elasticsearch and that are not kept in a
 /// form that can be searched here.
 pub(crate) const NOT_SEARCHED: &[&str] = &["_index", "_primary_term", "_seq_no", "_tier", "_version"];
@@ -662,7 +715,6 @@ const NOT_YET: &[&str] = &[
     "geo_shape",
     "has_child",
     "has_parent",
-    "knn",
     "nested",
     "parent_id",
     "percolate",
@@ -679,6 +731,7 @@ const CLAUSES: &[&str] = &[
     "bool",
     "boosting",
     "constant_score",
+    "dense_vector",
     "dis_max",
     "exists",
     "fuzzy",
@@ -688,6 +741,7 @@ const CLAUSES: &[&str] = &[
     "geo_polygon",
     "ids",
     "intervals",
+    "knn",
     "match",
     "match_all",
     "match_bool_prefix",
@@ -785,6 +839,8 @@ impl Building<'_> {
             "geo_distance" => self.geo_distance(body),
             "geo_grid" => self.geo_grid(body),
             "geo_polygon" => self.geo_polygon(body),
+            "knn" => self.knn(body),
+            "dense_vector" => self.dense_vector(body),
             "query_string" | "simple_query_string" => self.query_string(body),
             other if NOT_YET.contains(&other) => Err(not_yet(format!("query [{other}]"))),
             other => Err(unknown_clause(other)),
@@ -794,8 +850,12 @@ impl Building<'_> {
     /// Applies what every clause may have: a boost and a name.
     fn finish(&self, options: &Options<'_>, query: Box<dyn Query>) -> Result<Box<dyn Query>> {
         let query = boosted(query, options.boost()?);
-        if let Some(name) = options.name()? {
-            self.named.borrow_mut().push((name, query.box_clone()));
+        self.named_as(&options.name()?, query)
+    }
+
+    fn named_as(&self, name: &Option<String>, query: Box<dyn Query>) -> Result<Box<dyn Query>> {
+        if let Some(name) = name {
+            self.named.borrow_mut().push((name.clone(), query.box_clone()));
         }
         Ok(query)
     }
@@ -808,10 +868,17 @@ impl Building<'_> {
     }
 }
 
+/// Whether a query is about where words stand.
+pub(crate) fn is_positional(query: &dyn Query) -> bool {
+    query.is::<PositionalQuery<phrases::Phrase>>()
+        || query.is::<PositionalQuery<intervals::Intervals>>()
+        || query.is::<PositionalQuery<shingles::ShingledWord>>()
+}
+
 /// What a query on where words stand asks for, as Lucene writes it.
 pub(crate) fn positions_text(query: &dyn Query, schema: &Schema) -> Option<String> {
     fn text<S: Shape>(query: &dyn Query, schema: &Schema) -> Option<String> {
-        query.downcast_ref::<PositionalQuery<S>>().map(|query| query.0.text(schema))
+        query.downcast_ref::<PositionalQuery<S>>().map(|query| query.shape().text(schema))
     }
     text::<phrases::Phrase>(query, schema)
         .or_else(|| text::<intervals::Intervals>(query, schema))

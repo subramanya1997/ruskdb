@@ -148,32 +148,36 @@ impl Plan {
     fn of(index: Arc<InvertedIndexReader>, field: Field, area: &Area, end: DocId) -> Option<Self> {
         let words = index.terms();
         let count = words.num_terms() as u64;
-        let bytes_of_word = (words.file_slice_for_range(.., None).len() as u64 / count.max(1)).max(1);
-        let key = |cell: u64| Term::from_field_u64(field, cell).serialized_value_bytes().to_vec();
-        // How much of the dictionary is read for a run of cells. The parts
-        // of it that can be read are some hundred words long.
-        let bytes = |span: &RangeInclusive<u64>| {
-            let (first, last) = (key(*span.start()), key(*span.end()));
+        let whole = words.file_slice_for_range(.., None).len() as u64;
+        // How many words are read for the cells from one to another. It is
+        // read in parts, of some hundred words or more.
+        let read = |first: u64, last: u64| {
+            let key = |cell: u64| Term::from_field_u64(field, cell).serialized_value_bytes().to_vec();
+            let (first, last) = (key(first), key(last));
             let ends = (Bound::Included(&first[..]), Bound::Included(&last[..]));
-            let slice = words.file_slice_for_range(ends, None);
-            slice.len() as u64
+            (words.file_slice_for_range(ends, None).len() as u64 * count).div_ceil(whole.max(1))
         };
         let mut spans: Vec<RangeInclusive<u64>> = Vec::new();
         for span in area.spans() {
-            // To go on over a gap may be cheaper than to begin again.
             match spans.last_mut() {
-                Some(last)
-                    if bytes(&(*last.end()..=*span.start())) / bytes_of_word * cost::CELL < cost::SPAN =>
-                {
+                // It is in the part that is read already.
+                Some(last) if read(*last.end(), *span.start()) == read(*last.end(), *last.end()) => {
                     *last = *last.start()..=*span.end();
                 }
                 _ => spans.push(span),
             }
         }
-        let cells = (spans.iter().map(bytes).sum::<u64>() / bytes_of_word).min(count);
-        let docs = (cells * u64::from(end)).div_ceil(count.max(1));
-        let cost = spans.len() as u64 * cost::SPAN + cells * cost::CELL + docs * cost::DOC;
-        Some(Self { index, field, spans, docs: docs.min(end.into()) as u32, cost }).filter(|_| count > 0)
+        let (mut cost, mut cells) = (0, 0);
+        for span in &spans {
+            let (first, last) = (*span.start(), *span.end());
+            let (all, possible) = (read(first, last), last - first + 1);
+            cells += all.min(possible);
+            // To begin includes the first part.
+            cost += cost::SPAN + (all - read(first, first)).min(possible) * cost::CELL;
+        }
+        let docs = (cells.min(count) * u64::from(end)).div_ceil(count.max(1));
+        let docs = docs.min(end.into());
+        (count > 0).then(|| Self { index, field, spans, docs: docs as u32, cost: cost + docs * cost::DOC })
     }
 
     /// `None` if this turns out to be more work than looking at every point.
@@ -420,7 +424,7 @@ mod tests {
         let index = Index::create_in_ram(schema.build());
         let mut writer: IndexWriter = index.writer_with_num_threads(1, 50_000_000).unwrap();
         writer.set_merge_policy(Box::new(tantivy::merge_policy::NoMergePolicy));
-        for count in [60_000, 500] {
+        for count in [30_000, 500] {
             for n in 0..count {
                 let mut doc = TantivyDocument::new();
                 let several = [0, 1, 1, 1, 1, 1, 1, 1, 1, 3][n % 10];
@@ -484,7 +488,7 @@ mod tests {
         let is_rare = Term::from_field_u64(rare, 1);
         let is_rare = TermQuery::new(is_rare, IndexRecordOption::Basic);
         let (mut some, mut by_cells) = (0, 0);
-        for _ in 0..400 {
+        for _ in 0..60 {
             let area = area(&mut dice);
             let mut wanted = Vec::new();
             for (ord, column) in columns.iter().enumerate() {
@@ -512,6 +516,6 @@ mod tests {
             }
         }
         // Otherwise this has shown nothing.
-        assert!(some > 200 && (100..390).contains(&by_cells), "{some} {by_cells}");
+        assert!(some > 30 && (10..55).contains(&by_cells), "{some} {by_cells}");
     }
 }

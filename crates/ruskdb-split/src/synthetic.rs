@@ -395,7 +395,8 @@ fn order(scalar: &Scalar) -> (i128, i128, &[u8]) {
     match scalar {
         Scalar::Text(text) => (0, 0, text.as_bytes()),
         Scalar::Binary(bytes) => (0, 0, bytes),
-        Scalar::Long(n) | Scalar::Date(n) => ((*n).into(), 0, &[]),
+        Scalar::Long(n) => ((*n).into(), 0, &[]),
+        Scalar::Date(nanos) => (*nanos, 0, &[]),
         Scalar::UnsignedLong(n) => ((*n).into(), 0, &[]),
         Scalar::Boolean(b) => (i128::from(*b), 0, &[]),
         Scalar::Double(n) => (place_of(*n), 0, &[]),
@@ -413,7 +414,7 @@ fn shown(field: &MappedField, scalar: Scalar) -> Option<Value> {
         Scalar::Double(n) if matches!(field.kind, Kind::Float | Kind::HalfFloat) => float_value(n),
         Scalar::Double(n) => Number::from_f64(n)?.into(),
         Scalar::Boolean(b) => b.into(),
-        Scalar::Date(nanos) => field.reading().format.format(nanos.into(), None).ok()?.into(),
+        Scalar::Date(nanos) => field.reading().format.format(nanos, None).ok()?.into(),
         Scalar::Ip(ip) => ip_text(ip).into(),
         Scalar::Binary(bytes) => base64_text(&bytes).into(),
         Scalar::Range(span) => field.reading().ends.as_ref()?.show_span(span, &field.reading().format),

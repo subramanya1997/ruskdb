@@ -9,7 +9,7 @@ use ruskdb_common::{Problem, StoredScripts};
 use ruskdb_script::{Asked, Context, Env};
 
 use crate::document::Document;
-use crate::error::{Result, first_reason, illegal};
+use crate::error::{CIRCULAR, Result, first_reason, illegal};
 use crate::pipeline::{Condition, Pipeline, Step};
 use crate::value::{Value, read};
 
@@ -100,10 +100,11 @@ pub struct Run<'r> {
     deep: usize,
     /// What ended the run for good. No handler may carry on.
     over: Option<Problem>,
+    /// The same for the document at hand.
+    spoilt: bool,
     /// Bytes left for what is kept.
     room: usize,
     seen: Option<Vec<Seen>>,
-    executed: Vec<String>,
 }
 
 impl<'r> Run<'r> {
@@ -118,9 +119,9 @@ impl<'r> Run<'r> {
             stack: Vec::new(),
             deep: 0,
             over: None,
+            spoilt: false,
             room: MAX_ROOM,
             seen: None,
-            executed: Vec::new(),
         }
     }
 
@@ -141,7 +142,7 @@ impl<'r> Run<'r> {
     pub fn pipeline(&mut self, pipeline: &Pipeline, document: &mut Document) -> Result<Flow> {
         self.stack.clear();
         self.shown = None;
-        self.executed.clear();
+        self.spoilt = false;
         let flow = self.whole(pipeline, document).map_err(|failed| failed.problem);
         document.ingest.shift_remove("pipeline");
         flow
@@ -152,12 +153,6 @@ impl<'r> Run<'r> {
         self.seen = Some(Vec::new());
         let flow = self.pipeline(pipeline, document);
         (self.seen.take().unwrap_or_default(), flow)
-    }
-
-    /// The pipelines that ran over the last document, in the order in which
-    /// they started.
-    pub fn executed(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.executed)
     }
 
     /// Fails once the documents that are kept take too much room.
@@ -172,6 +167,10 @@ impl<'r> Run<'r> {
                 MAX_ROOM >> 20
             ))),
         }
+    }
+
+    fn is_over(&self) -> bool {
+        self.spoilt || self.over.is_some()
     }
 
     /// Fails for good when the time is up.
@@ -228,9 +227,6 @@ impl<'r> Run<'r> {
     }
 
     fn whole(&mut self, pipeline: &Pipeline, document: &mut Document) -> Result<Flow, Failed> {
-        if !self.executed.contains(&pipeline.id) {
-            self.executed.push(pipeline.id.clone());
-        }
         let access = std::mem::replace(&mut document.access, pipeline.access);
         let before = document.ingest.insert("pipeline".into(), pipeline.id.as_str().into());
         self.stack.push(pipeline.id.clone());
@@ -254,7 +250,7 @@ impl<'r> Run<'r> {
 
     /// Runs what is there for failures, which can learn what went wrong.
     fn handle(&mut self, failed: Failed, steps: &[Step], document: &mut Document) -> Result<Flow, Failed> {
-        if self.over.is_some() {
+        if self.is_over() {
             return Err(failed);
         }
         let text = |text: Option<&str>| text.map_or(Value::Null, Value::from);
@@ -327,7 +323,7 @@ impl<'r> Run<'r> {
             }
             Err(failed) => failed,
         };
-        let ignored = step.ignore_failure && self.over.is_none();
+        let ignored = step.ignore_failure && !self.is_over();
         let status = if ignored { Status::ErrorIgnored } else { Status::Error };
         // Of pipelines that call each other in a circle only that is told.
         let inner_told = tells_itself
@@ -413,12 +409,12 @@ impl<'r> Run<'r> {
         self.check()?;
         let whole = done.map_err(|why| {
             let problem = Problem::from(why);
-            match first_reason(&problem) {
-                own if own.starts_with("Iterable object is self-referencing itself") => {
-                    illegal("Iterable object is self-referencing itself (source document)")
-                }
-                _ => problem,
+            if !CIRCULAR.starts_with(&first_reason(&problem)) {
+                return problem;
             }
+            // There is no document any more, so that nothing can go on.
+            self.spoilt = true;
+            illegal(CIRCULAR)
         })?;
         match read(&whole) {
             Ok(Value::Map(whole)) => document.replace(whole),

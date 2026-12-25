@@ -2176,6 +2176,7 @@ name = "ruskdb-common"
 version = "0.0.1"
 dependencies = [
  "ruskdb-geo",
+ "ruskdb-vector",
  "serde",
  "serde_json",
  "thiserror",
@@ -2312,6 +2313,7 @@ dependencies = [
  "ruskdb-split",
  "ruskdb-storage",
  "ruskdb-testkit",
+ "ruskdb-vector",
  "serde",
  "serde_json",
  "sha2",
@@ -2369,6 +2371,7 @@ version = "0.0.1"
 dependencies = [
  "base64 0.22.1",
  "bytes",
+ "crc32fast",
  "memmap2",
  "parking_lot",
  "regex",
@@ -2378,6 +2381,7 @@ dependencies = [
  "ruskdb-geo",
  "ruskdb-storage",
  "ruskdb-testkit",
+ "ruskdb-vector",
  "serde",
  "serde_json",
  "stable_deref_trait",
@@ -2420,7 +2424,8 @@ dependencies = [
 name = "ruskdb-vector"
 version = "0.0.1"
 dependencies = [
- "ruskdb-common",
+ "base64 0.22.1",
+ "rand 0.9.5",
 ]
 
 [[package]]

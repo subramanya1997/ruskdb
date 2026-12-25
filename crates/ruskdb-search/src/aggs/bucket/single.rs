@@ -12,6 +12,7 @@ use crate::aggs::options::{Options, refused, unparsable};
 use crate::aggs::partial::{Group, Partial, join_group};
 use crate::aggs::source::{Accepts, Binding, Source, Values};
 use crate::aggs::tree::{Agg, Aggregation, Bound, Level, Segment};
+use crate::leaf::SplitStats;
 
 pub(crate) enum Single {
     Filter(Value),
@@ -104,6 +105,10 @@ struct BoundGlobal;
 struct BoundMissing(Values);
 
 impl Bound for BoundFilter {
+    fn prepare(&self, split: &SplitStats) -> Result<()> {
+        self.0.prepare(split)
+    }
+
     fn collector(&self, segment: &Segment<'_>, subs: Subs) -> Result<Box<dyn Collector>> {
         let mut matches = self.0.open(segment)?;
         Ok(OneBucket::boxed(subs, move |block, buckets| {

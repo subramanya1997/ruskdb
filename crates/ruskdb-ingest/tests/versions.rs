@@ -128,6 +128,16 @@ async fn a_write_can_depend_on_what_there_is() {
     assert_eq!(all(&cluster, &["a"]).await["a"].0, 10);
     let items = run(&cluster, vec![only_if(delete("a"), items[0].seq_no), index("a", 1)]).await;
     assert_eq!(told(&items), [(Deleted, 4), (Created, 5)]);
+
+    let at_version = |input, version| DocInput { condition: Some(Condition::Current(version)), ..input };
+    assert_eq!(told(&run(&cluster, vec![at_version(index("a", 2), 5)]).await), [(Updated, 6)]);
+    for (id, reason) in [
+        ("a", "[a]: version conflict, current version [6] is different than the one provided [5]"),
+        ("z", "[z]: version conflict, document does not exist (expected version [5])"),
+    ] {
+        let items = run(&cluster, vec![at_version(index(id, 3), 5)]).await;
+        assert_eq!((items[0].outcome, why(&items[0])), (Conflict, reason.into()));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -254,6 +264,7 @@ fn expected(input: &DocInput, state: &mut State, written: bool) -> (Outcome, u64
             }
             version
         }
+        Some(Condition::Current(version)) if !there || state.version != version => return (Conflict, 0),
         _ => state.version + 1,
     };
     let n: serde_json::Value = serde_json::from_str(&input.raw).unwrap();
@@ -305,6 +316,7 @@ async fn random_writes(seed: u64) {
                     version: (state.version + random.below(4)).saturating_sub(1),
                     or_equal: random.below(2) == 0,
                 }),
+                2 if free => Some(Condition::Current(state.version + random.below(2))),
                 _ => None,
             };
             // Whether nothing or version 0 is known is not told apart here.

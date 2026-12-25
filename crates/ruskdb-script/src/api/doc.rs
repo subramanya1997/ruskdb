@@ -7,6 +7,7 @@ use serde_json::Value as Json;
 
 use super::Builder;
 use super::string::chars;
+use super::vectors::Elements;
 use crate::context::Context;
 use crate::docs::{DocField, DocValues, Stored, Values, missing, value_at};
 use crate::elastic::{GeoBox, GeoPoint, show_ip};
@@ -161,7 +162,8 @@ fn install_points(b: &mut Builder) {
 fn install_vectors(b: &mut Builder) {
     b.class(types::DOC_VECTOR)
         .method("float getMagnitude()", |_, a| {
-            field(&a[0])?.with_vector(|vector| Value::Float(super::score::magnitude(vector) as f32))
+            let field = field(&a[0])?;
+            field.with_vector(|vector| Value::Float(Elements::of(field.kind).magnitude(vector)))
         })
         .method("float[] getVectorValue()", |_, a| {
             field(&a[0])?.with_vector(|vector| {

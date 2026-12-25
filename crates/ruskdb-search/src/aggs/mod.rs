@@ -192,6 +192,10 @@ impl Request {
 }
 
 impl Bound {
+    pub fn needs_scores(&self) -> bool {
+        tree::any_needs_scores(&self.aggs)
+    }
+
     /// Has every aggregation measured from here on.
     pub fn measure(&mut self) {
         self.meters = Some(Meters::new(self.request.count));
@@ -200,10 +204,5 @@ impl Bound {
     /// The order of the documents an aggregation returns.
     pub fn ranking(&self, number: usize) -> Option<&Ranking> {
         self.shapes.get(number)?.ranking.as_deref()
-    }
-
-    /// Tells apart what decides how a split is read, besides the request.
-    pub fn reading(&self) -> String {
-        self.shapes.iter().map(|shape| format!("{:?},", shape.held)).collect()
     }
 }

@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 
 use crate::kind::mapping_error;
 use crate::source::{merge_source, settle_source};
-use crate::{Error, FieldType, Kind, Problem, Result};
+use crate::{Error, FieldType, Kind, Problem, Result, vectors};
 
 /// What happens to a field of a document that the mapping does not know.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -175,7 +175,7 @@ impl FieldMapping {
                 )));
             }
             self.kind.check_option(path, option)?;
-            if value.is_null() && option != "null_value" {
+            if value.is_null() && !self.kind.takes_null(option) {
                 return Err(mapping_error(format!(
                     "[{option}] on mapper [{path}] of type [{}] must not have a [null] value",
                     self.kind.name()
@@ -205,7 +205,11 @@ impl FieldMapping {
         }
         check_keep(&self.options)?;
         let kind = self.kind;
-        self.options.retain(|option, value| !is_default(kind, option, value));
+        if kind == Kind::DenseVector {
+            vectors::settle(self, path)?;
+        } else {
+            self.options.retain(|option, value| !is_default(kind, option, value));
+        }
         self.settle_text(path)?;
         self.settle_point()?;
         for (name, field) in &mut self.fields {
@@ -218,6 +222,11 @@ impl FieldMapping {
                 return Err(mapping_error(format!(
                     "Type [{}] cannot be used in multi field",
                     field.kind.name()
+                )));
+            }
+            if field.kind == Kind::DenseVector {
+                return Err(mapping_error(format!(
+                    "Field [{name}] of type [dense_vector] can't be used in multifields"
                 )));
             }
             if !field.fields.is_empty() {
@@ -402,6 +411,10 @@ impl FieldMapping {
             }
             return merge_fields(&mut self.properties, &new.properties, path);
         }
+        if self.kind == Kind::DenseVector {
+            vectors::merge(self, new, path)?;
+            return merge_fields(&mut self.fields, &new.fields, path);
+        }
         let mut fixed = self.options.keys().chain(new.options.keys());
         let changeable = |option: &str| match (self.kind, option) {
             (Kind::Flattened | Kind::GeoPoint, "null_value") => false,
@@ -561,6 +574,10 @@ fn add_missing(fields: &mut BTreeMap<String, FieldMapping>, new: &BTreeMap<Strin
         match fields.get_mut(name) {
             Some(known) if known.kind.is_object() => {
                 added |= add_missing(&mut known.properties, &field.properties);
+            }
+            Some(known) if known.is_completed_by(field) => {
+                known.options = field.options.clone();
+                added = true;
             }
             Some(_) => {}
             None => {
@@ -848,7 +865,7 @@ impl Mapping {
                 Some(known) if known.kind.is_object() && field.kind.is_object() => {
                     differ(&known.properties, &field.properties)
                 }
-                Some(known) => known != field,
+                Some(known) => known != field && !known.is_completed_by(field),
                 None => false,
             })
         }
@@ -859,7 +876,8 @@ impl Mapping {
     pub fn lacks(&self, new: &BTreeMap<String, FieldMapping>) -> bool {
         fn lack(fields: &BTreeMap<String, FieldMapping>, new: &BTreeMap<String, FieldMapping>) -> bool {
             new.iter().any(|(name, field)| match fields.get(name) {
-                Some(known) => known.kind.is_object() && lack(&known.properties, &field.properties),
+                Some(known) if known.kind.is_object() => lack(&known.properties, &field.properties),
+                Some(known) => known.is_completed_by(field),
                 None => true,
             })
         }
@@ -959,8 +977,10 @@ pub struct Leaf<'a> {
 
 pub(crate) fn in_mapping(error: Error) -> Error {
     match error {
-        Error::Problem(cause) if cause.kind == "mapper_parsing_exception" => {
+        Error::Problem(mut cause) if cause.kind == "mapper_parsing_exception" => {
             let reason = format!("Failed to parse mapping: {}", cause.reason);
+            // The one that has another cause is there only for its reason.
+            let cause = cause.cause.take().unwrap_or(cause);
             Problem::bad("mapper_parsing_exception", reason).because(*cause).into()
         }
         other => other,

@@ -2,14 +2,15 @@
 //! of Elasticsearch look for them. They say what the API keeps for older
 //! clients only, and never that something was left out.
 
-use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 use axum::extract::Request;
 use axum::http::{HeaderValue, header};
 use axum::middleware::Next;
 use axum::response::Response;
+use parking_lot::Mutex;
 use serde_json::Value;
 
 /// Clients refuse responses with too much in their headers.
@@ -25,16 +26,16 @@ struct Gathered {
 }
 
 tokio::task_local! {
-    static GATHERED: RefCell<Gathered>;
+    static GATHERED: Arc<Mutex<Gathered>>;
 }
 
 /// Adds the warnings of a request to its response.
 pub(crate) async fn tell(request: Request, next: Next) -> Response {
     let from_product = request.headers().contains_key("x-elastic-product-origin");
-    let gathered = RefCell::new(Gathered { from_product, ..Gathered::default() });
+    let gathered = Arc::new(Mutex::new(Gathered { from_product, ..Gathered::default() }));
     let answer = async move {
         let mut response = next.run(request).await;
-        let texts = GATHERED.with(|gathered| std::mem::take(&mut gathered.borrow_mut().texts));
+        let texts = GATHERED.with(|gathered| std::mem::take(&mut gathered.lock().texts));
         for text in texts {
             if let Ok(value) = HeaderValue::from_str(&header_text(&text)) {
                 response.headers_mut().append(header::WARNING, value);
@@ -45,11 +46,22 @@ pub(crate) async fn tell(request: Request, next: Next) -> Response {
     GATHERED.scope(gathered, answer).await
 }
 
+/// Lets work that goes to a task of its own warn those who wait for it.
+pub(crate) fn along<T>(work: impl Future<Output = T>) -> impl Future<Output = T> {
+    let gathered = GATHERED.try_with(Arc::clone).ok();
+    async move {
+        match gathered {
+            Some(gathered) => GATHERED.scope(gathered, work).await,
+            None => work.await,
+        }
+    }
+}
+
 /// Adds a warning to the response of the request at hand, once.
 pub(crate) fn warn(text: String) {
     // There is none where the node acts on its own.
     let _ = GATHERED.try_with(|gathered| {
-        let texts = &mut gathered.borrow_mut().texts;
+        let texts = &mut gathered.lock().texts;
         if texts.len() < MAX_WARNINGS && !texts.contains(&text) {
             texts.push(text);
         }
@@ -79,7 +91,7 @@ fn header_text(text: &str) -> String {
 
 /// Names that begin with a dot are meant for the parts of a system.
 pub(crate) fn about_dots(name: &str) {
-    let from_product = GATHERED.try_with(|gathered| gathered.borrow().from_product).unwrap_or(true);
+    let from_product = GATHERED.try_with(|gathered| gathered.lock().from_product).unwrap_or(true);
     if name.trim_start_matches('<').starts_with('.') && !from_product {
         warn(format!(
             "Index [{name}] name begins with a dot (.), which is deprecated, and will not be allowed in a \

@@ -13,7 +13,7 @@ use tantivy::postings::{Postings, TermInfo};
 use tantivy::schema::{Field, IndexRecordOption};
 use tantivy::{DocSet, InvertedIndexReader, Searcher, SegmentReader, TERMINATED, Term};
 
-use crate::fuzzy::{Reach, ScoredFuzzyQuery};
+use crate::fuzzy::{self, Reach};
 use crate::leaf::{err, for_all};
 use crate::words::Words;
 
@@ -87,7 +87,7 @@ impl<'a> Dictionary<'a> {
     /// `same` letters.
     pub fn near(&self, word: &str, edits: u8, same: usize) -> Result<Vec<Near>> {
         let reach = Reach { same, expansions: NEAR, ..Reach::edits(edits) };
-        let query = ScoredFuzzyQuery::new(Term::from_field_text(self.field, word), reach);
+        let query = fuzzy::Near { term: Term::from_field_text(self.field, word), reach };
         let found =
             for_all(self.pool, &self.segments, |segment| query.closest(&segment.reader, word).map_err(err))?;
         let mut near: HashMap<String, Near> = HashMap::new();

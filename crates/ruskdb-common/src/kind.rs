@@ -325,6 +325,17 @@ impl Kind {
             Kind::Date | Kind::DateNanos => DATE,
             Kind::Boolean | Kind::Ip => SIMPLE,
             Kind::Binary => &["copy_to", "doc_values", "fields", "meta", "store", "synthetic_source_keep"],
+            Kind::DenseVector => &[
+                "copy_to",
+                "dims",
+                "element_type",
+                "fields",
+                "index",
+                "index_options",
+                "meta",
+                "similarity",
+                "synthetic_source_keep",
+            ],
             Kind::GeoPoint => &[
                 "copy_to",
                 "doc_values",
@@ -348,8 +359,14 @@ impl Kind {
         }
     }
 
+    /// Whether an option may be given as `null`.
+    pub(crate) fn takes_null(self, option: &str) -> bool {
+        option == "null_value"
+            || (self == Kind::DenseVector && matches!(option, "similarity" | "index_options"))
+    }
+
     pub(crate) fn check_option(self, field: &str, option: &str) -> Result<()> {
-        if self.field_type().is_none() && !self.is_object() {
+        if self.field_type().is_none() && !self.is_object() && self != Kind::DenseVector {
             return Ok(());
         }
         let known =

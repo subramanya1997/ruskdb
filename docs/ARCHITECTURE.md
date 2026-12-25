@@ -416,7 +416,7 @@ One object per split:
 
 ```
 [ tantivy segment files, concatenated ]
-[ vector index files, if the index has dense_vector fields ]
+[ files of vectors, if there are any ]
 [ hotcache: the bytes tantivy reads on open (footers, term dictionary index, fast field headers) ]
 [ footer: file name -> byte range, hotcache range, format version ]
 [ footer length: u64 ]
@@ -471,6 +471,21 @@ does not grow with the number of indexes.
    and partial aggregation state.
 5. Merge, then fetch `_source` only for the final hits.
 
+Hits of different splits are ranked against each other, so their scores must
+mean the same. What a word is worth goes by how common it is in all splits
+that are searched, not in the one it was found in, and so does which words
+stand in for a mistyped one or for a prefix. A search by score therefore opens
+all its splits before it looks into the first. How documents are spread over
+splits, and when those are merged, makes no difference to scores. Good to know:
+
+- Splits that pruning by time leaves out do not count, so the same words are
+  worth something else in a search of the last hour.
+- Documents whose text comes to no words do not count for how rare a word is,
+  nor for how long texts are.
+- Each index of a search counts by itself, as each shard does in
+  Elasticsearch. With `search_type=dfs_query_then_fetch` all of them count
+  together.
+
 In a cluster, the node receiving the request assigns each split to a searcher
 by rendezvous hashing on the split id, so the same split lands on the same
 node and finds a warm cache.
@@ -492,6 +507,10 @@ A field costs what its type needs and what its mapping asks for, no more: an
 index that uses none of the types below has the same fields and files as if
 they did not exist.
 
+- `date`: milliseconds in a column, so that any year from 1 to 9999 and beyond
+  has a place and a time has the precision Elasticsearch gives it.
+  `date_nanos` counts nanoseconds, which ends in 2262. Indexes made before
+  format 3 count nanoseconds in both, and are read as such.
 - `binary`: base64 text, read only if `doc_values` or `store` is asked for.
   With `doc_values` the bytes are a column, for `exists` and
   `docvalue_fields`. It cannot be searched, nor sorted by.
@@ -687,47 +706,75 @@ document by document.
 
 ### Vector search
 
-Tantivy has no vector index, so vectors get their own files inside the split,
-and a design chosen for object storage rather than borrowed from in-memory
-engines.
-
-**Index type: clustered (IVF), not a graph.** HNSW, which Elasticsearch uses,
-walks a graph with hundreds of dependent random reads per query. That is fine
-in RAM and ruinous over range GETs. A clustered index reads a small table of
-centroids, picks the nearest few clusters, and fetches each as one contiguous
-range. A cold query costs a handful of GETs that run in parallel.
-
-Per split:
+Tantivy has no vector index, so each segment has a file of its own for them,
+beside tantivy's and named after the segment: `{segment}.vectors`.
 
 ```
-vectors.centroids   # k-means centroids, small, part of the hotcache
-vectors.clusters    # per cluster: doc ids + quantized codes, contiguous
-vectors.full        # full-precision vectors in doc-id order, for reranking
+for each field:
+  [ the vectors, one after the other, in the order of their documents ]
+  [ which documents have one, unless all do ]
+  [ the lengths of the vectors, where the similarity is the cosine ]
+[ header: what is where; read when the split is opened ]
 ```
 
-Query steps:
+An index without vectors has no such file, and nothing looks for one.
+
+- **Documents renumbered by merges.** Tantivy puts the segments it merges one
+  after the other and leaves out what is deleted. The vectors are joined the
+  same way, so they stay with their documents; a merge whose counts do not
+  agree fails rather than mix them up.
+- **Mapping.** `dense_vector` with `float`, `bfloat16`, `byte` and `bit`
+  elements, every similarity of Elasticsearch, and dimensions from the first
+  document if the mapping does not say. `index_options` are checked, kept and
+  returned as given. The kinds of `flat` that do not rescore match every
+  document that has a vector, as in Elasticsearch; all others find `k`.
+- **Sources** leave vectors out unless a request asks for them
+  (`index.mapping.exclude_source_vectors`). They are kept as they were
+  written, so nothing is lost to rounding when a document is updated or
+  copied. `fields` and `docvalue_fields` read the file of vectors.
+- **Scripts** read the same file, a window of documents at a time, and compare
+  vectors with functions of their own (`cosineSimilarity`, `dotProduct`,
+  `l1norm`, `l2norm`, `hamming`).
+
+**Exact search** is what runs today, for every size of index:
+
+1. The filter runs through the inverted index, together with that of the
+   alias. It comes before the comparison, so `k` counts only what it lets
+   through.
+2. The vectors of the documents that are left are compared in units of 32 MB
+   (4 MB if they come from the bucket). Each unit waits for its turn at a
+   core, so one large search does not keep others waiting. Its timeout is
+   looked at between units.
+3. The best of all splits are the nearest of the index; a `knn` section goes on
+   to the best of all indexes. Only then does the query run, with the
+   documents that were found standing in for the clause.
+
+The search for the nearest comes first because `k` is about an index as a
+whole: a split alone cannot tell which of its documents are among them. What
+aggregations, sorts, scrolls and rescoring see is an ordinary query.
+
+Scores are those of the exact vectors, whatever the `index_options` say.
+Elasticsearch gives the scores of quantized vectors for some kinds of index,
+which are close to these but not the same.
+
+**A clustered index for large splits** is to come. The choice of clusters (IVF)
+over a graph stands: HNSW, which Elasticsearch uses, walks a graph with
+hundreds of dependent random reads per query. That is fine in RAM and ruinous
+over range GETs. A clustered index reads a small table of centroids, picks the
+nearest few clusters, and fetches each as one contiguous range:
 
 1. Compare the query vector with the centroids (in memory after split open).
-2. Fetch the `nprobe` nearest clusters, concurrently.
-3. Scan quantized codes with SIMD. Codes are 1 bit per dimension (RaBitQ
-   style), so a 1024-dimension vector scans as 128 bytes.
-4. Rerank the best few hundred candidates against full-precision vectors.
-5. Merge top-k across splits.
+2. Fetch the nearest clusters, concurrently.
+3. Scan quantized codes of 1 bit per dimension (RaBitQ style), so a
+   1024-dimension vector scans as 128 bytes.
+4. Rerank the best few hundred candidates against the exact vectors, which are
+   there already.
 
-**Filtered search** is where engines usually fall over. The filter runs first
-through the inverted index and produces a doc-id bitmap; cluster scans skip
-ids outside it. When a filter is very selective, the planner skips the vector
-index and brute-forces the matching docs, which is exact and faster.
-
-**Building**: only mature splits (past the merge policy's target size) get a
-clustered index, so k-means runs once per document rather than at every
-merge. Fresh and mid-sized splits are brute-forced. Retraining at every merge
-was the first plan and was dropped after reviewing turbopuffer's design; a
-single incrementally updated index per shard is the longer-term option.
-
-Mapping uses Elasticsearch's `dense_vector` type with `dims` and `similarity`
-(`cosine`, `dot_product`, `l2_norm`). Embeddings are supplied by the client;
-generating them inside RuskDB is a later option.
+Only mature splits get one, so k-means runs once per document rather than at
+every merge. Retraining at every merge was the first plan and was dropped
+after reviewing turbopuffer's design; a single incrementally updated index per
+shard is the longer-term option. With a selective filter the exact search is
+both right and faster, and stays.
 
 ### Hybrid search
 
@@ -756,7 +803,10 @@ What makes queries fast, in rough order of payoff:
    doc counts with zero I/O.
 2. **Stop early.** For "newest first" queries, search splits in time order
    and stop once the top-k cannot change. Within a split, block-max WAND
-   skips posting blocks that cannot reach the current k-th score.
+   skips posting blocks that cannot reach the current k-th score, which all
+   splits of a search share. The best score of a block was judged by the
+   average length when it was written, so the k-th score is lowered by how far
+   that is from the average now.
 3. **Cache at three levels.** Blocks (memory, then NVMe), per-split partial
    results keyed by (split id, query), and the manifest. Splits are
    immutable, so cached per-split results never go stale; a repeated
@@ -845,10 +895,8 @@ is far along. Recommendation first in each case.
 2. **Index core.** Recommend Tantivy for text. The alternative is a custom
    engine, which only pays off if we find a workload where Tantivy's layout
    is the bottleneck. The vector index is custom either way.
-3. **Vector doc-id alignment.** Vector files address documents by Tantivy
-   doc id, and Tantivy renumbers documents when segments merge. Building the
-   index only on mature splits, which are never merged again, sidesteps the
-   problem. To be proven in the vector milestone.
+3. **Vector doc-id alignment.** Settled: vectors are joined the way Tantivy
+   joins segments (see [Vector search](#vector-search)).
 4. **Multi-tenancy.** Recommend one bucket prefix per tenant from the start;
    it costs nothing now and is painful to retrofit.
 

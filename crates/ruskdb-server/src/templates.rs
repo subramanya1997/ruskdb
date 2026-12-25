@@ -334,6 +334,15 @@ impl Templates {
         Ok(design)
     }
 
+    /// What an index of this name will be like if a write creates it.
+    pub(crate) fn planned(&self, index: &str) -> Result<IndexConfig> {
+        let design = match self.matching(index, false) {
+            Some((_, template)) => self.compose(index, template)?,
+            None => self.design(index, &Content::default())?,
+        };
+        Ok(design.config)
+    }
+
     /// The index that a request asks for, with what templates add to it.
     pub fn design(&self, index: &str, request: &Content) -> Result<Design> {
         let mut asked = Design::new(index);
