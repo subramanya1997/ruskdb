@@ -471,6 +471,19 @@ does not grow with the number of indexes.
    and partial aggregation state.
 5. Merge, then fetch `_source` only for the final hits.
 
+Hits of different splits are ranked against each other, so their scores must
+mean the same. What a word is worth goes by how common it is in all splits
+that are searched, not in the one it was found in, and so does which words
+stand in for a mistyped one or for a prefix. A search by score therefore opens
+all its splits before it looks into the first. How documents are spread over
+splits, and when those are merged, makes no difference to scores. Two limits:
+
+- Splits that pruning by time leaves out do not count, so the same words are
+  worth something else in a search of the last hour.
+- Each index of a search counts by itself, as each shard does in
+  Elasticsearch. With `search_type=dfs_query_then_fetch` all of them count
+  together.
+
 In a cluster, the node receiving the request assigns each split to a searcher
 by rendezvous hashing on the split id, so the same split lands on the same
 node and finds a warm cache.
@@ -721,7 +734,10 @@ What makes queries fast, in rough order of payoff:
    doc counts with zero I/O.
 2. **Stop early.** For "newest first" queries, search splits in time order
    and stop once the top-k cannot change. Within a split, block-max WAND
-   skips posting blocks that cannot reach the current k-th score.
+   skips posting blocks that cannot reach the current k-th score, which all
+   splits of a search share. The best score of a block was judged by the
+   average length when it was written, so the k-th score is lowered by how far
+   that is from the average now.
 3. **Cache at three levels.** Blocks (memory, then NVMe), per-split partial
    results keyed by (split id, query), and the manifest. Splits are
    immutable, so cached per-split results never go stale; a repeated
