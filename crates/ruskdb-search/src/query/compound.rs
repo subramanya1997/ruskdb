@@ -13,6 +13,7 @@ use tantivy::{DocId, DocSet, Score, SegmentReader, Term};
 use super::Building;
 use super::constant::{ConstantQuery, everything_scored, unscored};
 use super::options::{Minimum, ON_SHARDS, Options, token, unreadable};
+use super::scripts::asks_script;
 
 impl Building<'_> {
     /// The clause in `body` under `key`, if there is one.
@@ -136,6 +137,11 @@ impl Building<'_> {
             clauses.push((Occur::Must, all));
         }
         clauses.extend(must_not.into_iter().map(|query| (Occur::MustNot, query)));
+        // They are asked in this order about where to begin, and a script
+        // is not to see what another clause leaves out.
+        if clauses.iter().any(|(_, query)| asks_script(&**query)) {
+            clauses.sort_by_key(|(_, query)| asks_script(&**query));
+        }
         // Without anything else at least one of the optional ones is needed.
         let required = if none_needed && optional > 0 { required.max(1) } else { required };
         let query = Box::new(BooleanQuery::with_minimum_required_clauses(clauses, required));

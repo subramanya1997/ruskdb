@@ -61,6 +61,7 @@ impl Remembered {
                 .flatten()
                 .map(|value| match value {
                     SortValue::Text(text) => text.len() + 32,
+                    SortValue::Version(version) => 3 * version.text.len() + 64,
                     _ => 32,
                 })
                 .sum(),

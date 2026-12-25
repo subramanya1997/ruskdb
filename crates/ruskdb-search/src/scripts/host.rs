@@ -8,13 +8,16 @@ use std::sync::Arc;
 
 use ruskdb_common::{Error, FieldType, Kind, Problem};
 use ruskdb_script::{Column, FieldKind, Host, Values};
-use ruskdb_split::{DocMapper, IGNORED_FIELD, MappedField, ip_text, read_error, to_half};
+use ruskdb_split::{
+    DocMapper, ID_FIELD, IGNORED_FIELD, MappedField, ROUTING_FIELD, ip_text, read_error, to_half,
+};
+use serde_json::Value;
 use tantivy::columnar::StrColumn;
 use tantivy::schema::Value as _;
 use tantivy::store::StoreReader;
 use tantivy::{DateTime, DocId, SegmentReader, TantivyDocument};
 
-use crate::fetch::Values as Opened;
+use crate::fetch::{Held as Stored, Values as Opened, stored_values};
 use crate::query::mishap::Mishap;
 use crate::ranking::Held;
 
@@ -37,14 +40,14 @@ impl Fields {
     fn find(&self, name: &str) -> Result<Option<(Held, FieldKind)>, String> {
         match name {
             "_index" | IGNORED_FIELD => return Ok(Some((Held::Text, FieldKind::Keyword))),
-            "_id" => {
+            ID_FIELD => {
                 return Err(
                     "Fielddata access on the _id field is disallowed, you can re-enable it by updating \
                             the dynamic cluster setting: indices.id_field_data.enabled"
                         .into(),
                 );
             }
-            "_routing" | "_source" | "_field_names" => {
+            ROUTING_FIELD | "_source" | "_field_names" => {
                 return Err(format!("Fielddata is not supported on field [{name}] of type [{name}]"));
             }
             "_seq_no" | "_version" | "_primary_term" => {
@@ -177,6 +180,19 @@ impl Documents {
         Ok(named.column.get_or_init(|| column))
     }
 
+    fn document(&self, doc: DocId) -> Result<Option<TantivyDocument>, String> {
+        let Some(segment) = &self.segment else { return Ok(None) };
+        let store = match self.store.get() {
+            Some(store) => store,
+            None => {
+                let store = segment.get_store_reader(STORE_BLOCKS);
+                let store = store.map_err(|error| self.unreadable(read_error(error)))?;
+                self.store.get_or_init(|| store)
+            }
+        };
+        store.get(doc).map(Some).map_err(|error| self.unreadable(read_error(error)))
+    }
+
     fn word(&self, named: &Named, column: &StrColumn, ord: u64) -> Result<Rc<str>, String> {
         if let Some(word) = named.words.borrow().get(&ord) {
             return Ok(word.clone());
@@ -259,19 +275,33 @@ impl Host for Documents {
         Ok(())
     }
 
+    fn stored(&self, field: &str, doc: DocId) -> Option<Vec<Value>> {
+        let mapper = &self.fields.mapper;
+        if field == ROUTING_FIELD {
+            let segment = self.segment.as_ref()?;
+            let column = segment.fast_fields().str(field).ok().flatten()?;
+            let mut text = String::new();
+            let found = column.term_ords(doc).next().filter(|ord| column.ord_to_str(*ord, &mut text).is_ok());
+            return found.map(|_| vec![text.into()]);
+        }
+        let stored = self.document(doc).ok()??;
+        if field == ID_FIELD {
+            let id = stored.get_first(mapper.id_field())?.as_str()?;
+            return Some(vec![id.into()]);
+        }
+        let field = mapper.mapped(field).filter(|field| field.stored)?;
+        let held = Stored::new(mapper.source_of(&stored), mapper.held_apart(&stored));
+        Some(stored_values(field, &held))
+    }
+
     fn source(&self, doc: DocId) -> Result<Option<Cow<'_, str>>, String> {
-        let (Some(segment), true) = (&self.segment, self.has_source) else { return Ok(None) };
-        let store = match self.store.get() {
-            Some(store) => store,
-            None => {
-                let store = segment.get_store_reader(STORE_BLOCKS);
-                let store = store.map_err(|error| self.unreadable(read_error(error)))?;
-                self.store.get_or_init(|| store)
-            }
-        };
-        let stored: TantivyDocument = store.get(doc).map_err(|error| self.unreadable(read_error(error)))?;
-        let source = stored.get_first(self.fields.mapper.source_field());
-        Ok(source.and_then(|source| source.as_str()).map(|source| Cow::Owned(source.to_owned())))
+        if !self.has_source {
+            return Ok(None);
+        }
+        let Some(stored) = self.document(doc)? else { return Ok(None) };
+        // Where it is not kept there is an empty one.
+        let source = self.fields.mapper.source_of(&stored).unwrap_or("{}");
+        Ok(Some(Cow::Owned(source.to_owned())))
     }
 
     /// As Java hashes the name of an index and the number of a shard.

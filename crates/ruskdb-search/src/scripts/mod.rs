@@ -4,6 +4,7 @@
 mod host;
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fmt;
 use std::mem::ManuallyDrop;
 use std::rc::Rc;
@@ -11,6 +12,7 @@ use std::sync::{Arc, Weak};
 
 use ruskdb_common::Problem;
 use ruskdb_script::{Asked, Context, Env, Lang, Script, ScriptError};
+use tantivy::index::SegmentId;
 use tantivy::{DocId, SegmentReader};
 
 use self::host::Documents;
@@ -29,6 +31,13 @@ struct Inner {
     script: Script,
     fields: Arc<Fields>,
     mishap: Mishap,
+}
+
+impl PartialEq for Ready {
+    /// Whether they are one and the same.
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
 }
 
 impl fmt::Display for Ready {
@@ -83,8 +92,36 @@ impl Ready {
     /// The script on the documents of a segment.
     pub fn on(&self, segment: &SegmentReader) -> Run {
         let (ready, segment) = (self.clone(), segment.clone());
-        Run { ready, segment, pace: Pace::new(), id: Arc::new(()), place: 0 }
+        let only = OF_INTEREST.with_borrow(|docs| docs.as_ref()?.get(&segment.segment_id()).cloned());
+        Run { ready, segment, only, pace: Pace::new(), id: Arc::new(()), place: 0 }
     }
+}
+
+/// Documents of some segments, in order.
+type Docs = HashMap<SegmentId, Arc<Vec<DocId>>>;
+
+thread_local! {
+    static OF_INTEREST: RefCell<Option<Docs>> = const { RefCell::new(None) };
+}
+
+/// Does `work` that needs to know something about these documents alone. The
+/// scripts it opens are not run on any other, which may well make them fail.
+pub(crate) fn only_about<T>(docs: impl Iterator<Item = (SegmentId, DocId)>, work: impl FnOnce() -> T) -> T {
+    struct Over;
+    impl Drop for Over {
+        fn drop(&mut self) {
+            OF_INTEREST.set(None);
+        }
+    }
+    let mut by_segment: HashMap<SegmentId, Vec<DocId>> = HashMap::new();
+    docs.for_each(|(segment, doc)| by_segment.entry(segment).or_default().push(doc));
+    let sorted = by_segment.into_iter().map(|(segment, mut docs)| {
+        docs.sort_unstable();
+        (segment, Arc::new(docs))
+    });
+    OF_INTEREST.set(Some(sorted.collect()));
+    let _over = Over;
+    work()
 }
 
 /// An environment and whom it is for. Left alone if the thread ends first:
@@ -104,6 +141,8 @@ thread_local! {
 pub(crate) struct Run {
     ready: Ready,
     segment: SegmentReader,
+    /// The documents somebody wants to know about, if not all of them.
+    only: Option<Arc<Vec<DocId>>>,
     pace: Pace,
     id: Arc<()>,
     place: usize,
@@ -119,7 +158,7 @@ impl Run {
         run: impl FnOnce(&mut Env) -> Result<T, Box<ScriptError>>,
     ) -> Option<T> {
         self.pace.step(self.ready.mishap());
-        if self.is_over() {
+        if self.is_over() || self.only.as_ref().is_some_and(|only| only.binary_search(&doc).is_err()) {
             return None;
         }
         // Taken out while it runs: a script may lead to another one.
@@ -136,6 +175,12 @@ impl Run {
     /// Whether the work on the request has come to an end.
     pub fn is_over(&self) -> bool {
         self.ready.mishap().is_set()
+    }
+
+    /// Gives back what this thread holds for it. For a run that is used on
+    /// one thread and dropped on another.
+    pub fn rest(&self) {
+        drop(self.take());
     }
 
     fn is_mine(&self, seat: &Seat) -> bool {

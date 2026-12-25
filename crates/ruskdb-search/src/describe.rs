@@ -27,7 +27,7 @@ pub(crate) struct Described {
 }
 
 impl Described {
-    fn new(kind: &'static str, text: impl Into<String>) -> Self {
+    pub fn new(kind: &'static str, text: impl Into<String>) -> Self {
         Self { kind, text: text.into() }
     }
 }

@@ -543,6 +543,13 @@ document by document.
   right before the commit, so it sees the document as it then is. If another
   writer was faster, the script runs again. All scripts of one request may
   take 30 seconds together.
+- **Searches** take scripts as a query, for scores (`script_score`, rescoring),
+  for sorting and for fields of the hits. A script is compiled once per
+  request and bound to its columns once per segment. It runs only on documents
+  that everything else in the query has let through, never on deleted ones.
+  Scripted searches give their core back now and then, and end with the
+  request's timeout, its cancellation or the client's leaving. The first error
+  of a script ends the search and is what the request answers.
 - **Regular expressions** run on the `regex` crate, in linear time. Lookaround,
   back references, possessive quantifiers and atomic groups are refused when
   the script is compiled.

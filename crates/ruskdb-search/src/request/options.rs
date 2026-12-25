@@ -3,7 +3,9 @@
 use std::time::Duration;
 
 use ruskdb_common::{Error, Problem, Result};
-use serde_json::Value;
+use serde_json::{Map, Value};
+
+use ruskdb_script::Asked;
 
 use super::parse::{flag, float, int, object, parsing, token, unknown_key, x_content};
 use super::{SearchRequest, SourceFilter, TrackTotal};
@@ -46,6 +48,44 @@ pub(super) fn fields_asked(key: &str, value: &Value) -> Result<Vec<FieldAsked>> 
         .collect()
 }
 
+/// A field whose values a script makes for each hit.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScriptField {
+    pub name: String,
+    pub script: Asked,
+    /// Leave the field out where the script fails.
+    pub ignore_failure: bool,
+}
+
+/// What stands under `script` where a string will do.
+pub(crate) fn script(value: &Value) -> Result<Asked> {
+    match value {
+        Value::String(_) | Value::Object(_) => Ok(Asked::read(value)?),
+        _ => Err(x_content("[script] Expected START_OBJECT but was: END_OBJECT")),
+    }
+}
+
+/// `script_fields`: by the names they are to have.
+pub(super) fn script_fields(fields: &Map<String, Value>) -> Result<Vec<ScriptField>> {
+    let read = |(name, spec): (&String, &Value)| {
+        let Value::Object(options) = spec else {
+            let found = token(spec);
+            return Err(parsing(format!("Expected [START_OBJECT] in [{name}] but found [{found}]")));
+        };
+        let (mut asked, mut ignore_failure) = (None, false);
+        for (option, value) in options {
+            match option.as_str() {
+                "script" => asked = Some(script(value)?),
+                "ignore_failure" => ignore_failure = flag(option, value)?,
+                _ => return Err(unknown_key(option, value)),
+            }
+        }
+        let script = asked.ok_or_else(|| parsing(format!("Script field [{name}] requires a [script]")))?;
+        Ok(ScriptField { name: name.clone(), script, ignore_failure })
+    };
+    fields.iter().map(read).collect()
+}
+
 pub(super) fn named(name: &str) -> FieldAsked {
     FieldAsked { name: name.to_string(), format: None, include_unmapped: false }
 }
@@ -64,10 +104,19 @@ pub enum ScoreMode {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Rescore {
     pub window: usize,
-    pub query: Value,
-    pub query_weight: f32,
-    pub rescore_weight: f32,
-    pub mode: ScoreMode,
+    pub by: Rescorer,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Rescorer {
+    Query {
+        query: Value,
+        query_weight: f32,
+        rescore_weight: f32,
+        mode: ScoreMode,
+    },
+    /// The scores are what a script says.
+    Script(Asked),
 }
 
 impl Rescore {
@@ -81,8 +130,9 @@ impl Rescore {
                     window = usize::try_from(int(option, value)?)
                         .map_err(|_| Error::invalid("[window_size] must not be negative"))?;
                 }
-                "query" => given = Some(value),
-                "script" | "learning_to_rank" => {
+                "query" => given = Some(Rescorer::by_query(value)?),
+                "script" => given = Some(Rescorer::by_script(value)?),
+                "learning_to_rank" => {
                     return Err(Error::invalid(format!("rescoring by [{option}] is not supported yet")));
                 }
                 _ => {
@@ -91,20 +141,60 @@ impl Rescore {
                 }
             }
         }
-        let mut rescore = Self {
-            window,
-            query: Value::Null,
-            query_weight: 1.0,
-            rescore_weight: 1.0,
-            mode: ScoreMode::Total,
+        Ok(Self { window, by: given.ok_or_else(|| parsing("missing rescore type"))? })
+    }
+
+    /// What it looks for once more, unless it asks a script.
+    pub fn query(&self) -> Option<&Value> {
+        match &self.by {
+            Rescorer::Query { query, .. } => Some(query),
+            Rescorer::Script(_) => None,
+        }
+    }
+
+    pub(super) fn list(value: &Value) -> Result<Vec<Self>> {
+        /// Passes over the best hits one search may ask for.
+        const MAX_PASSES: usize = 16;
+        let passes: Vec<Self> = match value {
+            Value::Array(items) => items.iter().map(Self::from_json).collect::<Result<_>>()?,
+            single => vec![Self::from_json(single)?],
         };
-        for (option, value) in object("query", given.ok_or_else(|| parsing("missing rescore type"))?)? {
+        match passes.len() > MAX_PASSES {
+            true => Err(Error::invalid(format!("[rescore] takes at most {MAX_PASSES} passes"))),
+            false => Ok(passes),
+        }
+    }
+}
+
+impl Rescorer {
+    fn by_script(value: &Value) -> Result<Self> {
+        let mut asked = None;
+        for (option, value) in object("script", value)? {
+            asked = match (option.as_str(), value) {
+                ("script", Value::Object(_)) => Some(script(value)?),
+                ("script", _) => {
+                    let found = token(value);
+                    return Err(x_content(format!(
+                        "[script] script doesn't support values of type: {found}"
+                    )));
+                }
+                _ => return Err(x_content(format!("[script] unknown field [{option}]"))),
+            };
+        }
+        let asked = asked.ok_or_else(|| Error::invalid("script_score: script must not be null"))?;
+        Ok(Self::Script(asked))
+    }
+
+    fn by_query(value: &Value) -> Result<Self> {
+        let (mut wanted, mut query_weight, mut rescore_weight) = (Value::Null, 1.0, 1.0);
+        let mut mode = ScoreMode::Total;
+        for (option, value) in object("query", value)? {
             match option.as_str() {
-                "rescore_query" => rescore.query = value.clone(),
-                "query_weight" => rescore.query_weight = float(option, value)?,
-                "rescore_query_weight" => rescore.rescore_weight = float(option, value)?,
+                "rescore_query" => wanted = value.clone(),
+                "query_weight" => query_weight = float(option, value)?,
+                "rescore_query_weight" => rescore_weight = float(option, value)?,
                 "score_mode" => {
-                    rescore.mode = match value.as_str().map(str::to_ascii_lowercase).as_deref() {
+                    mode = match value.as_str().map(str::to_ascii_lowercase).as_deref() {
                         Some("total") => ScoreMode::Total,
                         Some("multiply") => ScoreMode::Multiply,
                         Some("avg") => ScoreMode::Avg,
@@ -124,22 +214,9 @@ impl Rescore {
                 _ => return Err(x_content(format!("[query] unknown field [{option}]"))),
             }
         }
-        match rescore.query {
+        match wanted {
             Value::Null => Err(Error::invalid("rescore_query cannot be null")),
-            _ => Ok(rescore),
-        }
-    }
-
-    pub(super) fn list(value: &Value) -> Result<Vec<Self>> {
-        /// Passes over the best hits one search may ask for.
-        const MAX_PASSES: usize = 16;
-        let passes: Vec<Self> = match value {
-            Value::Array(items) => items.iter().map(Self::from_json).collect::<Result<_>>()?,
-            single => vec![Self::from_json(single)?],
-        };
-        match passes.len() > MAX_PASSES {
-            true => Err(Error::invalid(format!("[rescore] takes at most {MAX_PASSES} passes"))),
-            false => Ok(passes),
+            query => Ok(Self::Query { query, query_weight, rescore_weight, mode }),
         }
     }
 }
@@ -176,12 +253,12 @@ impl InnerHits {
                 | "highlight"
                 | "explain"
                 | "version"
+                | "script_fields"
                 | "seq_no_primary_term"
                 | "track_scores" => {
                     request.read(option, value)?;
                 }
                 "collapse" => request.collapse = Some(Collapse::nested(value)?),
-                "script_fields" => return Err(Error::invalid("[script_fields] is not supported yet")),
                 _ => return Err(x_content(format!("[inner_hits] unknown field [{option}]"))),
             }
         }

@@ -9,6 +9,7 @@ use std::time::Instant;
 use futures::{StreamExt, TryStreamExt};
 use ruskdb_common::{Error, Problem, Result};
 use ruskdb_metastore::SplitMeta;
+use ruskdb_script::Asked;
 use ruskdb_split::DocMapper;
 use serde_json::{Value, json};
 use tantivy::DocAddress;
@@ -26,7 +27,7 @@ use crate::profile::{Profile, Times};
 use crate::query::mishap::{Abandoned, Mishap};
 use crate::query::{Built, Occasion, calls_stored_scripts, narrowed};
 use crate::ranking::{Absent, By, Held, Key, Ranking, SortValue};
-use crate::request::{SearchRequest, Slice, TrackTotal};
+use crate::request::{Rescore, SearchRequest, Slice, TrackTotal};
 use crate::rescore::{self, Pass, Scoring};
 use crate::response::{SearchResponse, SearchStats};
 use crate::restrict::{IdHashes, Share, ShareBy};
@@ -161,7 +162,7 @@ struct Queries {
 impl Queries {
     /// The parts of a request they are made of.
     fn sources(request: &SearchRequest) -> impl Iterator<Item = &Value> {
-        let rescoring = request.rescore.iter().map(|pass| &pass.query);
+        let rescoring = request.rescore.iter().filter_map(Rescore::query);
         request.query.iter().chain(&request.post_filter).chain(rescoring)
     }
 
@@ -198,27 +199,78 @@ fn filtered(request: &SearchRequest, filter: &Value) -> SearchRequest {
     SearchRequest { query: Some(query), ..request.clone() }
 }
 
-impl SearchService {
+/// What a search is made ready from, in one index.
+#[derive(Clone, Copy)]
+struct Job<'a> {
+    ctx: &'a Arc<QueryContext>,
+    /// Which of the indexes it is.
+    number: usize,
+    /// As it was sent, and the same with what an alias lets through.
+    asked: &'a SearchRequest,
+    request: &'a SearchRequest,
+    filter: Option<&'a Value>,
+    aggs: Option<&'a Arc<aggs::Request>>,
+    after: Option<&'a [SortValue]>,
+    only_index: bool,
+    occasion: &'a Occasion,
+}
+
+/// All that depends on a mapping and not yet on a split.
+struct Prepared {
+    plan: Plan,
+    fetcher: Arc<Fetcher>,
+    /// For the documents that are part of aggregations.
+    sections: HashMap<usize, Arc<Fetcher>>,
+    aggs: Option<Arc<aggs::Bound>>,
+}
+
+impl Job<'_> {
+    /// Whether to do it aside, as it may take longer than anything should
+    /// that others wait for.
+    fn takes_a_while(&self) -> bool {
+        let parts = Queries::sources(self.request).chain(&self.request.aggs);
+        self.request.scripts().next().is_some() || { parts }.any(crate::limits::takes_a_while)
+    }
+
     /// Checks a request against the mapping, before touching a split: a bad
     /// request fails the same way on an empty index as on a full one.
-    async fn plan(
-        &self,
-        ctx: &Arc<QueryContext>,
-        (number, index): (usize, &str),
-        request: &SearchRequest,
-        occasion: &Occasion,
-    ) -> Result<Plan, Stop> {
-        let takes_a_while = Queries::sources(request).any(crate::limits::takes_a_while);
-        let queries = match takes_a_while {
-            true => {
-                // Among themselves they queue; other searches go ahead.
-                let _turn = self.inner.slow_builds.acquire().await.map_err(Error::internal)?;
-                let (ctx, request, occasion) = (ctx.clone(), request.clone(), occasion.clone());
-                let built = tokio::task::spawn_blocking(move || Queries::build(&ctx, &request, &occasion));
-                built.await.map_err(join_err)?
+    fn prepare(self) -> Result<Prepared, Stop> {
+        let Job { ctx, asked, occasion, .. } = self;
+        let mut plan = self.plan()?;
+        let index = ctx.config.name.as_str();
+        let scoring = |passes| Scoring { query: plan.query.box_clone(), passes };
+        let explain = asked.explain.then(|| scoring(plan.passes.clone()));
+        let mut sections = HashMap::new();
+        for (number, section) in self.aggs.into_iter().flat_map(|aggs| aggs.sections()) {
+            let section = SearchRequest {
+                query: asked.query.clone(),
+                named_scores: asked.named_scores,
+                ..section.clone()
+            };
+            let named = plan.named.iter().map(|(name, query)| (name.clone(), query.box_clone())).collect();
+            let explain = section.explain.then(|| scoring(Arc::default()));
+            let fetcher = Fetcher::new(ctx, index, &section, explain, named, occasion)?;
+            sections.insert(number, Arc::new(fetcher));
+        }
+        // What an alias hides is no reason to highlight anything.
+        let named = std::mem::take(&mut plan.named);
+        let fetcher = Arc::new(Fetcher::new(ctx, index, asked, explain, named, occasion)?);
+        let aggs = match self.aggs {
+            Some(aggs) => {
+                let (config, builder, filter) = (&ctx.config, &ctx.builder, self.filter);
+                let number = self.number as u64;
+                let binding = aggs::Binding { index, number, config, builder, filter, occasion };
+                Some(Arc::new(aggs.bind(&binding, self.only_index)?))
             }
-            false => Queries::build(ctx, request, occasion),
+            None => None,
         };
+        Ok(Prepared { plan, fetcher, sections, aggs })
+    }
+
+    fn plan(self) -> Result<Plan, Stop> {
+        let Job { ctx, number, request, .. } = self;
+        let index = ctx.config.name.as_str();
+        let queries = Queries::build(ctx, request, self.occasion);
         let Queries { mut query, post_filter, passes, named } = queries.map_err(Stop::of_query)?;
         if let Some((_, boost)) = request.indices_boost.iter().find(|(name, _)| name == index) {
             query = Box::new(BoostQuery::new(query, *boost));
@@ -230,8 +282,14 @@ impl SearchService {
         }
         let mapper = ctx.builder.mapper();
         let after = request.search_after.as_deref();
-        let ranking =
-            Ranking::resolve(&request.sort, after, request.track_scores, mapper, index, number as u64)?;
+        let mut ranking = Ranking::resolve(
+            &request.sort,
+            after,
+            request.track_scores,
+            &ctx.builder,
+            self.occasion,
+            number as u64,
+        )?;
         let collapse = match &request.collapse {
             Some(collapse) if collapse.field.is_empty() => {
                 return Err(Stop::Index(illegal("no collapse field specified".into())));
@@ -252,7 +310,30 @@ impl SearchService {
             let reason = "Cannot use [sort] option in conjunction with [rescore].";
             return Err(Stop::Index(illegal(reason.into())));
         }
+        if let Some(after) = self.after {
+            ranking.after = Some(after.to_vec());
+        }
         Ok(Plan { query, hits_query, ranking, collapse, passes: Arc::new(passes), named })
+    }
+}
+
+impl SearchService {
+    async fn prepare(&self, job: Job<'_>) -> Result<Prepared, Stop> {
+        if !job.takes_a_while() {
+            return job.prepare();
+        }
+        // Among themselves they queue; other searches go ahead.
+        let _turn = self.inner.slow_builds.acquire().await.map_err(Error::internal)?;
+        let Job { number, only_index, .. } = job;
+        let (ctx, asked, request) = (job.ctx.clone(), job.asked.clone(), job.request.clone());
+        let (filter, aggs, occasion) = (job.filter.cloned(), job.aggs.cloned(), job.occasion.clone());
+        let after = job.after.map(<[SortValue]>::to_vec);
+        let prepared = tokio::task::spawn_blocking(move || {
+            let (ctx, asked, request, occasion) = (&ctx, &asked, &request, &occasion);
+            let (filter, aggs, after) = (filter.as_ref(), aggs.as_ref(), after.as_deref());
+            Job { ctx, number, asked, request, filter, aggs, after, only_index, occasion }.prepare()
+        });
+        prepared.await.map_err(join_err)?
     }
 
     /// Searches the splits of one index and returns its candidates for the
@@ -278,9 +359,13 @@ impl SearchService {
         let deadline = request.timeout.map(|timeout| started + timeout);
         let mishap = Mishap::with_deadline(deadline);
         let work = Abandoned(mishap.clone());
-        let may_call = Queries::sources(request).chain(&request.aggs).any(calls_stored_scripts);
+        let may_call = Queries::sources(request).chain(&request.aggs).any(calls_stored_scripts)
+            || request.scripts().any(Asked::is_stored);
         let occasion = Occasion { now, scripts: self.scripts_if(may_call).await?, mishap: mishap.clone() };
-        let plan = self.plan(&ctx, (number, index), request, &occasion).await?;
+        let (filter, only_index) = (part.filter.as_deref(), shortcuts);
+        let occasion = &occasion;
+        let job = Job { ctx: &ctx, number, asked, request, filter, aggs, after, only_index, occasion };
+        let Prepared { plan, fetcher, sections, aggs } = self.prepare(job).await?;
         let mut profile = request.profile.then(|| {
             let schema = ctx.builder.mapper().schema();
             Profile {
@@ -293,34 +378,7 @@ impl SearchService {
                 aggregates: request.aggs.is_some(),
             }
         });
-        let Plan { query, hits_query, mut ranking, collapse, passes, named } = plan;
-        if let Some(after) = after {
-            ranking.after = Some(after.to_vec());
-        }
-        let explain = request.explain.then(|| Scoring { query: query.box_clone(), passes: passes.clone() });
-        let mut sections = HashMap::new();
-        for (number, section) in aggs.into_iter().flat_map(|aggs| aggs.sections()) {
-            let section = SearchRequest {
-                query: asked.query.clone(),
-                named_scores: asked.named_scores,
-                ..section.clone()
-            };
-            let named = named.iter().map(|(name, query)| (name.clone(), query.box_clone())).collect();
-            let explain =
-                section.explain.then(|| Scoring { query: query.box_clone(), passes: Arc::default() });
-            sections.insert(number, Arc::new(Fetcher::new(&ctx, index, &section, explain, named)?));
-        }
-        // What an alias hides is no reason to highlight anything.
-        let fetcher = Arc::new(Fetcher::new(&ctx, index, asked, explain, named)?);
-        let aggs = match aggs {
-            Some(aggs) => {
-                let (config, builder, filter) = (&ctx.config, &ctx.builder, part.filter.as_deref());
-                let (number, occasion) = (number as u64, &occasion);
-                let binding = aggs::Binding { index, number, config, builder, filter, occasion };
-                Some(Arc::new(aggs.bind(&binding, shortcuts)?))
-            }
-            None => None,
-        };
+        let Plan { query, hits_query, ranking, collapse, passes, .. } = plan;
         let share = match &request.slice {
             Some(slice) => share(slice, ctx.builder.mapper(), &inner.id_hashes).map_err(Stop::Index)?,
             None => None,

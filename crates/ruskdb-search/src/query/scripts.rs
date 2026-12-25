@@ -8,13 +8,13 @@ use ruskdb_common::{Error, Problem, Result};
 use ruskdb_script::{Asked, Context};
 use serde_json::Value;
 use tantivy::fastfield::AliveBitSet;
-use tantivy::query::{ConstScorer, EnableScoring, Explanation, Query, Scorer, Weight};
+use tantivy::query::{BooleanQuery, ConstScorer, EnableScoring, Explanation, Query, Scorer, Weight};
 use tantivy::{DocId, DocSet, Score, SeekDangerResult, SegmentReader, TERMINATED, Term};
 
-use super::Building;
 use super::constant::{ConstantQuery, no_match, unscored};
 use super::options::{Options, illegal, on_shard, token, unreadable};
 use super::word_stats::{Words, WordsHere};
+use super::{Building, Occasion, QueryBuilder};
 use crate::scripts::{Ready, Run};
 
 /// What running a script on a document costs, compared to finding the
@@ -25,13 +25,14 @@ fn malformed(reason: String) -> Error {
     Problem::bad("x_content_parse_exception", reason).into()
 }
 
+fn uncreated(why: Problem) -> Error {
+    let reason = format!("failed to create query: {}", why.reason);
+    on_shard(Problem::bad("query_shard_exception", reason).because(why))
+}
+
 impl Building<'_> {
     fn compiled(&self, asked: Asked, context: Context) -> Result<Ready> {
-        let ready = Ready::new(asked, context, &self.index.fields, self.occasion);
-        ready.map_err(|why| {
-            let reason = format!("failed to create query: {}", why.reason);
-            on_shard(Problem::bad("query_shard_exception", reason).because(why))
-        })
+        Ready::new(asked, context, &self.index.fields, self.occasion).map_err(uncreated)
     }
 
     /// A script that scores documents. `value` is what stands under `script`,
@@ -79,11 +80,23 @@ impl Building<'_> {
         options.only(&["script"])?;
         let asked = match options.get("script") {
             None => return Err(unreadable("script must be provided with a [script] filter")),
-            Some(script @ (Value::String(_) | Value::Object(_))) => Asked::read(script)?,
-            Some(_) => return Err(malformed("[script] Expected START_OBJECT but was: END_OBJECT".into())),
+            Some(script) => crate::request::script(script)?,
         };
         let query = ScriptQuery(self.compiled(asked, Context::Filter)?);
         self.finish(&options, ConstantQuery::boxed(Box::new(query), 1.0))
+    }
+}
+
+/// Whether a script has a say in what a query finds.
+pub(super) fn asks_script(query: &dyn Query) -> bool {
+    if let Some(query) = query.downcast_ref::<BooleanQuery>() {
+        query.clauses().iter().any(|(_, clause)| asks_script(&**clause))
+    } else if let Some(query) = query.downcast_ref::<ConstantQuery>() {
+        asks_script(query.inner())
+    } else if let Some(query) = query.downcast_ref::<ScriptScoreQuery>() {
+        query.min_score.is_some() || asks_script(query.inner())
+    } else {
+        query.is::<ScriptQuery>()
     }
 }
 
@@ -101,6 +114,13 @@ impl fmt::Display for ScoreScript {
 }
 
 impl ScoreScript {
+    /// For use outside of a query.
+    pub fn new(asked: &Asked, builder: &QueryBuilder, occasion: &Occasion) -> Result<Self> {
+        let script = Ready::new(asked.clone(), Context::Score, builder.fields(), occasion);
+        let script = script.map_err(uncreated)?;
+        Ok(Self { script, words: None })
+    }
+
     /// Whether it looks at the score a document has without it.
     pub fn needs_score(&self) -> bool {
         self.script.script().uses().score
@@ -129,6 +149,15 @@ impl ScoreScript {
     /// Ends the search because of a score that is none.
     pub fn refuse(&self, problem: Problem) {
         self.script.mishap().set(problem);
+    }
+
+    /// The same for one that is less than nothing or no number.
+    pub fn refuse_score(&self, score: Score, doc: DocId) {
+        let reason = format!(
+            "script_score script returned an invalid score [{score:?}] for doc [{doc}]. Must be a non-negative \
+             score!"
+        );
+        self.refuse(Problem::bad("illegal_argument_exception", reason));
     }
 }
 
@@ -305,14 +334,8 @@ impl ScriptScorer {
         let given = self.run.score(doc, before) as Score;
         let mut scored = Scored { given, boosted: given * self.boost };
         if scored.boosted < 0.0 || scored.boosted.is_nan() {
-            self.script.refuse(Problem::bad(
-                "illegal_argument_exception",
-                format!(
-                    "script_score script returned an invalid score [{:?}] for doc [{doc}]. Must be a \
-                     non-negative score!",
-                    scored.boosted
-                ),
-            ));
+            let told = if self.min_score.is_some() { given } else { scored.boosted };
+            self.script.refuse_score(told, doc);
             scored = Scored { given: 0.0, boosted: 0.0 };
         }
         *self.known.insert(scored)

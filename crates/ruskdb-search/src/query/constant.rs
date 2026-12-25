@@ -7,7 +7,7 @@ use tantivy::query::{
 };
 use tantivy::{DocId, DocSet, Score, SeekDangerResult, SegmentReader, TERMINATED, Term};
 
-use super::scripts::ScriptQuery;
+use super::scripts::{ScriptQuery, asks_script};
 
 /// Finds what `inner` finds and scores it `score`. The scores of `inner`
 /// are never worked out, and the best hits are simply the first ones.
@@ -50,7 +50,11 @@ pub(crate) fn narrowed(query: Box<dyn Query>, filter: Box<dyn Query>) -> Box<dyn
     if query.is::<AllQuery>() {
         return ConstantQuery::boxed(filter, 1.0);
     }
-    let both = vec![(Occur::Must, query), (Occur::Must, ConstantQuery::boxed(filter, 0.0))];
+    let scripts_last = asks_script(&*query);
+    let mut both = vec![(Occur::Must, query), (Occur::Must, ConstantQuery::boxed(filter, 0.0))];
+    if scripts_last {
+        both.reverse();
+    }
     Box::new(BooleanQuery::new(both))
 }
 
@@ -101,14 +105,13 @@ impl Weight for ConstantWeight {
     }
 
     fn explain(&self, reader: &SegmentReader, doc: DocId) -> tantivy::Result<Explanation> {
-        let mut scorer = self.inner.scorer(reader, 1.0)?;
-        match scorer.doc() <= doc && scorer.seek(doc) == doc {
-            true => Ok(match &self.words {
+        match self.inner.scorer_danger(reader, doc, 1.0)?.0 {
+            SeekDangerResult::Found => Ok(match &self.words {
                 Some(words) if self.score == 1.0 => Explanation::new_with_string(words.clone(), 1.0),
                 Some(words) => Explanation::new_with_string(format!("{words}^{:?}", self.score), self.score),
                 None => Explanation::new("the same score for every match", self.score),
             }),
-            false => Err(no_match(doc)),
+            SeekDangerResult::SeekLowerBound(_) => Err(no_match(doc)),
         }
     }
 

@@ -179,6 +179,11 @@ impl QueryBuilder {
         Self { mapper, fields, analyzer, settings }
     }
 
+    /// What scripts can name in the index.
+    pub(crate) fn fields(&self) -> &Arc<Fields> {
+        &self.fields
+    }
+
     pub fn mapper(&self) -> &DocMapper {
         &self.mapper
     }
