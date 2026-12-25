@@ -216,22 +216,25 @@ impl Draft<'_> {
         !self.words.insert((field, word.into()))
     }
 
-    /// Adds a text by its words, and returns how many there are.
-    fn add_words(&mut self, field: Field, text: &str, inspected: &Inspected) -> u64 {
-        let mut tokens = inspected.analyzer.tokens(text);
-        if inspected.once {
-            tokens.retain(|token| self.words.insert((field, token.text.as_str().into())));
+    /// Adds a text that is [inspected](Inspected).
+    fn add_words(&mut self, field: Field, text: &str, inspected: &Inspected) {
+        if !inspected.once {
+            if !self.worded.contains(&field) && inspected.analyzer.analyzer.has_words(text) {
+                self.worded.insert(field);
+            }
+            return self.doc.add_text(field, text);
         }
+        // Tantivy writes these tokens down as JSON, which takes a while.
+        let mut tokens = inspected.analyzer.tokens(text);
+        tokens.retain(|token| self.words.insert((field, token.text.as_str().into())));
         if !tokens.is_empty() {
             self.worded.insert(field);
         }
-        let words = tokens.len() as u64;
         self.doc.add_pre_tokenized_text(field, PreTokenizedString { text: String::new(), tokens });
-        words
     }
 
-    /// Counts the words of a text for a field that has one already.
-    fn count_another(&mut self, number: usize, field: Field, text: &str, shingled: &Shingled) {
+    /// Counts the words of a text that comes after those the field has.
+    fn count_words(&mut self, number: usize, field: Field, text: &str, shingled: &Shingled) {
         let first = || self.doc.get_first(field).and_then(|value| value.as_str());
         let count = |text: &str| shingled.analyzer.count_words(text) as u64;
         let values = self.values.entry(number).or_insert_with(|| first().map(count).into_iter().collect());
@@ -591,9 +594,6 @@ impl DocMapper {
         draft: &mut Draft<'a>,
     ) -> Result<()> {
         for (key, value) in object {
-            if self.tree.exact {
-                check_key(key)?;
-            }
             self.entry(node, path, key, value, draft)?;
         }
         Ok(())
@@ -609,7 +609,12 @@ impl DocMapper {
         draft: &mut Draft<'a>,
     ) -> Result<()> {
         let (name, rest) = key.split_once('.').map_or((key, None), |(name, rest)| (name, Some(rest)));
-        let Some(child) = node.children.get(name) else {
+        let child = node.children.get(name);
+        // The names of the mapping have been looked at.
+        if self.tree.exact && (rest.is_some() || child.is_none()) {
+            check_key(key)?;
+        }
+        let Some(child) = child else {
             return self.unknown(node, path, key, value, draft);
         };
         if child.disabled {
@@ -1189,15 +1194,14 @@ impl DocMapper {
                 return Err(unreadable(&mapped.name, mapped.kind, draft.id, value, why));
             }
             let is_word = self.tree.exact && mapped.field_type == FieldType::Keyword;
+            if let Some(shingled) = &mapped.shingled
+                && (draft.counts[number] > 0 || !shingled.lengths)
+            {
+                draft.count_words(number, field, word, shingled);
+            }
             if let Some(inspected) = &mapped.inspected {
-                let words = draft.add_words(field, word, inspected);
-                if mapped.shingled.is_some() {
-                    draft.values.entry(number).or_default().push(words);
-                }
+                draft.add_words(field, word, inspected);
             } else if !(is_word && draft.repeats(field, word, draft.counts[number])) {
-                if let Some(shingled) = mapped.shingled.as_ref().filter(|_| draft.counts[number] > 0) {
-                    draft.count_another(number, field, word, shingled);
-                }
                 draft.doc.add_text(field, word);
             }
             draft.counts[number] += 1;

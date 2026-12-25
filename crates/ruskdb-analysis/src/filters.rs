@@ -628,6 +628,16 @@ impl Filter {
         self.adds_none() && !matches!(self.action, Keep(_))
     }
 
+    /// Whether it is certain, without a closer look, that it leaves something
+    /// of a word that begins with an ASCII letter or digit, and that this
+    /// begins with one, too.
+    pub(crate) fn keeps_words(&self) -> bool {
+        match &self.action {
+            Delimiter(delimiter) => delimiter.keeps_words(),
+            _ => matches!(self.kind.as_str(), "lowercase" | "uppercase" | "asciifolding"),
+        }
+    }
+
     /// Whether the tokens this filter makes of one stay in its place.
     pub(crate) fn keeps_positions(&self) -> bool {
         self.keeps_positions
@@ -758,12 +768,11 @@ fn fingerprint(tokens: Tokens, separator: char, most: usize) -> Tokens {
     let mut words: Vec<String> = tokens.list.into_iter().map(|token| token.text).collect();
     words.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
     words.dedup();
-    // A word without letters comes first, and only counts by itself.
-    if words.len() > 1 && words[0].is_empty() {
-        words.remove(0);
-    }
-    let text = words.join(separator.encode_utf8(&mut [0; 4]));
-    let list = match words.is_empty() || unicode::utf16_len(&text) > most {
+    // A word without letters comes first, and is written only if there is no
+    // other. Of the length it takes up what separates it from the next.
+    let unwritten = usize::from(words.len() > 1 && words[0].is_empty());
+    let text = words[unwritten..].join(separator.encode_utf8(&mut [0; 4]));
+    let list = match words.is_empty() || unicode::utf16_len(&text) + unwritten > most {
         true => Vec::new(),
         false => vec![Token::new(text, 0, 0, tokens.size, Kind::Fingerprint)],
     };

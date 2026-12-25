@@ -116,7 +116,7 @@ impl Bound for BoundRare {
 
     fn collector(&self, segment: &Segment<'_>, mut subs: Subs) -> Result<Box<dyn Collector>> {
         let column = self.values.open(segment)?;
-        let allowed = self.filter.allowed(&column, &self.values.format)?;
+        let allowed = self.filter.allowed(&column, &self.values.format, segment)?;
         if subs.is_heavy() {
             subs.defer(segment.budget);
         }

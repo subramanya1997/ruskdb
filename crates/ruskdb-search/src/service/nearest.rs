@@ -531,7 +531,7 @@ impl SearchService {
     }
 
     /// The same for the body a request was read from.
-    pub(super) async fn body_looked_up(&self, body: &Value, expand: Expand) -> Result<Option<Value>> {
+    pub async fn body_looked_up(&self, body: &Value, expand: Expand) -> Result<Option<Value>> {
         if !lookups::asks(body) {
             return Ok(None);
         }

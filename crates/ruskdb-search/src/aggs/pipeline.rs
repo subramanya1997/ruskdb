@@ -9,7 +9,7 @@ use ruskdb_dates::Interval;
 use ruskdb_script::{Context, Env};
 use serde_json::{Map, Value};
 
-use super::answer::{Answer, Answers, Body, Bucket, Finishing};
+use super::answer::{Answer, Answers, Body, Bucket, Finishing, Hits};
 use super::metric::sketch::Sketch;
 use super::metric::stats::Stats;
 use super::metric::{by_number, or_null};
@@ -20,6 +20,7 @@ use super::script::Scripted;
 use super::source::decimal;
 use super::tree::{Agg, Level};
 use super::value::{Format, Key, java_double};
+use crate::ranking::SortValue;
 use crate::request::order::members;
 
 pub(crate) struct Pipeline {
@@ -578,6 +579,44 @@ fn inside(bucket: &Bucket, property: Option<&str>, path: &Path, parent: Of<'_>) 
     }
 }
 
+/// The number that `property` says of the only document of an aggregation
+/// `name`.
+fn of_document(hits: &Hits, name: &str, property: &str) -> Result<Option<f64>> {
+    if hits.list.len() > 1 {
+        return Err(refused(format!(
+            "property paths for top_hits [{name}] require configuring it with size to 1"
+        )));
+    }
+    let Some((found, hit)) = hits.list.first() else { return Ok(None) };
+    let unknown = || refused(format!("path not supported for [{name}]: [{property}]"));
+    let mut words = property.split('.');
+    match words.next().unwrap_or_default().to_ascii_lowercase().as_str() {
+        "_score" => Ok(Some(found.score.map_or(f64::NAN, f64::from))),
+        // With one there is no need to say which.
+        "_sort" => match found.sort.as_slice() {
+            [SortValue::Text(_)] => Err(no_number("String", name)),
+            [only] => Ok(Some(only.number())),
+            several => Err(refused(format!(
+                "property path for top_hits [{name}] requires a single sort value, got {}",
+                several.len()
+            ))),
+        },
+        "_source" => {
+            let source = hit.as_ref().and_then(|hit| hit.get("_source"));
+            let value = words.next().and_then(|field| source?.get(field)).ok_or_else(unknown)?;
+            match value {
+                Value::Number(number) => Ok(number.as_f64()),
+                Value::String(_) => Err(no_number("String", name)),
+                Value::Bool(_) => Err(no_number("Boolean", name)),
+                Value::Array(_) => Err(no_number("ArrayList", name)),
+                Value::Object(_) => Err(no_number("LinkedHashMap", name)),
+                Value::Null => Err(unknown()),
+            }
+        }
+        _ => Err(unknown()),
+    }
+}
+
 /// The number a path leads to from a bucket of `parent`. `None` if there is
 /// nothing there, which is not the same as what is no number.
 fn resolve(
@@ -645,21 +684,8 @@ fn resolve(
                 };
             }
             (Body::Hits(hits), _) if last => {
-                if hits.list.len() > 1 {
-                    return Err(refused(format!(
-                        "property paths for top_hits [{name}] require configuring it with size to 1"
-                    )));
-                }
-                let first = hits.list.first().map(|(found, _)| found);
-                return match (property, first) {
-                    (_, None) => Ok(None),
-                    (Some("_score"), Some(found)) => Ok(Some(found.score.map_or(f64::NAN, f64::from))),
-                    (Some("_sort"), Some(found)) if found.sort.len() == 1 => Ok(Some(found.sort[0].number())),
-                    (property, _) => Err(refused(format!(
-                        "path not supported for [{name}]: [{}].",
-                        property.unwrap_or_default()
-                    ))),
-                };
+                let Some(property) = property else { return Err(no_number(&class_name(answer), name)) };
+                return of_document(hits, name, property);
             }
             _ => return Err(no_number(&class_name(answer), name)),
         };
@@ -669,6 +695,10 @@ fn resolve(
 }
 
 impl Kind {
+    pub fn paths(&self) -> &[Path] {
+        &self.paths
+    }
+
     pub fn script(&self) -> Option<&Scripted> {
         match &self.does {
             Does::Inside(
