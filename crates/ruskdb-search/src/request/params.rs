@@ -229,12 +229,13 @@ impl SearchRequest {
             }
         }
         if let Some(sort) = params.get("sort") {
-            self.sort = parse_sort_text(sort)?;
+            self.sort_by(parse_sort_text(sort)?);
         }
         if let Some((include, filter)) = params.source()? {
             (self.include_source, self.source_filter) = (include, filter);
             self.source_asked = true;
         }
+        self.force_synthetic_source = params.flag("force_synthetic_source")?.unwrap_or(false);
         if let Some(names) = params.list("stored_fields") {
             self.stored_fields = Some(StoredFields::of(&names)?);
         }
@@ -279,9 +280,6 @@ impl SearchRequest {
     fn check_hints(&self, params: &Params) -> Result<()> {
         for name in ["request_cache", "ccs_minimize_roundtrips"] {
             params.flag(name)?;
-        }
-        if params.flag("force_synthetic_source")? == Some(true) {
-            return Err(Error::invalid("[force_synthetic_source] is not supported yet"));
         }
         if let Some(kind) = params.text("search_type")
             && !matches!(kind, "query_then_fetch" | "dfs_query_then_fetch")

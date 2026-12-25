@@ -2,11 +2,16 @@
 
 use ruskdb_common::{Error, Problem, Result, java_text};
 use ruskdb_metastore::Expand;
+use ruskdb_script::Asked;
 use ruskdb_search::request;
 use ruskdb_search::{Params, SearchRequest};
 use serde_json::{Map, Value};
 
 use super::request::{COMMON, Kind, Options, Request, Routing, Target, all_found, max_docs_in, proceeds};
+use crate::warnings::warn;
+
+const SORTED: &str = "The sort option in reindex is deprecated. Instead consider using query filtering to \
+                      find the desired subset of data.";
 
 /// `error` as the reason why a field could not be read.
 fn within(what: &str, field: &str, error: Error) -> Error {
@@ -116,7 +121,7 @@ fn target(mut body: Map<String, Value>, require_alias: bool, wrong: &mut Vec<Str
         None => Routing::Keep,
         Some(routing) => match (routing.as_str(), routing.strip_prefix('=')) {
             ("keep", _) => Routing::Keep,
-            ("discard", _) => Routing::Discard,
+            ("discard", _) | (_, Some("")) => Routing::Discard,
             (_, Some(routing)) => Routing::Set(routing.to_string()),
             _ => {
                 wrong.push("routing must be unset, [keep], [discard] or [=<some new value>]".into());
@@ -146,7 +151,14 @@ impl Request {
         let conflicts = body.remove("conflicts").map_or(Ok(false), |given| proceeds(&java_text(&given)));
         let proceed = conflicts.map_err(in_field("conflicts"))?;
         let max = max_docs_in(&mut body).map_err(in_field("max_docs"))?;
-        let script = body.remove("script").is_some();
+        let script = match body.remove("script") {
+            // A bare text would do elsewhere.
+            Some(Value::String(_)) => {
+                let reason = "[reindex] script doesn't support values of type: VALUE_STRING";
+                return Err(Problem::bad("x_content_parse_exception", reason).into());
+            }
+            script => script.map(|script| Asked::read_field("reindex", "script", &script)).transpose()?,
+        };
         unknown_field("reindex", &body)?;
 
         let options = match Options::read(params, max, proceed) {
@@ -171,6 +183,9 @@ impl Request {
         if search.slice.is_some() && options.slices > 1 {
             wrong.push("can't specify both manual and automatic slicing at the same time".into());
         }
+        if !search.sort.is_empty() {
+            warn(SORTED.into());
+        }
         let first = search.terminate_after;
         let search = all_found(search, &mut wrong)?;
         if indexes.is_empty() {
@@ -188,11 +203,9 @@ impl Request {
             error => error,
         })?;
         request::invalid(&wrong)?;
-        if script {
-            return Err(Error::invalid("[script] is not supported yet"));
-        }
+        let tells_versions = target.external.is_some();
         let (kind, expand) = (Kind::Copy(target), Expand::DOCUMENTS);
-        Ok(Self { kind, indexes, expand, search, first, options, may_create })
+        Ok(Self { kind, indexes, expand, search, first, options, may_create, script, tells_versions })
     }
 }
 
@@ -235,7 +248,8 @@ mod tests {
             (json!({ "source": { "index": "a", "_source": false }, "dest": to }), "_source:false is not"),
             (json!({ "source": from, "dest": { "index": "b", "routing": "x" } }), "routing must be unset"),
             (json!({ "source": from, "dest": to, "max_docs": 0 }), "failed to parse field [max_docs]"),
-            (json!({ "source": from, "dest": to, "script": "1" }), "[script] is not supported yet"),
+            (json!({ "source": from, "dest": to, "script": "1" }), "values of type: VALUE_STRING"),
+            (json!({ "source": from, "dest": to, "script": {} }), "failed to parse field [script]"),
             (json!({ "source": from, "dest": { "index": "b", "pipeline": "p" } }), "[pipeline] is not"),
             (json!({ "source": host("http://h:1"), "dest": to }), "[h:1] not whitelisted"),
             (json!({ "source": host("h"), "dest": to }), "[host] must be of the form"),

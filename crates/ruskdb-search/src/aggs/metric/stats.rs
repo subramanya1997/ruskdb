@@ -10,7 +10,7 @@ use crate::aggs::answer::{Answer, Finishing};
 use crate::aggs::block::{Block, Collector, Lease, Owners, Subs};
 use crate::aggs::column::{Column, Fetched};
 use crate::aggs::options::{Options, refused};
-use crate::aggs::partial::{Partial, parts};
+use crate::aggs::partial::{Partial, parts, scaled};
 use crate::aggs::source::{Accepts, Binding, Shape, Source, Values};
 use crate::aggs::tree::{Agg, Aggregation, Bound, Level, Numbers, Segment};
 use crate::aggs::value::{Format, Held, Sum, number_json};
@@ -54,12 +54,14 @@ pub(crate) struct Stats {
     pub max: f64,
     pub sum: Sum,
     pub squares: Sum,
+    /// How many documents each one stands for.
+    pub factor: f64,
 }
 
 impl Default for Stats {
     fn default() -> Self {
         let (sum, squares) = Default::default();
-        Self { count: 0, min: f64::INFINITY, max: f64::NEG_INFINITY, sum, squares }
+        Self { count: 0, min: f64::INFINITY, max: f64::NEG_INFINITY, sum, squares, factor: 1.0 }
     }
 }
 
@@ -80,6 +82,14 @@ impl Stats {
         self.squares.merge(other.squares);
     }
 
+    pub fn scale(&mut self, by: f64) {
+        self.factor *= by;
+    }
+
+    fn shown_count(&self) -> u64 {
+        scaled(self.count, self.factor)
+    }
+
     fn avg(&self) -> f64 {
         self.sum.get() / self.count as f64
     }
@@ -98,12 +108,12 @@ impl Stats {
         let sampling = || self.variance(count - 1.0);
         let bound = |deviation: f64, side: f64| self.avg() + side * sigma * deviation;
         Some(match name {
-            "count" => count,
+            "count" => self.shown_count() as f64,
             "min" => self.min,
             "max" => self.max,
             "avg" => self.avg(),
-            "sum" => self.sum.get(),
-            "sum_of_squares" => self.squares.get(),
+            "sum" => self.sum.get() * self.factor,
+            "sum_of_squares" => self.squares.get() * self.factor,
             "variance" | "variance_population" => population(),
             "variance_sampling" => sampling(),
             "std_deviation" | "std_deviation_population" => population().sqrt(),
@@ -118,7 +128,7 @@ impl Stats {
 
     pub fn answer(&self, kind: &'static str, extended: Option<f64>, format: &Format) -> Answer {
         let mut json = Map::new();
-        json.insert("count".into(), self.count.into());
+        json.insert("count".into(), self.shown_count().into());
         let sigma = extended.unwrap_or_default();
         let mut all = |names: &[&str]| {
             for name in names {
@@ -193,6 +203,10 @@ impl StatsAgg {
 }
 
 impl Aggregation for StatsAgg {
+    fn fields(&self) -> usize {
+        0
+    }
+
     fn bind(&self, binding: &Binding<'_>, _: &Agg) -> Result<Box<dyn Bound>> {
         let accepts = if self.want == Want::Count { Accepts::Anything } else { Accepts::Numbers };
         let values = self.source.bind(binding, accepts, self.want.name())?;
@@ -214,13 +228,14 @@ impl Aggregation for StatsAgg {
         let kind = self.want.name();
         Ok(match self.want {
             Want::Count => {
-                let json = Map::from_iter([("value".to_string(), stats.count.into())]);
-                Answer::metric(kind, json, vec![("value".into(), stats.count as f64)])
+                let count = stats.shown_count();
+                let json = Map::from_iter([("value".to_string(), count.into())]);
+                Answer::metric(kind, json, vec![("value".into(), count as f64)])
             }
             Want::Min => Answer::number(kind, stats.min, format),
             Want::Max => Answer::number(kind, stats.max, format),
             Want::Avg => Answer::number(kind, stats.avg(), format),
-            Want::Sum => Answer::number(kind, stats.sum.get(), format),
+            Want::Sum => Answer::number(kind, stats.sum.get() * stats.factor, format),
             Want::Stats => stats.answer(kind, None, format),
             Want::Extended => stats.answer(kind, Some(self.sigma), format),
         })

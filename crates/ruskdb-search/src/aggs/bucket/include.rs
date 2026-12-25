@@ -1,5 +1,7 @@
 //! `include` and `exclude`: which values get a bucket.
 
+use std::collections::HashSet;
+
 use ruskdb_common::{Result, java_text};
 use ruskdb_split::{parse_ip, read_error};
 use serde_json::Value;
@@ -244,9 +246,9 @@ impl Filter {
             }
             return Ok(Allowed::Part { held: column.held(), part, parts });
         }
-        let address = |ip: u128| match column.foreign() {
-            Some((code, Key::Address(foreign))) if *foreign == ip => Some(*code),
-            _ => column.code_of_address(ip).filter(|(_, exact)| *exact).map(|(code, _)| code),
+        let address = |ip: u128| {
+            let (code, exact) = column.code_of_address(ip);
+            exact.then_some(code)
         };
         let raws = |rule: &Option<Rule>| match rule {
             Some(Rule::Values(values)) => self.raws(values, column.held(), format, &address).map(Some),
@@ -268,7 +270,7 @@ impl Filter {
                 let mut stream = words.dictionary().stream().map_err(read_error)?;
                 while stream.advance() {
                     if i64::from(murmur(stream.key())).rem_euclid(parts) == part {
-                        bits.set(stream.term_ord(), true);
+                        bits.set(column.code_of_ord(stream.term_ord()), true);
                     }
                 }
             }
@@ -279,10 +281,7 @@ impl Filter {
                 None => {}
                 Some(Rule::Values(values)) => {
                     for value in values {
-                        let word = java_text(value);
-                        if let Some(code) =
-                            words.dictionary().term_ord(word.as_bytes()).map_err(read_error)?
-                        {
+                        if let (code, true) = column.code_of_word(&java_text(value))? {
                             bits.set(code, on);
                         }
                     }
@@ -291,30 +290,58 @@ impl Filter {
                     let pattern = compile(pattern)?;
                     let mut stream = words.dictionary().search(&pattern).into_stream().map_err(read_error)?;
                     while stream.advance() {
-                        bits.set(stream.term_ord(), on);
+                        bits.set(column.code_of_ord(stream.term_ord()), on);
                     }
                 }
             }
         }
         if let Some((code, Key::Text(word))) = column.foreign() {
-            bits.set(*code, self.has_word(word)?);
+            bits.set(*code, self.words()?.has(word));
         }
         Ok(Allowed::Codes(bits.0))
     }
 
-    /// Whether a word is let through.
-    pub fn has_word(&self, word: &str) -> Result<bool> {
-        let has = |rule: &Rule| -> Result<bool> {
+    /// What tells of single words whether they are let through.
+    pub fn words(&self) -> Result<Words> {
+        let test = |rule: &Option<Rule>| -> Result<Option<Test>> {
             Ok(match rule {
-                Rule::Values(values) => values.iter().any(|value| java_text(value) == word),
-                Rule::Pattern(pattern) => matches(&compile(pattern)?, word.as_bytes()),
+                None => None,
+                Some(Rule::Values(values)) => Some(Test::Values(values.iter().map(java_text).collect())),
+                Some(Rule::Pattern(pattern)) => Some(Test::Pattern(compile(pattern)?)),
             })
         };
-        if let Some((part, parts)) = self.part {
-            return Ok(i64::from(murmur(word.as_bytes())).rem_euclid(parts) == part);
+        Ok(Words { include: test(&self.include)?, exclude: test(&self.exclude)?, part: self.part })
+    }
+}
+
+/// See [`Filter::words`].
+pub(crate) struct Words {
+    include: Option<Test>,
+    exclude: Option<Test>,
+    part: Option<(i64, i64)>,
+}
+
+enum Test {
+    Pattern(Matcher),
+    Values(HashSet<String>),
+}
+
+impl Test {
+    fn has(&self, word: &str) -> bool {
+        match self {
+            Test::Pattern(pattern) => matches(pattern, word.as_bytes()),
+            Test::Values(values) => values.contains(word),
         }
-        let included = self.include.as_ref().map_or(Ok(true), has)?;
-        Ok(included && !self.exclude.as_ref().map_or(Ok(false), has)?)
+    }
+}
+
+impl Words {
+    pub fn has(&self, word: &str) -> bool {
+        if let Some((part, parts)) = self.part {
+            return i64::from(murmur(word.as_bytes())).rem_euclid(parts) == part;
+        }
+        self.include.as_ref().is_none_or(|test| test.has(word))
+            && !self.exclude.as_ref().is_some_and(|test| test.has(word))
     }
 }
 
@@ -362,7 +389,7 @@ mod tests {
         let options = Options::new("terms", json.as_object().unwrap());
         let filter = Filter::parse(&options).unwrap();
         for (word, through) in [("ape", true), ("apple", false), ("b", true), ("bc", false), ("map", false)] {
-            assert_eq!(filter.has_word(word).unwrap(), through, "{word}");
+            assert_eq!(filter.words().unwrap().has(word), through, "{word}");
         }
     }
 }

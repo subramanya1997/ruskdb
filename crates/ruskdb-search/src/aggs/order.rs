@@ -28,12 +28,16 @@ impl Path {
         let parts: Vec<&str> = text.split('>').collect();
         for (at, part) in parts.iter().enumerate() {
             let last = at + 1 == parts.len();
-            let (name, key) = match part.rfind('[') {
+            let (name, key) = match part.find('[') {
                 Some(0) => return Err(bad()),
                 Some(open) => {
-                    let key =
-                        part[open + 1..].strip_suffix(']').filter(|key| !key.is_empty()).ok_or_else(bad)?;
-                    (&part[..open], Some(key))
+                    let (inner, after) = part[open + 1..].rsplit_once(']').ok_or_else(bad)?;
+                    match after.strip_prefix('.') {
+                        Some(after) if last && !after.is_empty() => property = Some(after.to_owned()),
+                        None if after.is_empty() => {}
+                        _ => return Err(bad()),
+                    }
+                    (&part[..open], Some(inner).filter(|key| !key.is_empty()).map(Some).ok_or_else(bad)?)
                 }
                 None => (*part, None),
             };
@@ -42,7 +46,7 @@ impl Path {
             }
             let unquoted = key.and_then(|key| key.strip_prefix('\'')?.strip_suffix('\''));
             match (key, unquoted, last) {
-                (Some(key), None, true) => {
+                (Some(key), None, true) if property.is_none() => {
                     property = Some(key.to_owned());
                     steps.push((name.to_owned(), None));
                 }

@@ -245,15 +245,7 @@ impl Range {
         let first = |end: End| -> Option<u64> {
             let end = if let End::Number(number) = end { End::Number(as_held(number, kind)) } else { end };
             match (end, column.held()) {
-                (End::Address(ip), _) => {
-                    let own = column.code_of_address(ip).map(|(code, _)| code);
-                    match column.foreign() {
-                        // Codes of the segment come before that one, whatever
-                        // it stands for.
-                        Some((code, _)) => Some(own.unwrap_or(*code)),
-                        None => own,
-                    }
-                }
+                (End::Address(ip), _) => Some(column.code_of_address(ip).0),
                 (End::Number(number), Held::Double) => {
                     // There are two zeros, and this is the lesser one.
                     Some(if number == 0.0 { (-0.0f64).to_u64() } else { number.to_u64() })
@@ -283,12 +275,6 @@ impl Range {
         };
         (from <= last).then_some((from, last))
     }
-
-    /// Whether an address is in it.
-    fn has(&self, ip: u128) -> bool {
-        self.from.is_none_or(|from| from <= End::Address(ip))
-            && self.to.is_none_or(|to| End::Address(ip) < to)
-    }
 }
 
 impl Aggregation for Ranges {
@@ -299,7 +285,7 @@ impl Aggregation for Ranges {
             Of::Addresses => Accepts::Addresses,
         };
         let values = self.source.bind(binding, accepts, self.of.kind())?;
-        let ranges = Arc::new(self.resolve(&values, binding.now)?);
+        let ranges = Arc::new(self.resolve(&values, binding.occasion.now)?);
         Ok(Box::new(BoundRanges { values, ranges }))
     }
 
@@ -351,31 +337,10 @@ impl Bound for BoundRanges {
 
     fn collector(&self, segment: &Segment<'_>, subs: Subs) -> Result<Box<dyn Collector>> {
         let column = self.values.open(segment.reader)?;
-        // What stands in for missing addresses is not in order.
-        let foreign = match column.foreign() {
-            Some((code, Key::Address(ip))) => Some((*code, *ip)),
-            _ => None,
-        };
         let mut found = Vec::new();
         for (place, range) in self.ranges.iter().enumerate() {
-            let place = place as u32;
-            let Some((code, ip)) = foreign else {
-                found.extend(range.raw(&column, self.values.kind).map(|(from, last)| Interval {
-                    from,
-                    last,
-                    place,
-                }));
-                continue;
-            };
-            if let Some((from, last)) = range.raw(&column, None).filter(|_| code > 0) {
-                let last = last.min(code - 1);
-                if from <= last {
-                    found.push(Interval { from, last, place });
-                }
-            }
-            if range.has(ip) {
-                found.push(Interval { from: code, last: code, place });
-            }
+            let interval = |(from, last)| Interval { from, last, place: place as u32 };
+            found.extend(range.raw(&column, self.values.kind).map(interval));
         }
         found.sort_unstable_by_key(|interval| (interval.from, interval.last));
         let furthest = found

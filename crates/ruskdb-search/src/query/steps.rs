@@ -3,9 +3,7 @@
 use ruskdb_analysis::{Expansion, Piece};
 use ruskdb_common::Result;
 use tantivy::Term;
-use tantivy::query::{
-    BooleanQuery, EmptyQuery, Occur, Query, TermQuery,
-};
+use tantivy::query::{BooleanQuery, EmptyQuery, Occur, Query, TermQuery};
 use tantivy::schema::{Field, IndexRecordOption};
 
 use super::Building;

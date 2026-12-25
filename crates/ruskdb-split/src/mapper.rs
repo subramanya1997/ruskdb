@@ -19,7 +19,7 @@ use tantivy::store::{Compressor, ZstdCompressor};
 use tantivy::tokenizer::TokenizerManager;
 use tantivy::{IndexSettings, TantivyDocument};
 
-use crate::document::Tree;
+use crate::document::{Node, Tree};
 use crate::infer::{as_problem, check_templates};
 use crate::numbers::{IGNORED_FIELD, PLACE_FIELD, ROUTING_FIELD};
 use crate::values::{DATE_FORMAT, DATE_NANOS_FORMAT, Reading, Scalar};
@@ -49,6 +49,8 @@ pub struct MappedField {
     pub field: Field,
     /// The name of the field that adds the values: another's, if shared.
     pub stored_as: String,
+    /// For ranges: the column of the upper ends. `field` has the lower ones.
+    pub(crate) upper: Option<Field>,
     /// Whether its values can be looked up.
     pub indexed: bool,
     /// Whether each document's values can be read from a column.
@@ -77,6 +79,11 @@ pub struct MappedField {
     search_quote_analyzer: Option<Analyzer>,
     /// For keywords.
     pub(crate) normalizer: Option<Analyzer>,
+    /// For keywords: whether a synthetic source has the values as they were
+    /// given, and not as the normalizer made them.
+    pub(crate) keeps_original: bool,
+    /// The fields that get a copy of the values.
+    copy_to: Vec<String>,
 }
 
 impl MappedField {
@@ -113,6 +120,10 @@ impl MappedField {
         let Some(analyzer) = &self.index_analyzer else { return Ok(0) };
         let count = analyzer.count(text, self.counts_gaps).map_err(|why| why.to_string())?;
         i32::try_from(count).map(i64::from).map_err(|_| "too many words to count".into())
+    }
+
+    pub(crate) fn copies(&self) -> impl Iterator<Item = &str> {
+        self.copy_to.iter().map(String::as_str)
     }
 
     /// How the values are read.
@@ -240,10 +251,25 @@ pub(crate) fn reading(config: &IndexConfig, name: &str, mapping: &FieldMapping) 
         (Kind::ScaledFloat, None) => return Err(Error::invalid("Field [scaling_factor] is required")),
         _ => 1.0,
     };
+    let coerce = flag(config, mapping, "coerce", true);
+    let ends = mapping.kind.ends().and_then(|kind| {
+        let (field_type, format) = (kind.field_type()?, format.clone());
+        Some(Box::new(Reading {
+            kind,
+            field_type,
+            coerce,
+            scaling_factor,
+            lenient: false,
+            date_unit: None,
+            format,
+            ends: None,
+        }))
+    });
     Ok(Reading {
         kind: mapping.kind,
         field_type,
-        coerce: flag(config, mapping, "coerce", true),
+        coerce,
+        ends,
         scaling_factor,
         lenient: !grows,
         date_unit: (!grows).then(|| {
@@ -352,8 +378,14 @@ impl Fields<'_> {
         if let Some(key) = key {
             self.shared.entry(key).or_insert(self.fields.len());
         }
+        let upper = (field_type == FieldType::Range).then(|| self.column_of_ends(&upper_ends(name), mapping));
         let above = || setting(self.config, "ignore_above");
         let limit = mapping.options.get("ignore_above").cloned().or_else(above);
+        // The normalizer that is built in only changes the case.
+        let skips_original = |normalizer: &Analyzer| {
+            mapping.flag("normalizer_skip_store_original_value", !normalizer.is_custom())
+        };
+        let targets = mapping.options.get("copy_to").and_then(Value::as_array);
         let field = MappedField {
             name: name.clone(),
             source: leaf.source.clone(),
@@ -362,6 +394,7 @@ impl Fields<'_> {
             field_type,
             field,
             stored_as,
+            upper,
             indexed,
             fast,
             kept: !fast && (indexed || mapping.flag("store", false)),
@@ -380,6 +413,8 @@ impl Fields<'_> {
             index_analyzer,
             search_analyzer,
             search_quote_analyzer,
+            keeps_original: normalizer.as_ref().is_some_and(|normalizer| !skips_original(normalizer)),
+            copy_to: targets.into_iter().flatten().filter_map(|t| t.as_str().map(str::to_owned)).collect(),
             normalizer,
         };
         let parts = mapping.parts().map(|(part, what)| MappedField {
@@ -484,8 +519,31 @@ impl Fields<'_> {
                 let options = BytesOptions::default();
                 self.builder.add_bytes_field(name, if fast { options.set_fast() } else { options })
             }
+            FieldType::Range => self.column_of_ends(name, mapping),
         })
     }
+
+    /// The column that has one of the ends of each range. Ranges are looked
+    /// up there too, so it is there for either.
+    fn column_of_ends(&mut self, name: &str, mapping: &FieldMapping) -> Field {
+        let used = mapping.flag("index", true) || mapping.flag("doc_values", true);
+        match mapping.kind {
+            Kind::IpRange => {
+                let options = IpAddrOptions::default();
+                self.builder.add_ip_addr_field(name, if used { options.set_fast() } else { options })
+            }
+            _ => {
+                let options = NumericOptions::default();
+                self.builder.add_i64_field(name, if used { options | FAST } else { options })
+            }
+        }
+    }
+}
+
+/// The column of the upper ends of the ranges in the field `name`. No field
+/// can be called so, as none has an empty part in its name.
+pub fn upper_ends(name: &str) -> String {
+    format!("{name}..to")
 }
 
 fn norms(mapping: &FieldMapping) -> bool {
@@ -568,6 +626,12 @@ impl DocMapper {
     /// further than [`new`](Self::new), which has to take what there is.
     pub fn check(config: &IndexConfig) -> Result<()> {
         config.validate()?;
+        let source = config.mapping.options.get("_source");
+        let filters = |name: &str| source.is_some_and(|options| options.get(name).is_some());
+        if KeptSource::of(config) == KeptSource::Synthetic && (filters("includes") || filters("excludes")) {
+            let reason = "filtering the stored _source is incompatible with synthetic source";
+            return Err(mapping_error(format!("Failed to parse mapping: {reason}")));
+        }
         config.mapping.check_timestamp()?;
         Self::new(config).and_then(|_| check_templates(config)).map_err(|cause| {
             let cause = as_problem(cause);
@@ -667,6 +731,10 @@ impl DocMapper {
     /// `_source`.
     pub fn kept_source(&self) -> &KeptSource {
         &self.kept_source
+    }
+
+    pub(crate) fn root(&self) -> &Node {
+        &self.tree.root
     }
 
     /// The source of a document, if it is kept.

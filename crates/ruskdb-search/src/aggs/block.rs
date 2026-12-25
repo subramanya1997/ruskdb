@@ -76,14 +76,44 @@ pub(crate) trait Collector: Send {
     }
 }
 
+/// Combinations of values the documents of a request may have.
+const MAX_WORK: u64 = 1 << 32;
+
+/// Bytes of documents the collectors of a request may take apart.
+const MAX_READ: u64 = 1 << 30;
+
 /// What all collectors of a request may take together.
 pub(crate) struct Budget {
     bytes: AtomicU64,
+    work: AtomicU64,
+    read: AtomicU64,
 }
 
 impl Budget {
     pub fn new() -> Arc<Self> {
-        Arc::new(Self { bytes: AtomicU64::new(0) })
+        Arc::new(Self { bytes: AtomicU64::new(0), work: AtomicU64::new(0), read: AtomicU64::new(0) })
+    }
+
+    /// Takes note of as many combinations of values, which a few documents
+    /// can have very many of.
+    pub fn work(&self, count: usize) -> Result<()> {
+        if self.work.fetch_add(count as u64, Relaxed) <= MAX_WORK {
+            return Ok(());
+        }
+        let reason = format!("The documents have more than [{MAX_WORK}] combinations of values");
+        Err(Problem::bad("illegal_argument_exception", reason).into())
+    }
+
+    /// Takes note of as many bytes of documents that are parsed.
+    pub fn read(&self, bytes: usize) -> Result<()> {
+        if self.read.fetch_add(bytes as u64, Relaxed) <= MAX_READ {
+            return Ok(());
+        }
+        let reason = format!(
+            "The documents an aggregation has to parse have more than [{MAX_READ}] bytes. A [sampler] around \
+             it has it look at the best ones only"
+        );
+        Err(Problem::bad("illegal_argument_exception", reason).into())
     }
 }
 
@@ -269,7 +299,7 @@ impl Subs {
         let renamed: Vec<u32>;
         let buckets = match self.later.take() {
             Some(later) => {
-                later.replay(buckets, &mut self.list)?;
+                later.replay(buckets.chunks(1), &mut self.list)?;
                 renamed = (0..buckets.len() as u32).collect();
                 &renamed[..]
             }
@@ -283,6 +313,17 @@ impl Subs {
             }
         }
         Ok(out)
+    }
+
+    /// The same for sets of buckets that turned out to belong together. Only
+    /// after [`defer`](Self::defer).
+    pub fn finish_sets(&mut self, sets: &[Vec<u32>]) -> Result<Vec<Vec<Partial>>> {
+        if let Some(later) = self.later.take()
+            && !self.list.is_empty()
+        {
+            later.replay(sets.iter().map(Vec::as_slice), &mut self.list)?;
+        }
+        self.finish(&(0..sets.len() as u32).collect::<Vec<_>>())
     }
 
     /// See [`Collector::peek`].
@@ -306,14 +347,21 @@ impl Later {
         self.lease.hold(4 * (self.docs.capacity() + self.owners.capacity() + self.scores.capacity()))
     }
 
-    /// Shows the collectors the documents of the buckets that are wanted,
-    /// numbered in the order they are wanted.
-    fn replay(self, wanted: &[u32], list: &mut [Box<dyn Collector>]) -> Result<()> {
+    /// Shows the collectors the documents of these sets of buckets, each of
+    /// which is one bucket to them, numbered in the order they come.
+    fn replay<'a>(
+        self,
+        wanted: impl ExactSizeIterator<Item = &'a [u32]>,
+        list: &mut [Box<dyn Collector>],
+    ) -> Result<()> {
+        let buckets = wanted.len() as u32;
         let known = self.owners.iter().copied().max().map_or(0, |last| last as usize + 1);
         let mut number = vec![NOWHERE; known];
-        for (n, &bucket) in wanted.iter().enumerate() {
-            if let Some(slot) = number.get_mut(bucket as usize) {
-                *slot = n as u32;
+        for (n, set) in (0..).zip(wanted) {
+            for &bucket in set {
+                if let Some(slot) = number.get_mut(bucket as usize) {
+                    *slot = n;
+                }
             }
         }
         let (mut docs, mut owners) = (Vec::with_capacity(BLOCK), Vec::with_capacity(BLOCK));
@@ -344,7 +392,7 @@ impl Later {
             let block = Block {
                 docs: &docs,
                 owners: Owners::Each(&owners),
-                buckets: wanted.len() as u32,
+                buckets,
                 scores: (!self.scores.is_empty()).then_some(&scores[..]),
                 weights: (!self.weights.is_empty()).then_some(&weights[..]),
             };

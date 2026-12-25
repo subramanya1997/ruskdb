@@ -451,14 +451,16 @@ mod tests {
     fn words_end() {
         for (text, expected) in [
             ("a  bc,d", vec!["a", "  ", "bc", ",", "d"]),
-            ("well-known don't 3,5 $2.50 10% a.b", vec![
-                "well-known", " ", "don't", " ", "3,5", " ", "$2.50", " ", "10%", " ", "a.b",
-            ]),
+            (
+                "well-known don't 3,5 $2.50 10% a.b",
+                vec!["well-known", " ", "don't", " ", "3,5", " ", "$2.50", " ", "10%", " ", "a.b"],
+            ),
             ("end. (x) a - b", vec!["end", ".", " ", "(", "x", ")", " ", "a", " ", "-", " ", "b"]),
             ("e\u{301}t\u{e9}", vec!["e\u{301}t\u{e9}"]),
-            ("\u{4e2d}\u{6587}\u{304b}\u{306a}\u{30ab}\u{30fc}a", vec![
-                "\u{4e2d}\u{6587}", "\u{304b}\u{306a}", "\u{30ab}\u{30fc}", "a",
-            ]),
+            (
+                "\u{4e2d}\u{6587}\u{304b}\u{306a}\u{30ab}\u{30fc}a",
+                vec!["\u{4e2d}\u{6587}", "\u{304b}\u{306a}", "\u{30ab}\u{30fc}", "a"],
+            ),
         ] {
             assert_eq!(words(text), expected);
         }

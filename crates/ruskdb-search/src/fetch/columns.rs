@@ -5,7 +5,9 @@ use std::sync::Arc;
 
 use ruskdb_common::{Kind, Problem, Result};
 use ruskdb_dates::DateFormat;
-use ruskdb_split::{DocNumbers, IGNORED_FIELD, Names, ROUTING_FIELD, base64_text, ip_text, read_error};
+use ruskdb_split::{
+    DocNumbers, IGNORED_FIELD, Names, ROUTING_FIELD, Reading, Span, base64_text, ip_text, read_error,
+};
 use serde_json::Value;
 use tantivy::columnar::{BytesColumn, Column, StrColumn};
 use tantivy::index::SegmentId;
@@ -14,8 +16,10 @@ use tantivy::{DateTime, DocAddress, DocId, Searcher, SegmentReader};
 
 use crate::decimal::DecimalFormat;
 use crate::leaf::err;
+use crate::query::ranges::SpanColumns;
 use crate::ranking::{Held, no_column};
 use crate::request::FieldAsked;
+use crate::scripts::{Ready, Run};
 use crate::service::QueryContext;
 
 /// How the values of a field are written.
@@ -25,6 +29,24 @@ pub(crate) enum Format {
     Plain,
     Date(DateFormat),
     Decimal(DecimalFormat),
+    /// With how the ends are read, and the form of those that are dates.
+    Range(Box<Reading>, DateFormat),
+}
+
+impl Format {
+    pub fn date(&self) -> Option<&DateFormat> {
+        match self {
+            Self::Date(format) => Some(format),
+            _ => None,
+        }
+    }
+
+    pub fn show_span(&self, span: Span) -> Value {
+        match self {
+            Self::Range(ends, format) => ends.show_span(span, format),
+            _ => Value::Null,
+        }
+    }
 }
 
 /// The format dates of a field are written in if nobody asks for another.
@@ -87,7 +109,7 @@ impl ColumnAsked {
             let name = &field.name;
             let held = Held::of(field.kind).filter(|_| field.fast);
             let held = held.ok_or_else(|| no_column(mapper, index, name))?;
-            let is_date = matches!(held, Held::Millis | Held::Nanos);
+            let is_date = matches!(held, Held::Millis | Held::Nanos) || field.kind == Kind::DateRange;
             let format = match asked.format.as_deref().filter(|format| *format != "use_field_mapping") {
                 None if is_date => Format::Date(date_format(ctx, name, field.kind)?),
                 None => Format::Plain,
@@ -103,6 +125,11 @@ impl ColumnAsked {
                     ))
                     .into());
                 }
+            };
+            let format = match (&field.reading().ends, format) {
+                (Some(ends), Format::Date(format)) => Format::Range(ends.clone(), format),
+                (Some(ends), _) => Format::Range(ends.clone(), ends.format.clone()),
+                (None, format) => format,
             };
             columns.push(Self { name: name.clone(), held, format });
         }
@@ -120,6 +147,7 @@ pub(crate) enum Values {
     Ip(Column<std::net::Ipv6Addr>),
     Text(StrColumn),
     Bytes(BytesColumn),
+    Spans(SpanColumns),
 }
 
 impl Values {
@@ -134,6 +162,9 @@ impl Values {
             Held::Ip => columns.column_opt(name).map_err(err)?.map(Self::Ip),
             Held::Text => columns.str(name).map_err(err)?.map(Self::Text),
             Held::Bytes => columns.bytes(name).map_err(err)?.map(Self::Bytes),
+            // No column has any.
+            Held::Version => None,
+            Held::Span => SpanColumns::open(segment, name).map_err(err)?.map(Self::Spans),
         }
         .unwrap_or(Self::None))
     }
@@ -199,6 +230,9 @@ impl Values {
                 };
                 ords.into_iter().map(bytes).collect::<Result<_>>()?
             }
+            Self::Spans(columns) => {
+                columns.spans(doc).into_iter().map(|span| format.show_span(span)).collect()
+            }
         })
     }
 }
@@ -216,11 +250,12 @@ pub(crate) fn show_date(nanos: i64, format: &Format) -> Value {
     }
 }
 
-/// What is opened for one page, each once: columns, and queries that are
-/// asked whether they match a hit.
+/// What is opened for one page, each once: columns, what runs its scripts,
+/// and queries that are asked whether they match a hit.
 #[derive(Default)]
 pub(crate) struct Opened {
     columns: HashMap<(SegmentId, String), Values>,
+    runs: Vec<(SegmentId, Ready, Run)>,
     /// By where the query is, which stays there for as long as it is here.
     queries: HashMap<(SegmentId, usize), (Arc<dyn Query>, Box<dyn Scorer>)>,
 }
@@ -256,6 +291,16 @@ impl Opened {
         let holds = scorer.doc() == doc || (scorer.doc() < doc && scorer.seek(doc) == doc);
         self.queries.insert(key, (query, scorer));
         Ok(holds)
+    }
+
+    pub fn run(&mut self, script: &Ready, segment: &SegmentReader) -> &mut Run {
+        let id = segment.segment_id();
+        let found = self.runs.iter().position(|(of, ready, _)| *of == id && ready == script);
+        let at = found.unwrap_or_else(|| {
+            self.runs.push((id, script.clone(), script.on(segment)));
+            self.runs.len() - 1
+        });
+        &mut self.runs[at].2
     }
 
     pub fn show(

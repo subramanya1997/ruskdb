@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
-use ruskdb_common::{Error, FieldType, IndexConfig, KeptSource, Result};
+use ruskdb_common::{Error, FailedShard, FieldType, IndexConfig, KeptSource, Problem, Result, StoredScripts};
 use ruskdb_metastore::{Access, Expand, Manifest, Metastore, SplitMeta, Target, VersionsMeta, split_key};
 use ruskdb_split::{
     DeletedDocs, DocMapper, MappedField, SplitCache, SplitDirectory, SplitNumbers, Versions, read_error,
@@ -39,6 +39,7 @@ use crate::request::{SearchRequest, SourceFilter, StoredFields, TrackTotal};
 use crate::response::{Hit, SearchResponse};
 use crate::restrict::IdHashes;
 use crate::suggest::Vocabulary;
+use crate::turn;
 
 pub use capabilities::FieldsAsked;
 pub use snapshot::Snapshot;
@@ -150,6 +151,17 @@ impl QueryContext {
     }
 }
 
+/// What to return of documents that are looked up by their ids.
+#[derive(Debug, Clone, Default)]
+pub struct Returned {
+    /// The source, all or some of it.
+    pub source: Option<Option<SourceFilter>>,
+    /// The names of stored fields.
+    pub stored: Vec<String>,
+    /// See [`SearchRequest::force_synthetic_source`].
+    pub force_synthetic_source: bool,
+}
+
 /// An open split: its reader, the directory under it (to switch it to a
 /// local copy later), and statistics gathered from it so far.
 #[derive(Clone)]
@@ -191,7 +203,7 @@ struct Inner {
     /// Aggregations over all of a split, by (view, aggregations).
     whole_aggs: moka::sync::Cache<(String, String), Arc<Vec<aggs::Partial>>>,
     /// Turns at the cores, see `SearchConfig::max_concurrent_searches`.
-    cores: tokio::sync::Semaphore,
+    cores: Arc<tokio::sync::Semaphore>,
     /// Turns at waiting for the bucket, see `SearchConfig::max_remote_fetches`.
     remote_fetches: Arc<tokio::sync::Semaphore>,
     /// Turns at building queries that take a while to build.
@@ -239,6 +251,19 @@ struct Part {
     manifest: Arc<Manifest>,
     /// Only documents that match are to be seen.
     filter: Option<Arc<Value>>,
+    /// Why it cannot be searched, if it is part of something that goes on
+    /// and is not there any more. It keeps its number among the others.
+    gone: Option<Problem>,
+}
+
+impl Part {
+    fn failed(&self, problem: Problem) -> FailedShard {
+        FailedShard::new(problem, &self.manifest.config.name, &self.manifest.uuid)
+    }
+
+    fn failure(&self) -> Option<FailedShard> {
+        self.gone.clone().map(|gone| self.failed(gone))
+    }
 }
 
 /// When a search takes place, and where it goes on.
@@ -269,7 +294,7 @@ fn join_err(e: tokio::task::JoinError) -> Error {
 impl SearchService {
     pub fn new(storage: Storage, metastore: Metastore, config: SearchConfig) -> Self {
         let readers = moka::future::Cache::builder().max_capacity(config.max_open_splits).build();
-        let cores = tokio::sync::Semaphore::new(config.max_concurrent_searches.max(1));
+        let cores = Arc::new(tokio::sync::Semaphore::new(config.max_concurrent_searches.max(1)));
         let remote_fetches = Arc::new(tokio::sync::Semaphore::new(config.max_remote_fetches.max(1)));
         let slow_builds = tokio::sync::Semaphore::new((config.max_concurrent_searches / 2).max(1));
         let pool = rayon::ThreadPoolBuilder::new()
@@ -495,6 +520,22 @@ impl SearchService {
         self.inner.remote_fetches.clone().acquire_owned().await.map_err(Error::internal)
     }
 
+    /// Does `work` that keeps a core busy, once it is its turn. It carries on
+    /// when whoever asked for it has gone, and so does the turn.
+    async fn compute<T: Send + 'static>(&self, work: impl FnOnce() -> T + Send + 'static) -> Result<T> {
+        let cores = self.inner.cores.clone();
+        let turn = cores.clone().acquire_owned().await.map_err(Error::internal)?;
+        tokio::task::spawn_blocking(move || turn::during(&cores, turn, work)).await.map_err(join_err)
+    }
+
+    /// The scripts of the cluster, if a request may call them by name.
+    async fn scripts_if(&self, may_call: bool) -> Result<Arc<StoredScripts>> {
+        match may_call {
+            true => self.inner.metastore.registry().read(self.inner.config.manifest_staleness).await,
+            false => Ok(Arc::default()),
+        }
+    }
+
     /// The versions and sequence numbers in an open split of an index.
     async fn numbers(&self, index: &str, split: &OpenSplit) -> Result<Arc<SplitNumbers>> {
         let Numbers { first_seq_no, versions, opened } = &*split.numbers;
@@ -538,17 +579,17 @@ impl SearchService {
         source: Option<Option<SourceFilter>>,
         max_staleness: Duration,
     ) -> Result<HashMap<String, Hit>> {
-        self.documents_with(index, ids, source, Vec::new(), max_staleness).await
+        let returned = Returned { source, ..Returned::default() };
+        self.documents_with(index, ids, returned, max_staleness).await
     }
 
-    /// Like [`documents`](Self::documents), with the values of the `stored`
-    /// fields.
+    /// Like [`documents`](Self::documents), with more to say about what to
+    /// return.
     pub async fn documents_with(
         &self,
         index: &str,
         ids: Vec<String>,
-        source: Option<Option<SourceFilter>>,
-        stored: Vec<String>,
+        Returned { source, stored, force_synthetic_source }: Returned,
         max_staleness: Duration,
     ) -> Result<HashMap<String, Hit>> {
         // This is what makes searching it see the latest. It also knows no
@@ -568,6 +609,7 @@ impl SearchService {
             source_filter: source.flatten(),
             stored_fields: (!stored.is_empty())
                 .then_some(StoredFields::Named { source: false, names: stored }),
+            force_synthetic_source,
             about: true,
             ..Default::default()
         };
@@ -617,17 +659,14 @@ impl SearchService {
         request: &SearchRequest,
     ) -> Result<SearchResponse> {
         request.validate()?;
+        let scope = scope.into();
+        let boosted = self.boosted(scope.expand, request).await?;
+        let request = boosted.as_ref().unwrap_or(request);
         if let Some(pit) = &request.point_in_time {
             return self.search_at(pit, request).await;
         }
         let aggs = request.aggs.as_ref().map(aggs::Request::parse).transpose()?.map(Arc::new);
         let aggs = aggs.as_ref();
-        let scope = scope.into();
-        let boosted = match request.indices_boost.is_empty() {
-            true => None,
-            false => Some(self.boosted(scope.expand, request).await?),
-        };
-        let request = boosted.as_ref().unwrap_or(request);
         self.settled(scope, || async {
             let moment = Moment::begin();
             let parts = self.parts(scope).await?;
@@ -637,8 +676,12 @@ impl SearchService {
     }
 
     /// The request with the boosts given to aliases and patterns given to
-    /// the indexes they stand for. The first one for an index counts.
-    async fn boosted(&self, expand: Expand, request: &SearchRequest) -> Result<SearchRequest> {
+    /// the indexes they stand for, if there are any. The first one for an
+    /// index counts.
+    async fn boosted(&self, expand: Expand, request: &SearchRequest) -> Result<Option<SearchRequest>> {
+        if request.indices_boost.is_empty() {
+            return Ok(None);
+        }
         let mut boosts: Vec<(String, f32)> = Vec::new();
         for (name, boost) in &request.indices_boost {
             for target in self.resolve(Scope { expression: name, expand }).await? {
@@ -650,7 +693,7 @@ impl SearchService {
                 }
             }
         }
-        Ok(SearchRequest { indices_boost: boosts, ..request.clone() })
+        Ok(Some(SearchRequest { indices_boost: boosts, ..request.clone() }))
     }
 
     /// The indexes a search is about, as they are now.
@@ -662,7 +705,7 @@ impl SearchService {
             let Some(manifest) = found else { return Ok::<_, Error>(None) };
             manifest.check(Access::Read)?;
             self.observe(&manifest).await;
-            Ok(Some(Part { manifest, filter: target.filter.clone() }))
+            Ok(Some(Part { manifest, filter: target.filter.clone(), gone: None }))
         }))
         .await?;
         Ok(parts.into_iter().flatten().collect())

@@ -28,6 +28,16 @@ pub(crate) enum Partial {
     Groups(Vec<Group>),
     /// Buckets known by their key.
     Keyed(Box<Keyed>),
+    /// Buckets of numbers that are close, the least first.
+    Clusters(Vec<Cluster>),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct Cluster {
+    pub min: f64,
+    pub max: f64,
+    pub mean: f64,
+    pub group: Group,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -53,6 +63,59 @@ pub(crate) struct Keyed {
     pub errors: Vec<u64>,
     /// Documents looked at, where that matters.
     pub seen: u64,
+    /// Which of the units an aggregation can choose from its buckets have.
+    pub unit: u8,
+    /// Hashes of keys that have no bucket for good, in ascending order.
+    pub gone: Vec<u64>,
+}
+
+impl Partial {
+    /// Calls `with` for the buckets at the first level.
+    pub fn each_group(&self, with: &mut dyn FnMut(&Group) -> Result<()>) -> Result<()> {
+        match self {
+            Partial::Group(group) => with(group),
+            Partial::Groups(groups) => groups.iter().try_for_each(with),
+            Partial::Keyed(keyed) => keyed.buckets.iter().try_for_each(|(_, group)| with(group)),
+            Partial::Clusters(clusters) => clusters.iter().try_for_each(|cluster| with(&cluster.group)),
+            _ => Ok(()),
+        }
+    }
+
+    /// Makes numbers of documents, and what adds up over them, as much
+    /// larger, where only some documents were looked at.
+    pub fn scale(&mut self, by: f64) {
+        match self {
+            Partial::Stats(stats) => stats.scale(by),
+            Partial::Matrix(matrix) => matrix.scale(by),
+            Partial::Group(group) => group.scale(by),
+            Partial::Groups(groups) => groups.iter_mut().for_each(|group| group.scale(by)),
+            Partial::Keyed(keyed) => {
+                keyed.buckets.iter_mut().for_each(|(_, group)| group.scale(by));
+                keyed.other = scaled(keyed.other, by);
+                keyed.seen = scaled(keyed.seen, by);
+                for error in keyed.errors.iter_mut().chain([&mut keyed.error]) {
+                    if *error != UNKNOWN {
+                        *error = scaled(*error, by);
+                    }
+                }
+            }
+            Partial::Clusters(clusters) => {
+                clusters.iter_mut().for_each(|cluster| cluster.group.scale(by));
+            }
+            // Shares, places and extremes stay what they are.
+            Partial::Nothing
+            | Partial::Weighted(_)
+            | Partial::Sketch(_)
+            | Partial::Digest(_)
+            | Partial::Hdr(_)
+            | Partial::Strings(_)
+            | Partial::Top(_) => {}
+        }
+    }
+}
+
+pub(crate) fn scaled(count: u64, by: f64) -> u64 {
+    (count as f64 * by).round() as u64
 }
 
 /// Takes the parts of one kind out of a list.
@@ -67,6 +130,11 @@ macro_rules! parts {
 pub(crate) use parts;
 
 impl Group {
+    fn scale(&mut self, by: f64) {
+        self.count = scaled(self.count, by);
+        self.subs.iter_mut().for_each(|part| part.scale(by));
+    }
+
     pub fn join(groups: Vec<Group>, subs: &Level) -> Result<Group> {
         let mut count = 0;
         let mut sets = Vec::with_capacity(groups.len());
@@ -106,6 +174,11 @@ pub(crate) fn join_keyed(parts: Vec<Partial>, subs: &Level) -> Result<Keyed> {
         seen: lists.iter().map(|list| list.seen).sum(),
         ..Keyed::default()
     };
+    if lists.iter().any(|list| !list.gone.is_empty()) {
+        out.gone = lists.iter().flat_map(|list| &list.gone).copied().collect();
+        out.gone.sort_unstable();
+        out.gone.dedup();
+    }
     // What a bucket may lack: what the lists without it may have left out.
     let cut = out.error > 0 || lists.iter().any(|list| !list.errors.is_empty());
     let mut all: Vec<(Key, Group, u64, u64)> =

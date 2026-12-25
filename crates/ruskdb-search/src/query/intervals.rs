@@ -265,10 +265,7 @@ impl Source {
     }
 
     /// Finds this wherever `open` finds the words.
-    fn finder(
-        &self,
-        open: &mut dyn FnMut(&Wanted) -> tantivy::Result<Finder>,
-    ) -> tantivy::Result<Finder> {
+    fn finder(&self, open: &mut dyn FnMut(&Wanted) -> tantivy::Result<Finder>) -> tantivy::Result<Finder> {
         let mut each = |sources: &[Source]| {
             sources.iter().map(|source| source.finder(open)).collect::<tantivy::Result<Vec<_>>>()
         };

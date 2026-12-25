@@ -28,6 +28,7 @@ use super::pattern::PatternQuery;
 use super::phrases::{Loose, Phrase, each_exact, few_repeats};
 use super::positions::{PositionalQuery, Wanted};
 use super::same_word::SameWordQuery;
+use super::scripts::ScriptScoreQuery;
 use super::similarity::FieldQuery;
 use super::stretches::Stretch;
 use super::telling::{BegunQuery, BestOf, Boosted, Named};
@@ -216,7 +217,8 @@ impl Sought {
         let root = making.node(query, None, 1.0, known);
         let Making { numbers, word_weights, leaf_weights, tests, clauses, .. } = making;
         budget.charge(clauses)?;
-        let any = !leaf_weights.is_empty() && !matches!(root, Node::Always | Node::Never | Node::Elsewhere(_));
+        let any =
+            !leaf_weights.is_empty() && !matches!(root, Node::Always | Node::Never | Node::Elsewhere(_));
         Ok(any.then_some(Self { numbers, root, word_weights, leaf_weights, tests }))
     }
 
@@ -273,9 +275,9 @@ impl Sought {
                 let start = steps.partition_point(|step| step[step.len() - 1] < *first);
                 let mut run = vec![*first];
                 for (n, places) in places.iter().enumerate().skip(1) {
-                    let here = steps.get(start + n).filter(|_| {
-                        (position(start + n) - position(start + n - 1) - 1).abs() <= *slop
-                    });
+                    let here = steps
+                        .get(start + n)
+                        .filter(|_| (position(start + n) - position(start + n - 1) - 1).abs() <= *slop);
                     let word = here.and_then(|step| step.iter().find(|n| places.binary_search(n).is_ok()));
                     let Some(word) = word else { break };
                     run.push(*word);
@@ -327,7 +329,17 @@ impl Sought {
             numbered.filter_map(|(word, n)| Some((self.numbers.get(&word.text)?, n))).collect();
         exact.sort_unstable();
         let weights = self.word_weights.iter().chain(&self.leaf_weights).copied().collect();
-        Finding { sought: self, words, exact, how, budget, holds, marks: Vec::new(), names: HashMap::new(), weights }
+        Finding {
+            sought: self,
+            words,
+            exact,
+            how,
+            budget,
+            holds,
+            marks: Vec::new(),
+            names: HashMap::new(),
+            weights,
+        }
     }
 }
 
@@ -383,6 +395,9 @@ impl Making<'_> {
         }
         if let Some(demoting) = query.downcast_ref::<DemotingQuery>() {
             return self.node(&*demoting.positive, named, weight, known);
+        }
+        if let Some(scripted) = query.downcast_ref::<ScriptScoreQuery>() {
+            return self.node(scripted.inner(), named, weight, known);
         }
         if let Some(query) = query.downcast_ref::<BooleanQuery>() {
             let least = query.get_minimum_number_should_match();
@@ -864,9 +879,7 @@ impl<'a> Finding<'a> {
             }
             Wanted::Like { matcher, .. } => self.places(&Test::Like(matcher.clone())),
             Wanted::Near(near) => self.places(&Test::Near(near.clone())),
-            Wanted::Between { lower, upper, .. } => {
-                self.places(&Test::Between(lower.clone(), upper.clone()))
-            }
+            Wanted::Between { lower, upper, .. } => self.places(&Test::Between(lower.clone(), upper.clone())),
         }
     }
 }

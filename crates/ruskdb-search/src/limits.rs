@@ -5,7 +5,7 @@
 
 use ruskdb_common::{Error, Result};
 use serde_json::Value;
-use tantivy::query_grammar::{UserInputAst, parse_query};
+use tantivy::query_grammar::{UserInputAst, UserInputLeaf, parse_query};
 
 /// Groups within groups in a query string.
 const MAX_GROUP_DEPTH: usize = 64;
@@ -57,6 +57,21 @@ fn depth(ast: &UserInputAst) -> usize {
     }
 }
 
+/// The fields whose values a query string compares with something.
+pub(crate) fn fields_named<'a>(ast: &'a UserInputAst, out: &mut Vec<&'a str>) {
+    match ast {
+        UserInputAst::Clause(clauses) => clauses.iter().for_each(|(_, ast)| fields_named(ast, out)),
+        UserInputAst::Boost(ast, _) => fields_named(ast, out),
+        UserInputAst::Leaf(leaf) => match &**leaf {
+            UserInputLeaf::Literal(literal) => out.extend(literal.field_name.as_deref()),
+            UserInputLeaf::Range { field, .. }
+            | UserInputLeaf::Set { field, .. }
+            | UserInputLeaf::Regex { field, .. } => out.extend(field.as_deref()),
+            UserInputLeaf::All | UserInputLeaf::Exists { .. } => {}
+        },
+    }
+}
+
 /// The start of a text, for an error message.
 fn shown(text: &str) -> String {
     const SHOWN: usize = 200;
@@ -73,6 +88,7 @@ pub(crate) fn takes_a_while(dsl: &Value) -> bool {
     match dsl {
         Value::Object(object) => object.iter().any(|(key, value)| {
             matches!(key.as_str(), "regexp" | "wildcard" | "prefix" | "query_string" | "simple_query_string")
+                || key.contains("script")
                 || takes_a_while(value)
         }),
         Value::Array(items) => items.iter().any(takes_a_while),

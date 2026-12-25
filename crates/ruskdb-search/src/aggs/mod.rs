@@ -10,6 +10,7 @@ mod block;
 mod bucket;
 mod collect;
 mod column;
+mod compare;
 mod decimal;
 mod metric;
 mod moving;
@@ -31,6 +32,7 @@ use serde_json::Value;
 pub(crate) use answer::{Answers, Style};
 pub(crate) use block::check_buckets;
 pub(crate) use collect::{Bound, Collected, Place};
+pub(crate) use compare::{Comparison, Lookup};
 pub(crate) use metric::top::{Address, Found, hit_json};
 pub(crate) use partial::Partial;
 pub(crate) use source::Binding;
@@ -62,10 +64,12 @@ pub(crate) struct Request {
 
 impl Request {
     pub fn parse(json: &Value) -> Result<Self> {
-        let level = tree::parse(json)?;
+        Ok(Self::of(tree::parse(json)?, crate::query::changes_with_time(json)))
+    }
+
+    fn of(level: Level, mut is_fleeting: bool) -> Self {
         let (mut count, mut has_hits) = (0, false);
         let (mut needs_all_splits, mut wants_sketches) = (false, false);
-        let mut is_fleeting = crate::query::changes_with_time(json);
         level.each(&mut |agg| {
             count = count.max(agg.number + 1);
             has_hits |= agg.what.section().is_some();
@@ -73,7 +77,7 @@ impl Request {
             needs_all_splits |= agg.what.needs_all_splits();
             wants_sketches |= agg.subs.pipelines.iter().any(|sub| sub.kind == "cumulative_cardinality");
         });
-        Ok(Self { level, count, has_hits, needs_all_splits, wants_sketches, is_fleeting })
+        Self { level, count, has_hits, needs_all_splits, wants_sketches, is_fleeting }
     }
 
     /// Looks up the fields in an index, `only_index` if it is the only one.
@@ -88,7 +92,7 @@ impl Request {
         }
         collect(&aggs, &mut shapes);
         let everything = match binding.filter {
-            Some(filter) => Some(binding.builder.build_at(filter, binding.now)?.query),
+            Some(filter) => Some(binding.ctx.builder.build_on(filter, binding.occasion)?.query),
             None => None,
         };
         Ok(Bound { request: self.clone(), aggs, everything, shapes, only_index })
@@ -106,19 +110,31 @@ impl Request {
         }
     }
 
-    /// The answers. `bound` are all indexes that were searched.
-    pub fn finish(&self, parts: Vec<Partial>, bound: &[&Bound]) -> Result<Answers> {
+    /// The answers. `bound` are all indexes that were searched, and
+    /// `comparison` is what [`lookups`](Self::lookups) found.
+    pub fn finish(&self, parts: Vec<Partial>, bound: &[&Bound], comparison: &Comparison) -> Result<Answers> {
         // Words, addresses and numbers cannot be told in one answer.
         let mut mixed = None;
         self.level.each(&mut |agg| {
-            let held = bound.iter().filter_map(|bound| bound.shapes[agg.number].held);
-            let mut sorts = held.map(|held| match held {
-                Held::Word => 0,
-                Held::Address => 1,
-                _ => 2,
+            let sort = |shape: &Shape| match shape.held {
+                None => 0u8,
+                Some(Held::Word) => 1,
+                Some(Held::Address) => 2,
+                Some(_) => 3,
+            };
+            let shapes = bound.iter().map(|bound| &bound.shapes[agg.number]);
+            let sorts = shapes.map(|shape| match shape.parts.is_empty() {
+                true => vec![sort(shape)],
+                false => shape.parts.iter().map(sort).collect(),
             });
-            if sorts.next().is_some_and(|first| sorts.any(|other| other != first)) {
-                mixed = Some(&agg.name);
+            let mut known = vec![0; agg.what.fields()];
+            for sorts in sorts {
+                for (known, sort) in known.iter_mut().zip(sorts).filter(|(_, sort)| *sort != 0) {
+                    if *known != 0 && *known != sort {
+                        mixed = Some(&agg.name);
+                    }
+                    *known = sort;
+                }
             }
         });
         if let Some(name) = mixed {
@@ -132,7 +148,7 @@ impl Request {
             mapped.next().or(known.clone().next()).cloned().unwrap_or_default()
         };
         let shapes: Vec<Shape> = (0..self.count).map(shape).collect();
-        self.level.finish(parts, &Finishing::new(&shapes))
+        self.level.finish(parts, &Finishing::new(&shapes, comparison))
     }
 
     /// What to show of documents, by number of the aggregation that returns

@@ -47,7 +47,7 @@ impl FieldPlan {
             }
             for field in ctx.builder.mapper().matching(name) {
                 let name = &field.name;
-                let is_date = matches!(field.kind, Kind::Date | Kind::DateNanos);
+                let is_date = matches!(field.kind, Kind::Date | Kind::DateNanos | Kind::DateRange);
                 let format = match &asked.format {
                     None if is_date => Format::Date(date_format(ctx, name, field.kind)?),
                     None => Format::Plain,
@@ -86,6 +86,14 @@ impl FieldPlan {
             let (mut values, mut left_out) = (Vec::new(), Vec::new());
             let sources = std::iter::once(field.source.as_str()).chain(ctx.copied_to(name));
             for value in sources.flat_map(|source| held.source.values(source)) {
+                // Which of its ends a range leaves out is shown, too.
+                if let Some(ends) = field.reading().ends.as_deref().filter(|_| !value.is_null()) {
+                    match ends.show_given(value, format.date().unwrap_or(&ends.format)) {
+                        Ok(range) => values.push(range),
+                        Err(_) => left_out.push(value.clone()),
+                    }
+                    continue;
+                }
                 match field.taken(value) {
                     Ok(Some(scalar)) => values.push(shown(field, scalar, format)),
                     Ok(None) => {}
@@ -166,19 +174,44 @@ impl StoredPlan {
                 let sources = std::iter::once(field.source.as_str()).chain(ctx.copied_to(name));
                 sources.flat_map(|source| held.source.values(source)).collect()
             });
-            let taken = given.into_iter().filter_map(|value| field.taken(value).ok().flatten());
-            let values: Vec<Value> = taken
-                .map(|scalar| match scalar {
-                    // Clients expect these as text, as they may not fit.
-                    Scalar::UnsignedLong(n) => n.to_string().into(),
-                    scalar => shown(field, scalar, format),
-                })
-                .collect();
+            if let Some(ends) = field.reading().ends.as_deref() {
+                let shown = given.into_iter().filter_map(|value| ends.show_stored(value).ok());
+                let shown: Vec<Value> = shown.map(Value::from).collect();
+                if !shown.is_empty() {
+                    found.insert(name.clone(), shown.into());
+                }
+                continue;
+            }
+            let values: Vec<Value> = as_stored(field, given, format);
             if !values.is_empty() {
                 found.insert(name.clone(), values.into());
             }
         }
     }
+}
+
+fn as_stored(field: &MappedField, given: Vec<&Value>, format: &Format) -> Vec<Value> {
+    let taken = given.into_iter().filter_map(|value| field.taken(value).ok().flatten());
+    let shown = taken.map(|scalar| match scalar {
+        // Clients expect these as text, as they may not fit.
+        Scalar::UnsignedLong(n) => n.to_string().into(),
+        scalar => shown(field, scalar, format),
+    });
+    shown.collect()
+}
+
+/// What is stored of one field, for scripts.
+pub(crate) fn stored_values(field: &MappedField, held: &Held<'_>) -> Vec<Value> {
+    let format = match field.kind {
+        Kind::DateNanos => parse_date_format("strict_date_optional_time_nanos"),
+        Kind::Date => parse_date_format("strict_date_optional_time"),
+        _ => return as_stored(field, given(field, held), &Format::Plain),
+    };
+    format.map(|format| as_stored(field, given(field, held), &Format::Date(format))).unwrap_or_default()
+}
+
+fn given<'a>(field: &MappedField, held: &'a Held<'_>) -> Vec<&'a Value> {
+    held.stored(field).unwrap_or_else(|| held.source.values(&field.source))
 }
 
 fn shown(field: &MappedField, scalar: Scalar, format: &Format) -> Value {
@@ -192,5 +225,6 @@ fn shown(field: &MappedField, scalar: Scalar, format: &Format) -> Value {
         Scalar::Date(nanos) => show_date(nanos, format),
         Scalar::Ip(ip) => ip_text(ip).into(),
         Scalar::Binary(bytes) => base64_text(&bytes).into(),
+        Scalar::Range(span) => format.show_span(span),
     }
 }

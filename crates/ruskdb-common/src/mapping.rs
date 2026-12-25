@@ -199,6 +199,7 @@ impl FieldMapping {
         if let Some(value @ Value::String(_)) = self.options.get_mut("copy_to") {
             *value = Value::Array(vec![value.take()]);
         }
+        check_keep(&self.options)?;
         let kind = self.kind;
         self.options.retain(|option, value| !is_default(kind, option, value));
         self.settle_text(path)?;
@@ -239,6 +240,11 @@ impl FieldMapping {
             }));
         }
         match self.kind {
+            kind if kind.ends().is_some_and(|ends| ends != Kind::Date) && self.text("format").is_some() => {
+                Err(mapping_error(format!(
+                    "field [{path}] of type [range] should not define a dateTimeFormatter unless it is a DATE type"
+                )))
+            }
             Kind::TokenCount if self.text("analyzer").is_none() => {
                 Err(mapping_error(format!("Analyzer must be set for field [{path}] but wasn't.")))
             }
@@ -343,10 +349,12 @@ const CHANGEABLE: &[&str] = &[
     "ignore_above",
     "ignore_malformed",
     "meta",
+    "normalizer_skip_store_original_value",
     "null_value",
     "search_analyzer",
     "search_quote_analyzer",
     "split_queries_on_whitespace",
+    "synthetic_source_keep",
     "time_series_metric",
 ];
 
@@ -363,11 +371,21 @@ const FLAGS: &[&str] = &[
     "include_in_root",
     "index",
     "index_phrases",
+    "normalizer_skip_store_original_value",
     "norms",
     "split_queries_on_whitespace",
     "store",
     "time_series_dimension",
 ];
+
+fn check_keep(options: &Map<String, Value>) -> Result<()> {
+    match options.get("synthetic_source_keep").map(java_text) {
+        Some(keep) if !matches!(keep.as_str(), "none" | "arrays" | "all") => Err(mapping_error(format!(
+            "Unknown synthetic_source_keep value [{keep}], accepted values are [none,arrays,all]"
+        ))),
+        _ => Ok(()),
+    }
+}
 
 fn is_default(kind: Kind, option: &str, value: &Value) -> bool {
     match (option, value) {
@@ -572,6 +590,7 @@ const ROOT_OPTIONS: &[&str] = &[
     "numeric_detection",
     "runtime",
     "subobjects",
+    "synthetic_source_keep",
 ];
 
 /// The field with the time of a document of a data stream.
@@ -626,6 +645,7 @@ impl Mapping {
         if let Some(value) = self.options.get_mut("dynamic") {
             *value = Dynamic::parse(value)?.name().into();
         }
+        check_keep(&self.options)?;
         if let Some(source) = self.options.get_mut("_source") {
             let says = |options: &Map<String, Value>| options.keys().any(|option| option != "mode");
             let says_nothing = source.as_object().is_some_and(|options| !says(options));

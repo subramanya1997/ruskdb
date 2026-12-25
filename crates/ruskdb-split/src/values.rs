@@ -9,6 +9,8 @@ use ruskdb_common::{FieldType, Kind, java_text};
 use ruskdb_dates::{DateFormat, to_millis, to_nanos};
 use serde_json::Value;
 
+use crate::ranges::Span;
+
 /// What dates are read with if a field does not say.
 pub(crate) const DATE_FORMAT: &str = "strict_date_optional_time||epoch_millis";
 
@@ -49,6 +51,7 @@ pub enum Scalar {
     Date(i64),
     Ip(Ipv6Addr),
     Binary(Vec<u8>),
+    Range(Span),
 }
 
 /// How the values of a field are read.
@@ -67,6 +70,8 @@ pub struct Reading {
     /// An older index: whole numbers may have blanks around them, and a range
     /// may end beyond those of the type.
     pub lenient: bool,
+    /// How the ends are read, if the values are ranges.
+    pub ends: Option<Box<Reading>>,
 }
 
 fn end(scalar: Scalar, inclusive: bool) -> Bound<Scalar> {
@@ -104,6 +109,10 @@ impl Reading {
             }
             FieldType::Binary => {
                 Scalar::Binary(parse_base64(value.as_str().ok_or("Expected base64 as text")?)?)
+            }
+            FieldType::Range => {
+                let ends = self.ends.as_ref().ok_or("a range without ends")?;
+                Scalar::Range(ends.span(value)?)
             }
         };
         Ok(Some(scalar))
@@ -217,12 +226,22 @@ impl Reading {
                 let held = self.round(self.given(value)?.as_f64());
                 return Ok(held.is_finite().then_some(Scalar::Double(held)));
             }
+            FieldType::Range => return Err("a range is not one value".into()),
             _ => return self.read(value),
         }
         Ok(match self.nearest(value, false)? {
             Some((n, true)) if self.limits().contains(&n) => Some(self.whole(n)),
             _ => None,
         })
+    }
+
+    /// The whole number that a query names, which has to be one of this type.
+    pub(crate) fn whole_end(&self, value: &Value) -> Result<i128, String> {
+        match self.nearest(value, false)? {
+            Some((_, false)) => Err(format!("Value [{}] has a decimal part", java_text(value))),
+            Some((n, true)) if self.limits().contains(&n) => Ok(n),
+            _ => Err(format!("Value [{}] is out of range for {}", java_text(value), self.article_name())),
+        }
     }
 
     /// A number of a query.
@@ -455,6 +474,7 @@ mod tests {
             format: DateFormat::parse_pattern(DATE_FORMAT).unwrap(),
             date_unit: None,
             lenient: false,
+            ends: None,
         }
     }
 

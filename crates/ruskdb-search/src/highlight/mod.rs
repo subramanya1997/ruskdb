@@ -21,8 +21,8 @@ use tantivy::query::{AllQuery, Query};
 use tantivy::schema::Field;
 
 use crate::fetch::Held;
-use crate::query::Span;
 use crate::query::sought::{Budget, Holds, How, Mark, On, Run, Sought};
+use crate::query::{Occasion, Span};
 use crate::service::QueryContext;
 
 use passages::{Cut, forth, units};
@@ -121,16 +121,16 @@ fn is_words(field: &MappedField) -> bool {
 }
 
 impl Highlighter {
-    /// `query` is the one that all hits match, at the moment that is `now`.
+    /// `query` is the one that all hits match.
     pub fn new(
         ctx: &QueryContext,
         spec: &HighlightSpec,
         query: Option<&Value>,
-        now: i128,
+        occasion: &Occasion,
     ) -> Result<Self> {
         let mapper = ctx.builder.mapper();
         let budget = Budget::new(EFFORT);
-        let build = |dsl: &Value| ctx.builder.build_to_mark(dsl, now);
+        let build = |dsl: &Value| ctx.builder.build_to_mark(dsl, occasion);
         let query = match query {
             Some(query) if !spec.fields.is_empty() => build(query)?,
             _ => Box::new(AllQuery) as Box<dyn Query>,
@@ -305,9 +305,9 @@ impl Planned {
 
     /// The values of the field that are in the index.
     fn values<'v>(&self, held: &'v Held<'_>) -> Vec<Given<'v>> {
-        let given = held.stored(&self.field).unwrap_or_else(|| {
-            self.sources.iter().flat_map(|source| held.source.values(source)).collect()
-        });
+        let given = held
+            .stored(&self.field)
+            .unwrap_or_else(|| self.sources.iter().flat_map(|source| held.source.values(source)).collect());
         let shown = |value: &'v Value| match value {
             Value::String(text) if self.field.field_type == FieldType::Text => Some(text.as_str().into()),
             value => match (self.field.taken(value), value) {
@@ -469,7 +469,8 @@ impl Text<'_> {
             }
             if !own.is_empty() {
                 let whole = Fragment { start: 0, end: text.len(), marks: 0..own.len(), score: 0.0 };
-                let passages = if asked.fragments == 0 { vec![whole] } else { passages::passages(text, own, cut) };
+                let passages =
+                    if asked.fragments == 0 { vec![whole] } else { passages::passages(text, own, cut) };
                 cuts.push((text, passages, own, before));
             }
             base = end + 1;

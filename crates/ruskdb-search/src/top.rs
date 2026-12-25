@@ -13,6 +13,7 @@ use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeSet, BinaryHeap, HashMap};
 use std::net::Ipv6Addr;
 
+use parking_lot::Mutex;
 use rayon::prelude::*;
 use ruskdb_common::{Error, Problem, Result};
 use ruskdb_split::read_error;
@@ -23,6 +24,9 @@ use tantivy::{DateTime, DocAddress, DocId, DocSet, SegmentReader, TERMINATED};
 use crate::leaf::{SplitStats, err, for_all};
 use crate::ranking::{Absent, By, Held, Key, Ranking, SortValue};
 use crate::request::Mode;
+use crate::scripts::Run;
+use crate::software_version::SoftwareVersion;
+use crate::turn;
 
 /// A document that may make it onto the page.
 #[derive(Debug, Clone)]
@@ -73,7 +77,10 @@ pub(crate) fn top(
             return in_place(split, query, wanted, *before);
         }
     }
-    by_any(split, query, wanted, pool, count)
+    match wanted.ranking.keys.iter().any(Key::is_worded) {
+        true => by_any::<AnyRank>(split, query, wanted, pool, count),
+        false => by_any::<i128>(split, query, wanted, pool, count),
+    }
 }
 
 fn weight(split: &SplitStats, query: &dyn Query, scored: bool) -> Result<Box<dyn Weight>> {
@@ -134,12 +141,15 @@ fn key_u64(key: i64) -> u64 {
     key as u64 ^ (1 << 63)
 }
 
-fn ip_key(ip: Ipv6Addr) -> i128 {
-    (u128::from(ip) ^ (1 << 127)) as i128
+/// Addresses take up every number there is, and a missing one needs its own
+/// at one end: the lowest if `above` it are addresses. The greatest address,
+/// which nobody has, counts as the one before it.
+fn ip_key(ip: Ipv6Addr, above: bool) -> i128 {
+    ((u128::from(ip) ^ (1 << 127)) as i128).min(i128::MAX - 1) + i128::from(above)
 }
 
-fn key_ip(key: i128) -> Ipv6Addr {
-    Ipv6Addr::from(key as u128 ^ (1 << 127))
+fn key_ip(key: i128, above: bool) -> Ipv6Addr {
+    Ipv6Addr::from((key - i128::from(above)) as u128 ^ (1 << 127))
 }
 
 fn millis(date: DateTime) -> i64 {
@@ -495,7 +505,13 @@ enum Source {
     Double(Column<f64>),
     Ip(Column<Ipv6Addr>),
     Text(StrColumn),
+    /// Used by one thread at a time, though not always by the same.
+    Script(Box<Mutex<Run>>),
 }
+
+/// How far apart the ranks of two words of a segment that follow each other
+/// are. What is in between is for words that it does not have.
+const ORD_STEP: i128 = 4;
 
 impl Lane {
     /// `place` is how many documents the index has before the segment.
@@ -506,6 +522,7 @@ impl Lane {
             By::Place(before) => Source::Place(before + place),
             By::Index(name) => Source::Same(SortValue::Text(name.clone())),
             By::Nothing => Source::Same(key.absent_value()),
+            By::Script(script) => Source::Script(Box::new(Mutex::new(script.on(segment)))),
             By::Column(native) => match native {
                 Held::Int | Held::Long => Source::Long(column(segment, name)?),
                 Held::Unsigned => Source::Unsigned(column(segment, name)?),
@@ -516,7 +533,9 @@ impl Lane {
                     Some(column) => Source::Ip(column),
                     None => Source::Same(key.absent_value()),
                 },
-                Held::Bytes => return Err(Error::internal("bytes have no order to sort by")),
+                Held::Bytes | Held::Span | Held::Version => {
+                    return Err(Error::internal("no order to sort these by"));
+                }
                 Held::Text => match segment.fast_fields().str(name).map_err(err)? {
                     Some(column) => Source::Text(column),
                     None => Source::Same(key.absent_value()),
@@ -531,6 +550,11 @@ impl Lane {
     /// Larger for documents that come first.
     fn direct(&self, ascending: i128) -> i128 {
         if self.key.descending { ascending } else { !ascending }
+    }
+
+    /// Whether a missing value is below all others, and not above them.
+    fn missing_is_lowest(&self) -> bool {
+        (self.key.absent == Absent::First) != self.key.descending
     }
 
     /// The rank a document with this value has.
@@ -550,14 +574,21 @@ impl Lane {
             SortValue::Long(n) => i128::from(*n),
             SortValue::Unsigned(n) => i128::from(*n),
             SortValue::Double(n) => f64_key(*n).into(),
-            SortValue::Ip(ip) => ip_key(*ip),
+            SortValue::Ip(ip) => ip_key(*ip, self.missing_is_lowest()),
+            SortValue::Version(_) => return Err(Error::internal("versions compared with numbers")),
             SortValue::Text(text) => match &self.source {
-                // Between two ordinals, if the segment does not have it.
+                // Between two ordinals, if the segment does not have it. So is
+                // the word that stands in for a missing value, which may be
+                // between the same two, before this one or after it.
                 Source::Text(column) => {
                     use tantivy::columnar::TermOrdHit;
+                    let side = match &self.key.absent {
+                        Absent::As(SortValue::Text(absent)) => text.cmp(absent) as i128,
+                        _ => 0,
+                    };
                     match column.dictionary().term_ord_or_next(text).map_err(read_error)? {
-                        TermOrdHit::Exact(ord) => 2 * i128::from(ord),
-                        TermOrdHit::Next(ord) => 2 * i128::from(ord) - 1,
+                        TermOrdHit::Exact(ord) => ORD_STEP * i128::from(ord),
+                        TermOrdHit::Next(ord) => ORD_STEP * i128::from(ord) - 2 + side,
                     }
                 }
                 _ => return Err(Error::internal("text compared with numbers")),
@@ -574,7 +605,9 @@ impl Lane {
         };
         let ord_of = |rank: i128| match rank {
             i128::MIN | i128::MAX => None,
-            rank => Some(self.direct(rank)).filter(|ascending| ascending & 1 == 0).map(|n| (n / 2) as u64),
+            rank => Some(self.direct(rank))
+                .filter(|ascending| ascending % ORD_STEP == 0)
+                .map(|ascending| (ascending / ORD_STEP) as u64),
         };
         let mut ords: Vec<u64> = ranks.iter().filter_map(|rank| ord_of(*rank)).collect();
         ords.sort_unstable();
@@ -596,15 +629,16 @@ impl Lane {
         let ascending = self.direct(rank);
         Ok(match (&self.source, self.key.held) {
             (Source::Score, _) => SortValue::Score(key_f64(ascending as i64) as f32),
-            (Source::Text(_) | Source::Ip(_), _) if matches!(rank, i128::MIN | i128::MAX) => {
+            (Source::Text(_), _) if matches!(rank, i128::MIN | i128::MAX) => SortValue::Missing,
+            (Source::Ip(_), _) if rank == self.absent && self.key.absent_value() == SortValue::Missing => {
                 SortValue::Missing
             }
-            (Source::Ip(_), _) => SortValue::Ip(key_ip(ascending)),
+            (Source::Ip(_), _) => SortValue::Ip(key_ip(ascending, self.missing_is_lowest())),
             // What stands in for a missing value need not be in the segment.
-            (Source::Text(_), _) if ascending & 1 == 1 => self.key.absent_value(),
+            (Source::Text(_), _) if ascending % ORD_STEP != 0 => self.key.absent_value(),
             (Source::Text(column), _) => {
                 let mut text = String::new();
-                column.ord_to_str((ascending / 2) as u64, &mut text).map_err(read_error)?;
+                column.ord_to_str((ascending / ORD_STEP) as u64, &mut text).map_err(read_error)?;
                 SortValue::Text(text)
             }
             (_, Held::Unsigned) => SortValue::Unsigned(ascending as u64),
@@ -641,8 +675,39 @@ impl Lane {
                 Held::Double | Held::Float => f64_key(n).into(),
                 _ => (n as i64).into(),
             }),
-            Source::Ip(column) => self.pick(column, doc, ip_key),
-            Source::Text(column) => self.pick(column.ords(), doc, |ord| 2 * i128::from(ord)),
+            Source::Ip(column) => {
+                let above = self.missing_is_lowest();
+                self.pick(column, doc, |ip| ip_key(ip, above))
+            }
+            Source::Text(column) => self.pick(column.ords(), doc, |ord| ORD_STEP * i128::from(ord)),
+            Source::Script(run) => {
+                let number = run.lock().on(doc, |env| {
+                    env.set_score(score.into());
+                    env.run_double()
+                });
+                number.map(|number| f64_key(number).into())
+            }
+        }
+    }
+
+    /// The word a script makes of a document.
+    fn word(&self, doc: DocId, score: f32) -> SortValue {
+        let Source::Script(run) = &self.source else { return SortValue::Missing };
+        let word = run.lock().on(doc, |env| {
+            env.set_score(score.into());
+            env.run_text()
+        });
+        match word.flatten() {
+            Some(text) if self.key.held == Held::Version => SortValue::Version(SoftwareVersion::new(text)),
+            Some(text) => SortValue::Text(text),
+            None => SortValue::Missing,
+        }
+    }
+
+    /// To be called by the thread that has read ranks, once it is done.
+    pub(crate) fn rest(&self) {
+        if let Source::Script(run) = &self.source {
+            run.lock().rest();
         }
     }
 
@@ -656,6 +721,7 @@ impl Lane {
     fn date(&self, date: DateTime) -> i128 {
         match (self.key.held, &self.key.by) {
             (Held::Millis, _) => millis(date).into(),
+            (Held::Double, _) => self.whole(millis(date)),
             (Held::Nanos, _) | (_, By::Column(Held::Nanos)) => self.whole(date.into_timestamp_nanos()),
             _ => self.whole(millis(date)),
         }
@@ -727,7 +793,11 @@ fn combined(mode: Mode, mut values: Vec<i128>, held: Held) -> Option<i128> {
         return Some(f64_key(if held == Held::Float { f64::from(one as f32) } else { one }).into());
     }
     let sum: i128 = values.iter().sum();
-    let round = |n: f64| (n + 0.5).floor() as i128;
+    let (least, most) = match held {
+        Held::Unsigned => (0, u64::MAX.into()),
+        _ => (i64::MIN.into(), i64::MAX.into()),
+    };
+    let round = |n: f64| ((n + 0.5).floor() as i128).clamp(least, most);
     Some(match mode {
         Mode::Sum => sum.clamp(i64::MIN.into(), u64::MAX.into()),
         Mode::Avg if n > 1 => round(sum as f64 / n as f64),
@@ -737,41 +807,135 @@ fn combined(mode: Mode, mut values: Vec<i128>, held: Held) -> Option<i128> {
     })
 }
 
+/// What documents are compared by: the greatest is the best.
+trait Rank: Ord + Clone + Send + Sync {
+    fn read(lane: &Lane, doc: DocId, score: f32) -> Self;
+    fn of(lane: &Lane, value: &SortValue) -> Result<Self>;
+    fn value(&self, lane: &Lane) -> Result<SortValue>;
+    /// If it is one that means the same in every segment.
+    fn number(&self) -> Option<i128>;
+}
+
+impl Rank for i128 {
+    #[inline]
+    fn read(lane: &Lane, doc: DocId, score: f32) -> Self {
+        lane.rank(doc, score)
+    }
+
+    fn of(lane: &Lane, value: &SortValue) -> Result<Self> {
+        lane.rank_of(value)
+    }
+
+    fn value(&self, lane: &Lane) -> Result<SortValue> {
+        lane.value_of(*self)
+    }
+
+    fn number(&self) -> Option<i128> {
+        Some(*self)
+    }
+}
+
+/// For orders in which the words of a script have a part. For one key all
+/// ranks are of the same kind.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum AnyRank {
+    Number(i128),
+    // Without a word it is the last, whatever the order.
+    Up(Option<Word>),
+    Down(Option<Reverse<Word>>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Word {
+    Text(String),
+    Version(SoftwareVersion),
+}
+
+impl AnyRank {
+    fn of_word(lane: &Lane, value: SortValue) -> Self {
+        let word = match value {
+            SortValue::Text(text) => Some(Word::Text(text)),
+            SortValue::Version(version) => Some(Word::Version(version)),
+            _ => None,
+        };
+        match lane.key.descending {
+            true => AnyRank::Up(word),
+            false => AnyRank::Down(word.map(Reverse)),
+        }
+    }
+}
+
+impl Rank for AnyRank {
+    fn read(lane: &Lane, doc: DocId, score: f32) -> Self {
+        match lane.key.is_worded() {
+            true => Self::of_word(lane, lane.word(doc, score)),
+            false => AnyRank::Number(lane.rank(doc, score)),
+        }
+    }
+
+    fn of(lane: &Lane, value: &SortValue) -> Result<Self> {
+        match lane.key.is_worded() {
+            true => Ok(Self::of_word(lane, value.clone())),
+            false => lane.rank_of(value).map(AnyRank::Number),
+        }
+    }
+
+    fn value(&self, lane: &Lane) -> Result<SortValue> {
+        let word = match self {
+            AnyRank::Number(rank) => return lane.value_of(*rank),
+            AnyRank::Up(word) => word.as_ref(),
+            AnyRank::Down(word) => word.as_ref().map(|Reverse(word)| word),
+        };
+        Ok(match word {
+            Some(Word::Text(text)) => SortValue::Text(text.clone()),
+            Some(Word::Version(version)) => SortValue::Version(version.clone()),
+            None => SortValue::Missing,
+        })
+    }
+
+    fn number(&self) -> Option<i128> {
+        match self {
+            AnyRank::Number(rank) => Some(*rank),
+            _ => None,
+        }
+    }
+}
+
 /// A document with its ranks. The greatest is the best.
 #[derive(Debug, Clone, PartialEq)]
-struct Entry {
-    first: i128,
-    rest: Box<[i128]>,
+struct Entry<R> {
+    first: R,
+    rest: Box<[R]>,
     doc: DocId,
     score: f32,
     /// The rank of the value it shares with its group, if it has one.
     group: Option<i128>,
 }
 
-impl Eq for Entry {}
+impl<R: Rank> Eq for Entry<R> {}
 
-impl Ord for Entry {
+impl<R: Rank> Ord for Entry<R> {
     fn cmp(&self, other: &Self) -> Ordering {
         let ranks = self.first.cmp(&other.first).then_with(|| self.rest.cmp(&other.rest));
         ranks.then_with(|| other.doc.cmp(&self.doc))
     }
 }
 
-impl PartialOrd for Entry {
+impl<R: Rank> PartialOrd for Entry<R> {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
 
 /// The best entries so far.
-enum Best {
-    Each(BinaryHeap<Reverse<Entry>>),
+enum Best<R> {
+    Each(BinaryHeap<Reverse<Entry<R>>>),
     /// The best of each group, and the groups by their value.
-    Groups(BTreeSet<Entry>, HashMap<Option<i128>, Entry>),
+    Groups(BTreeSet<Entry<R>>, HashMap<Option<i128>, Entry<R>>),
 }
 
-impl Best {
-    fn add(&mut self, entry: Entry, k: usize) {
+impl<R: Rank> Best<R> {
+    fn add(&mut self, entry: Entry<R>, k: usize) {
         match self {
             Best::Each(heap) => {
                 if heap.len() >= k {
@@ -806,15 +970,15 @@ impl Best {
     }
 
     /// The worst rank that still counts, once there are enough.
-    fn floor(&self, k: usize) -> Option<i128> {
+    fn floor(&self, k: usize) -> Option<&R> {
         match self {
-            Best::Each(heap) if heap.len() >= k => heap.peek().map(|Reverse(worst)| worst.first),
-            Best::Groups(sorted, _) if sorted.len() >= k => sorted.first().map(|worst| worst.first),
+            Best::Each(heap) if heap.len() >= k => heap.peek().map(|Reverse(worst)| &worst.first),
+            Best::Groups(sorted, _) if sorted.len() >= k => sorted.first().map(|worst| &worst.first),
             _ => None,
         }
     }
 
-    fn into_vec(self) -> Vec<Entry> {
+    fn into_vec(self) -> Vec<Entry<R>> {
         match self {
             Best::Each(heap) => heap.into_iter().map(|Reverse(entry)| entry).collect(),
             Best::Groups(sorted, _) => sorted.into_iter().collect(),
@@ -822,12 +986,12 @@ impl Best {
     }
 }
 
-struct Segment<'a> {
+struct Segment<'a, R> {
     ord: u32,
     reader: &'a SegmentReader,
     lanes: Vec<Lane>,
     group: Option<Lane>,
-    after: Option<Vec<i128>>,
+    after: Option<Vec<R>>,
     best: i128,
 }
 
@@ -838,8 +1002,8 @@ struct Scanned {
     max_score: f32,
 }
 
-impl Segment<'_> {
-    fn scan(&self, weight: &dyn Weight, scored: bool, k: usize, mut floor: Option<i128>) -> Result<Scanned> {
+impl<R: Rank> Segment<'_, R> {
+    fn scan(&self, weight: &dyn Weight, scored: bool, k: usize, mut floor: Option<R>) -> Result<Scanned> {
         let mut best = match &self.group {
             Some(_) => Best::Groups(BTreeSet::new(), HashMap::new()),
             None => Best::Each(BinaryHeap::with_capacity(k.min(self.reader.max_doc() as usize) + 1)),
@@ -855,15 +1019,15 @@ impl Segment<'_> {
             }
             matched += 1;
             max_score = max_score.max(score);
-            let rank = first.rank(doc, score);
-            if floor.is_some_and(|floor| rank < floor) {
+            let rank = R::read(first, doc, score);
+            if floor.as_ref().is_some_and(|floor| rank < *floor) {
                 return;
             }
             if self.after.as_ref().is_some_and(|after| rank > after[0]) {
                 return;
             }
-            let others: Box<[i128]> = rest.iter().map(|lane| lane.rank(doc, score)).collect();
-            if self.after.as_ref().is_some_and(|after| (rank, &others[..]) >= (after[0], &after[1..])) {
+            let others: Box<[R]> = rest.iter().map(|lane| R::read(lane, doc, score)).collect();
+            if self.after.as_ref().is_some_and(|after| (&rank, &others[..]) >= (&after[0], &after[1..])) {
                 return;
             }
             let group = match &self.group {
@@ -876,7 +1040,9 @@ impl Segment<'_> {
                 None => None,
             };
             best.add(Entry { first: rank, rest: others, doc, score, group }, k);
-            floor = floor.max(best.floor(k));
+            if let Some(worst) = best.floor(k).filter(|worst| floor.as_ref() < Some(worst)) {
+                floor = Some(worst.clone());
+            }
         };
         if scored {
             weight.for_each(self.reader, &mut visit).map_err(err)?;
@@ -885,6 +1051,7 @@ impl Segment<'_> {
                 .for_each_no_score(self.reader, &mut |docs| docs.iter().for_each(|doc| visit(*doc, 0.0)))
                 .map_err(err)?;
         }
+        self.lanes.iter().for_each(Lane::rest);
         if let Some(doc) = several {
             let reason = format!("failed to extract doc:{doc}, the grouping field must be single valued");
             return Err(Problem::bad("illegal_state_exception", reason).into());
@@ -895,9 +1062,9 @@ impl Segment<'_> {
         Ok(Scanned { hits, matched, max_score })
     }
 
-    fn candidate(&self, entry: Entry, scored: bool) -> Result<Candidate> {
-        let ranks = std::iter::once(entry.first).chain(entry.rest.iter().copied());
-        let keys = self.lanes.iter().zip(ranks).map(|(lane, rank)| lane.value_of(rank));
+    fn candidate(&self, entry: Entry<R>, scored: bool) -> Result<Candidate> {
+        let ranks = std::iter::once(&entry.first).chain(&entry.rest);
+        let keys = self.lanes.iter().zip(ranks).map(|(lane, rank)| rank.value(lane));
         let group = match (&self.group, entry.group) {
             (Some(lane), Some(ascending)) => Some(lane.value_of(lane.direct(ascending))?),
             (Some(_), None) => Some(SortValue::Missing),
@@ -931,7 +1098,7 @@ impl Lane {
     }
 }
 
-fn by_any(
+fn by_any<R: Rank>(
     split: &SplitStats,
     query: &dyn Query,
     wanted: &Wanted<'_>,
@@ -953,7 +1120,7 @@ fn by_any(
         place += u64::from(reader.max_doc());
         let after = match &ranking.after {
             Some(after) => {
-                let ranks = lanes.iter().zip(after).map(|(lane, value)| lane.rank_of(value));
+                let ranks = lanes.iter().zip(after).map(|(lane, value)| R::of(lane, value));
                 Some(ranks.collect::<Result<Vec<_>>>()?)
             }
             None => None,
@@ -961,7 +1128,8 @@ fn by_any(
         let (best, worst) = lanes[0].bounds();
         // Every document of the segment comes before what is wanted. Only the
         // best score might still be in it.
-        if !ranking.track_scores && after.as_ref().is_some_and(|after| worst > after[0]) {
+        let comes_before = |after: &Vec<R>| after[0].number().is_some_and(|after| worst > after);
+        if !ranking.track_scores && after.as_ref().is_some_and(comes_before) {
             skipped.push(reader);
             continue;
         }
@@ -971,7 +1139,8 @@ fn by_any(
     segments.sort_by_key(|segment| (Reverse(segment.best), segment.ord));
 
     // Ranks of text mean nothing outside their segment.
-    let comparable = !matches!(keys[0].by, By::Column(Held::Text | Held::Ip) | By::Nothing | By::Index(_));
+    let comparable = !matches!(keys[0].by, By::Column(Held::Text | Held::Ip) | By::Nothing | By::Index(_))
+        && !keys[0].is_worded();
     let wave = match segments.first() {
         Some(segment) if comparable && segment.best != i128::MAX => pool.current_num_threads().max(1),
         _ => segments.len().max(1),
@@ -979,16 +1148,18 @@ fn by_any(
     let mut hits: Vec<Candidate> = Vec::new();
     let mut matched = 0u64;
     let mut max_score = f32::NEG_INFINITY;
-    let mut floor: Option<i128> = None;
+    let mut floor: Option<R> = None;
     for chunk in segments.chunks(wave) {
+        let least = floor.as_ref().and_then(R::number);
         let (open, passed): (Vec<_>, Vec<_>) =
-            chunk.iter().partition(|segment| floor.is_none_or(|floor| segment.best >= floor));
+            chunk.iter().partition(|segment| least.is_none_or(|least| segment.best >= least));
         skipped.extend(passed.into_iter().map(|segment| segment.reader));
         let found = match open.as_slice() {
             [] => continue,
-            [only] => vec![only.scan(&*weight, scored, k, floor)?],
-            _ => pool.install(|| {
-                open.par_iter().map(|segment| segment.scan(&*weight, scored, k, floor)).collect::<Result<_>>()
+            [only] => vec![only.scan(&*weight, scored, k, floor.clone())?],
+            _ => turn::on_pool(|| {
+                let scan = |segment: &&Segment<'_, R>| segment.scan(&*weight, scored, k, floor.clone());
+                pool.install(|| open.par_iter().map(scan).collect::<Result<_>>())
             })?,
         };
         for found in found {
@@ -1006,7 +1177,7 @@ fn by_any(
                 true => SortValue::Score(last.score.unwrap_or(0.0)),
                 false => last.keys[0].clone(),
             };
-            floor = Some(open[0].lanes[0].rank_of(&value)?);
+            floor = Some(R::of(&open[0].lanes[0], &value)?);
         }
     }
     if ranking.keys.is_empty() {

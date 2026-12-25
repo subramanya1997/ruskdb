@@ -21,6 +21,7 @@ use super::options::{
 };
 use super::pattern::Rewrite;
 use super::positions::Wanted;
+use super::ranges::Relation;
 use super::regexp::{self, Flags};
 use super::{Building, QueryBuilder, dates};
 use crate::fuzzy::{MAX_EXPANSIONS, Reach, ScoredFuzzyQuery};
@@ -39,6 +40,8 @@ pub(super) fn scalar_term(field: Field, scalar: Scalar) -> Term {
         Scalar::Date(nanos) => Term::from_field_date(field, DateTime::from_timestamp_nanos(nanos)),
         Scalar::Ip(ip) => Term::from_field_ip_addr(field, ip),
         Scalar::Binary(bytes) => Term::from_field_bytes(field, &bytes),
+        // Ranges are looked up in their columns, see `ranges`.
+        Scalar::Range(span) => Term::from_field_i64(field, span.from as i64),
     }
 }
 
@@ -58,7 +61,7 @@ pub(super) fn is_network(value: &Value) -> bool {
 }
 
 /// The error for a value that a field of this type cannot have.
-fn cannot_have(name: &str, why: String) -> Error {
+pub(super) fn cannot_have(name: &str, why: String) -> Error {
     let cause = Problem::bad("illegal_argument_exception", why.clone());
     let problem = Problem::bad("query_shard_exception", format!("failed to create query: {why}"));
     super::options::on_shard(problem.because(cause).with("field", name))
@@ -189,6 +192,9 @@ impl Building<'_> {
         if let Some(part) = self.index.part(name) {
             return self.exact_part(name, part, &scalar_text(value)?);
         }
+        if let Some((field, ends)) = self.ends(name) {
+            return Ok(self.index.unweighed(self.spans_with(field, ends, value)?));
+        }
         if let (FieldType::Ip, Some(text)) = (field_type, value.as_str())
             && let Some((first, last)) = network(text)
         {
@@ -287,8 +293,12 @@ impl Building<'_> {
                 term.and_then(|term| term.value().as_str().map(str::to_string)).unwrap_or_default()
             };
             let (lower, upper) = (lower.map(word), upper.map(word));
-            matches!(field_type, FieldType::Text | FieldType::Keyword)
-                .then_some(Wanted::Between { field, lower, upper, most: usize::MAX })
+            matches!(field_type, FieldType::Text | FieldType::Keyword).then_some(Wanted::Between {
+                field,
+                lower,
+                upper,
+                most: usize::MAX,
+            })
         };
         let query = match (bound(lower, false)?, bound(upper, true)?) {
             (Some(Bound::Unbounded), Some(Bound::Unbounded)) => self.index.exists(name)?,
@@ -311,14 +321,10 @@ impl Building<'_> {
         };
         let options = Options::of("range", map);
         options.only(&["gte", "gt", "lte", "lt", "format", "time_zone", "relation"])?;
-        match options.text("relation")?.map(|text| text.to_ascii_lowercase()).as_deref() {
-            // A value that is one point lies within what it intersects.
-            None | Some("within" | "intersects") => {}
-            Some("contains" | "disjoint") => {
-                let given = options.text("relation")?.unwrap_or_default();
-                return Err(illegal(format!("[range] query does not support relation [{given}]")));
-            }
-            Some(other) => return Err(illegal(format!("{other} is not a valid relation"))),
+        // A value that is one point lies within what it intersects.
+        if Relation::parse(&options)? == Relation::Contains && self.ends(name).is_none() {
+            let given = options.text("relation")?.unwrap_or_default();
+            return Err(illegal(format!("[range] query does not support relation [{given}]")));
         }
         let query = self.lenient_field(name, || self.range_of(name, &options))?;
         self.finish(&options, query)
@@ -326,6 +332,9 @@ impl Building<'_> {
 
     pub(super) fn range_of(&self, name: &str, options: &Options<'_>) -> Result<Box<dyn Query>> {
         let (field, field_type) = self.index.field(name)?;
+        if let Some((field, ends)) = self.ends(name) {
+            return Ok(self.index.unweighed(self.spans(field, ends, options, Relation::parse(options)?)?));
+        }
         self.searchable(name, "range")?;
         self.whole_words(name, "range")?;
         let mapped = self.index.mapper.mapped(name);
@@ -429,6 +438,7 @@ impl Building<'_> {
         }
         self.searchable(name, "term")?;
         if self.index.part(name).is_some()
+            || self.ends(name).is_some()
             || !self.index.in_dictionary(name)?
             || values.iter().any(is_network)
         {

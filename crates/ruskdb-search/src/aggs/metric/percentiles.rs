@@ -78,25 +78,6 @@ impl Percentiles {
         }
         let ranks = kind == "percentile_ranks";
         let key = if ranks { "values" } else { "percents" };
-        let mut numbers = match options.get(key) {
-            None if ranks => return Err(late(options, format!("[values] must not be null: [{name}]"))),
-            None => PERCENTS.to_vec(),
-            Some(value @ Value::String(text)) => match text.parse() {
-                Ok(number) => vec![number],
-                Err(_) => return Err(options.failed(key, no_number(value))),
-            },
-            Some(Value::Number(number)) => vec![number.as_f64().unwrap_or_default()],
-            _ => options.numbers(key)?.unwrap_or_default(),
-        };
-        if numbers.is_empty() {
-            let what = if ranks { "an empty array" } else { "empty" };
-            return Err(late(options, format!("[{key}] must not be {what}: [{name}]")));
-        }
-        if let Some(wrong) = numbers.iter().find(|n| !ranks && !(0.0..=100.0).contains(*n)) {
-            return Err(late(options, format!("percent must be in [0,100], got [{wrong:?}]: [{name}]")));
-        }
-        numbers.sort_unstable_by(f64::total_cmp);
-        numbers.dedup();
         let digest = match options.object("tdigest")? {
             None => None,
             Some(inner) => {
@@ -123,6 +104,25 @@ impl Percentiles {
                 Some(Method::Hdr(digits))
             }
         };
+        let mut numbers = match options.get(key) {
+            None if ranks => return Err(late(options, format!("[values] must not be null: [{name}]"))),
+            None => PERCENTS.to_vec(),
+            Some(value @ Value::String(text)) => match text.parse() {
+                Ok(number) => vec![number],
+                Err(_) => return Err(options.failed(key, no_number(value))),
+            },
+            Some(Value::Number(number)) => vec![number.as_f64().unwrap_or_default()],
+            _ => options.numbers(key)?.unwrap_or_default(),
+        };
+        if numbers.is_empty() {
+            let what = if ranks { "an empty array" } else { "empty" };
+            return Err(late(options, format!("[{key}] must not be {what}: [{name}]")));
+        }
+        if let Some(wrong) = numbers.iter().find(|n| !ranks && !(0.0..=100.0).contains(*n)) {
+            return Err(late(options, format!("percent must be in [0,100], got [{wrong:?}]: [{name}]")));
+        }
+        numbers.sort_unstable_by(f64::total_cmp);
+        numbers.dedup();
         if digest.is_some() && hdr.is_some() {
             return Err(late(options, "Only one percentiles method should be declared.".into()));
         }

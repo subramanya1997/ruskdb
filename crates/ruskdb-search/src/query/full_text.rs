@@ -7,8 +7,8 @@ use ruskdb_common::{Error, FieldType, Part, Problem, Result};
 use serde_json::Value;
 use tantivy::Term;
 use tantivy::query::{
-    AllQuery, BooleanQuery, EmptyQuery, Occur,
-    PhrasePrefixQuery, PhraseQuery, Query, QueryParser,
+    AllQuery, BooleanQuery, EmptyQuery, Occur, PhrasePrefixQuery, PhraseQuery, Query, QueryParser,
+    QueryParserError,
 };
 use tantivy::schema::{Field, IndexRecordOption};
 
@@ -29,7 +29,7 @@ use super::steps::{Finder, side_by_side, steps, written_out};
 use super::telling::{BegunQuery, BestOf, Boosted};
 use super::term_level::{reach_options, union};
 use crate::fuzzy::{Reach, ScoredFuzzyQuery};
-use crate::limits::parse_query_string;
+use crate::limits::{fields_named, parse_query_string};
 use crate::phrase::PrunedPhraseQuery;
 use crate::term::CachedTermQuery;
 
@@ -341,9 +341,9 @@ impl Building<'_> {
             return Ok(query);
         }
         let mut all: Vec<(Occur, Box<dyn Query>)> = vec![(Occur::Must, query)];
-        all.extend(adjacent.into_iter().map(|phrase| {
-            (Occur::Should, Boosted::boxed(phrase, ADJACENT_WORDS_BOOST))
-        }));
+        all.extend(
+            adjacent.into_iter().map(|phrase| (Occur::Should, Boosted::boxed(phrase, ADJACENT_WORDS_BOOST))),
+        );
         Ok(Box::new(BooleanQuery::new(all)))
     }
 
@@ -742,15 +742,23 @@ impl Building<'_> {
             true => mapper.text_fields(),
             false => names.iter().filter_map(|name| Some(mapper.field(name)?.0)).collect(),
         };
-        if defaults.is_empty() {
-            return self.finish(&options, Box::new(EmptyQuery));
+        let parsed = parse_query_string(&text)?;
+        let mut named = names;
+        fields_named(&parsed, &mut named);
+        // The parser would only see the lower ends of ranges.
+        if let Some(name) = named.into_iter().find(|name| self.ends(name).is_some()) {
+            return Err(not_yet(format!("[query_string] on the range field [{name}]")));
         }
         let mut parser = QueryParser::new(mapper.schema().clone(), defaults, mapper.tokenizers().clone());
         if conjunction(&options, "default_operator")? {
             parser.set_conjunction_by_default();
         }
-        let query = parser.build_query_from_user_input_ast(parse_query_string(&text)?);
-        let query = query.map_err(|why| unfit(format!("Failed to parse query [{text}]: {why}")))?;
+        let query = match parser.build_query_from_user_input_ast(parsed) {
+            // There is nowhere to look for what names no field.
+            Err(QueryParserError::NoDefaultFieldDeclared) => Box::new(EmptyQuery),
+            Err(why) => return Err(unfit(format!("Failed to parse query [{text}]: {why}"))),
+            Ok(query) => query,
+        };
         self.finish(&options, query)
     }
 }

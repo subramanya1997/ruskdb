@@ -73,13 +73,7 @@ impl<'a> Seeker<'a> {
 /// Windows of `size` units over the marks of a text, at most so many. The
 /// marks are in order and do not overlap. While looking for more marks that
 /// fit into a window, a `margin` is left before the first.
-pub(super) fn windows(
-    text: &str,
-    marks: &[Mark],
-    size: usize,
-    margin: usize,
-    most: usize,
-) -> Vec<Fragment> {
+pub(super) fn windows(text: &str, marks: &[Mark], size: usize, margin: usize, most: usize) -> Vec<Fragment> {
     let mut out: Vec<Fragment> = Vec::new();
     // Where the last window ends.
     let mut floor = 0;

@@ -4,7 +4,9 @@
 //! index does. What they refer to is removed some time after it was
 //! replaced, unless the version is pinned. Pins are empty objects whose
 //! names say everything, so looking them up is one listing:
-//! `indexes/{index}/pins/{until}-{version}`.
+//! `indexes/{index}/pins/{until}-{version}-{holder}`. Each belongs to one
+//! holder, who removes it once it is not needed any more. One that nobody
+//! removes ends by itself.
 
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
@@ -16,21 +18,22 @@ use ruskdb_storage::ObjectInfo;
 use crate::{Manifest, Metastore, decode, index_folder, known_name, manifest_key, now_ms};
 
 /// Pins end at multiples of this, and longer ones at multiples of a larger
-/// step. Whoever needs the same version for about as long shares a pin.
+/// step, so that whoever holds on to something for longer all the time does
+/// not need a new one each time.
 const STEP_MS: u64 = 5 * 60 * 1000;
 
 /// Clocks of nodes may differ by this much.
 const SKEW_MS: u64 = 60 * 1000;
 
-/// Pins of an index at which no more searches may begin to need one. Each
-/// can keep a version's splits from being removed.
-const MAX_PINS: usize = 500;
+/// Earlier versions an index may be held at for searches that go on. Each
+/// can keep splits from being removed.
+const MAX_HELD: usize = 500;
 
 const SECRET: &str = "system/secret";
 
-/// When a pin ends that is needed from `now` to `until`. The time is
+/// When a pin should end that is needed from `now` to `until`. The time is
 /// extended by an eighth at most, or a step.
-fn end(now: u64, until: u64) -> u64 {
+pub fn end_of_pin(now: u64, until: u64) -> u64 {
     let eighths = until.saturating_sub(now) / 8 / STEP_MS;
     let step = STEP_MS << eighths.max(1).ilog2();
     until.div_ceil(step).saturating_mul(step)
@@ -40,10 +43,39 @@ fn prefix(index: &str) -> String {
     format!("indexes/{}/pins", index_folder(index))
 }
 
-/// The end and the version a pin's name says.
-fn read_name(path: &str) -> Option<(u64, u64)> {
-    let (until, version) = path.rsplit('/').next()?.split_once('-')?;
-    Some((until.parse().ok()?, version.parse().ok()?))
+/// What keeps a version of an index from being removed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Pin<'a> {
+    pub version: u64,
+    /// In milliseconds since the epoch.
+    pub until: u64,
+    /// Tells it from the pins of others: letters and digits.
+    pub holder: &'a str,
+}
+
+impl Pin<'_> {
+    fn path(&self, index: &str) -> String {
+        format!("{}/{:020}-{:020}-{}", prefix(index), self.until, self.version, self.holder)
+    }
+}
+
+/// A pin that was found.
+struct Found {
+    path: String,
+    until: u64,
+    version: u64,
+}
+
+impl Found {
+    fn read(object: ObjectInfo) -> Option<Self> {
+        let mut parts = object.path.rsplit('/').next()?.splitn(3, '-');
+        let (until, version) = (parts.next()?.parse().ok()?, parts.next()?.parse().ok()?);
+        Some(Self { path: object.path, until, version })
+    }
+
+    fn has_ended(&self) -> bool {
+        self.until.saturating_add(SKEW_MS) < now_ms()
+    }
 }
 
 impl Metastore {
@@ -65,53 +97,62 @@ impl Metastore {
         Ok(Some(manifest))
     }
 
-    /// Keeps everything that a version of an index refers to until then at
-    /// least, in milliseconds since the epoch. Returns how long exactly.
+    /// Keeps everything that a version of an index refers to until the pin
+    /// ends at least.
     ///
     /// Whoever collects garbage at that moment may not have seen the pin.
     /// So whoever reads a version has to pin it before what it refers to can
     /// be old enough to go.
-    pub async fn pin(&self, index: &str, version: u64, until_ms: u64) -> Result<u64> {
+    pub async fn pin(&self, index: &str, pin: &Pin<'_>) -> Result<()> {
         known_name(index)?;
-        let until = end(now_ms(), until_ms);
-        self.storage.put(&format!("{}/{until:020}-{version:020}", prefix(index)), Bytes::new()).await?;
-        Ok(until)
+        self.storage.put(&pin.path(index), Bytes::new()).await
     }
 
-    /// The same for something that begins, which is refused if the index has
-    /// too many pins already. Those are counted without holding others off,
-    /// so there can be a few more.
-    pub async fn pin_first(&self, index: &str, version: u64, until_ms: u64) -> Result<u64> {
-        known_name(index)?;
-        let mut live = 0;
-        for (path, until, pinned) in self.pins(index).await? {
-            if pinned == version && until >= until_ms {
-                return Ok(until);
-            }
-            match until.saturating_add(SKEW_MS) >= now_ms() {
-                true => live += 1,
-                false => self.storage.delete(&path).await?,
-            }
+    /// The same for something that begins, which is refused if the index is
+    /// held at too many versions already. Those are counted without holding
+    /// others off, so there can be a few more.
+    pub async fn pin_first(&self, index: &str, pin: &Pin<'_>) -> Result<()> {
+        // At once, as each takes a round trip.
+        let ((), found) = tokio::try_join!(self.pin(index, pin), self.pins(index))?;
+        let (ended, live): (Vec<Found>, Vec<Found>) = found.into_iter().partition(Found::has_ended);
+        self.remove(ended).await?;
+        let mut held: BTreeSet<u64> = live.iter().map(|pin| pin.version).collect();
+        held.remove(&pin.version);
+        if held.len() < MAX_HELD {
+            return Ok(());
         }
-        if live >= MAX_PINS {
-            let reason = format!(
-                "index [{index}] is held at {live} earlier versions by scrolls and points in time, and may be at \
-                 {MAX_PINS}: close some, or wait until they end"
-            );
-            return Err(Problem::new(429, "too_many_scroll_contexts_exception", reason).into());
-        }
-        self.pin(index, version, until_ms).await
+        self.unpin(index, pin).await?;
+        let reason = format!(
+            "index [{index}] is held at {} earlier versions by scrolls and points in time, and may be at \
+             {MAX_HELD}: close some, or wait until they end",
+            held.len()
+        );
+        Err(Problem::new(429, "too_many_scroll_contexts_exception", reason).into())
     }
 
-    /// The pins of an index: where they are, when they end and for which
-    /// version they are.
-    async fn pins(&self, index: &str) -> Result<Vec<(String, u64, u64)>> {
+    /// Removes a pin, if it is there.
+    pub async fn unpin(&self, index: &str, pin: &Pin<'_>) -> Result<()> {
+        known_name(index)?;
+        self.storage.delete(&pin.path(index)).await
+    }
+
+    async fn pins(&self, index: &str) -> Result<Vec<Found>> {
         let objects = self.storage.list(&prefix(index), None).await?;
-        let named = |object: ObjectInfo| {
-            let (until, version) = read_name(&object.path)?;
-            Some((object.path, until, version))
-        };
-        Ok(objects.into_iter().filter_map(named).collect())
+        Ok(objects.into_iter().filter_map(Found::read).collect())
+    }
+
+    async fn remove(&self, pins: Vec<Found>) -> Result<()> {
+        match pins.is_empty() {
+            true => Ok(()),
+            false => self.storage.delete_all(pins.into_iter().map(|pin| pin.path).collect()).await,
+        }
+    }
+
+    /// Removes the pins of an index that have ended.
+    pub async fn remove_ended_pins(&self, index: &str) -> Result<()> {
+        let mut pins = self.pins(index).await?;
+        pins.retain(Found::has_ended);
+        self.remove(pins).await
     }
 
     /// Something that all nodes of the cluster know and nobody else, for
@@ -138,15 +179,9 @@ impl Metastore {
     /// The ids of the splits and lists that pins keep. Removes pins that
     /// have ended.
     pub async fn pinned(&self, index: &str, uuid: &str) -> Result<HashSet<String>> {
-        let now = now_ms();
-        let mut versions = BTreeSet::new();
-        let mut ended = Vec::new();
-        for (path, until, version) in self.pins(index).await? {
-            match until.saturating_add(SKEW_MS) >= now {
-                true => _ = versions.insert(version),
-                false => ended.push(path),
-            }
-        }
+        let (ended, live): (Vec<Found>, Vec<Found>) =
+            self.pins(index).await?.into_iter().partition(Found::has_ended);
+        let versions: BTreeSet<u64> = live.iter().map(|pin| pin.version).collect();
         let mut kept = HashSet::new();
         for version in versions {
             // Of an index that had the name before, if there is none.
@@ -156,9 +191,7 @@ impl Metastore {
                 kept.extend(split.lists().cloned());
             }
         }
-        if !ended.is_empty() {
-            self.storage.delete_all(ended).await?;
-        }
+        self.remove(ended).await?;
         Ok(kept)
     }
 }
@@ -172,17 +205,22 @@ mod tests {
 
     #[test]
     fn names_of_pins() {
-        let path = format!("indexes/a/pins/{:020}-{:020}", 600_000, 7);
-        assert_eq!(read_name(&path), Some((600_000, 7)));
-        assert_eq!(read_name("indexes/a/pins/other"), None);
+        let read = |path: String| {
+            Found::read(ObjectInfo { path, size: 0 }).map(|found| (found.until, found.version))
+        };
+        let pin = Pin { version: 7, until: 600_000, holder: "0a" };
+        assert_eq!(pin.path("a"), format!("indexes/a/pins/{:020}-{:020}-0a", 600_000, 7));
+        assert_eq!(read(pin.path("a")), Some((600_000, 7)));
+        assert_eq!(read("indexes/a/pins/other".into()), None);
     }
 
     #[test]
-    fn long_pins_are_shared_more_widely() {
+    fn what_is_held_for_longer_all_the_time_needs_few_pins() {
         let (minute, now) = (60_000, 1_700_000_000_000);
         for (minutes, step) in [(0, 5), (1, 5), (79, 5), (80, 10), (24 * 60, 160)] {
-            let ends: BTreeSet<u64> =
-                (0..minutes + 1).map(|n| end(now + n * minute, now + (n + minutes) * minute)).collect();
+            let ends: BTreeSet<u64> = (0..minutes + 1)
+                .map(|n| end_of_pin(now + n * minute, now + (n + minutes) * minute))
+                .collect();
             assert!(ends.iter().all(|end| end % (step * minute) == 0), "{minutes}");
             assert!(ends.first().unwrap() - (now + minutes * minute) < step * minute, "{minutes}");
             // One search that is kept alive for as long again.
@@ -191,29 +229,50 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_index_has_a_limited_number_of_pins() {
+    async fn an_index_is_held_at_a_limited_number_of_versions() {
+        let metastore = Metastore::new(Storage::from_uri("memory://", StorageOptions::default()).unwrap());
+        let config = IndexConfig { name: "a".into(), ..IndexConfig::default() };
+        metastore.create_index(config).await.unwrap();
+        let until = now_ms() + 1000;
+        let pin = |version, holder| Pin { version, until, holder };
+        for version in 0..MAX_HELD as u64 {
+            metastore.pin("a", &pin(version, "x")).await.unwrap();
+        }
+        let refused = metastore.pin_first("a", &pin(1000, "y")).await.unwrap_err();
+        assert!(matches!(refused, Error::Problem(problem) if problem.status == 429));
+        assert_eq!(metastore.pins("a").await.unwrap().len(), MAX_HELD);
+        // Any number may hold on to one of them, and what goes on may too.
+        for holder in ["y", "z"] {
+            metastore.pin_first("a", &pin(7, holder)).await.unwrap();
+        }
+        metastore.pin("a", &pin(1000, "y")).await.unwrap();
+        assert_eq!(metastore.pins("a").await.unwrap().len(), MAX_HELD + 3);
+        // Whoever lets go makes room.
+        metastore.unpin("a", &pin(1000, "y")).await.unwrap();
+        metastore.unpin("a", &pin(3, "x")).await.unwrap();
+        metastore.pin_first("a", &pin(1001, "y")).await.unwrap();
+        // The others are still held by somebody.
+        metastore.unpin("a", &pin(7, "x")).await.unwrap();
+        assert!(metastore.pin_first("a", &pin(1002, "y")).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn pins_that_have_ended_count_no_more() {
         let metastore = Metastore::new(Storage::from_uri("memory://", StorageOptions::default()).unwrap());
         let config = IndexConfig { name: "a".into(), ..IndexConfig::default() };
         metastore.create_index(config).await.unwrap();
         let now = now_ms();
-        for version in 0..MAX_PINS as u64 {
-            metastore.pin("a", version, now + 1000).await.unwrap();
-        }
-        let refused = metastore.pin_first("a", 1000, now + 1000).await.unwrap_err();
-        assert!(matches!(refused, Error::Problem(problem) if problem.status == 429));
-        // A version that is pinned needs no other, and what goes on may.
-        assert_eq!(metastore.pin_first("a", 7, now + 1000).await, metastore.pin("a", 7, now + 1000).await);
-        metastore.pin("a", 1000, now + 1000).await.unwrap();
-        // Pins that have ended count no more, and go.
-        let folder = prefix("a");
-        for (path, ..) in metastore.pins("a").await.unwrap() {
-            metastore.storage.delete(&path).await.unwrap();
-        }
-        for version in 0..MAX_PINS {
-            let ended = format!("{folder}/{:020}-{version:020}", now - 10 * STEP_MS);
-            metastore.storage.put(&ended, Bytes::new()).await.unwrap();
-        }
-        metastore.pin_first("a", 1000, now + 1000).await.unwrap();
+        let end_some = || async {
+            for version in 0..MAX_HELD as u64 {
+                let ended = Pin { version, until: now - 10 * STEP_MS, holder: "x" };
+                metastore.pin("a", &ended).await.unwrap();
+            }
+        };
+        end_some().await;
+        metastore.pin_first("a", &Pin { version: 1000, until: now + 1000, holder: "y" }).await.unwrap();
+        assert_eq!(metastore.pins("a").await.unwrap().len(), 1);
+        end_some().await;
+        metastore.remove_ended_pins("a").await.unwrap();
         assert_eq!(metastore.pins("a").await.unwrap().len(), 1);
     }
 

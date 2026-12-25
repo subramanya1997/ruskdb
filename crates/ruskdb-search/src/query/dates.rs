@@ -6,7 +6,7 @@ use std::ops::Bound;
 
 use ruskdb_common::{Error, Kind, Problem, Result};
 use ruskdb_dates::{DateFormat, Locale, TimeZone};
-use ruskdb_split::MappedField;
+use ruskdb_split::{End, MappedField};
 use serde_json::{Map, Value};
 
 use super::options::{Options, illegal, on_shard, scalar_text, token, unreadable};
@@ -58,15 +58,8 @@ impl Reader<'_> {
     }
 }
 
-/// The moments from the first to the last one that a range contains, in
-/// nanoseconds. Neither end is left out, so that both can be compared with
-/// what a column holds.
-pub(crate) fn range(
-    field: &MappedField,
-    options: &Options<'_>,
-    now: i128,
-    old: bool,
-) -> Result<(Bound<i64>, Bound<i64>)> {
+/// The ends of a range as they are given, in nanoseconds.
+fn given(field: &MappedField, options: &Options<'_>, now: i128, old: bool) -> Result<(End, End)> {
     let given = match options.text("format")? {
         Some(pattern) => {
             let format = DateFormat::parse_pattern(&pattern).map_err(|why| illegal(why.to_string()))?;
@@ -82,24 +75,45 @@ pub(crate) fn range(
         None => None,
     };
     let reader = Reader { field, given, zone, now, old };
-    let step = step(field);
     let lower = match (options.get("gte"), options.get("gt")) {
-        (Some(from), _) => Some(reader.read(from, false)?),
-        (None, Some(after)) => Some(reader.read(after, true)?.div_euclid(step) * step + step),
+        (Some(from), _) => Some((reader.read(from, false)?, true)),
+        (None, Some(after)) => Some((reader.read(after, true)?, false)),
         (None, None) => None,
     };
     let upper = match (options.get("lte"), options.get("lt")) {
-        (Some(to), _) => Some(reader.read(to, true)?),
-        (None, Some(before)) => Some(reader.read(before, false)?.div_euclid(step) * step - step),
+        (Some(to), _) => Some((reader.read(to, true)?, true)),
+        (None, Some(before)) => Some((reader.read(before, false)?, false)),
         (None, None) => None,
     };
+    Ok((lower, upper))
+}
+
+/// The same in milliseconds, for a field whose values are ranges of dates.
+pub(crate) fn ends(field: &MappedField, options: &Options<'_>, now: i128) -> Result<(End, End)> {
+    let millis = |end: End| end.map(|(nanos, included)| (nanos.div_euclid(1_000_000), included));
+    given(field, options, now, false).map(|(lower, upper)| (millis(lower), millis(upper)))
+}
+
+/// The moments from the first to the last one that a range contains, in
+/// nanoseconds. Neither end is left out, so that both can be compared with
+/// what a column holds.
+pub(crate) fn range(
+    field: &MappedField,
+    options: &Options<'_>,
+    now: i128,
+    old: bool,
+) -> Result<(Bound<i64>, Bound<i64>)> {
+    let (lower, upper) = given(field, options, now, old)?;
+    let step = step(field);
     // Beyond what a column can hold there is nothing to tell apart.
     let held = |nanos: i128| nanos.clamp(i64::MIN.into(), i64::MAX.into()) as i64;
     // What a field cuts off its values must not keep a bound from them.
-    let whole = |nanos: i128| nanos.div_euclid(step) * step;
+    let whole = |(nanos, included): (i128, bool), next: i128| {
+        Bound::Included(held(nanos.div_euclid(step) * step + if included { 0 } else { next }))
+    };
     Ok((
-        lower.map_or(Bound::Unbounded, |nanos| Bound::Included(held(whole(nanos)))),
-        upper.map_or(Bound::Unbounded, |nanos| Bound::Included(held(whole(nanos)))),
+        lower.map_or(Bound::Unbounded, |end| whole(end, step)),
+        upper.map_or(Bound::Unbounded, |end| whole(end, -step)),
     ))
 }
 

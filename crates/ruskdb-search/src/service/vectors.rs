@@ -22,7 +22,6 @@ use crate::fetch::Document;
 use crate::leaf::{err, for_all};
 use crate::response::single;
 
-
 /// Postings read to count how often the words of a document occur.
 const MOST_POSTINGS: u64 = 100_000_000;
 
@@ -136,7 +135,7 @@ fn of_segment(segment: &SegmentReader, field: Field, counted: bool) -> Result<Of
 /// Whether the documents of an index still have a field.
 fn is_kept(kept: &KeptSource, path: &str) -> bool {
     match kept {
-        KeptSource::Whole => true,
+        KeptSource::Whole | KeptSource::Synthetic => true,
         KeptSource::Nothing => false,
         KeptSource::Part(filter) => {
             let alone = path.rsplit('.').fold(Value::from(0), |inner, name| json!({ name: inner }));
@@ -323,7 +322,7 @@ impl Statistics {
         for (at, vector) in vectors.iter().enumerate() {
             if !schema.get_field_entry(vector.field).has_fieldnorms() {
                 let query = json!({ "exists": { "field": vector.name } });
-                exists.push((at, ctx.builder.build_at(&query, 0)?.query));
+                exists.push((at, ctx.builder.build(&query)?));
             }
         }
         let wanted: Vec<(Field, bool, Vec<String>)> = vectors

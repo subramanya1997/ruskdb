@@ -420,7 +420,9 @@ mod tests {
         assert!(is_near("ab", "ba", 1, true) && !is_near("ab", "ba", 1, false));
         assert!(is_near("ab", "ba", 2, false));
         let long = "x".repeat(1_000_000);
-        assert!(is_near(&long, &format!("{long}y"), 2, true) && !is_near(&long, &long.replace('x', "y"), 2, true));
+        assert!(
+            is_near(&long, &format!("{long}y"), 2, true) && !is_near(&long, &long.replace('x', "y"), 2, true)
+        );
     }
 
     #[test]

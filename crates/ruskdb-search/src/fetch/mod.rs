@@ -7,6 +7,7 @@ mod fields;
 use std::sync::Arc;
 
 use ruskdb_common::{Error, KeptSource, Problem, Result};
+use ruskdb_script::Context;
 use ruskdb_split::{DocNumbers, SplitNumbers, read_error};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
@@ -18,20 +19,32 @@ use crate::describe::with_names;
 use crate::highlight::{Highlighter, Place};
 use crate::leaf::{SplitStats, err};
 use crate::profile::{Clock, Step};
+use crate::query::Occasion;
 use crate::query::sought::Holds;
 use crate::request::{SearchRequest, SourceFilter, StoredFields};
 use crate::rescore::{self, Scoring};
 use crate::response::{About, Hit, single};
+use crate::scripts::{Ready, only_about};
 use crate::service::QueryContext;
 use crate::top::Candidate;
 
 use columns::ColumnAsked;
-pub(crate) use columns::{Opened, SystemColumns};
+pub(crate) use columns::{Opened, SystemColumns, Values};
 pub(crate) use document::{Document, Held};
+pub(crate) use fields::stored_values;
 use fields::{FieldPlan, StoredPlan};
 
 /// Fields that may be read from columns, unless the index says otherwise.
 const MAX_COLUMNS: u64 = 100;
+/// The same for those that scripts make.
+const MAX_SCRIPTS: u64 = 32;
+
+/// A field made by a script.
+struct Scripted {
+    name: String,
+    script: Ready,
+    ignore_failure: bool,
+}
 
 /// What to load of each hit from one index.
 pub(crate) struct Fetcher {
@@ -42,7 +55,10 @@ pub(crate) struct Fetcher {
     filter: Option<SourceFilter>,
     fields: FieldPlan,
     stored: StoredPlan,
+    /// Whether to give sources the form of synthetic ones.
+    reshapes: bool,
     columns: Vec<ColumnAsked>,
+    scripts: Vec<Scripted>,
     version: bool,
     seq_no: bool,
     about: bool,
@@ -56,14 +72,14 @@ pub(crate) struct Fetcher {
 
 impl Fetcher {
     /// `explain` is what scores are made of, if that is to be told, and
-    /// `named` are the clauses to report on. `now` is when the search began.
+    /// `named` are the clauses to report on.
     pub fn new(
         ctx: &Arc<QueryContext>,
         index: &str,
         request: &SearchRequest,
         explain: Option<Scoring>,
         mut named: Vec<(String, Box<dyn Query>)>,
-        now: i128,
+        occasion: &Occasion,
     ) -> Result<Self> {
         let limit = ctx.number_setting("max_docvalue_fields_search", MAX_COLUMNS);
         let wanted: usize = request.docvalue_fields.iter().map(|asked| ColumnAsked::count(asked, ctx)).sum();
@@ -78,6 +94,21 @@ impl Fetcher {
             )
             .into());
         }
+        let limit = ctx.number_setting("max_script_fields", MAX_SCRIPTS);
+        if request.script_fields.len() as u64 > limit {
+            return Err(Error::invalid(format!(
+                "Trying to retrieve too many script_fields. Must be less than or equal to: [{limit}] but was [{}]. \
+                 This limit can be set by changing the [index.max_script_fields] index level setting.",
+                request.script_fields.len()
+            )));
+        }
+        // Where no hit is shown, nobody looks at them.
+        let shown = request.script_fields.iter().filter(|_| request.size > 0);
+        let scripts = shown.map(|field| {
+            let script = Ready::new(field.script.clone(), Context::Field, ctx.builder.fields(), occasion)?;
+            Ok(Scripted { name: field.name.clone(), script, ignore_failure: field.ignore_failure })
+        });
+        let scripts = scripts.collect::<Result<_>>()?;
         let mut columns: Vec<ColumnAsked> = Vec::new();
         for asked in &request.docvalue_fields {
             columns.extend(ColumnAsked::resolve(asked, ctx, index)?);
@@ -95,12 +126,16 @@ impl Fetcher {
         Ok(Self {
             ctx: ctx.clone(),
             index: index.to_string(),
-            with_id: request.stored_fields != Some(StoredFields::None),
+            // Elasticsearch has it at hand once it runs a script.
+            with_id: request.stored_fields != Some(StoredFields::None) || !request.script_fields.is_empty(),
             with_source: request.returns_source(),
             filter: request.source_filter.clone(),
             fields: FieldPlan::resolve(&request.fields, ctx)?,
             stored: StoredPlan::resolve(request.stored_fields.as_ref(), ctx)?,
+            reshapes: request.force_synthetic_source
+                && *builder.mapper().kept_source() != KeptSource::Synthetic,
             columns,
+            scripts,
             version: request.version,
             seq_no: request.seq_no_primary_term,
             about: request.about,
@@ -108,7 +143,7 @@ impl Fetcher {
             named,
             named_scores: request.named_scores,
             highlighter: match &request.highlight {
-                Some(spec) => Some(Highlighter::new(ctx, spec, request.query.as_ref(), now)?),
+                Some(spec) => Some(Highlighter::new(ctx, spec, request.query.as_ref(), occasion)?),
                 None => None,
             },
             clock: request.profile.then(Clock::default),
@@ -141,7 +176,11 @@ impl Fetcher {
         candidate: &Candidate,
         opened: &mut Opened,
     ) -> Result<Hit> {
-        self.timed(Step::Whole, || self.read(split, numbers, candidate, opened))
+        self.timed(Step::Whole, || {
+            let mut hit = self.read(split, numbers, candidate, opened)?;
+            self.run_scripts(split, candidate, opened, &mut hit);
+            Ok(hit)
+        })
     }
 
     fn read(
@@ -218,6 +257,22 @@ impl Fetcher {
         })
     }
 
+    /// Fields of scripts give way to others of the same name.
+    fn run_scripts(&self, split: &SplitStats, candidate: &Candidate, opened: &mut Opened, hit: &mut Hit) {
+        let DocAddress { segment_ord, doc_id: doc } = candidate.doc;
+        let segment = split.searcher().segment_reader(segment_ord);
+        for Scripted { name, script, ignore_failure } in &self.scripts {
+            let run = opened.run(script, segment);
+            let values = match ignore_failure {
+                true => run.on(doc, |env| Ok(env.run_values().unwrap_or_default())),
+                false => run.on(doc, |env| env.run_values()),
+            };
+            // Where something went wrong the hit is not shown.
+            let Some(values) = values.filter(|values| !values.is_empty()) else { continue };
+            hit.fields.entry(name.clone()).or_insert_with(|| values.into());
+        }
+    }
+
     /// Whether the values of a field are shown for being stored.
     fn only_stored(&self, name: &str) -> bool {
         self.stored.shows(name) && !self.fields.shows(name)
@@ -233,14 +288,23 @@ impl Fetcher {
     /// them only moves forward, and is set up once for all of them.
     pub fn account(&self, split: &SplitStats, hits: &mut [(&Candidate, &mut Hit)]) -> Result<()> {
         let (clock, times) = (self.clock.as_ref(), hits.len());
-        Clock::time(clock, Step::Whole, times, || {
-            if !self.named.is_empty() {
-                Clock::time(clock, Step::Named, times, || self.name_clauses(split, hits))?;
-            }
-            match &self.explain {
-                Some(scoring) => Clock::time(clock, Step::Explain, times, || explain(scoring, split, hits)),
-                None => Ok(()),
-            }
+        let segments = split.searcher().segment_readers();
+        let docs: Vec<_> = hits
+            .iter()
+            .map(|(Candidate { doc, .. }, _)| (segments[doc.segment_ord as usize].segment_id(), doc.doc_id))
+            .collect();
+        only_about(docs.into_iter(), || {
+            Clock::time(clock, Step::Whole, times, || {
+                if !self.named.is_empty() {
+                    Clock::time(clock, Step::Named, times, || self.name_clauses(split, hits))?;
+                }
+                match &self.explain {
+                    Some(scoring) => {
+                        Clock::time(clock, Step::Explain, times, || explain(scoring, split, hits))
+                    }
+                    None => Ok(()),
+                }
+            })
         })
     }
 
@@ -281,6 +345,14 @@ impl Fetcher {
         holds: &mut Holds<'_>,
         hit: &mut Hit,
     ) -> Result<()> {
+        let reshaped = match raw.filter(|_| self.reshapes) {
+            Some(raw) => {
+                let document = serde_json::from_str(raw).map_err(Error::internal)?;
+                Some(self.ctx.builder.mapper().synthetic(raw, &document).to_string())
+            }
+            None => None,
+        };
+        let raw = reshaped.as_deref().or(raw);
         if let (true, None, Some(raw)) = (self.with_source, &self.filter, raw) {
             hit.source = Some(RawValue::from_string(raw.to_string()).map_err(Error::internal)?);
         }

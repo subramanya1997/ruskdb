@@ -159,11 +159,10 @@ mod tests {
 
     /// Marks every `x` and shows the passages.
     fn cut(text: &str, how: Cut) -> Vec<String> {
-        let marks: Vec<Mark> = text
-            .match_indices('x')
-            .map(|(start, _)| Mark { start, end: start + 1, key: 0 })
-            .collect();
-        let shown = |passage: &Fragment| format!("{}:{}", &text[passage.start..passage.end], passage.marks.len());
+        let marks: Vec<Mark> =
+            text.match_indices('x').map(|(start, _)| Mark { start, end: start + 1, key: 0 }).collect();
+        let shown =
+            |passage: &Fragment| format!("{}:{}", &text[passage.start..passage.end], passage.marks.len());
         passages(text, &marks, how).iter().map(shown).collect()
     }
 

@@ -181,10 +181,7 @@ impl<'a> Compiler<'a> {
         let mut b = self.expr_as(other, wanted, how)?;
         let ty = match wanted {
             Some(ty) => ty,
-            // A literal null takes the type of the other branch.
-            None if then_none && b.ty.is_reference() => b.ty,
-            None if other_none && a.ty.is_reference() => a.ty,
-            None if then_none || other_none => ty::DEF,
+            None if (then_none || other_none) && !a.ty.is_def() && !b.ty.is_def() => ty::OBJECT,
             None => common(a.ty, b.ty),
         };
         if then_none && ty.is_reference() {

@@ -91,9 +91,9 @@ mod tests {
             _ => None,
         };
         let words = words(text);
-        let marks = words.iter().filter_map(|word| {
-            Some(Mark { start: word.start, end: word.end, key: marked(word)? })
-        });
+        let marks = words
+            .iter()
+            .filter_map(|word| Some(Mark { start: word.start, end: word.end, key: marked(word)? }));
         let (found, count) = fragments(text, &words, &marks.collect::<Vec<_>>(), &[1.0, 3.0], size, simple);
         let shown = |(number, one): (usize, Fragment)| (number, &text[one.start..one.end], one.score);
         (found.into_iter().map(shown).collect(), count)

@@ -1,8 +1,11 @@
 //! The `sort` section and `search_after`.
 
 use ruskdb_common::{Error, Problem, Result};
+use ruskdb_script::Asked;
 use serde_json::{Map, Value};
 
+use super::SearchRequest;
+use super::options::script;
 use super::parse::{parsing, token, unknown_key, x_content};
 
 /// Keys one search may sort by.
@@ -37,6 +40,21 @@ pub enum NumericType {
     DateNanos,
 }
 
+/// What the result of a script is sorted as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScriptKind {
+    Number,
+    Text,
+    /// Software versions: 1.9 comes before 1.10.
+    Version,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SortScript {
+    pub kind: ScriptKind,
+    pub script: Asked,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SortKey {
     /// A field, `_score`, or `_doc` and `_shard_doc` for the order in which
@@ -50,6 +68,8 @@ pub struct SortKey {
     pub numeric_type: Option<NumericType>,
     /// How dates are written.
     pub format: Option<String>,
+    /// Makes the values, instead of a field.
+    pub script: Option<SortScript>,
 }
 
 impl SortKey {
@@ -62,6 +82,7 @@ impl SortKey {
             unmapped_type: None,
             numeric_type: None,
             format: None,
+            script: None,
         }
     }
 
@@ -75,7 +96,10 @@ impl SortKey {
     }
 
     fn from_json(field: &str, spec: &Value) -> Result<Self> {
-        if matches!(field, "_script" | "_geo_distance" | "_geoDistance") {
+        if let ("_script", Value::Object(options)) = (field, spec) {
+            return Self::by_script(options);
+        }
+        if matches!(field, "_geo_distance" | "_geoDistance") {
             return Err(Error::invalid(format!("sorting by [{field}] is not supported yet")));
         }
         let mut key = Self::plain(field);
@@ -84,6 +108,66 @@ impl SortKey {
             Value::Object(options) => key.read(options)?,
             other => return Err(unknown_key(field, other)),
         }
+        Ok(key)
+    }
+
+    fn by_script(options: &Map<String, Value>) -> Result<Self> {
+        let failed = |option: &str, why: Problem| -> Error {
+            let reason = format!("[_script] failed to parse field [{option}]");
+            Problem::bad("x_content_parse_exception", reason).because(why).into()
+        };
+        let mut key = Self::plain("_script");
+        let (mut kind, mut asked) = (None, None);
+        for (option, value) in options {
+            let text = || {
+                value.as_str().ok_or_else(|| {
+                    let found = token(value);
+                    x_content(format!("[_script] {option} doesn't support values of type: {found}"))
+                })
+            };
+            let bad = |reason: String| failed(option, Problem::bad("illegal_argument_exception", reason));
+            match option.as_str() {
+                "type" => {
+                    kind = Some(match text()?.to_ascii_lowercase().as_str() {
+                        "number" => ScriptKind::Number,
+                        "string" => ScriptKind::Text,
+                        "version" => ScriptKind::Version,
+                        _ => return Err(bad(format!("Unknown ScriptSortType [{}]", text()?))),
+                    });
+                }
+                "script" => asked = Some(script(value)?),
+                "order" => {
+                    let order = text()?;
+                    key.descending = descending(order).map_err(|_| {
+                        let name = order.to_ascii_uppercase();
+                        bad(format!("No enum constant org.elasticsearch.search.sort.SortOrder.{name}"))
+                    })?;
+                }
+                "mode" => key.mode = Some(mode(text()?).map_err(|why| failed(option, why))?),
+                "nested" => {
+                    return Err(Error::invalid(format!("[{option}] in a sort is not supported yet")));
+                }
+                _ => return Err(x_content(format!("[_script] unknown field [{option}]"))),
+            }
+        }
+        let required = |option: &str| Error::invalid(format!("Required [{option}]"));
+        let (kind, asked) = match (kind, asked) {
+            (Some(kind), Some(asked)) => (kind, asked),
+            (None, Some(_)) => return Err(required("type")),
+            (Some(_), None) => return Err(required("script")),
+            (None, None) => return Err(required("script, type")),
+        };
+        if let Some(mode @ (Mode::Sum | Mode::Avg | Mode::Median)) = key.mode
+            && kind != ScriptKind::Number
+        {
+            let (kind, mode) = (format!("{kind:?}").to_lowercase(), format!("{mode:?}").to_lowercase());
+            let kind = if kind == "text" { "string" } else { &kind };
+            let reason = format!("script sort of type [{kind}] doesn't support mode [{mode}]");
+            return Err(failed("mode", Problem::bad("illegal_argument_exception", reason)));
+        }
+        // There is one value, whichever is to count.
+        key.mode = None;
+        key.script = Some(SortScript { kind, script: asked });
         Ok(key)
     }
 
@@ -109,22 +193,10 @@ impl SortKey {
                     };
                 }
                 "mode" => {
-                    let mode = match text()?.to_ascii_lowercase().as_str() {
-                        "min" => Mode::Min,
-                        "max" => Mode::Max,
-                        "sum" => Mode::Sum,
-                        "avg" => Mode::Avg,
-                        "median" => Mode::Median,
-                        _ => {
-                            let cause = format!("Unknown SortMode [{}]", text()?);
-                            return Err(Problem::bad(
-                                "x_content_parse_exception",
-                                "[field_sort] failed to parse field [mode]",
-                            )
-                            .because(Problem::bad("illegal_argument_exception", cause))
-                            .into());
-                        }
-                    };
+                    let mode = mode(text()?).map_err(|why| {
+                        let reason = "[field_sort] failed to parse field [mode]";
+                        Problem::bad("x_content_parse_exception", reason).because(why)
+                    })?;
                     self.mode = Some(mode);
                 }
                 "unmapped_type" => self.unmapped_type = Some(text()?.to_string()),
@@ -153,6 +225,17 @@ impl SortKey {
     }
 }
 
+fn mode(text: &str) -> Result<Mode, Problem> {
+    Ok(match text.to_ascii_lowercase().as_str() {
+        "min" => Mode::Min,
+        "max" => Mode::Max,
+        "sum" => Mode::Sum,
+        "avg" => Mode::Avg,
+        "median" => Mode::Median,
+        _ => return Err(Problem::bad("illegal_argument_exception", format!("Unknown SortMode [{text}]"))),
+    })
+}
+
 fn descending(order: &str) -> Result<bool> {
     match order.to_ascii_lowercase().as_str() {
         "desc" => Ok(true),
@@ -161,18 +244,22 @@ fn descending(order: &str) -> Result<bool> {
     }
 }
 
-/// Sorting by relevance alone is what happens anyway.
-fn settle(keys: Vec<SortKey>) -> Result<Vec<SortKey>> {
-    if keys.len() > MAX_KEYS {
-        return Err(Error::invalid(format!("[sort] takes at most {MAX_KEYS} keys, got {}", keys.len())));
-    }
-    match keys.as_slice() {
-        [only] if only.is_score() && only.descending => Ok(Vec::new()),
-        _ => Ok(keys),
+fn limited(keys: Vec<SortKey>) -> Result<Vec<SortKey>> {
+    match keys.len() > MAX_KEYS {
+        true => Err(Error::invalid(format!("[sort] takes at most {MAX_KEYS} keys, got {}", keys.len()))),
+        false => Ok(keys),
     }
 }
 
-/// The keys to sort by; none sorts by relevance.
+impl SearchRequest {
+    /// Sorting by relevance alone is what happens anyway.
+    pub(super) fn sort_by(&mut self, keys: Vec<SortKey>) {
+        self.sorts_by_score = matches!(&keys[..], [only] if only.is_score() && only.descending);
+        self.sort = if self.sorts_by_score { Vec::new() } else { keys };
+    }
+}
+
+/// The keys to sort by.
 pub(crate) fn parse_sort(value: &Value) -> Result<Vec<SortKey>> {
     let mut keys = Vec::new();
     let mut add = |item: &Value| -> Result<()> {
@@ -197,7 +284,7 @@ pub(crate) fn parse_sort(value: &Value) -> Result<Vec<SortKey>> {
         Value::Null => return Err(unknown_key("sort", value)),
         single => add(single)?,
     }
-    settle(keys)
+    limited(keys)
 }
 
 /// `sort` in the URL: `field,other:desc`.
@@ -212,7 +299,7 @@ pub(crate) fn parse_sort_text(text: &str) -> Result<Vec<SortKey>> {
             },
             None => SortKey::plain(key),
         });
-    settle(keys.collect())
+    limited(keys.collect())
 }
 
 pub(crate) fn parse_search_after(value: &Value) -> Result<Vec<Value>> {
