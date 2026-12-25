@@ -240,6 +240,17 @@ async fn documents_count_by_their_nearest_object() {
                     let wanted = scores(&best(&all, k, |(id, ..)| id.clone()));
                     assert_scores(&api.found(index, &body).await, &wanted, &what("clause"));
 
+                    // The same objects count in aggregations, and to sort by.
+                    let own = json!({ "nested": { "path": path }, "aggs": { "near": { "filter": clause } } });
+                    let by = json!({ "nested": { "path": path, "filter": clause } });
+                    let sort = Value::Object([(format!("{path}.kind"), by)].into_iter().collect());
+                    let body = json!({ "size": 100, "sort": [sort], "aggs": { "own": own } });
+                    let answer = api.ok("POST", &format!("{index}/_search"), body).await;
+                    assert_eq!(answer["aggregations"]["own"]["near"]["doc_count"], wanted.len());
+                    let sorted = answer["hits"]["hits"].as_array().unwrap().iter();
+                    let near = sorted.filter(|hit| !hit["sort"][0].is_null()).count();
+                    assert_eq!(near, wanted.len(), "{}", what("sort"));
+
                     if deep {
                         let through = nested("a", &nested("a.b", &clause, "max"), "sum");
                         let body = json!({ "size": 100, "query": through });

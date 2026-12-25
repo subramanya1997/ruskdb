@@ -109,44 +109,69 @@ struct Filter {
     clauses: Clauses,
 }
 
+/// Builds what has queries in it, and has no use for the result.
+type Trial<'a> = dyn Fn(&Occasion) -> Result<(), Stop> + Sync + 'a;
+
 impl Hunt<'_> {
-    /// Finds out what clauses in these queries have to know, and returns what
-    /// they can be built with. There may be more such clauses in the filter
-    /// of each.
-    pub async fn known(&self, queries: &[&Value]) -> Result<Occasion, Stop> {
-        self.known_at(&Place::default(), queries).await
+    /// Finds out what clauses in these queries, and in those that a trial
+    /// builds, have to know, and returns what they can be built with. There
+    /// may be more such clauses in the filter of each.
+    pub async fn known(&self, queries: &[&Value], trial: Option<&Trial<'_>>) -> Result<Occasion, Stop> {
+        let mut known = self.findings(&Place::default(), queries).await?;
+        if let Some(trial) = trial {
+            let (listed, occasion) = self.listing();
+            trial(&occasion)?;
+            let needed = std::mem::take(&mut *listed.lock());
+            self.find_out(needed, &mut known).await?;
+        }
+        Ok(self.with(known))
     }
 
-    fn known_at<'a>(
+    fn with(&self, known: Findings) -> Occasion {
+        Occasion { nearest: Clauses::Known(Arc::new(known)), ..self.occasion.clone() }
+    }
+
+    /// One with which such clauses are only listed.
+    fn listing(&self) -> (Arc<Mutex<Needs>>, Occasion) {
+        let listed: Arc<Mutex<Needs>> = Arc::default();
+        let nearest = Clauses::Listed(Arc::clone(&listed));
+        (listed, Occasion { nearest, ..self.occasion.clone() })
+    }
+
+    fn findings<'a>(
         &'a self,
         place: &'a Place,
         queries: &'a [&'a Value],
-    ) -> BoxFuture<'a, Result<Occasion, Stop>> {
+    ) -> BoxFuture<'a, Result<Findings, Stop>> {
         async move {
             let mut known = Findings { size: self.size, ..Findings::default() };
             for dsl in queries.iter().filter(|dsl| knn::mentions(dsl)) {
-                let listed: Arc<Mutex<Needs>> = Arc::default();
-                let nearest = Clauses::Listed(Arc::clone(&listed));
-                self.built(dsl, place, &Occasion { nearest, ..self.occasion.clone() }).await?;
+                let (listed, occasion) = self.listing();
+                self.built(dsl, place, &occasion).await?;
                 let needed = std::mem::take(&mut *listed.lock());
-                for ask in needed.tallies {
-                    if known.tally(&ask).is_none() {
-                        let tally = self.tally(&ask).await?;
-                        known.tallies.push((ask, tally));
-                    }
-                }
-                for (knn, place) in needed.nearest {
-                    if known.nearest(&knn, &place).is_some() {
-                        continue;
-                    }
-                    let wanted = known.wanted(&knn).map_err(Stop::of_query)?;
-                    let nearest = self.nearest(&knn, &place, wanted).await?.nearest();
-                    known.found.push((knn, place, Arc::new(nearest)));
-                }
+                self.find_out(needed, &mut known).await?;
             }
-            Ok(Occasion { nearest: Clauses::Known(Arc::new(known)), ..self.occasion.clone() })
+            Ok(known)
         }
         .boxed()
+    }
+
+    async fn find_out(&self, needed: Needs, known: &mut Findings) -> Result<(), Stop> {
+        for ask in needed.tallies {
+            if known.tally(&ask).is_none() {
+                let tally = self.tally(&ask).await?;
+                known.tallies.push((ask, tally));
+            }
+        }
+        for (knn, place) in needed.nearest {
+            if known.nearest(&knn, &place).is_some() {
+                continue;
+            }
+            let wanted = known.wanted(&knn).map_err(Stop::of_query)?;
+            let nearest = self.nearest(&knn, &place, wanted).await?.nearest();
+            known.found.push((knn, place, Arc::new(nearest)));
+        }
+        Ok(())
     }
 
     /// What the index says about tokens.
@@ -211,7 +236,7 @@ impl Hunt<'_> {
             }
             let dsl = json!({ "bool": { "filter": filters } });
             let occasion = match own {
-                true => self.known_at(place, &filters.iter().collect::<Vec<_>>()).await?,
+                true => self.with(self.findings(place, &filters.iter().collect::<Vec<_>>()).await?),
                 false => self.occasion.clone(),
             };
             if own {
