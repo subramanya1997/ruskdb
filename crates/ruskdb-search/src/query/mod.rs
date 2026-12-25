@@ -244,6 +244,11 @@ impl QueryBuilder {
                 Err(refused(format!("Field [{name}] of type [dense_vector] doesn't support term queries")))
             }
             None if NOT_SEARCHED.contains(&name) => Err(not_yet(format!("searching the field [{name}]"))),
+            None if self.mapper.series_column(name).is_some() => {
+                let why = Problem::bad("illegal_argument_exception", format!("[{name}] is not searchable"));
+                let reason = format!("failed to create query: {}", why.reason);
+                Err(Problem::bad("query_shard_exception", reason).because(why).into())
+            }
             None if !self.settings.takes_unmapped => {
                 Err(unfit(format!("No field mapping can be found for the field with name [{name}]")))
             }
