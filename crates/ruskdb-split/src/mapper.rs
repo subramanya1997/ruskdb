@@ -2,6 +2,7 @@
 //! indexed and queried.
 
 use std::collections::HashMap;
+use std::ops::Bound;
 
 use ruskdb_analysis::{Analyzer, Expansion, Registry, TantivyAnalyzer};
 use ruskdb_common::{Error, FieldMapping, FieldType, IndexConfig, Kind, Leaf, Result, Routing};
@@ -18,7 +19,7 @@ use tantivy::{IndexSettings, TantivyDocument};
 use crate::document::Tree;
 use crate::infer::check_templates;
 use crate::numbers::{IGNORED_FIELD, PLACE_FIELD, ROUTING_FIELD};
-use crate::values::{DATE_FORMAT, Reading, Scalar};
+use crate::values::{DATE_FORMAT, DATE_NANOS_FORMAT, Reading, Scalar};
 
 pub const ID_FIELD: &str = "_id";
 pub const SOURCE_FIELD: &str = "_source";
@@ -69,9 +70,14 @@ impl MappedField {
         &self.reading
     }
 
-    /// See [`Reading::whole_bound`].
-    pub fn whole_bound(&self, value: &Value, inclusive: bool, upper: bool) -> Result<Option<Scalar>, String> {
-        self.reading.whole_bound(value, inclusive, upper)
+    /// See [`Reading::bound`].
+    pub fn bound(
+        &self,
+        value: &Value,
+        inclusive: bool,
+        upper: bool,
+    ) -> Result<Option<Bound<Scalar>>, String> {
+        self.reading.bound(value, inclusive, upper)
     }
 }
 
@@ -149,7 +155,8 @@ pub(crate) fn reading(config: &IndexConfig, name: &str, mapping: &FieldMapping) 
     };
     let grows = config.can_grow();
     let invalid = |e: DateError| Error::invalid(format!("field [{name}]: {e}"));
-    let format = match DateFormat::parse_pattern(mapping.text("format").unwrap_or(DATE_FORMAT)) {
+    let usual = if grows && mapping.kind == Kind::DateNanos { DATE_NANOS_FORMAT } else { DATE_FORMAT };
+    let format = match DateFormat::parse_pattern(mapping.text("format").unwrap_or(usual)) {
         // Older indexes were made without a look at their formats.
         Err(_) if !grows => DateFormat::parse_pattern(DATE_FORMAT).map_err(invalid)?,
         format => format.map_err(invalid)?,
@@ -169,6 +176,7 @@ pub(crate) fn reading(config: &IndexConfig, name: &str, mapping: &FieldMapping) 
         field_type,
         coerce: flag(config, mapping, "coerce", true),
         scaling_factor,
+        any_bound: !grows,
         date_unit: (!grows).then(|| {
             let seconds = format.pattern().split("||").any(|one| one == "epoch_second");
             if seconds { 1_000_000_000 } else { 1_000_000 }
