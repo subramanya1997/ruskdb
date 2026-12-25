@@ -238,6 +238,7 @@ pub fn required_role(method: &Method, path: &str) -> Option<Role> {
     // Searching is a read even though clients send it as POST.
     const SEARCHES: &[&str] = &[
         "_search",
+        "_knn_search",
         "_msearch",
         "_mget",
         "_count",
@@ -363,6 +364,7 @@ mod tests {
             (Method::POST, "/logs/_search"),
             (Method::POST, "/logs/_count"),
             (Method::POST, "/logs/_suggest"),
+            (Method::POST, "/logs/_knn_search"),
             (Method::POST, "/logs/_msearch"),
             (Method::POST, "/_msearch"),
             (Method::POST, "/_search"),

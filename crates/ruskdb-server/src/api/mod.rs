@@ -19,6 +19,7 @@ mod health;
 mod index;
 mod ingest;
 mod keys;
+mod knn_search;
 mod maintain;
 mod manage;
 mod msearch;
@@ -111,6 +112,7 @@ pub fn router(node: Node) -> Router {
         .route("/{index}/_source/{id}", get(documents::get_source))
         .route("/{index}/_mget", get(documents::mget).post(documents::mget))
         .route("/{index}/_search", get(search::search).post(search::search))
+        .route("/{index}/_knn_search", get(knn_search::knn_search).post(knn_search::knn_search))
         .route("/_field_caps", get(field_caps::of_all).post(field_caps::of_all))
         .route("/{index}/_field_caps", get(field_caps::of).post(field_caps::of))
         .route("/_validate/query", get(queries::validate_all).post(queries::validate_all))
