@@ -7,24 +7,24 @@ use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use ruskdb_common::{Error, Problem, Result};
-use ruskdb_metastore::{FailureOptions, Streams};
+use ruskdb_metastore::{FailureOptions, Row, Streams};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use super::bulk::token;
 use super::conditions::validation_failed;
 use super::data_streams::{chosen, done, select};
+use super::lifecycle::{self, LIFECYCLE};
 use super::options::Params;
 use super::{ApiResult, json_body};
 use crate::Node;
-use crate::units::parse_time;
 
 /// Where options are read, and what the parts are called in errors there.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Place {
     whole: &'static str,
     store: &'static str,
-    lifecycle: &'static str,
+    lifecycle: lifecycle::Place,
     /// Whether `null` takes back what an earlier template says.
     resets: bool,
 }
@@ -32,36 +32,36 @@ pub(super) struct Place {
 pub(super) const IN_TEMPLATE: Place = Place {
     whole: "data_stream_options_template",
     store: "failure_store_template",
-    lifecycle: "lifecycle_template",
+    lifecycle: lifecycle::Place { row: Row::Failures, ..lifecycle::IN_TEMPLATE },
     resets: true,
 };
 
 const IN_REQUEST: Place = Place {
     whole: "put_data_stream_options_request",
     store: "failure_store",
-    lifecycle: "lifecycle",
+    lifecycle: lifecycle::Place { name: LIFECYCLE, row: Row::Failures, resets: false },
     resets: false,
 };
 
-fn unreadable(reason: String) -> Problem {
+pub(super) fn unreadable(reason: String) -> Problem {
     Problem::bad("x_content_parse_exception", reason)
 }
 
-fn wrong_kind(place: &str, key: &str, value: &Value) -> Problem {
+pub(super) fn wrong_kind(place: &str, key: &str, value: &Value) -> Problem {
     unreadable(format!("[{place}] {key} doesn't support values of type: {}", token(value)))
 }
 
-fn within<T>(place: &str, key: &str, read: Result<T, Problem>) -> Result<T, Problem> {
+pub(super) fn within<T>(place: &str, key: &str, read: Result<T, Problem>) -> Result<T, Problem> {
     read.map_err(|cause| unreadable(format!("[{place}] failed to parse field [{key}]")).because(cause))
 }
 
 /// What is there makes no sense together.
-fn not_built(place: &str, why: &str) -> Problem {
+pub(super) fn not_built(place: &str, why: &str) -> Problem {
     let reason = format!("Failed to build [{place}] after last required field arrived");
     unreadable(reason).because(Problem::bad("illegal_argument_exception", why))
 }
 
-fn flag(place: &str, key: &str, value: &Value) -> Result<Value, Problem> {
+pub(super) fn read_flag(place: &str, key: &str, value: &Value) -> Result<Value, Problem> {
     match value {
         Value::Bool(_) => Ok(value.clone()),
         Value::String(text) if text == "true" || text == "false" => Ok((text == "true").into()),
@@ -108,9 +108,9 @@ impl Place {
         for (key, value) in store {
             let read = match (key.as_str(), value) {
                 ("enabled" | "lifecycle", Value::Null) if self.resets => Value::Null,
-                ("enabled", _) => flag(self.store, key, value)?,
+                ("enabled", _) => read_flag(self.store, key, value)?,
                 ("lifecycle", Value::Object(lifecycle)) => {
-                    within(self.store, key, self.read_lifecycle(lifecycle).map(Value::Object))?
+                    within(self.store, key, self.lifecycle.read(lifecycle).map(Value::Object))?
                 }
                 ("lifecycle", _) => return Err(wrong_kind(self.store, key, value)),
                 _ => return Err(unreadable(format!("[{}] unknown field [{key}]", self.store))),
@@ -120,34 +120,6 @@ impl Place {
         if out.is_empty() {
             let why = "Failure store configuration should have at least one non-null configuration value.";
             return Err(not_built(self.store, why));
-        }
-        Ok(out)
-    }
-
-    fn read_lifecycle(&self, lifecycle: &Map<String, Value>) -> Result<Map<String, Value>, Problem> {
-        let mut out = Map::from_iter([("enabled".to_string(), true.into())]);
-        for (key, value) in lifecycle {
-            match (key.as_str(), value) {
-                ("enabled", _) => {
-                    out.insert(key.clone(), flag(self.lifecycle, key, value)?);
-                }
-                ("data_retention", Value::Null) if self.resets => {
-                    out.insert(key.clone(), Value::Null);
-                }
-                ("data_retention" | "downsampling" | "frozen_after", Value::Null) => {}
-                ("data_retention", Value::String(text)) => {
-                    let known = parse_time(key, text).map_err(crate::templates::problem);
-                    within(self.lifecycle, key, known)?;
-                    out.insert(key.clone(), text.clone().into());
-                }
-                ("data_retention", _) => return Err(wrong_kind(self.lifecycle, key, value)),
-                ("downsampling", _) => {
-                    let why = "Failure store lifecycle does not support downsampling, please remove the \
-                               downsampling configuration.";
-                    return Err(not_built(self.lifecycle, why));
-                }
-                _ => return Err(unreadable(format!("[{}] unknown field [{key}]", self.lifecycle))),
-            }
         }
         Ok(out)
     }

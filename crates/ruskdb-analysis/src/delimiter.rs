@@ -89,6 +89,12 @@ impl Delimiter {
         })
     }
 
+    /// Whether something is left of every word that begins with an ASCII
+    /// letter or digit.
+    pub(crate) fn keeps_words(&self) -> bool {
+        self.word_parts && self.number_parts && self.table.is_none()
+    }
+
     /// The same for an index: a query that finds the whole word in one
     /// place finds its parts there too.
     pub(crate) fn in_one_place(&self) -> Self {

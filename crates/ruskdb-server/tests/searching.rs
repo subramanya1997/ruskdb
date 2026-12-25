@@ -242,6 +242,33 @@ async fn a_small_window_does_not_concern_documents_by_id() {
 }
 
 #[tokio::test]
+async fn numbers_are_sorted_with_dates() {
+    let api = Api::new();
+    let fields = [
+        ("dates", "date", vec![json!(1_700_000_000_000u64), json!(4)]),
+        ("longs", "long", vec![json!(3), json!(7)]),
+        ("doubles", "double", vec![json!(1.5), json!(6.9)]),
+        ("large", "unsigned_long", vec![json!(u64::MAX), json!(5), json!(u64::MAX - 2)]),
+    ];
+    for (name, kind, values) in fields {
+        api.create(name, json!({ "mappings": { "properties": { "v": { "type": kind } } } })).await;
+        api.fill(name, &[values.into_iter().map(|v| json!({ "v": v })).collect()]).await;
+    }
+    let sorted = async |indexes: &str, numeric_type: &str| {
+        let sort = json!([{ "v": { "order": "asc", "numeric_type": numeric_type } }]);
+        let answer = api.search(&format!("/{indexes}/_search"), json!({ "sort": sort })).await;
+        json!(hits(&answer).iter().map(|hit| hit["sort"][0].clone()).collect::<Vec<_>>())
+    };
+    assert_eq!(sorted("longs,dates", "date").await, json!([3, 4, 7, 1_700_000_000_000u64]));
+    assert_eq!(sorted("doubles,longs,dates", "date").await, json!([1, 3, 4, 6, 7, 1_700_000_000_000u64]));
+    for numeric_type in ["long", "date"] {
+        assert_eq!(sorted("large", numeric_type).await, json!([5, u64::MAX - 2, u64::MAX]));
+    }
+    let nanos = json!({ "sort": [{ "v": { "numeric_type": "date_nanos" } }] });
+    assert_eq!(api.refused("/longs/_search", nanos).await.0, 400);
+}
+
+#[tokio::test]
 async fn aliases_and_patterns_can_be_boosted() {
     let api = Api::new();
     for name in ["one", "two", "three"] {
@@ -253,6 +280,14 @@ async fn aliases_and_patterns_can_be_boosted() {
     let found =
         |index: &str| hits(&answer).iter().find(|hit| hit["_index"] == index).unwrap()["_score"].clone();
     assert_eq!((found("one"), found("two"), found("three")), (json!(5.0), json!(2.0), json!(2.0)));
+    // What is kept of a split for aggregations goes by the scores, too.
+    for (boost, best) in [(1.0, "one"), (5.0, "two"), (1.0, "one"), (7.0, "two")] {
+        let aggs = json!({ "best": { "top_hits": { "size": 1 } } });
+        let body = json!({ "size": 0, "indices_boost": [{ "two": boost }], "aggs": aggs });
+        let answer = api.search("/one,two/_search", body).await;
+        let hit = &answer["aggregations"]["best"]["hits"]["hits"][0];
+        assert_eq!((&hit["_index"], &hit["_score"]), (&json!(best), &json!(boost)));
+    }
     let body = json!({ "indices_boost": [{ "nix": 5 }] });
     assert_eq!(api.refused("/one/_search", body.clone()).await.0, 404);
     api.search("/one/_search?ignore_unavailable=true", body).await;
@@ -571,6 +606,24 @@ async fn queries_are_looked_at_without_running_them() {
     let explained = answer["explanation"]["value"].as_f64().unwrap();
     assert!(answer["matched"] == true && (explained - score).abs() < 1e-6, "{answer}");
     assert!(answer["explanation"]["description"].as_str().unwrap().contains("t:fox"), "{answer}");
+    for (share, expected) in [(1.0, "sum of:"), (0.0, "max of:"), (0.5, "max plus a share of the others of:")]
+    {
+        let clauses = json!([{ "match": { "t": "fox" } }, { "match": { "t": "quick" } }]);
+        let best = query(json!({ "dis_max": { "queries": clauses, "tie_breaker": share } }));
+        let told = api.ok("POST", "/a/_explain/0", best).await;
+        assert_eq!(told["explanation"]["description"], expected);
+    }
+    // The score is told to be what its parts make, in the words clients know.
+    for (boost, times) in [(1.0, 2.2), (2.0, 4.4)] {
+        let boosted = query(json!({ "match": { "t": { "query": "fox", "boost": boost } } }));
+        let told = api.ok("POST", "/a/_explain/0", boosted).await["explanation"].clone();
+        assert_eq!(told["description"], "weight(t:fox in 0) [PerFieldSimilarity], result of:");
+        let made = &told["details"][0];
+        assert_eq!(made["description"], "score(freq=1.0), computed as boost * idf * tf from:");
+        let [boost, idf, tf] = [0, 1, 2].map(|at| made["details"][at]["value"].as_f64().unwrap());
+        assert_eq!(boost, times);
+        assert!((boost * idf * tf - told["value"].as_f64().unwrap()).abs() < 1e-6, "{told}");
+    }
     assert_eq!(answer.get("get"), None);
     let answer = api.ok("GET", "/a/_explain/0?q=fox&df=t&_source=n", Value::Null).await;
     assert_eq!(answer["get"]["_source"], json!({ "n": 1 }));

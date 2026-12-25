@@ -169,7 +169,9 @@ impl Weight for CachedTermWeight {
             && scorer.seek(doc) == doc
         {
             let length = scorer.norms.fieldnorm_id(doc);
-            return Ok(scorer.similarity.explain(length, scorer.postings.term_freq()));
+            let mut out = scorer.similarity.explain(length, scorer.postings.term_freq());
+            out.add_context(format!("Term={:?}", self.term));
+            return Ok(out);
         }
         Err(TantivyError::InvalidArgument(format!("document #{doc} does not match")))
     }

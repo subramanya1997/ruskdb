@@ -445,7 +445,11 @@ fn finish(
     let identity = Value::Array(steps).to_string();
     // Synonym rules are analyzed by the same steps as the text they will be
     // compared with.
+    let keeps_words = parts.char_filters.is_empty()
+        && matches!(parts.tokenizer.part, Tokenizer::Keyword)
+        && indexed.iter().all(|filter| filter.keeps_words());
     let mut inner = Inner {
+        keeps_words,
         reads_offsets: parts.filters.iter().any(|filter| filter.part.reads_offsets),
         parts,
         indexed,
