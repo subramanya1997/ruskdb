@@ -210,6 +210,12 @@ impl Queries {
             }
         };
         let post_filter = request.post_filter.as_ref().map(build).transpose()?;
+        if let Some(built) = &post_filter {
+            let is_known = |new: &&Shown| shown.iter().any(|known| known.name == new.name);
+            if let Some(twice) = built.shown.iter().find(is_known) {
+                return Err(shown_twice(&twice.name));
+            }
+        }
         let post_filter = post_filter.map(|built| {
             named.extend(built.named);
             shown.extend(built.shown);

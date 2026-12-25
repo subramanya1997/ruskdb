@@ -69,6 +69,8 @@ impl Spelled {
 #[derive(Debug)]
 struct Asked {
     name: Arc<str>,
+    /// What it is asked for by, which may be another name than its own.
+    called: Box<str>,
     /// As the one value of a field, or its numbers as the values.
     whole: bool,
     binary: bool,
@@ -85,7 +87,12 @@ impl VectorPlan {
         let lists = [(&request.fields, false), (&request.docvalue_fields, true)];
         for (list, whole) in lists.into_iter().filter(|(_, whole)| *whole || !is_nested) {
             let named = named_in(list, mapper)?.into_iter();
-            plan.asked.extend(named.map(|(field, binary)| Asked { name: field.name.clone(), whole, binary }));
+            plan.asked.extend(named.map(|(field, called, binary)| Asked {
+                name: field.name.clone(),
+                called: called.into(),
+                whole,
+                binary,
+            }));
         }
         if ctx.long_fields.is_empty() {
             return Ok((plan, filter.filter(SourceFilter::chooses)));
@@ -120,14 +127,14 @@ impl VectorPlan {
         opened: &mut Opened,
         fields: &mut Map<String, Value>,
     ) -> Result<()> {
-        for Asked { name, whole, binary } in &self.asked {
+        for Asked { name, called, whole, binary } in &self.asked {
             let Some(numbers) = opened.vector(searcher, segment, name, doc)? else { continue };
             let values = match (binary, whole) {
                 (true, _) => vec![ruskdb_vector::encode(&numbers).into()],
                 (false, true) => vec![shown(&numbers).into()],
                 (false, false) => shown(&numbers),
             };
-            fields.insert(name.to_string(), values.into());
+            fields.insert(called.to_string(), values.into());
         }
         Ok(())
     }
@@ -189,13 +196,18 @@ impl VectorPlan {
     }
 }
 
-/// The fields of vectors that a list names, and whether they are to be shown
-/// as text.
-fn named_in<'m>(list: &[FieldAsked], mapper: &'m DocMapper) -> Result<Vec<(&'m VectorField, bool)>> {
+/// The fields of vectors that a list names, what they are called there, and
+/// whether they are to be shown as text.
+fn named_in<'m>(list: &[FieldAsked], mapper: &'m DocMapper) -> Result<Vec<(&'m VectorField, &'m str, bool)>> {
     let mut named = Vec::new();
+    if mapper.given_vectors().is_empty() {
+        return Ok(named);
+    }
     for asked in list {
-        for field in mapper.vectors().filter(|field| glob(&asked.name, &field.name)) {
-            named.push((field, is_binary(asked, field)?));
+        let own = mapper.vectors().map(|field| (field, &*field.name));
+        let others = mapper.other_names().filter_map(|(name, _)| Some((mapper.vector(name)?, name)));
+        for (field, called) in own.chain(others).filter(|(_, called)| glob(&asked.name, called)) {
+            named.push((field, called, is_binary(asked, field)?));
         }
     }
     Ok(named)
@@ -204,12 +216,12 @@ fn named_in<'m>(list: &[FieldAsked], mapper: &'m DocMapper) -> Result<Vec<(&'m V
 /// The vectors that `fields` shows for each of the nested objects in a hit,
 /// which are taken from these.
 #[derive(Debug, Default)]
-pub(super) struct InObjects(Vec<(VectorField, bool)>);
+pub(super) struct InObjects(Vec<(VectorField, Box<str>, bool)>);
 
 impl InObjects {
     pub fn resolve(asked: &[FieldAsked], mapper: &DocMapper) -> Result<Self> {
         let named = named_in(asked, mapper)?.into_iter();
-        Ok(Self(named.map(|(field, binary)| (field.clone(), binary)).collect()))
+        Ok(Self(named.map(|(field, called, binary)| (field.clone(), called.into(), binary)).collect()))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -217,7 +229,7 @@ impl InObjects {
     }
 
     pub fn read(&self, part: Part<'_>, found: &mut Map<String, Value>) {
-        for (field, binary) in &self.0 {
+        for (field, called, binary) in &self.0 {
             let given: Vec<Value> = part.values(&field.name).into_iter().cloned().collect();
             let vector = match &given[..] {
                 [] => continue,
@@ -226,7 +238,7 @@ impl InObjects {
             };
             let Some(numbers) = field.numbers(&vector) else { continue };
             let values = if *binary { vec![ruskdb_vector::encode(&numbers).into()] } else { shown(&numbers) };
-            found.insert(field.name.to_string(), values.into());
+            found.insert(called.to_string(), values.into());
         }
     }
 }

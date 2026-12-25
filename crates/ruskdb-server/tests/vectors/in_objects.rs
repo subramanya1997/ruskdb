@@ -274,7 +274,9 @@ async fn objects_show_their_vectors_when_asked() {
     for (index, excludes) in [("whole", json!([])), ("part", json!(["a.v"]))] {
         let mut body = mapping("hnsw");
         body["mappings"]["_source"] = json!({ "excludes": excludes });
-        body["mappings"]["properties"]["a"]["properties"]["v"]["dims"] = json!(2);
+        let own = &mut body["mappings"]["properties"]["a"]["properties"];
+        own["v"]["dims"] = json!(2);
+        own["w"] = json!({ "type": "alias", "path": "a.v" });
         api.ok("PUT", &format!("/{index}"), body).await;
         let document =
             json!({ "n": 1, "a": [{ "v": [1, 0] }, { "kind": "q", "v": [3, 4] }, { "kind": "r" }] });
@@ -294,6 +296,8 @@ async fn objects_show_their_vectors_when_asked() {
         let whole = hit(with_vectors).await;
         assert_eq!(whole["_source"], shown);
         assert_eq!(whole["fields"], json!({ "a": [{ "v": [1.0, 0.0] }, { "v": [3.0, 4.0] }] }));
+        let renamed = hit(json!({ "fields": ["a.w"] })).await;
+        assert_eq!(renamed["fields"], json!({ "a": [{ "w": [1.0, 0.0] }, { "w": [3.0, 4.0] }] }));
 
         let far = json!({ "script_score": {
             "query": { "exists": { "field": "a.v" } },
