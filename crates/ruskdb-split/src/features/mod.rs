@@ -14,7 +14,7 @@ use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
 use ruskdb_common::{FeatureOptions, FieldMapping, Kind, Leaf, Problem, Result, java_text, token};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use tantivy::schema::{Field, IndexRecordOption, SchemaBuilder, TextFieldIndexing, TextOptions};
 use tantivy::tokenizer::{PreTokenizedString, Token};
 
@@ -263,6 +263,13 @@ impl Found {
     /// Whether the document has the field at all, with or without features.
     pub fn is_there(&self) -> bool {
         self.objects > 0 || !self.weights.is_empty()
+    }
+
+    /// The features with their weights as they are kept, if the document has
+    /// the field.
+    pub fn as_object(&self) -> Option<Map<String, Value>> {
+        let kept = |(token, weight): &(String, f32)| (token.clone(), f64::from(kept_weight(*weight)).into());
+        self.is_there().then(|| self.weights.iter().map(kept).collect())
     }
 
     /// What tantivy is given. It has to be a single value, as what comes

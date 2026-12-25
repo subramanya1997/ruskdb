@@ -19,9 +19,11 @@ use std::time::Duration;
 use futures::StreamExt;
 use parking_lot::Mutex;
 use ruskdb_common::{Error, NewFields, Problem, Result};
-use ruskdb_split::{Built, DocMapper, DocNumbers, Names, ROUTING_FIELD, ScriptClock, Tally, read_error};
+use ruskdb_split::{
+    Built, DocMapper, DocNumbers, Names, ROUTING_FIELD, ScriptClock, SegmentVectors, Tally, read_error,
+};
 use tantivy::indexer::UserOperation;
-use tantivy::{DocAddress, TantivyDocument};
+use tantivy::{DocAddress, Searcher, TantivyDocument};
 use tokio::sync::{Semaphore, oneshot};
 
 use crate::growth::{MAX_GROWTHS, grow, never_settled};
@@ -324,6 +326,7 @@ async fn run_round(
             deleted_versions,
             first_places,
             splits,
+            vectors: Mutex::default(),
             limits,
             unmapped,
             clock: Arc::default(),
@@ -431,6 +434,9 @@ struct Worker {
     /// commit.
     first_places: Vec<u64>,
     splits: HashMap<String, Opened>,
+    /// The vectors of those of their segments, by split and segment, that
+    /// have been needed for documents whose source lacks them.
+    vectors: Mutex<HashMap<(String, String), SegmentVectors>>,
     limits: Allowances,
     /// Ids of documents with fields that cannot be added to the mapping.
     unmapped: Arc<HashMap<String, Error>>,
@@ -540,6 +546,28 @@ impl Worker {
         Ok(())
     }
 
+    /// What is kept of a document, together with the vectors that its source
+    /// lacks. Without them the new document would have none.
+    fn source(&self, doc: &TantivyDocument, searcher: &Searcher, place: &Place) -> Result<Option<String>> {
+        let Some(source) = self.mapper.source_of(doc) else { return Ok(None) };
+        let left_out = self.mapper.left_out();
+        if left_out.is_empty() {
+            return Ok(Some(source.to_owned()));
+        }
+        let key = (place.split.clone(), place.segment.clone());
+        let known = self.vectors.lock().get(&key).cloned();
+        let vectors = match known {
+            Some(vectors) => vectors,
+            None => {
+                let vectors = SegmentVectors::open(searcher.index().directory(), &place.segment)?;
+                self.vectors.lock().entry(key).or_insert(vectors).clone()
+            }
+        };
+        let vector = |name: &str| vectors.field(name).map_or(Ok(None), |field| field.of(place.doc));
+        let source = self.mapper.put_back(source, self.mapper.held_apart(doc), left_out, vector)?;
+        Ok(Some(source.into_owned()))
+    }
+
     /// The document at a place, with its JSON and its routing value if those
     /// are to be `read`.
     fn live(&self, place: &Place, read: bool) -> Result<Now<'static>> {
@@ -554,7 +582,7 @@ impl Worker {
         if read {
             let address = DocAddress::new(ordinal as u32, place.doc);
             let doc: TantivyDocument = searcher.doc(address).map_err(read_error)?;
-            now.raw = self.mapper.source_of(&doc).map(|source| source.to_owned().into());
+            now.raw = self.source(&doc, searcher, place)?.map(Cow::Owned);
         }
         if read || self.mapper.routing().matters() {
             now.routing = Names::open(segment, ROUTING_FIELD)?.of(place.doc)?.pop();
@@ -736,10 +764,10 @@ fn finished(
     }
 }
 
-/// What a search would return of a document, also if it has only just been
-/// written.
+/// What a search would return of a document with its vectors, also if it has
+/// only just been written.
 fn source_now<'a>(context: &Context<'_>, id: &str, now: &'a Now<'_>) -> Result<Cow<'a, str>> {
-    let source = now.raw.as_deref().map(|raw| context.mapper.keep(raw.into(), None)).transpose()?;
+    let source = now.raw.as_deref().map(|raw| context.mapper.keep_for_update(raw.into())).transpose()?;
     source.flatten().ok_or_else(|| {
         let reason = format!("[{id}]: document source missing");
         in_index(Problem::bad("document_source_missing_exception", reason), context.index, context.uuid)
