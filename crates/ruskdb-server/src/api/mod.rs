@@ -361,10 +361,25 @@ fn tables() -> Router<Node> {
 
 /// Parses a request body that may legitimately be empty.
 pub(crate) fn json_body(body: &[u8]) -> Result<Value> {
+    read_body(body, |body| serde_json::from_slice(body))
+}
+
+/// The same for a body that is a search or has one in it, in some parts of
+/// which the order counts.
+pub(crate) fn search_body(body: &[u8]) -> Result<Value> {
+    read_body(body, ruskdb_search::request::read)
+}
+
+fn read_body(body: &[u8], read: impl FnOnce(&[u8]) -> serde_json::Result<Value>) -> Result<Value> {
     if body.iter().all(u8::is_ascii_whitespace) {
         return Ok(Value::Null);
     }
-    serde_json::from_slice(body).map_err(|e| Error::invalid(format!("malformed JSON body: {e}")))
+    read(body).map_err(|e| Error::invalid(format!("malformed JSON body: {e}")))
+}
+
+/// The same for a request with a search template in it.
+pub(crate) fn template_body(body: &[u8]) -> Result<Value> {
+    read_body(body, ruskdb_search::request::read_template)
 }
 
 /// Clients of Elasticsearch look for its name in every response.

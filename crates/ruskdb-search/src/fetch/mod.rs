@@ -7,7 +7,7 @@ mod vectors;
 
 use std::sync::Arc;
 
-use ruskdb_common::{Error, KeptSource, MODE_FIELD, Problem, Result};
+use ruskdb_common::{DOC_COUNT, Error, KeptSource, MODE_FIELD, Problem, Result};
 use ruskdb_script::Context;
 use ruskdb_split::{DocNumbers, SplitNumbers, read_error};
 use serde_json::value::RawValue;
@@ -235,6 +235,10 @@ impl Fetcher {
         for name in &self.fields.system {
             let values: Vec<Value> = match name.as_str() {
                 "_id" => vec![hit.id.clone().into()],
+                DOC_COUNT => {
+                    let column = segment.fast_fields().column_opt::<u64>(DOC_COUNT).map_err(read_error)?;
+                    column.and_then(|column| column.first(doc)).map(Value::from).into_iter().collect()
+                }
                 "_index" => vec![self.index.clone().into()],
                 MODE_FIELD => vec![mapper.mode().name().into()],
                 "_ignored" => hit.ignored.iter().cloned().map(Value::from).collect(),

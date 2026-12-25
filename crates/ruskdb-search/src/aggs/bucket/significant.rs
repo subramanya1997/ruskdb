@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use ruskdb_common::{FieldType, Problem, Result};
+use ruskdb_script::Asked;
 use ruskdb_split::read_error;
 use serde_json::Value;
 use tantivy::schema::{Field, IndexRecordOption};
@@ -156,8 +157,8 @@ impl Aggregation for Significant {
         Ok(Partial::Keyed(Box::new(join_keyed(parts, subs)?)))
     }
 
-    fn script(&self) -> Option<&Scripted> {
-        self.heuristic.script()
+    fn scripts(&self) -> Vec<&Asked> {
+        self.heuristic.script().map(Scripted::asked).into_iter().collect()
     }
 
     fn wanted(&self) -> Option<Wanted> {
@@ -228,18 +229,16 @@ impl Aggregation for Significant {
     }
 }
 
-/// Documents by bucket of the parent.
+/// Documents by bucket of the parent, each once whatever it stands for.
 #[derive(Default)]
 struct Seen(Vec<u64>);
 
 impl Seen {
     fn add(&mut self, block: &Block<'_>) {
         grow(&mut self.0, block.buckets);
-        match (block.owners, block.weights) {
-            (Owners::All(owner), None) => self.0[owner as usize] += block.docs.len() as u64,
-            (owners, _) => {
-                (0..block.docs.len()).for_each(|at| self.0[owners.of(at) as usize] += block.weight(at))
-            }
+        match block.owners {
+            Owners::All(owner) => self.0[owner as usize] += block.docs.len() as u64,
+            Owners::Each(owners) => owners.iter().for_each(|owner| self.0[*owner as usize] += 1),
         }
     }
 

@@ -1,11 +1,10 @@
 //! Compiling scripts and running them: what the rest of the server uses.
 
-use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use ruskdb_common::Cause;
+use ruskdb_common::{Cause, Problem};
 use serde_json::Value as Json;
 
 use crate::context::{Context, Global, Globals};
@@ -19,6 +18,7 @@ use crate::json;
 use crate::map::{Map, MapKind};
 use crate::meter::{self, Limits};
 use crate::record::Record;
+use crate::sent::{Sent, Unfit, pack};
 use crate::types;
 use crate::value::Value;
 use crate::vm::Vm;
@@ -184,41 +184,18 @@ pub struct Env {
     owner: u32,
     /// Memory in use on this thread before anything of the script was.
     baseline: usize,
-    state: Option<State>,
+    /// For one of several scripts that share what they make: how many lists
+    /// and maps it has made since somebody looked which are still in use.
+    pub(crate) loose: Option<usize>,
+    /// The parameters as they were before the first run.
+    first: Option<Params>,
 }
 
-/// The `state` of a scripted aggregation, which its scripts share.
-#[derive(Clone)]
-pub struct State(Rc<Kept>);
-
-struct Kept {
-    value: RefCell<Value>,
-    owner: u32,
-    baseline: usize,
-}
-
-impl Default for State {
-    fn default() -> Self {
-        let kept = Kept {
-            baseline: meter::live(),
-            value: RefCell::new(Value::Map(Map::new(MapKind::Hash))),
-            owner: cycles::new_owner(),
-        };
-        cycles::keep(kept.owner, kept.value.borrow().clone());
-        State(Rc::new(kept))
-    }
-}
-
-impl State {
-    pub fn to_json(&self) -> Json {
-        json::to_json(&self.0.value.borrow()).unwrap_or_default()
-    }
-}
-
-impl Drop for Kept {
-    fn drop(&mut self) {
-        cycles::disown(self.owner);
-    }
+/// `params` as a script sees them, and those of them it names by constants.
+#[derive(Clone, Default)]
+pub(crate) struct Params {
+    pub map: Value,
+    pub constants: Rc<[Value]>,
 }
 
 /// Numbers a similarity script computes a score from.
@@ -257,24 +234,31 @@ pub struct TermStats {
 
 impl Env {
     fn new(script: Script, params: &Json) -> Env {
+        let mut env = Self::owned_by(script, params, cycles::new_owner());
+        env.loose = None;
+        env
+    }
+
+    /// For one of several scripts that share what they make. Whoever made up
+    /// the owner has to see to what is part of itself.
+    pub(crate) fn owned_by(script: Script, params: &Json, owner: u32) -> Env {
         let baseline = meter::live();
-        let owner = cycles::new_owner();
         let _owned = cycles::own(owner);
         let program = &script.inner.program;
         let (doc, stored) = (Value::obj(Lookup), Value::obj(StoredLookup));
         let vm = Vm::new(program.clone(), Globals { doc, stored, ..Globals::default() });
-        let mut env = Env { vm, limits: Limits::default(), owner, baseline, state: None, script };
+        let mut env =
+            Env { vm, limits: Limits::default(), owner, baseline, loose: Some(0), first: None, script };
         env.put_params(params);
         env
     }
 
     fn put_params(&mut self, params: &Json) {
-        let (program, globals) = (&self.script.inner.program, &mut self.vm.globals);
         let map = match json::from_json(params, MapKind::Hash) {
             Value::Map(map) => map,
             _ => Map::new(MapKind::Hash),
         };
-        globals.constants = program.params.iter().map(|name| map.get_str(name).unwrap_or_default()).collect();
+        let (program, globals) = (&self.script.inner.program, &self.vm.globals);
         for name in program.context.lookups().iter().filter(|_| program.puts_lookups) {
             let lookup = match *name {
                 "_source" => Value::Null,
@@ -283,7 +267,34 @@ impl Env {
             };
             map.put_str(name, lookup);
         }
-        globals.params = Value::Map(map);
+        let params = self.params_of(map);
+        self.put(params);
+    }
+
+    fn put(&mut self, params: Params) {
+        (self.vm.globals.params, self.vm.globals.constants) = (params.map, params.constants);
+    }
+
+    pub(crate) fn params(&self) -> Params {
+        let globals = &self.vm.globals;
+        Params { map: globals.params.clone(), constants: globals.constants.clone() }
+    }
+
+    pub(crate) fn params_of(&self, map: Rc<Map>) -> Params {
+        let names = self.script.inner.program.params.iter();
+        let constants = names.map(|name| map.get_str(name).unwrap_or_default()).collect();
+        Params { map: Value::Map(map), constants }
+    }
+
+    /// Whether the script does nothing with `params` but read what it names.
+    pub(crate) fn reads_params_by_name(&self) -> bool {
+        !self.script.inner.program.puts_lookups
+    }
+
+    /// Goes on with another `state`, and the parameters that belong to it.
+    pub(crate) fn enter(&mut self, state: Value, params: Params) {
+        self.vm.globals.subject = state;
+        self.put(params);
     }
 
     pub fn with_limits(mut self, limits: Limits) -> Self {
@@ -312,7 +323,31 @@ impl Env {
     /// JSON object or null.
     pub fn set_params(&mut self, params: &Json) {
         let _owned = cycles::own(self.owner);
+        self.first = None;
         self.put_params(params);
+    }
+
+    /// Gives it the parameters it had when this was first called. What is
+    /// inside of lists and maps among them stays the way it has been changed.
+    pub fn renew_params(&mut self) {
+        let _owned = cycles::own(self.owner);
+        let first = self.first.get_or_insert_with(|| Params {
+            map: self.vm.globals.params.clone(),
+            constants: self.vm.globals.constants.clone(),
+        });
+        // Nobody sees that it is the same map unless the script has kept it.
+        let map = match std::mem::take(&mut self.vm.globals.params) {
+            Value::Map(map) if Rc::strong_count(&map) == 1 => {
+                map.clear();
+                map
+            }
+            _ => Map::new(MapKind::Hash),
+        };
+        if let Value::Map(first) = &first.map {
+            first.each(|name, value| drop(map.put(name.clone(), value.clone())));
+        }
+        let params = Params { map: Value::Map(map), constants: first.constants.clone() };
+        self.put(params);
     }
 
     /// Sets one parameter to a number, or to null.
@@ -329,8 +364,8 @@ impl Env {
 
     fn put_param(&mut self, name: &str, value: Value) {
         let named = self.script.inner.program.params.iter().position(|known| **known == *name);
-        if let Some(constant) = named.and_then(|at| self.vm.globals.constants.get_mut(at)) {
-            *constant = value.clone();
+        if let Some(at) = named {
+            Rc::make_mut(&mut self.vm.globals.constants)[at] = value.clone();
         }
         if let Value::Map(params) = &self.vm.globals.params {
             params.put_str(name, value);
@@ -389,18 +424,11 @@ impl Env {
         })
     }
 
-    /// `state` of a scripted aggregation.
-    pub fn set_state(&mut self, state: &State) {
-        self.vm.globals.subject = state.0.value.borrow().clone();
-        self.baseline = state.0.baseline;
-        self.state = Some(state.clone());
-    }
-
-    /// `states`: what each shard returned.
-    pub fn set_states(&mut self, states: &[Json]) {
-        self.set(Global::Subject, |_| {
-            Value::list(states.iter().map(|state| json::from_json(state, MapKind::Hash)).collect())
-        });
+    /// `states` of a scripted metric. They do not count against the memory of
+    /// the script.
+    pub fn set_states(&mut self, states: &[Sent]) {
+        self.set(Global::Subject, |_| Value::list(states.iter().map(Sent::unpack).collect()));
+        self.baseline = meter::live();
     }
 
     /// `values` of a moving function.
@@ -493,15 +521,17 @@ impl Env {
     pub fn run_number(&mut self) -> Result<Option<f64>, Box<ScriptError>> {
         self.guarded(|vm| match vm.main()? {
             Value::Null => Ok(None),
-            result => Ok(Some(result.to_f64())),
+            result => crate::api::number(&result).map(Some),
         })
     }
 
     /// Runs the script for a yes or no.
     pub fn run_bool(&mut self) -> Result<bool, Box<ScriptError>> {
+        let chooses_buckets = self.script.context() == Context::AggregationSelector;
         self.guarded(|vm| {
             Ok(match vm.main()? {
                 // Expressions know numbers only.
+                Value::Double(number) if chooses_buckets => number == 1.0,
                 Value::Double(number) => number != 0.0,
                 result => result.truth(),
             })
@@ -513,6 +543,42 @@ impl Env {
         self.guarded(|vm| {
             let result = vm.main()?;
             json::to_json(&result)
+        })
+    }
+
+    /// Runs a script that returns nothing.
+    pub(crate) fn run_only(&mut self) -> Result<(), Box<ScriptError>> {
+        self.guarded(|vm| vm.main().map(drop))
+    }
+
+    /// Runs the script for a value that another one goes on with.
+    pub(crate) fn run_packed(&mut self) -> Result<Result<Sent, Unfit>, Box<ScriptError>> {
+        self.guarded(|vm| {
+            let result = vm.main()?;
+            match pack(&result) {
+                Err(Unfit::Thrown(thrown)) => Err(thrown),
+                packed => Ok(packed),
+            }
+        })
+    }
+
+    /// Runs the last script of a scripted metric for its answer.
+    pub fn run_reduce(&mut self) -> Result<Json, Problem> {
+        let result = self.guarded(|vm| {
+            let result = vm.main()?;
+            match pack(&result) {
+                Err(Unfit::Thrown(thrown)) => Err(thrown),
+                Err(unfit) => Ok(Err(unfit)),
+                Ok(_) => json::to_json(&result).map(Ok),
+            }
+        })?;
+        result.map_err(|unfit| {
+            let reason = match unfit {
+                Unfit::Class(class) => format!("can not write type [class {class}]"),
+                Unfit::Key(class) => format!("can not write a map with keys of type [class {class}]"),
+                _ => "Iterable object is self-referencing itself (reduce script)".into(),
+            };
+            Problem::bad("illegal_argument_exception", reason)
         })
     }
 
@@ -571,17 +637,21 @@ impl Env {
     fn guarded<T>(&mut self, run: impl FnOnce(&mut Vm) -> Ran<T>) -> Result<T, Box<ScriptError>> {
         let _owned = cycles::own(self.owner);
         let since = cycles::tracked();
-        let _limits = meter::enter(&self.limits, self.baseline);
+        // What several scripts keep is bounded by whoever has them run.
+        let baseline = self.loose.map_or(self.baseline, |_| meter::live());
+        let _limits = meter::enter(&self.limits, baseline);
         self.vm.globals.emitted.clear();
         let result = run(&mut self.vm).and_then(|done| meter::check(None).map(|()| done));
         self.vm.leave();
-        if let Some(state) = &self.state {
-            state.0.value.replace(self.vm.globals.subject.clone());
-            cycles::keep(state.0.owner, self.vm.globals.subject.clone());
-        }
-        if cycles::tracked() > since {
-            let roots: Vec<&Value> = self.vm.globals.roots().collect();
-            cycles::collect(since, &roots);
+        let made = cycles::tracked().saturating_sub(since);
+        match &mut self.loose {
+            Some(loose) => *loose += made,
+            None if made > 0 => {
+                let first = self.first.iter().map(|first| &first.map);
+                let roots: Vec<&Value> = self.vm.globals.roots().chain(first).collect();
+                cycles::collect(since, &roots);
+            }
+            None => {}
         }
         result.map_err(|thrown| self.explain(&thrown))
     }
@@ -615,8 +685,9 @@ impl Env {
 impl Drop for Env {
     fn drop(&mut self) {
         self.vm.globals = Globals::default();
-        self.state = None;
-        cycles::disown(self.owner);
+        if self.loose.is_none() {
+            cycles::disown(self.owner);
+        }
     }
 }
 
