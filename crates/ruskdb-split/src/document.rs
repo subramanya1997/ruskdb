@@ -10,6 +10,7 @@ use ruskdb_common::{
 use serde_json::{Map, Value};
 use tantivy::{DateTime, TantivyDocument};
 
+use crate::flattened::{Found, Keyed, MOST_WITH_KEYS, each_value};
 use crate::infer::{Inference, not_allowed};
 use crate::mapper::{DocMapper, MappedField};
 use crate::ranges::ip_at;
@@ -56,6 +57,9 @@ pub(crate) struct Node {
     copy_to: Vec<String>,
     /// Whether it is a field, though maybe one nothing is indexed of.
     pub(crate) leaf: bool,
+    /// Whether that field takes objects. Its `children` are the keys that
+    /// have fields of their own.
+    pub(crate) flat: bool,
     /// What becomes of keys that are not among `children`.
     dynamic: Dynamic,
     pub(crate) disabled: bool,
@@ -72,7 +76,7 @@ impl Node {
         })
     }
 
-    fn find(&self, path: &str) -> Option<&Node> {
+    pub(crate) fn find(&self, path: &str) -> Option<&Node> {
         path.split('.').try_fold(self, |node, part| node.children.get(part))
     }
 
@@ -88,6 +92,7 @@ impl Node {
         }
         let node = self.at(name);
         node.leaf = !mapping.kind.is_object();
+        node.flat = mapping.kind == Kind::Flattened;
         node.disabled = !mapping.flag("enabled", true);
         if let Some(dynamic) = mapping.dynamic() {
             node.dynamic = dynamic;
@@ -121,6 +126,8 @@ struct Draft<'a> {
     /// Values to be held apart from the source, by field.
     apart: Map<String, Value>,
     apart_bytes: usize,
+    /// Bytes of the values of flattened fields with their keys.
+    keyed_bytes: usize,
 }
 
 /// Bytes of the values of a document that are held apart. A long text can be
@@ -215,6 +222,30 @@ pub(crate) fn not_an_object(path: &str) -> Error {
         "object mapping for [{path}] tried to parse field [{path}] as object, but found a concrete value"
     );
     Problem::bad("document_parsing_exception", reason).into()
+}
+
+/// The error of a document with a mere value for a flattened field.
+pub(crate) fn no_object(field: &str, id: &str, value: &Value) -> Error {
+    let token = match value {
+        Value::String(_) => "VALUE_STRING",
+        Value::Bool(_) => "VALUE_BOOLEAN",
+        Value::Array(_) => "START_ARRAY",
+        _ => "VALUE_NUMBER",
+    };
+    let why = format!("Failed to parse object: expecting token of type [START_OBJECT] but found [{token}]");
+    let cause = Problem::bad("parsing_exception", why);
+    let reason = format!(
+        "failed to parse field [{field}] of type [flattened] in document with id '{id}'. Preview of field's \
+         value: '{}'",
+        java_text(value)
+    );
+    Problem::bad("document_parsing_exception", reason).because(cause).into()
+}
+
+/// Whether a text has more than `most` characters, counted the way Java
+/// does.
+pub(crate) fn is_longer(text: &str, most: usize) -> bool {
+    text.len() > most && text.encode_utf16().count() > most
 }
 
 /// Bytes a word may have to be indexed whole, as in Lucene.
@@ -320,6 +351,7 @@ impl DocMapper {
             listed_objects: 0,
             apart: Map::new(),
             apart_bytes: 0,
+            keyed_bytes: 0,
         };
         if self.tree.exact
             && let Some(name) = object.keys().find(|key| METADATA.contains(&key.as_str()))
@@ -381,6 +413,10 @@ impl DocMapper {
         }
         path.push_str(name);
         let done = match rest {
+            Some(rest) if child.flat => {
+                let object = Value::Object(Map::from_iter([(rest.to_string(), value.clone())]));
+                self.found(child, path, &object, draft)
+            }
             Some(rest) if child.children.is_empty() && child.leaf => {
                 self.wrong_shape(child, rest, value, draft)
             }
@@ -409,6 +445,9 @@ impl DocMapper {
                     self.found(node, path, item, draft)?;
                 }
                 Ok(())
+            }
+            Value::Object(_) if node.flat => {
+                node.fields.iter().try_for_each(|number| self.flatten(node, *number, path, value, draft))
             }
             Value::Object(object) if !node.leaf || !node.children.is_empty() => {
                 self.object(node, path, object, draft)
@@ -444,6 +483,59 @@ impl DocMapper {
              setting."
         );
         Err(Problem::bad("document_parsing_exception", reason).into())
+    }
+
+    /// Adds the values in an object to a flattened field, but those of keys
+    /// with fields of their own to these.
+    fn flatten<'a>(
+        &'a self,
+        node: &'a Node,
+        number: usize,
+        path: &mut String,
+        object: &Value,
+        draft: &mut Draft<'a>,
+    ) -> Result<()> {
+        let field = &self.fields[number];
+        let (Some(flat), Some(with_keys)) = (field.flat, self.with_keys.get(&field.name)) else {
+            return Ok(());
+        };
+        let (exact, used) = (self.tree.exact, field.indexed || field.fast);
+        each_value(Some(node), None, object, flat.depth_limit, &mut |key, found, value| {
+            let refuse = |why| Err(unreadable(&field.name, field.kind, draft.id, value, why));
+            if let Found::Mapped(inner) = found {
+                let outer = path.len();
+                path.push('.');
+                path.push_str(key);
+                let done = self.found(inner, path, value, draft);
+                path.truncate(outer);
+                return done;
+            }
+            if let Some(why) = found.refused(&field.name, flat, key) {
+                return refuse(why);
+            }
+            let Some(value) = (if value.is_null() { field.null_value.as_ref() } else { Some(value) }) else {
+                return Ok(());
+            };
+            let Some(word) = draft.written.word(value, exact) else { return Ok(()) };
+            if !used || field.ignore_above.is_some_and(|max| is_longer(&word, max)) {
+                return Ok(());
+            }
+            let keyed = Keyed { field: with_keys, key }.word(&word);
+            if keyed.len() > MAX_WORD {
+                return refuse(too_long(&with_keys.name, &keyed));
+            }
+            draft.doc.add_text(field.field, &word);
+            draft.doc.add_text(with_keys.field, &keyed);
+            draft.counts[number] += 1;
+            draft.keyed_bytes += keyed.len();
+            if draft.keyed_bytes > MOST_WITH_KEYS {
+                let most = MOST_WITH_KEYS >> 20;
+                return refuse(format!(
+                    "the values of flattened fields with their keys must not exceed {most} MiB in a document"
+                ));
+            }
+            Ok(())
+        })
     }
 
     /// `a.b` where `a` is a field that holds values.
@@ -579,25 +671,14 @@ impl DocMapper {
             _ => value,
         };
         let field = mapped.field;
-        let words;
         let is_text = match mapped.kind {
             Kind::TokenCount => !is_null,
+            Kind::Flattened if is_null => return Ok(()),
+            Kind::Flattened => return Err(no_object(&mapped.name, draft.id, value)),
             _ => matches!(mapped.field_type, FieldType::Text | FieldType::Keyword),
         };
-        let text = match value {
-            Value::String(text) if is_text => Some(text.as_str()),
-            Value::Number(_) | Value::Bool(_) if is_text => {
-                let number = value.as_f64().filter(|_| value.is_f64() && self.tree.exact);
-                match number.and_then(|number| draft.written.number(number)) {
-                    Some(written) => Some(written),
-                    None => {
-                        words = value.to_string();
-                        Some(words.as_str())
-                    }
-                }
-            }
-            _ => None,
-        };
+        let word = if is_text { draft.written.word(value, self.tree.exact) } else { None };
+        let text = word.as_deref();
         if let (Some(text), Kind::TokenCount) = (text, mapped.kind) {
             let count = mapped.count(text);
             let count = count.map_err(|why| unreadable(&mapped.name, mapped.kind, draft.id, value, why))?;
@@ -610,8 +691,7 @@ impl DocMapper {
             return Ok(());
         }
         if let Some(text) = text {
-            // Counted the way Java does.
-            if mapped.ignore_above.is_some_and(|max| text.len() > max && text.encode_utf16().count() > max) {
+            if mapped.ignore_above.is_some_and(|max| is_longer(text, max)) {
                 draft.ignored.insert(Cow::Borrowed(&mapped.name));
                 return Ok(());
             }

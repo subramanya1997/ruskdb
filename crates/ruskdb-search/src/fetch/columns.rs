@@ -11,7 +11,7 @@ use ruskdb_split::{
 };
 use ruskdb_vector::Numbers;
 use serde_json::Value;
-use tantivy::columnar::{BytesColumn, Column, StrColumn};
+use tantivy::columnar::{BytesColumn, Column};
 use tantivy::index::SegmentId;
 use tantivy::{DateTime, DocId, Searcher, SegmentReader};
 
@@ -22,6 +22,7 @@ use crate::ranking::{Held, no_column};
 use crate::request::FieldAsked;
 use crate::scripts::{Ready, Run};
 use crate::service::QueryContext;
+use crate::texts::Texts;
 
 /// How the values of a field are written.
 #[derive(Debug, Clone)]
@@ -68,6 +69,8 @@ pub(crate) fn parse_date_format(pattern: &str) -> Result<DateFormat> {
 #[derive(Debug, Clone)]
 pub(crate) struct ColumnAsked {
     pub name: String,
+    /// The name to open its column by.
+    column: String,
     held: Held,
     format: Format,
 }
@@ -83,7 +86,7 @@ impl ColumnAsked {
     pub fn count(asked: &FieldAsked, ctx: &QueryContext) -> usize {
         match asked.name.starts_with('_') {
             true => 1,
-            false => ctx.builder.mapper().matching(&asked.name).count(),
+            false => ctx.builder.mapper().holders(&asked.name).count(),
         }
     }
 
@@ -92,7 +95,10 @@ impl ColumnAsked {
     pub fn resolve(asked: &FieldAsked, ctx: &QueryContext, index: &str) -> Result<Vec<Self>> {
         let mapper = ctx.builder.mapper();
         let illegal = |reason: String| Problem::bad("illegal_argument_exception", reason);
-        let system = |held| vec![Self { name: asked.name.clone(), held, format: Format::Plain }];
+        let system = |held| {
+            let (name, column) = (asked.name.clone(), asked.name.clone());
+            vec![Self { name, column, held, format: Format::Plain }]
+        };
         match (asked.name.as_str(), mapper.system_fields()) {
             ("_seq_no" | "_version", Some(_)) => return Ok(system(Held::Long)),
             ("_ignored", Some(_)) => return Ok(system(Held::Text)),
@@ -106,8 +112,7 @@ impl ColumnAsked {
             _ => {}
         }
         let mut columns = Vec::new();
-        for field in mapper.matching(&asked.name) {
-            let name = &field.name;
+        for (field, name, column) in mapper.holders(&asked.name) {
             let held = Held::of(field.kind).filter(|_| field.fast);
             let held = held.ok_or_else(|| no_column(mapper, index, name))?;
             let is_date = matches!(held, Held::Millis | Held::Nanos) || field.kind == Kind::DateRange;
@@ -132,7 +137,7 @@ impl ColumnAsked {
                 (Some(ends), _) => Format::Range(ends.clone(), ends.format.clone()),
                 (None, format) => format,
             };
-            columns.push(Self { name: name.clone(), held, format });
+            columns.push(Self { name: name.to_string(), column: column.into_owned(), held, format });
         }
         Ok(columns)
     }
@@ -146,7 +151,7 @@ pub(crate) enum Values {
     Date(Column<DateTime>),
     Double(Column<f64>),
     Ip(Column<std::net::Ipv6Addr>),
-    Text(StrColumn),
+    Text(Texts),
     Bytes(BytesColumn),
     Spans(SpanColumns),
 }
@@ -161,7 +166,7 @@ impl Values {
             Held::Millis | Held::Nanos => columns.column_opt(name).map_err(err)?.map(Self::Date),
             Held::Double | Held::Float => columns.column_opt(name).map_err(err)?.map(Self::Double),
             Held::Ip => columns.column_opt(name).map_err(err)?.map(Self::Ip),
-            Held::Text => columns.str(name).map_err(err)?.map(Self::Text),
+            Held::Text => Texts::open(segment, name)?.map(Self::Text),
             Held::Bytes => columns.bytes(name).map_err(err)?.map(Self::Bytes),
             // No column has any.
             Held::Version => None,
@@ -173,15 +178,11 @@ impl Values {
     /// In ascending order, and texts only once.
     pub fn texts(&self, doc: DocId) -> Result<Vec<String>> {
         let Self::Text(column) = self else { return Ok(Vec::new()) };
-        let mut ords: Vec<u64> = column.term_ords(doc).collect();
-        ords.sort_unstable();
-        ords.dedup();
-        let text = |ord| {
-            let mut text = String::new();
-            column.ord_to_str(ord, &mut text).map_err(read_error)?;
-            Ok(text)
-        };
-        ords.into_iter().map(text).collect()
+        let mut codes = sorted(column.codes(doc));
+        codes.dedup();
+        let mut texts = Vec::with_capacity(codes.len());
+        column.read(&codes, |text| texts.push(String::from_utf8_lossy(text).into_owned()))?;
+        Ok(texts)
     }
 
     fn show(&self, doc: DocId, format: &Format) -> Result<Vec<Value>> {
@@ -307,7 +308,7 @@ impl Opened {
             ("_version", Some(numbers)) => return Ok(vec![numbers.version.into()]),
             _ => {}
         }
-        self.get(segment, &asked.name, asked.held)?.show(doc, &asked.format)
+        self.get(segment, &asked.column, asked.held)?.show(doc, &asked.format)
     }
 }
 

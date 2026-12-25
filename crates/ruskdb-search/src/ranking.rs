@@ -189,6 +189,9 @@ pub(crate) enum By {
     Place(u64),
     /// The values of a column, held as given.
     Column(Held),
+    /// The texts under a key of a flattened field, with the
+    /// [name](ruskdb_split::column_and_key) to open them by.
+    Key(String),
     /// The name of the index.
     Index(String),
     /// What a script says.
@@ -280,8 +283,8 @@ impl Key {
             }
             _ => {}
         }
-        let (by, native, kind) = match mapper.mapped(&key.field) {
-            Some(field) => {
+        let (by, native, kind) = match mapper.holder(&key.field) {
+            Some((field, column)) => {
                 let held = Held::of(field.kind).filter(|_| field.fast);
                 let held = held.ok_or_else(|| no_column(mapper, index, &key.field))?;
                 if held == Held::Span {
@@ -295,7 +298,8 @@ impl Key {
                         key.field
                     )));
                 }
-                (By::Column(held), held, field.kind)
+                let is_key = column != key.field;
+                (if is_key { By::Key(column.into_owned()) } else { By::Column(held) }, held, field.kind)
             }
             None => match (key.field.as_str(), mapper.system_fields(), &key.unmapped_type) {
                 // Kept beside the splits, not in a column.
@@ -385,13 +389,15 @@ impl Key {
 
     /// What documents are grouped by, one of each group being shown.
     pub(crate) fn of_groups(field: &str, mapper: &DocMapper) -> Result<Self> {
-        let Some(mapped) = mapper.mapped(field) else {
+        let Some((mapped, _)) = mapper.holder(field) else {
             return Err(illegal(format!("no mapping found for `{field}` in order to collapse on")));
         };
+        let field = mapped.name.as_str();
         let held = Held::of(mapped.kind).filter(|held| {
             (held.is_number() || *held == Held::Text)
                 && !matches!(held, Held::Boolean | Held::Millis | Held::Nanos)
                 && mapped.field_type != FieldType::Text
+                && mapped.kind != Kind::Flattened
         });
         match held {
             None => Err(illegal(format!(
@@ -636,7 +642,8 @@ pub(crate) fn is_fraction(kind: Kind) -> Option<bool> {
 
 /// The error for a field whose values cannot be read document by document.
 pub(crate) fn no_column(mapper: &DocMapper, index: &str, name: &str) -> Error {
-    let kind = mapper.mapped(name).map_or("keyword", |field| field.kind.name());
+    let holder = mapper.holder(name).map(|(field, _)| field);
+    let (kind, name) = holder.map_or(("keyword", name), |field| (field.kind.name(), &field.name));
     illegal(match mapper.field(name) {
         _ if kind == "match_only_text" => format!("{kind} fields do not support sorting and aggregations"),
         _ if kind == "search_as_you_type" => {
