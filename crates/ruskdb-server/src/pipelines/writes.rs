@@ -101,7 +101,7 @@ pub(crate) struct Sent {
 pub(crate) struct Arrived {
     pub name: String,
     pub input: DocInput,
-    /// The pipelines that ran.
+    /// The pipelines that ran, without those that others called.
     pub executed: Vec<String>,
     pub end: End,
 }
@@ -236,11 +236,6 @@ impl Moving {
                 None => self.read(now)?,
             };
             let flow = run.pipeline(&pipeline, &mut document);
-            for name in run.executed() {
-                if !self.executed.contains(&name) {
-                    self.executed.push(name);
-                }
-            }
             let flow = flow.map_err(|why| match why.reason == CIRCULAR {
                 true => self.no_source(&id).because(why),
                 false => why,
@@ -251,6 +246,7 @@ impl Moving {
             let name = document.meta_text("_index").map(str::to_string);
             let name = name.ok_or_else(|| illegal("a pipeline has removed the [_index] of the document"))?;
             self.document = Some(document);
+            self.executed.push(id.clone());
             if name != self.name {
                 self.moves(name, &id, is_last)?;
                 return Ok(Way::Moved);

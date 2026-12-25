@@ -105,7 +105,6 @@ pub struct Run<'r> {
     /// Bytes left for what is kept.
     room: usize,
     seen: Option<Vec<Seen>>,
-    executed: Vec<String>,
 }
 
 impl<'r> Run<'r> {
@@ -123,7 +122,6 @@ impl<'r> Run<'r> {
             spoilt: false,
             room: MAX_ROOM,
             seen: None,
-            executed: Vec::new(),
         }
     }
 
@@ -144,7 +142,6 @@ impl<'r> Run<'r> {
     pub fn pipeline(&mut self, pipeline: &Pipeline, document: &mut Document) -> Result<Flow> {
         self.stack.clear();
         self.shown = None;
-        self.executed.clear();
         self.spoilt = false;
         let flow = self.whole(pipeline, document).map_err(|failed| failed.problem);
         document.ingest.shift_remove("pipeline");
@@ -156,12 +153,6 @@ impl<'r> Run<'r> {
         self.seen = Some(Vec::new());
         let flow = self.pipeline(pipeline, document);
         (self.seen.take().unwrap_or_default(), flow)
-    }
-
-    /// The pipelines that ran over the last document, in the order in which
-    /// they started.
-    pub fn executed(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.executed)
     }
 
     /// Fails once the documents that are kept take too much room.
@@ -236,9 +227,6 @@ impl<'r> Run<'r> {
     }
 
     fn whole(&mut self, pipeline: &Pipeline, document: &mut Document) -> Result<Flow, Failed> {
-        if !self.executed.contains(&pipeline.id) {
-            self.executed.push(pipeline.id.clone());
-        }
         let access = std::mem::replace(&mut document.access, pipeline.access);
         let before = document.ingest.insert("pipeline".into(), pipeline.id.as_str().into());
         self.stack.push(pipeline.id.clone());
