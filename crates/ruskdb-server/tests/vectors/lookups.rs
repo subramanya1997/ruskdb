@@ -91,3 +91,33 @@ async fn an_alias_hides_what_its_filter_hides() {
         assert_eq!(answer, (404, why.into()), "{path}");
     }
 }
+
+/// Queries are sound with a vector that is still to be looked up, wherever
+/// they are only looked at first.
+#[tokio::test(flavor = "multi_thread")]
+async fn queries_with_a_lookup_can_be_validated() {
+    let api = Api::new();
+    fill(&api, "a", json!({ "excludes": ["v"] })).await;
+    let validate = async |query: Value| {
+        api.call("POST", "/a/_validate/query?explain=true", json!({ "query": query })).await
+    };
+    for query in [clause("a", "1", "v"), json!({ "bool": { "must": [clause("a", "1", "v")] } })] {
+        let (status, answer) = validate(query).await;
+        assert_eq!((status, &answer["valid"]), (200, &json!(true)), "{answer}");
+        assert!(answer["explanations"][0]["explanation"].is_string(), "{answer}");
+    }
+    let (status, answer) = validate(clause("a", "7", "v")).await;
+    let why = "Document with id [7] not found in index [a] for lookup query vector builder.";
+    let explanations = json!([{ "valid": false, "error": why }]);
+    assert_eq!((status, &answer["valid"], &answer["explanations"]), (200, &json!(false), &explanations));
+    assert_eq!(validate(clause("gone", "1", "v")).await.0, 404);
+
+    let background = "/a/_delete_by_query?wait_for_completion=false";
+    let (status, answer) = api.call("POST", background, json!({ "query": clause("a", "2", "v") })).await;
+    assert_eq!(status, 200, "{answer}");
+    let task = format!("/_tasks/{}?wait_for_completion=true", answer["task"].as_str().unwrap());
+    assert_eq!(api.ok("GET", &task, Value::Null).await["response"]["deleted"], 1);
+    api.ok("POST", "/a/_refresh", Value::Null).await;
+    let left = api.ok("POST", "/a/_search", json!({ "sort": "n" })).await;
+    assert_eq!(hits(&left).into_iter().map(|(id, _)| id).collect::<Vec<_>>(), ["1", "3", "none"]);
+}

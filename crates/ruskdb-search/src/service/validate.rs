@@ -1,12 +1,22 @@
 //! Looking at a query without running it.
 
-use ruskdb_common::{IndexConfig, Problem, Result};
+use ruskdb_common::{Error, IndexConfig, Problem, Result};
 use serde_json::{Value, json};
 
 use super::failures::Stop;
+use super::nearest::LOOKUP_FAILED;
 use super::{Scope, SearchService, join_err};
 use crate::describe::describe;
 use crate::query::{Built, Clauses, Occasion, calls_stored_scripts};
+
+/// What comes of looking at a query.
+#[derive(Debug)]
+pub enum Validation {
+    /// Each index has its own answer.
+    By(Vec<Validated>),
+    /// No index was asked, as the query is about a vector that is not there.
+    Missing(Problem),
+}
 
 /// What an index makes of a query.
 #[derive(Debug)]
@@ -21,8 +31,11 @@ impl SearchService {
     /// Refuses a query that is wrong whatever the index. Says nothing if
     /// there is no index to try it on.
     pub async fn check_form(&self, scope: impl Into<Scope<'_>>, query: &Value) -> Result<()> {
-        let parts = self.parts(scope.into()).await.unwrap_or_default();
+        let scope = scope.into();
+        let parts = self.parts(scope).await.unwrap_or_default();
         let Some(part) = parts.first() else { return Ok(()) };
+        let looked_up = self.body_looked_up(query, scope.expand).await?;
+        let query = looked_up.as_ref().unwrap_or(query);
         let ctx = self.context(&part.manifest)?;
         let scripts = self.scripts_if(calls_stored_scripts(query)).await?;
         let occasion = Occasion { scripts, nearest: Clauses::Unasked, ..Occasion::now() };
@@ -34,14 +47,18 @@ impl SearchService {
 
     /// Tells for each index whether a query could be run. It is an error if
     /// it could not be run in any.
-    pub async fn validate(
-        &self,
-        scope: impl Into<Scope<'_>>,
-        query: Option<&Value>,
-    ) -> Result<Vec<Validated>> {
+    pub async fn validate(&self, scope: impl Into<Scope<'_>>, query: Option<&Value>) -> Result<Validation> {
         let everything = json!({ "match_all": {} });
         let query = query.unwrap_or(&everything);
-        let parts = self.parts(scope.into()).await?;
+        let scope = scope.into();
+        let parts = self.parts(scope).await?;
+        let looked_up = match self.body_looked_up(query, scope.expand).await {
+            Err(Error::Problem(problem)) if problem.kind == LOOKUP_FAILED => {
+                return Ok(Validation::Missing(*problem));
+            }
+            looked_up => looked_up?,
+        };
+        let query = looked_up.as_ref().unwrap_or(query);
         if parts.is_empty() {
             // It has to make sense all the same.
             let index = IndexConfig { name: "none".into(), ..IndexConfig::default() };
@@ -73,6 +90,6 @@ impl SearchService {
                 outcome,
             });
         }
-        Ok(validated)
+        Ok(Validation::By(validated))
     }
 }

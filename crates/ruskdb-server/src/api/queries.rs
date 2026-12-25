@@ -7,7 +7,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use ruskdb_common::{Error, Problem, Result, Routing};
 use ruskdb_search::request::failed;
-use ruskdb_search::{Params, SearchRequest, TrackTotal};
+use ruskdb_search::{Params, SearchRequest, TrackTotal, Validation};
 use serde_json::{Map, Value, json};
 
 use super::ApiResult;
@@ -52,7 +52,13 @@ pub(super) async fn validate(State(node): State<Node>, Path(index): Path<String>
         Err(error) => Err(error),
     };
     let validated = match validated {
-        Ok(validated) => validated,
+        Ok(Validation::By(validated)) => validated,
+        // Said whether or not it was asked for.
+        Ok(Validation::Missing(problem)) => {
+            let explanations = json!([{ "valid": false, "error": problem.reason }]);
+            let shards = json!({ "total": 0, "successful": 0, "failed": 0 });
+            return Ok(Json(json!({ "_shards": shards, "valid": false, "explanations": explanations })));
+        }
         Err(error @ (Error::InvalidRequest(_) | Error::Problem(_))) if describe(&error).status == 400 => {
             return Ok(Json(match explain {
                 true => json!({ "valid": false, "error": in_a_line(&describe(&error)) }),
