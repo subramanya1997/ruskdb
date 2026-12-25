@@ -26,6 +26,7 @@ mod source;
 mod tree;
 mod value;
 mod valued;
+mod zeros;
 
 use std::sync::Arc;
 
@@ -178,8 +179,22 @@ impl Request {
     }
 
     /// Joins what splits or indexes have found.
-    pub fn merge(&self, sets: Vec<Vec<Partial>>) -> Result<Vec<Partial>> {
-        self.level.merge(sets)
+    pub fn merge(&self, mut sets: Vec<Vec<Partial>>) -> Result<Vec<Partial>> {
+        if !self.needs_all_splits {
+            return self.level.merge(sets);
+        }
+        let zeros = sets.iter_mut().flat_map(zeros::take).collect();
+        let mut parts = self.level.merge(sets)?;
+        parts.push(Partial::Zeros(zeros::join(zeros, &self.level)?));
+        Ok(parts)
+    }
+
+    /// Tells partial results of an index which of the indexes it is.
+    pub fn stamp_index(&self, parts: &mut [Partial], at: u32) {
+        self.stamp(parts, |found| found.address.index = at);
+        if self.needs_all_splits && at > 0 {
+            zeros::stamp(parts, at);
+        }
     }
 
     /// Tells of the documents in partial results where they are from.
@@ -194,7 +209,7 @@ impl Request {
     /// [`lookups`](Self::lookups) found.
     pub fn finish(
         &self,
-        parts: Vec<Partial>,
+        mut parts: Vec<Partial>,
         bound: &[Arc<Bound>],
         comparison: &Comparison,
         occasion: &Occasion,
@@ -235,7 +250,8 @@ impl Request {
             mapped.next().or(known.clone().next()).cloned().unwrap_or_default()
         };
         let shapes: Vec<Shape> = (0..self.count).map(shape).collect();
-        self.level.finish(parts, &Finishing::new(&shapes, comparison, occasion, most_buckets))
+        let zeros = zeros::take(&mut parts);
+        self.level.finish(parts, &Finishing::new(&shapes, comparison, zeros, occasion, most_buckets))
     }
 
     /// What to show of documents, by number of the aggregation that returns

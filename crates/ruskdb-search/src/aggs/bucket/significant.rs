@@ -20,7 +20,7 @@ use super::heuristic::{Counts, Heuristic};
 use super::include::{Allowed, Filter, Words};
 use super::source_text::{Reading, SourceText};
 use super::tally::{Codes, Counted, Tally};
-use super::terms::{Sizes, kind_of, parse_hint, unify};
+use super::terms::{Sizes, kind_of, parse_hint, unify_whole};
 use crate::aggs::answer::{Answer, Answers, Bucket, Finishing};
 use crate::aggs::block::{BLOCK, Block, Budget, Collector, Lease, Owners, Subs};
 use crate::aggs::column::{Column, Fetched};
@@ -113,8 +113,16 @@ pub(crate) struct Known {
 impl Known {
     pub fn new(part: Partial) -> Self {
         let Partial::Keyed(keyed) = part else { return Self::default() };
-        let counts = keyed.buckets.into_iter().map(|(key, group)| (key, group.count)).collect();
+        let mut counts = HashMap::with_capacity(keyed.buckets.len());
+        for (key, group) in keyed.buckets {
+            *counts.entry(key.same_in_all()).or_default() += group.count;
+        }
         Self { all: keyed.seen, counts }
+    }
+
+    fn count(&self, key: &Key) -> u64 {
+        let number = matches!(key, Key::Long(_)).then(|| key.clone().same_in_all());
+        self.counts.get(number.as_ref().unwrap_or(key)).copied().unwrap_or(0)
     }
 }
 
@@ -172,7 +180,7 @@ impl Aggregation for Significant {
     }
 
     fn merge(&self, mut parts: Vec<Partial>, subs: &Level) -> Result<Partial> {
-        unify(&mut parts);
+        unify_whole(&mut parts);
         Ok(Partial::Keyed(Box::new(join_keyed(parts, subs)?)))
     }
 
@@ -216,7 +224,7 @@ impl Aggregation for Significant {
         let (all_found, all_known) = (keyed.seen, known.map_or(0, |known| known.all));
         let mut scores = self.heuristic.scores(finishing)?;
         let score = |(key, group): (Key, Group)| {
-            let known = known.and_then(|known| known.counts.get(&key)).copied().unwrap_or(0);
+            let known = known.map_or(0, |known| known.count(&key));
             let score = scores(Counts { found: group.count, all_found, known, all_known })?;
             Ok((key, group, known, score))
         };

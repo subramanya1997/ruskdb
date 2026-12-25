@@ -635,13 +635,19 @@ words stay ordinals until a segment is done. What segments, splits and indexes
 find is joined first. Only then are lists cut, other aggregations computed
 from the results, and documents fetched, those of the final answer alone.
 
+Terms without documents (`min_doc_count: 0`) are told once per segment, not for
+each bucket they are asked in. A bucket takes those it can show when it is
+finished, so its answer does not depend on which splits have its documents. As
+in Elasticsearch, these are only terms of indexes that have the bucket.
+
 Memory is counted per request, an answer has at most 65,536 buckets (the
 cluster setting `search.max_buckets` can lower that), and scripts over results
 have ten seconds together. A few things are not as in Elasticsearch, where a
 search goes to shards that know nothing of each other:
 
 - `significant_terms` and `significant_text` count over all splits, and
-  without deleted documents. `rare_terms` is exact.
+  without deleted documents. `rare_terms` is exact, also where indexes have the
+  same whole numbers with different types.
 - `sampler` and `diversified_sampler` take their best documents from each
   segment. `random_sampler` takes the same documents for the same seed as long
   as a segment exists.

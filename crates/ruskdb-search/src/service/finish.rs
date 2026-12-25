@@ -112,15 +112,22 @@ impl SearchService {
     }
 
     /// Makes the searches that aggregations need before they can be
-    /// finished.
+    /// finished, in the indexes that `gathered` is from.
     async fn compare(
         &self,
         parts: &[Part],
+        gathered: &[Gathered],
         request: &SearchRequest,
         lookups: Vec<aggs::Lookup>,
         moment: Moment<'_>,
     ) -> Result<aggs::Comparison> {
         let mut comparison = aggs::Comparison::default();
+        if lookups.is_empty() {
+            return Ok(comparison);
+        }
+        let there: HashSet<&str> = gathered.iter().map(|found| found.fetcher.index()).collect();
+        let has_answered = |part: &&Part| there.contains(part.manifest.config.name.as_str());
+        let parts = &parts.iter().filter(has_answered).cloned().collect::<Vec<_>>()[..];
         for lookup in lookups {
             let search = SearchRequest {
                 size: 0,
@@ -271,7 +278,7 @@ impl SearchService {
             stats.splits_opened += found.stats.splits_opened;
             if let Some(aggs) = aggs {
                 let mut own = std::mem::take(&mut found.parts);
-                aggs.stamp(&mut own, |found| found.address.index = at as u32);
+                aggs.stamp_index(&mut own, at as u32);
                 contributed.push(own);
             }
             candidates.extend(found.candidates.drain(..).map(|candidate| (at, candidate)));
@@ -330,7 +337,8 @@ impl SearchService {
             let bound: Vec<Arc<aggs::Bound>> =
                 gathered.iter().filter_map(|found| found.aggs.clone()).collect();
             let merged = aggs.merge(contributed).map_err(failures::in_reduction)?;
-            let mut comparison = self.compare(parts, request, aggs.lookups(&merged)?, moment).await?;
+            let mut comparison =
+                self.compare(parts, &gathered, request, aggs.lookups(&merged)?, moment).await?;
             self.load_found(aggs.read_first(&merged)?, &mut comparison.loaded, &gathered).await?;
             let loaded = comparison.loaded.clone();
             let most_buckets = moment.rules.most_buckets;

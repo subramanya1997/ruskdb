@@ -251,6 +251,8 @@ async fn answers_do_not_depend_on_how_documents_are_spread() {
         "weighted": { "weighted_avg": { "value": { "field": "price" }, "weight": { "field": "price" } } },
     });
     let tags = json!({ "field": "tag", "size": 100 });
+    let every = json!({ "every": { "terms": { "field": "tag", "size": 100, "min_doc_count": 0 },
+                                   "aggs": { "sum": { "sum": { "field": "count" } } } } });
     let aggs = json!({
         "tags": { "terms": tags, "aggs": metrics },
         "rich": { "terms": { "field": "tag", "size": 100, "order": { "price": "desc" } },
@@ -282,6 +284,15 @@ async fn answers_do_not_depend_on_how_documents_are_spread() {
             "tags": { "significant_terms": { "field": "tag", "background_filter": { "range": { "count": { "gt": 5 } } } } },
             "words": { "significant_text": { "field": "note", "chi_square": {} } } } },
         "close": { "variable_width_histogram": { "field": "count", "buckets": 8 }, "aggs": metrics },
+        // Tags without documents, of which each split has others.
+        "gaps": { "terms": { "field": "ip", "size": 50 }, "aggs": every },
+        "gap_steps": { "histogram": { "field": "count", "interval": 40, "min_doc_count": 1 }, "aggs": {
+            "small": { "filters": { "filters": [{ "range": { "price": { "lt": 5 } } }] }, "aggs": every } } },
+        "gap_days": { "auto_date_histogram": { "field": "day", "buckets": 12 }, "aggs": every },
+        "gap_page": { "composite": { "size": 30, "sources": [{ "ip": { "terms": { "field": "ip" } } },
+            { "flag": { "terms": { "field": "flag" } } }] }, "aggs": every },
+        "gap_rare": { "rare_terms": { "field": "count", "max_doc_count": 9 }, "aggs": {
+            "flags": { "terms": { "field": "flag", "min_doc_count": 0 }, "aggs": every } } },
     });
     for query in [
         json!({ "match_all": {} }),
@@ -328,6 +339,183 @@ async fn answers_do_not_depend_on_how_documents_are_spread() {
             assert_eq!(bucket["bg_count"], all, "{bucket}");
         }
     }
+}
+
+/// The same number is one value, whatever type each index has it with. What
+/// Elasticsearch says to these.
+#[tokio::test(flavor = "multi_thread")]
+async fn numbers_of_different_types_are_the_same_numbers() {
+    let cluster = TestCluster::new();
+    let most = u64::MAX;
+    let big = 9_007_199_254_740_993u64;
+    for (name, kind, values) in [
+        ("huge", "unsigned_long", json!([1, 5, big, most])),
+        ("long", "long", json!([1, 5, big, -3])),
+        ("int", "integer", json!([1, 5, 0])),
+        ("double", "double", json!([1, 0.5])),
+        ("flag", "boolean", json!([true, false])),
+    ] {
+        let fields = json!({ "v": { "type": kind }, "g": { "type": "keyword" } });
+        let config = json!({ "name": name, "format": 3, "mapping": { "properties": fields } });
+        cluster.create_index(serde_json::from_value(config).unwrap()).await;
+        let docs = values.as_array().unwrap().iter().map(|v| json!({ "v": v, "g": (v == 1).to_string() }));
+        cluster.ingest_docs(name, &docs.collect::<Vec<_>>()).await.unwrap();
+    }
+    let all = json!({ "match_all": {} });
+    let buckets = |answer: &Value| -> Vec<(Value, u64)> {
+        let buckets = answer["buckets"].as_array().unwrap().iter();
+        buckets.map(|one| (one["key"].clone(), one["doc_count"].as_u64().unwrap())).collect()
+    };
+    let aggs = json!({
+        "keys": { "terms": { "field": "v", "order": { "_key": "asc" } } },
+        "twice": { "terms": { "field": "v", "min_doc_count": 2 } },
+        "seen": { "cardinality": { "field": "v" } },
+    });
+    let big_one = big as f64;
+    for (indexes, keys, seen) in [
+        ("huge,long", json!([[-3.0, 1], [1.0, 2], [5.0, 2], [big_one, 2], [most as f64, 1]]), None),
+        ("int,huge", json!([[0.0, 1], [1.0, 2], [5.0, 2], [big_one, 1], [most as f64, 1]]), None),
+        ("huge,double", json!([[0.5, 1], [1.0, 2], [5.0, 1], [big_one, 1], [most as f64, 1]]), None),
+        ("long,int", json!([[-3, 1], [0, 1], [1, 2], [5, 2], [big, 1]]), Some(5)),
+        ("flag,int", json!([[0, 2], [1, 2], [5, 1]]), Some(3)),
+        ("long,flag", json!([[-3, 1], [0, 1], [1, 2], [5, 1], [big, 1]]), Some(5)),
+    ] {
+        let answer = aggregate(&cluster, indexes, all.clone(), aggs.clone()).await;
+        assert_eq!(json!(buckets(&answer["keys"])), keys, "{indexes}");
+        let twice = keys.as_array().unwrap().iter().filter(|bucket| bucket[1] == 2).count();
+        assert_eq!(buckets(&answer["twice"]).len(), twice, "{indexes}");
+        if let Some(seen) = seen {
+            assert_eq!(answer["seen"]["value"], seen, "{indexes}");
+        }
+    }
+
+    // These keep whole numbers as they are. What is rare in one index only
+    // is not rare.
+    let more = [json!({ "v": big, "g": "false" }), json!({ "v": big, "g": "false" })];
+    cluster.ingest_docs("huge", &more).await.unwrap();
+    let ones = json!({ "term": { "g": "true" } });
+    for indexes in ["huge,long", "long,huge"] {
+        let rare = json!({ "rare": { "rare_terms": { "field": "v", "max_doc_count": 2 } } });
+        let answer = aggregate(&cluster, indexes, all.clone(), rare).await;
+        let expected = json!([[-3, 1], [most, 1], [1, 2], [5, 2]]);
+        assert_eq!(json!(buckets(&answer["rare"])), expected, "{indexes}");
+        let notable = json!({ "notable": { "significant_terms": { "field": "v", "min_doc_count": 1 } } });
+        let answer = aggregate(&cluster, indexes, ones.clone(), notable.clone()).await;
+        let bucket = json!({ "key": 1, "doc_count": 2, "bg_count": 2, "score": 4.0 });
+        assert_eq!(answer["notable"], json!({ "doc_count": 2, "bg_count": 10, "buckets": [bucket] }));
+        let answer = aggregate(&cluster, indexes, json!({ "term": { "v": big } }), notable).await;
+        let bucket = &answer["notable"]["buckets"][0];
+        assert_eq!((&bucket["key"], &bucket["bg_count"]), (&json!(big), &json!(4)), "{indexes}");
+    }
+    // An index that cannot answer takes no part in the comparison either.
+    let notable = json!({ "it": { "significant_terms": { "field": "v", "min_doc_count": 1 } } });
+    let body = json!({ "size": 0, "query": ones, "aggs": notable });
+    let found = cluster.search("long,double", body).await.unwrap();
+    assert_eq!(found.failures.len(), 1);
+    let found = &found.aggregations.unwrap()["it"];
+    let bucket = json!({ "key": 1, "doc_count": 1, "bg_count": 1, "score": 3.0 });
+    assert_eq!(*found, json!({ "doc_count": 1, "bg_count": 4, "buckets": [bucket] }));
+}
+
+/// Those listed as without documents have none, and are the ones that the
+/// order wants, however many others there are.
+#[tokio::test(flavor = "multi_thread")]
+async fn terms_listed_without_documents_have_none() {
+    let docs: Vec<Value> = (0..900u32)
+        .map(|n| {
+            // One group has most of the tags, the others have few.
+            let group = if n % 3 == 0 { n % 7 } else { 7 };
+            json!({ "count": group, "tag": format!("t{:03}", n * 7 % 450), "price": 1 + n % 5 })
+        })
+        .collect();
+    let mut found: BTreeMap<u64, BTreeMap<&str, (u64, u64)>> = BTreeMap::new();
+    for doc in &docs {
+        let tags = found.entry(doc["count"].as_u64().unwrap()).or_default();
+        let one = tags.entry(doc["tag"].as_str().unwrap()).or_default();
+        *one = (one.0 + 1, one.1 + doc["price"].as_u64().unwrap());
+    }
+    let cluster = TestCluster::new();
+    cluster.create_index(config("one")).await;
+    cluster.ingest_docs("one", &docs).await.unwrap();
+    cluster.create_index(config("many")).await;
+    for part in docs.chunks(150) {
+        cluster.ingest_docs("many", part).await.unwrap();
+    }
+    assert!(cluster.num_splits("many").await > 1);
+    let orders = [
+        json!([{ "_count": "asc" }]),
+        json!([{ "_count": "asc" }, { "_key": "desc" }]),
+        json!([{ "_key": "desc" }]),
+        json!([{ "_key": "asc" }]),
+        json!([{ "sum": "asc" }]),
+        json!([{ "_count": "desc" }]),
+    ];
+    for order in &orders {
+        let tags = json!({ "field": "tag", "min_doc_count": 0, "size": 6, "order": order });
+        let sum = json!({ "sum": { "sum": { "field": "price" } } });
+        let tags = json!({ "tags": { "terms": tags, "aggs": sum } });
+        let aggs = json!({ "groups": { "terms": { "field": "count" }, "aggs": tags } });
+        for index in ["one", "many"] {
+            let answer = aggregate(&cluster, index, json!({ "match_all": {} }), aggs.clone()).await;
+            for group in answer["groups"]["buckets"].as_array().unwrap() {
+                let in_group = &found[&group["key"].as_u64().unwrap()];
+                let shown = group["tags"]["buckets"].as_array().unwrap();
+                assert_eq!(shown.len(), 6, "{index} {order}");
+                let all: BTreeSet<&str> = found.values().flat_map(BTreeMap::keys).copied().collect();
+                let mut expected: Vec<(&str, u64, u64)> = all
+                    .into_iter()
+                    .map(|tag| {
+                        let (count, sum) = in_group.get(tag).copied().unwrap_or_default();
+                        (tag, count, sum)
+                    })
+                    .collect();
+                match order[0].as_object().unwrap().iter().next().unwrap() {
+                    (by, way) if by == "_key" && way == "desc" => expected.reverse(),
+                    (by, way) if by == "_count" && way == "desc" => {
+                        expected.sort_by_key(|(_, count, _)| std::cmp::Reverse(*count));
+                    }
+                    (by, _) if by == "_count" => {
+                        if order.as_array().unwrap().len() > 1 {
+                            expected.reverse();
+                        }
+                        expected.sort_by_key(|(_, count, _)| *count);
+                    }
+                    (by, _) if by == "sum" => expected.sort_by_key(|(_, _, sum)| *sum),
+                    _ => {}
+                }
+                let seen = |bucket: &Value| {
+                    let sum = bucket["sum"]["value"].as_f64().unwrap() as u64;
+                    (bucket["key"].as_str().unwrap().to_string(), bucket["doc_count"].as_u64().unwrap(), sum)
+                };
+                let shown: Vec<_> = shown.iter().map(seen).collect();
+                let expected =
+                    expected.iter().take(6).map(|(tag, count, sum)| (tag.to_string(), *count, *sum));
+                assert_eq!(shown, expected.collect::<Vec<_>>(), "{index} {order} in {}", group["key"]);
+            }
+        }
+    }
+}
+
+/// A document may have several weights as long as it has no value.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_documents_with_values_need_one_weight() {
+    let cluster = TestCluster::new();
+    cluster.create_index(config("weighed")).await;
+    let docs = [
+        json!({ "count": [1, 2] }),
+        json!({ "price": 3, "count": 2 }),
+        json!({ "price": 1, "count": 0 }),
+        json!({ "price": [4, 5], "count": 1 }),
+    ];
+    cluster.ingest_docs("weighed", &docs).await.unwrap();
+    let ask = |value: Value| {
+        let average = json!({ "weighted_avg": { "value": value, "weight": { "field": "count" } } });
+        cluster.search("weighed", json!({ "size": 0, "aggs": { "it": average } }))
+    };
+    let found = ask(json!({ "field": "price" })).await.unwrap().aggregations.unwrap();
+    assert_eq!(found["it"]["value"], 3.75);
+    let failure = format!("{:?}", ask(json!({ "field": "price", "missing": 1 })).await.unwrap_err());
+    assert!(failure.contains("more than one weight for a single document"), "{failure}");
 }
 
 /// Whatever is asked inside of a bucket has the answer of a search for the

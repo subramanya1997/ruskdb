@@ -166,6 +166,19 @@ impl Key {
         }
     }
 
+    /// The same key for equal numbers of any kind.
+    pub fn as_fraction(&self) -> Self {
+        self.number().map_or_else(|| self.clone(), |number| Key::Double(Real::new(number)))
+    }
+
+    /// The same for a whole number whichever way an index holds it.
+    pub fn same_in_all(self) -> Self {
+        match self {
+            Key::Long(number) if number >= 0 => Key::Unsigned(number as u64),
+            key => key,
+        }
+    }
+
     pub fn to_json(&self) -> Value {
         match self {
             Key::Missing => Value::Null,
@@ -382,6 +395,8 @@ pub(crate) fn hash_key(key: &Key) -> u64 {
     match key {
         Key::Text(text) => return hash_bytes(text.as_bytes()),
         Key::Address(ip) => return hash_bytes(&ip.to_be_bytes()),
+        // A whole number has one hash, however an index holds it.
+        Key::Long(number) if *number >= 0 => Key::Unsigned(*number as u64).hash(&mut hasher),
         other => other.hash(&mut hasher),
     }
     hasher.finish()
