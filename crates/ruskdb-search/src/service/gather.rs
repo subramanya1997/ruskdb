@@ -591,7 +591,7 @@ impl SearchService {
             index: index.to_string(),
             ctx: ctx.clone(),
             deadline,
-            mishap: mishap.clone(),
+            occasion: occasion.clone(),
             whole_aggs,
             opened: AtomicUsize::new(0),
             request: LeafRequest {
@@ -720,7 +720,7 @@ struct SplitSearch {
     index: String,
     ctx: Arc<QueryContext>,
     deadline: Option<Instant>,
-    mishap: Mishap,
+    occasion: Occasion,
     whole_aggs: Option<String>,
     opened: AtomicUsize,
     request: LeafRequest,
@@ -728,7 +728,7 @@ struct SplitSearch {
 
 impl SplitSearch {
     fn is_late(&self) -> bool {
-        self.mishap.is_set() || self.deadline.is_some_and(|deadline| Instant::now() >= deadline)
+        self.occasion.mishap.is_set() || self.deadline.is_some_and(|deadline| Instant::now() >= deadline)
     }
 
     async fn run(self: Arc<Self>, placed: Placed) -> Result<Leaf> {
@@ -745,6 +745,9 @@ impl SplitSearch {
         let inner = self.service.inner.clone();
         let schema = self.ctx.builder.mapper().schema();
         let open = self.service.reader(&self.index, &split, schema, &self.opened).await?;
+        if self.occasion.mishap.has_scripts() {
+            self.occasion.splits.add(&open.searcher);
+        }
         let mut times = Times { opening: started.elapsed(), ..Times::default() };
         let single_valued = match &self.request.count {
             CountPlan::TermSum { field, .. } => split.is_single_valued(field),
@@ -767,7 +770,7 @@ impl SplitSearch {
             if search.is_late() {
                 return Ok(None);
             }
-            if search.mishap.has_scripts() {
+            if search.occasion.mishap.has_scripts() {
                 turn::may_take_long();
             }
             let started = Instant::now();
@@ -782,7 +785,7 @@ impl SplitSearch {
         times.opening += reading;
         times.aggregating = found.aggregating;
         times.matching = searching.saturating_sub(found.aggregating);
-        if let (Some(key), Some(aggs), false) = (kept, &found.aggs, self.mishap.is_set()) {
+        if let (Some(key), Some(aggs), false) = (kept, &found.aggs, self.occasion.mishap.is_set()) {
             inner.whole_aggs.insert(key, Arc::new(aggs.clone()));
         }
         Ok(Leaf { number, found: Some((open, found)), times })

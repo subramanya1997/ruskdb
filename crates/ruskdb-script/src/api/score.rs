@@ -1,16 +1,15 @@
-//! Functions for scoring: decay, comparisons of vectors, random scores.
+//! Functions for scoring: decay, random scores and those about vectors.
 
 use std::borrow::Cow;
 use std::rc::Rc;
 
+use super::vectors::{Measure, compared};
 use super::{Bound, Builder, Make};
-use crate::docs::{DocField, FieldKind, NewField};
 use crate::elastic::GeoPoint;
-use crate::error::{Result, class_cast, illegal_argument, null_pointer, throw};
-use crate::ops::wrong_class;
+use crate::error::{Result, illegal_argument, null_pointer, throw};
 use crate::time::Temporal;
-use crate::types::{self, ty};
-use crate::value::{List, Object, Value};
+use crate::types;
+use crate::value::Value;
 use crate::vm::Vm;
 
 pub(super) fn install(b: &mut Builder) {
@@ -20,11 +19,11 @@ pub(super) fn install(b: &mut Builder) {
             let (value, k, power) = (a[0].to_f64(), a[1].to_f64(), a[2].to_f64());
             Ok(Value::Double(value.powf(power) / (k.powf(power) + value.powf(power))))
         })
-        .bound("double cosineSimilarity(Object, String)", 2, |vm, a| compared(vm, a, cosine))
-        .bound("double dotProduct(Object, String)", 2, |vm, a| compared(vm, a, dot))
-        .bound("double l1norm(Object, String)", 2, |vm, a| compared(vm, a, l1))
-        .bound("double l2norm(Object, String)", 2, |vm, a| compared(vm, a, l2))
-        .bound("double hamming(Object, String)", 2, |vm, a| compared(vm, a, hamming))
+        .bound("double cosineSimilarity(Object, String)", 2, |vm, a| compared(vm, a, Measure::Cosine))
+        .bound("double dotProduct(Object, String)", 2, |vm, a| compared(vm, a, Measure::Dot))
+        .bound("double l1norm(Object, String)", 2, |vm, a| compared(vm, a, Measure::L1))
+        .bound("double l2norm(Object, String)", 2, |vm, a| compared(vm, a, Measure::L2))
+        .bound("double hamming(Object, String)", 2, |vm, a| compared(vm, a, Measure::Hamming))
         .bound("double randomScore(int)", 1, random)
         .bound("double randomScore(int, String)", 2, random)
         .bound("double decayNumericLinear(double, double, double, double, double)", 4, DECAY[0])
@@ -38,198 +37,8 @@ pub(super) fn install(b: &mut Builder) {
         .bound("double decayDateGauss(String, String, String, double, ZonedDateTime)", 4, DECAY[8]);
 }
 
-// Vectors.
-
-/// The vector of a script and that of a document, equally long.
-pub(crate) struct Vectors<'a> {
-    pub query: &'a [f32],
-    /// The magnitude of the query.
-    pub length: f32,
-    pub own: &'a [f32],
-    /// Bytes are added up exactly, not in single precision.
-    pub bytes: bool,
-}
-
-type Compare = fn(Vectors) -> Result<f64>;
-
-/// The sum over both vectors, in lanes that the compiler can do at once.
-#[inline(always)]
-fn sum(a: &[f32], b: &[f32], add: impl Fn(f32, f32) -> f32) -> f32 {
-    const LANES: usize = 16;
-    let mut lanes = [0f32; LANES];
-    let (a, b) = (a.chunks_exact(LANES), b.chunks_exact(LANES));
-    let rest: f32 = a.remainder().iter().zip(b.remainder()).map(|(x, y)| add(*x, *y)).sum();
-    for (a, b) in a.zip(b) {
-        for lane in 0..LANES {
-            lanes[lane] += add(a[lane], b[lane]);
-        }
-    }
-    lanes.iter().sum::<f32>() + rest
-}
-
-/// The same in double precision, so that sums of bytes stay exact.
-#[inline(always)]
-fn exact(a: &[f32], b: &[f32], add: impl Fn(f64, f64) -> f64) -> f64 {
-    const LANES: usize = 8;
-    let mut lanes = [0f64; LANES];
-    let (a, b) = (a.chunks_exact(LANES), b.chunks_exact(LANES));
-    let rest: f64 = a.remainder().iter().zip(b.remainder()).map(|(x, y)| add(*x as f64, *y as f64)).sum();
-    for (a, b) in a.zip(b) {
-        for lane in 0..LANES {
-            lanes[lane] += add(a[lane] as f64, b[lane] as f64);
-        }
-    }
-    lanes.iter().sum::<f64>() + rest
-}
-
-pub(crate) fn magnitude(vector: &[f32]) -> f64 {
-    exact(vector, vector, |x, y| x * y).sqrt() as f32 as f64
-}
-
-pub(crate) fn dot(v: Vectors) -> Result<f64> {
-    Ok(if v.bytes { exact(v.query, v.own, |x, y| x * y) } else { sum(v.query, v.own, |x, y| x * y) as f64 })
-}
-
-pub(crate) fn cosine(v: Vectors) -> Result<f64> {
-    let (query, own) = (v.length, magnitude(v.own) as f32);
-    if v.bytes && v.query.iter().all(|x| *x as i8 as f32 == *x) {
-        return Ok(dot(v)? / (query * own) as f64);
-    }
-    Ok(sum(v.query, v.own, |x, y| x / query * y) as f64 / own as f64)
-}
-
-pub(crate) fn l1(v: Vectors) -> Result<f64> {
-    Ok(if v.bytes {
-        exact(v.query, v.own, |x, y| (x - y).abs())
-    } else {
-        sum(v.query, v.own, |x, y| (x - y).abs()) as f64
-    })
-}
-
-pub(crate) fn l2(v: Vectors) -> Result<f64> {
-    let square = if v.bytes {
-        exact(v.query, v.own, |x, y| (x - y) * (x - y))
-    } else {
-        sum(v.query, v.own, |x, y| (x - y) * (x - y)) as f64
-    };
-    Ok(square.sqrt())
-}
-
-pub(crate) fn hamming(v: Vectors) -> Result<f64> {
-    if !v.bytes {
-        return Err(illegal_argument("hamming distance is only supported for byte or bit vectors"));
-    }
-    Ok(exact(v.query, v.own, |x, y| ((x as i8 ^ y as i8) as u8).count_ones() as f64))
-}
-
-/// The vector a script gives, as a list of numbers or, for bytes, in hex.
-/// Without `dims` any length will do.
-pub(crate) fn query(value: &Value, dims: Option<usize>, bytes: bool) -> Result<Vec<f32>> {
-    let numbers = match value {
-        Value::List(list) if !list.is_array() => List::with(list, |items| {
-            let number = |item: &Value| {
-                if item.is_number() {
-                    Ok(item.to_f64() as f32)
-                } else {
-                    Err(wrong_class(item, ty::class(types::NUMBER)))
-                }
-            };
-            items.iter().map(number).collect::<Result<Vec<_>>>()
-        })?,
-        Value::Null => {
-            return Err(null_pointer("Cannot invoke \"Object.getClass()\" because \"queryVector\" is null"));
-        }
-        Value::Str(text) if bytes => {
-            let numbers = from_hex(text.as_str())?;
-            return match dims {
-                Some(dims) if dims != numbers.len() => Err(illegal_argument(format!(
-                    "vector dimensions incompatible: {}!= {dims}",
-                    numbers.len()
-                ))),
-                _ => Ok(numbers),
-            };
-        }
-        other => {
-            let kind = if bytes { "byte" } else { "float" };
-            return Err(illegal_argument(format!(
-                "Unsupported input object for {kind} vectors: {}",
-                other.java_class()
-            )));
-        }
-    };
-    match dims {
-        Some(dims) if dims != numbers.len() => Err(wrong_length(numbers.len(), dims)),
-        _ => Ok(numbers),
-    }
-}
-
-fn wrong_length(own: usize, dims: usize) -> crate::error::Thrown {
-    illegal_argument(format!(
-        "The query vector has a different number of dimensions [{own}] than the document vectors [{dims}]."
-    ))
-}
-
-fn from_hex(text: &str) -> Result<Vec<f32>> {
-    let digit = |c: char| {
-        let not_one = || format!("not a hexadecimal digit: \"{c}\" = {}", c as u32);
-        c.to_digit(16).ok_or_else(|| crate::error::number_format(not_one()))
-    };
-    let digits = text.chars().map(digit).collect::<Result<Vec<u32>>>()?;
-    if digits.len() % 2 != 0 {
-        return Err(illegal_argument(format!("string is not an even number of hex digits: {text}")));
-    }
-    Ok(digits.chunks(2).map(|pair| ((pair[0] * 16 + pair[1]) as u8 as i8) as f32).collect())
-}
-
-struct Compared {
-    query: Vec<f32>,
-    /// The length of the query, by which cosines are divided.
-    length: f32,
-    name: Box<str>,
-    compare: Compare,
-}
-
-fn vector_field(vm: &mut Vm, name: &str) -> Result<Rc<DocField>> {
-    let field = vm.docs.find(name)?;
-    if field.is_vector() {
-        return Ok(field);
-    }
-    let class = NewField(field).class();
-    let (own, wanted) = (class.name(), types::DENSE_VECTOR_FIELD.name());
-    Err(class_cast(format!(
-        "class {own} cannot be cast to class {wanted} \
-         ({own} and {wanted} are in module org.elasticsearch.server@9.6.0 of loader 'app')"
-    )))
-}
-
-fn compared(vm: &mut Vm, a: &[Value], compare: Compare) -> Result<Rc<dyn Bound>> {
-    if a[0].is_null() {
-        return Err(null_pointer("Cannot invoke \"Object.getClass()\" because \"queryVector\" is null"));
-    }
-    let Ok(name) = a[1].as_str() else { return Err(no_name()) };
-    let field = vector_field(vm, name)?;
-    // How long the vectors are is known from the first document with one.
-    let dims = field.with_vector(<[f32]>::len).ok();
-    let query = query(&a[0], dims, field.kind == Some(FieldKind::ByteVector))?;
-    Ok(Rc::new(Compared { length: magnitude(&query) as f32, query, name: name.into(), compare }))
-}
-
 pub(super) fn no_name() -> crate::error::Thrown {
     null_pointer("Cannot invoke \"Object.toString()\" because \"key\" is null")
-}
-
-impl Bound for Compared {
-    fn call(&self, vm: &mut Vm, _: &[Value]) -> Result<f64> {
-        let field = vector_field(vm, &self.name)?;
-        crate::meter::work(self.query.len() / 16);
-        let bytes = field.kind == Some(FieldKind::ByteVector);
-        field.with_vector(|own| {
-            if own.len() != self.query.len() {
-                return Err(wrong_length(self.query.len(), own.len()));
-            }
-            (self.compare)(Vectors { query: &self.query, length: self.length, own, bytes })
-        })?
-    }
 }
 
 // Decay.
@@ -496,17 +305,6 @@ impl Bound for Random {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn vectors() {
-        let length = 14f32.sqrt();
-        let v = |bytes| Vectors { query: &[1.0, 2.0, 3.0], length, own: &[1.0, -2.0, 3.0], bytes };
-        assert_eq!(dot(v(false)).unwrap(), 6.0);
-        assert_eq!(l1(v(true)).unwrap(), 4.0);
-        assert_eq!(l2(v(false)).unwrap(), 4.0);
-        assert_eq!(hamming(v(true)).unwrap(), 6.0);
-        assert!((cosine(v(true)).unwrap() - 0.428_571).abs() < 1e-5);
-    }
 
     #[test]
     fn known_hashes() {

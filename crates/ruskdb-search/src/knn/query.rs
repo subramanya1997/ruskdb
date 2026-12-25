@@ -1,15 +1,12 @@
 //! Vectors as a part of a query.
 
-use std::ops::Range;
 use std::sync::Arc;
 
-use ruskdb_common::{Error, Problem, Result};
-use ruskdb_split::{DocIds, FieldVectors, Magnitudes};
-use tantivy::directory::OwnedBytes;
+use ruskdb_common::{Error, Result};
 use tantivy::query::{EmptyScorer, EnableScoring, Explanation, Query, Scorer, Weight};
 use tantivy::{DocId, DocSet, Score, Searcher, SegmentReader, TERMINATED, TantivyError};
 
-use super::{Nearest, Sought, scan};
+use super::{Nearest, Sought, VectorReader, scan};
 use crate::query::mishap::Mishap;
 use crate::query::no_match;
 use crate::turn::Pace;
@@ -103,10 +100,8 @@ impl Weight for VectorWeight {
         let Some(field) = scan::open(directory, reader, sought).map_err(in_tantivy)? else {
             return Ok(Box::new(EmptyScorer));
         };
-        let docs = field.docs().map_err(in_tantivy)?;
         let mut scorer = VectorScorer {
-            field,
-            docs,
+            vectors: VectorReader::new(field).map_err(in_tantivy)?,
             sought: sought.clone(),
             mishap: mishap.clone(),
             pace: Pace::new(),
@@ -114,7 +109,6 @@ impl Weight for VectorWeight {
             at: 0,
             doc: TERMINATED,
             score: None,
-            window: None,
         };
         scorer.settle();
         Ok(Box::new(scorer))
@@ -133,20 +127,8 @@ impl Weight for VectorWeight {
     }
 }
 
-/// Bytes read at first, and at most where all are needed one after another.
-const FIRST_WINDOW: usize = 64 << 10;
-const LAST_WINDOW: usize = 4 << 20;
-
-/// Some vectors, read together.
-struct Window {
-    numbers: Range<usize>,
-    vectors: OwnedBytes,
-    magnitudes: Magnitudes,
-}
-
 struct VectorScorer {
-    field: FieldVectors,
-    docs: DocIds,
+    vectors: VectorReader,
     sought: Sought,
     mishap: Mishap,
     pace: Pace,
@@ -156,17 +138,16 @@ struct VectorScorer {
     at: usize,
     doc: DocId,
     score: Option<Score>,
-    window: Option<Window>,
 }
 
 impl VectorScorer {
     /// Goes on from `at` to the first vector that is near enough.
     fn settle(&mut self) -> DocId {
         self.score = None;
-        while self.at < self.docs.len() {
+        while self.at < self.vectors.docs().len() {
             self.pace.step(&self.mishap);
             if self.mishap.is_set() {
-                self.at = self.docs.len();
+                self.at = self.vectors.docs().len();
                 break;
             }
             let Some(least) = self.sought.least else { break };
@@ -179,41 +160,25 @@ impl VectorScorer {
                 Err(error) => self.fail(error),
             }
         }
-        self.doc = if self.at < self.docs.len() { self.docs.get(self.at) } else { TERMINATED };
+        self.doc =
+            if self.at < self.vectors.docs().len() { self.vectors.docs().get(self.at) } else { TERMINATED };
         self.doc
     }
 
     /// What cannot be read ends the search.
     fn fail(&self, error: Error) {
-        self.mishap.set(match error {
-            Error::Problem(problem) => *problem,
-            error => Problem::new(500, "exception", error.to_string()),
-        });
+        self.mishap.unreadable(error);
     }
 
     fn compare(&mut self) -> Result<Score> {
-        let each = self.sought.space.bytes();
-        if !self.window.as_ref().is_some_and(|window| window.numbers.contains(&self.at)) {
-            let size = match &self.window {
-                Some(before) if before.numbers.end == self.at => {
-                    (before.vectors.len() * 2).clamp(FIRST_WINDOW, LAST_WINDOW)
-                }
-                _ => FIRST_WINDOW,
-            };
-            let numbers = self.at..(self.at + (size / each).max(1)).min(self.docs.len());
-            let vectors = self.field.vectors(numbers.clone())?;
-            let magnitudes = self.field.magnitudes(numbers.clone())?;
-            self.window = Some(Window { numbers, vectors, magnitudes });
-        }
-        let Some(Window { numbers, vectors, magnitudes }) = &self.window else { return Ok(0.0) };
-        let place = self.at - numbers.start;
-        Ok(self.sought.scorer.score(&vectors[place * each..(place + 1) * each], magnitudes.get(place)))
+        let (vector, magnitude) = self.vectors.get(self.at)?;
+        Ok(self.sought.scorer.score(vector, magnitude))
     }
 }
 
 impl DocSet for VectorScorer {
     fn advance(&mut self) -> DocId {
-        if self.at < self.docs.len() {
+        if self.at < self.vectors.docs().len() {
             self.at += 1;
         }
         self.settle()
@@ -223,7 +188,7 @@ impl DocSet for VectorScorer {
         if self.doc >= target {
             return self.doc;
         }
-        self.at = self.docs.at_or_after(target, self.at);
+        self.at = self.vectors.docs().at_or_after(target, self.at);
         self.settle()
     }
 
@@ -232,7 +197,7 @@ impl DocSet for VectorScorer {
     }
 
     fn size_hint(&self) -> u32 {
-        self.docs.len() as u32
+        self.vectors.docs().len() as u32
     }
 }
 

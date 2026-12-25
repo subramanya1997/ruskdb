@@ -2,10 +2,8 @@
 //!
 //! Nothing here knows about documents or files. A [`Space`] says what the
 //! vectors of a field are like; it checks and encodes them, and makes a
-//! [`Scorer`] that compares one with many as they are stored. [`functions`]
-//! has what scripts call.
+//! [`Scorer`] that compares one with many as they are stored.
 
-pub mod functions;
 mod kernel;
 mod score;
 mod text;

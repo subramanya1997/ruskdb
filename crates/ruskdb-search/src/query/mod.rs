@@ -49,7 +49,7 @@ use self::options::{token, unfit};
 pub(crate) use self::pattern::boosted;
 pub(crate) use self::vectors::{Clauses, in_filter};
 use crate::knn::refused;
-use crate::scripts::Fields;
+use crate::scripts::{Fields, Splits};
 
 /// Clauses in all of a query, and words a pattern may stand for where each
 /// is looked up on its own. Elasticsearch's limit depends on its memory.
@@ -639,6 +639,8 @@ pub(crate) struct Occasion {
     pub scripts: Arc<StoredScripts>,
     /// What is told if something goes wrong when the query runs.
     pub mishap: Mishap,
+    /// Where scripts find what is not in a column.
+    pub splits: Splits,
     /// What is known about its `knn` clauses.
     pub nearest: Clauses,
 }

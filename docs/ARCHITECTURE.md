@@ -678,6 +678,9 @@ An index without vectors has no such file, and nothing looks for one.
   (`index.mapping.exclude_source_vectors`). They are kept as they were
   written, so nothing is lost to rounding when a document is updated or
   copied. `fields` and `docvalue_fields` read the file of vectors.
+- **Scripts** read the same file, a window of documents at a time, and compare
+  vectors with functions of their own (`cosineSimilarity`, `dotProduct`,
+  `l1norm`, `l2norm`, `hamming`).
 
 **Exact search** is what runs today, for every size of index:
 

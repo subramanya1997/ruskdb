@@ -5,8 +5,9 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use ruskdb_common::{Error, Result};
-use ruskdb_split::{DocIds, FieldVectors, SegmentVectors};
-use tantivy::directory::ManagedDirectory;
+use ruskdb_split::{DocIds, FieldVectors, Magnitudes, SegmentVectors};
+use ruskdb_vector::Numbers;
+use tantivy::directory::{ManagedDirectory, OwnedBytes};
 use tantivy::query::{EnableScoring, Query};
 use tantivy::{BitSet, DocId, Score, Searcher, SegmentReader};
 
@@ -186,6 +187,69 @@ impl Unit {
             }
         }
         Ok(())
+    }
+}
+
+/// Bytes read at first, and at most where all are needed one after another.
+const FIRST_WINDOW: usize = 64 << 10;
+const LAST_WINDOW: usize = 4 << 20;
+
+/// Some vectors, read together.
+struct Window {
+    numbers: Range<usize>,
+    vectors: OwnedBytes,
+    magnitudes: Magnitudes,
+}
+
+/// Reads the vectors of a segment as they are asked for, more and more at
+/// once if it is one after another.
+pub(crate) struct VectorReader {
+    field: FieldVectors,
+    docs: DocIds,
+    window: Option<Window>,
+}
+
+impl VectorReader {
+    pub fn new(field: FieldVectors) -> Result<Self> {
+        Ok(Self { docs: field.docs()?, field, window: None })
+    }
+
+    /// The documents that have one.
+    pub fn docs(&self) -> &DocIds {
+        &self.docs
+    }
+
+    /// The vector with this number as it is stored, and how long it is where
+    /// that is kept.
+    pub fn get(&mut self, number: usize) -> Result<(&[u8], f32)> {
+        let each = self.field.space().bytes();
+        let window = match self.window.take() {
+            Some(window) if window.numbers.contains(&number) => window,
+            Some(before) if before.numbers.end == number => {
+                self.read(number, (before.vectors.len() * 2).clamp(FIRST_WINDOW, LAST_WINDOW))?
+            }
+            _ => self.read(number, FIRST_WINDOW)?,
+        };
+        let Window { numbers, vectors, magnitudes } = self.window.insert(window);
+        let place = number - numbers.start;
+        Ok((&vectors[place * each..(place + 1) * each], magnitudes.get(place)))
+    }
+
+    fn read(&self, number: usize, size: usize) -> Result<Window> {
+        let numbers = number..(number + (size / self.field.space().bytes()).max(1)).min(self.docs.len());
+        Ok(Window {
+            vectors: self.field.vectors(numbers.clone())?,
+            magnitudes: self.field.magnitudes(numbers.clone())?,
+            numbers,
+        })
+    }
+
+    /// The vector of a document, if it has one.
+    pub fn of(&mut self, doc: DocId) -> Result<Option<Numbers>> {
+        let Some(number) = self.docs.number_of(doc) else { return Ok(None) };
+        let space = self.field.space();
+        let (vector, magnitude) = self.get(number)?;
+        Ok(Some(space.decode(vector, magnitude)))
     }
 }
 

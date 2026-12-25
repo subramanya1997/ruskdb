@@ -4,6 +4,7 @@
 use std::net::IpAddr;
 use std::rc::Rc;
 
+use crate::api::vectors::Elements;
 use crate::distance::{EARTH_RADIUS, haversine};
 use crate::error::{Result, illegal_argument};
 use crate::text::{Out, java_double};
@@ -125,8 +126,7 @@ impl Object for Bytes {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Vector {
     pub numbers: Box<[f32]>,
-    /// Vectors of bytes are compared by other rules.
-    pub bytes: bool,
+    pub elements: Elements,
 }
 
 impl Object for Vector {

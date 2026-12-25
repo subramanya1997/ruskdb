@@ -153,7 +153,8 @@ impl Hunt<'_> {
 
     /// The `wanted` documents of the index that are nearest, the best first.
     async fn nearest(&self, knn: &Knn, wanted: usize) -> Result<Hits, Stop> {
-        let Self { service, part, ctx, occasion: Occasion { mishap, .. }, .. } = self;
+        let Self { service, part, ctx, occasion, .. } = self;
+        let mishap = &occasion.mishap;
         let manifest = &part.manifest;
         let sought = ctx.builder.sought(knn).map_err(Stop::of_query)?;
         let filter = self.filter(knn).await?;
@@ -170,7 +171,7 @@ impl Hunt<'_> {
             sought,
             filter: filter.query,
             wanted,
-            mishap: mishap.clone(),
+            occasion: (*occasion).clone(),
         });
         let concurrency = service.inner.config.split_concurrency.max(1);
         let mut splits: Vec<(u32, SplitMeta)> = (0..).zip(manifest.splits.iter().cloned()).collect();
@@ -211,7 +212,7 @@ struct Chase {
     sought: Sought,
     filter: Option<Box<dyn Query>>,
     wanted: usize,
-    mishap: Mishap,
+    occasion: Occasion,
 }
 
 /// What there is to do about a split.
@@ -226,8 +227,8 @@ struct Opened {
 
 impl Chase {
     fn is_late(&self) -> bool {
-        self.mishap.look_at(Instant::now());
-        self.mishap.is_set()
+        self.occasion.mishap.look_at(Instant::now());
+        self.occasion.mishap.is_set()
     }
 
     /// Finds out what there is to compare in a split, and does it if that is
@@ -244,7 +245,8 @@ impl Chase {
             if chase.is_late() {
                 return Ok(Opened::default());
             }
-            if chase.mishap.has_scripts() {
+            if chase.occasion.mishap.has_scripts() {
+                chase.occasion.splits.add(&open.searcher);
                 turn::may_take_long();
             }
             let is_local = open.directory.is_local();

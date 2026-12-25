@@ -349,3 +349,67 @@ async fn unmapped_fields_are_empty_or_mistakes() {
     let known = json!({ "query": { "term": { "n": { "term": 1 } } } });
     assert_eq!(api.found("/strict", &known).await.len(), 1);
 }
+
+/// Scripts see the vectors of documents wherever they run, and choose among
+/// which documents the nearest are looked for.
+#[tokio::test(flavor = "multi_thread")]
+async fn scripts_and_vectors_go_together() {
+    let api = Api::new();
+    for index in ["a", "b"] {
+        api.ok("PUT", &format!("/{index}"), mapping("hnsw")).await;
+        // Several segments, one document without a vector in each.
+        for part in 0..2 {
+            let doc = |n: u32| {
+                let vector = (!n.is_multiple_of(5)).then(|| {
+                    let mut vector = vec![1.0; DIMS];
+                    vector[0] = n as f32;
+                    vector
+                });
+                (format!("{index}{n}"), Doc { vector, n })
+            };
+            api.write(index, &(part * 5..part * 5 + 5).map(doc).collect::<Vec<_>>()).await;
+        }
+    }
+    let script = |source: &str| {
+        let mut to = vec![0.0; DIMS];
+        to[0] = 1.0;
+        json!({ "source": source, "params": { "to": to } })
+    };
+    let ids = |found: Vec<(String, f64)>| found.into_iter().map(|(id, _)| id).collect::<Vec<_>>();
+    let having = json!({ "exists": { "field": "v" } });
+
+    let score = json!({ "query": having, "script": script("dotProduct(params.to, 'v')") });
+    let found = api.found("/a,b", &json!({ "size": 3, "query": { "script_score": score } })).await;
+    assert_eq!(found, [("a9".into(), 9.0), ("b9".into(), 9.0), ("a8".into(), 8.0)]);
+    let shown = json!({
+        "size": 1, "query": having,
+        "sort": { "_script": { "type": "number", "script": "doc['v'].magnitude" } },
+        "script_fields": { "first": { "script": "doc['v'].vectorValue[0]" } },
+    });
+    let hit = &api.ok("POST", "/a/_search", shown).await["hits"]["hits"][0];
+    assert_eq!((&hit["_id"], &hit["fields"]["first"]), (&json!("a1"), &json!([1.0])));
+    // Documents without a vector have to be asked about first.
+    let careless = json!({ "query": { "script_score": {
+        "query": { "match_all": {} }, "script": script("dotProduct(params.to, 'v')") } } });
+    assert_eq!(api.call("POST", "/a/_search", careless).await.0, 400);
+
+    let knn = |filter: Value| {
+        let mut to = vec![1.0; DIMS];
+        to[0] = 9.0;
+        json!({ "field": "v", "query_vector": to, "k": 2, "num_candidates": 10, "filter": filter })
+    };
+    api.ok(
+        "PUT",
+        "/_scripts/even",
+        json!({ "script": { "lang": "painless",
+        "source": "doc['v'].size() > 0 && doc['v'].vectorValue[0] % 2 == params.rest" } }),
+    )
+    .await;
+    let even = json!({ "script": { "script": { "id": "even", "params": { "rest": 0 } } } });
+    assert_eq!(ids(api.found("/a", &json!({ "knn": knn(even.clone()) })).await), ["a8", "a6"]);
+    assert_eq!(ids(api.found("/a", &json!({ "query": { "knn": knn(even) } })).await), ["a8", "a6"]);
+    let broken = json!({ "script": { "script": "return doc['n'].value / 0 == 1" } });
+    for search in [json!({ "knn": knn(broken.clone()) }), json!({ "query": { "knn": knn(broken) } })] {
+        assert_eq!(api.call("POST", "/a/_search", search).await.0, 400);
+    }
+}
