@@ -73,8 +73,9 @@ async fn answer(State(node): State<Node>, named: Option<String>, asked: Asked) -
     if !asked.params.is_empty() {
         request.apply(&asked.params)?;
     }
-    if !request.groups.is_empty() {
-        // Answered from the cache, it would not be counted in them.
+    if !request.groups.is_empty() || request.profile {
+        // Answered from the cache, it would not be counted in them, and take
+        // no time.
         key = None;
     }
     check_point_in_time(&request, named.as_deref(), &asked.params)?;

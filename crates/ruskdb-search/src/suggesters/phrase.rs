@@ -311,7 +311,8 @@ impl Phrase {
     fn choices(&self, word: &str, field: &Dictionary<'_>, sources: &[Origin<'_>]) -> Result<Vec<Choice>> {
         let given =
             Choice { text: word.to_string(), channel: self.likelihood, frequency: field.frequency(&[word])? };
-        let mut others: Vec<Choice> = Vec::new();
+        // Those from several sources are weighed by how common and alike they are.
+        let mut others: Vec<(f64, Choice)> = Vec::new();
         for origin in sources {
             let looked_up = origin.before.as_ref().map(|filter| filter(word));
             let looked_up = looked_up.as_deref().unwrap_or(word);
@@ -321,16 +322,19 @@ impl Phrase {
                     Some(filter) => filter(&similar.text),
                     None => similar.text.clone(),
                 };
-                if text != word && !text.is_empty() && others.iter().all(|other| other.text != text) {
-                    let frequency = origin.dictionary.frequency(&[&similar.text])?;
-                    others.push(Choice { text, channel: f64::from(similar.score), frequency });
+                if text == word || text.is_empty() || others.iter().any(|(_, other)| other.text == text) {
+                    continue;
                 }
+                let alike = f64::from(similar.score);
+                let frequency = origin.dictionary.frequency(&[&similar.text])?;
+                // How alike words are says nothing about what a filter made of them.
+                let channel = if text == similar.text { alike } else { self.likelihood };
+                others.push((alike * (frequency + 1) as f64, Choice { text, channel, frequency }));
             }
         }
-        // Of several sources together, those that are common and alike.
-        let weight = |choice: &Choice| choice.channel * (choice.frequency + 1) as f64;
-        others.sort_by(|a, b| weight(b).total_cmp(&weight(a)));
+        others.sort_by(|(a, _), (b, _)| b.total_cmp(a));
         others.truncate(self.kept);
+        let mut others: Vec<Choice> = others.into_iter().map(|(_, choice)| choice).collect();
         others.insert(0, given);
         Ok(others)
     }

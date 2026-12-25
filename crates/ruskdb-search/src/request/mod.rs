@@ -299,7 +299,7 @@ impl SearchRequest {
     /// An option that is understood but not acted on is an error, never a
     /// surprise in the results.
     fn refuse_unsupported(&self) -> Result<()> {
-        let unsupported = [("profile", self.profile), ("typed_keys", self.typed_keys && self.aggs.is_some())];
+        let unsupported = [("typed_keys", self.typed_keys && self.aggs.is_some())];
         match unsupported.iter().find(|(_, asked)| *asked) {
             Some((name, _)) => Err(Error::invalid(format!("[{name}] is not supported yet"))),
             None => Ok(()),

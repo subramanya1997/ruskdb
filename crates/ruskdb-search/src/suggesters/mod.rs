@@ -21,8 +21,9 @@ use self::spelling::{Order, Similar, Spelling};
 use crate::query::{QueryBuilder, Span};
 use crate::request::parse::{int, parsing};
 
-/// Words that all texts of a request may have together.
-const MAX_WORDS: usize = 1_000;
+/// Words that all texts of a request may have together. Each is looked up in
+/// every segment.
+const MAX_WORDS: usize = 250;
 /// Suggestions kept for each word until those of all indexes are known.
 const KEPT: usize = 100;
 
