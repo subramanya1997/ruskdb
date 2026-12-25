@@ -82,6 +82,15 @@ impl Node {
         source.check(Access::ReadMetadata)?;
         source.check(Access::Read)?;
         let config = resized(&source.config, how, target, settings)?;
+        let streams = self.metastore.streams(Duration::ZERO).await?;
+        if let Some((stream, about)) = streams.of(&source.config.name)
+            && about.last().index == source.config.name
+        {
+            let index = &source.config.name;
+            return Err(Error::invalid(format!(
+                "cannot resize the write index [{index}] for data stream [{stream}]"
+            )));
+        }
         if source.check(Access::Write).is_ok() {
             let name = &source.config.name;
             let reason =

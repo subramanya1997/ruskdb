@@ -12,10 +12,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::Manifest;
 use crate::aliases::{Member, invalid_alias};
+use crate::names::matches;
 use crate::registry::Section;
-
-/// The field with the time of a document.
-pub const TIMESTAMP: &str = "@timestamp";
 
 /// What the names of indexes that streams create begin with.
 pub const PREFIX: &str = ".ds-";
@@ -92,13 +90,15 @@ impl From<Streams> for BTreeMap<String, Stream> {
     }
 }
 
+/// The error for a stream there is none of.
 pub fn no_such_stream(name: &str) -> Error {
     Error::NotFound(format!("index [{name}]"))
 }
 
 impl Streams {
     fn turn_round(&mut self) {
-        let each = self.by_name.iter().flat_map(|(name, stream)| stream.indexes.iter().map(move |b| (b, name)));
+        let each =
+            self.by_name.iter().flat_map(|(name, stream)| stream.indexes.iter().map(move |b| (b, name)));
         self.by_index = each.map(|(backing, name)| (backing.index.clone(), name.clone())).collect();
     }
 
@@ -112,6 +112,38 @@ impl Streams {
 
     pub fn iter(&self) -> impl Iterator<Item = (&str, &Stream)> {
         self.by_name.iter().map(|(name, stream)| (name.as_str(), stream))
+    }
+
+    /// The streams that a list of names and patterns means, and the names
+    /// among them there is no stream for. Patterns pass over hidden ones
+    /// unless told not to.
+    pub fn select<'a>(
+        &'a self,
+        expression: &'a str,
+        hidden: bool,
+    ) -> (Vec<(&'a str, &'a Stream)>, Vec<&'a str>) {
+        let (mut chosen, mut missing) = (BTreeMap::new(), Vec::new());
+        for part in expression.split(',') {
+            let (exclude, part) = part.strip_prefix('-').map_or((false, part), |part| (true, part));
+            let part = if part == "_all" || part.is_empty() { "*" } else { part };
+            let is_pattern = part.contains('*');
+            let shown = |name: &str, stream: &Stream| {
+                !is_pattern || hidden || !stream.hidden || (part.starts_with('.') && name.starts_with('.'))
+            };
+            let mut found = false;
+            for (name, stream) in self.iter().filter(|(name, _)| matches(part, name)) {
+                found = true;
+                if exclude {
+                    chosen.remove(name);
+                } else if shown(name, stream) {
+                    chosen.insert(name, stream);
+                }
+            }
+            if !found && !is_pattern && !exclude {
+                missing.push(part);
+            }
+        }
+        (chosen.into_iter().collect(), missing)
     }
 
     /// The stream an index belongs to. If its uuid is not that of the index
@@ -180,7 +212,8 @@ impl Streams {
         self.check_free(&next)?;
         let stream = self.get_mut(name)?;
         if stream.last() != last {
-            let reason = format!("data stream [{name}] has moved on to index [{}] already", stream.last().index);
+            let reason =
+                format!("data stream [{name}] has moved on to index [{}] already", stream.last().index);
             return Err(Error::Conflict(reason));
         }
         if stream.indexes.len() == MAX_INDEXES {
@@ -299,6 +332,19 @@ mod tests {
         let logs = streams.get("logs").unwrap();
         assert_eq!(logs.indexes, [backing(0), backing(1), backing(3)]);
         assert_eq!((logs.generation, logs.rollover_on_write, logs.last()), (9, false, &backing(3)));
+
+        streams.create("metrics", Stream { hidden: true, ..stream(8) }).unwrap();
+        for (expression, hidden, found, missing) in [
+            ("logs,metrics,x", false, "logs metrics", "x"),
+            ("*", false, "logs", ""),
+            ("*,x*", true, "logs metrics", ""),
+            ("*,-logs", true, "metrics", ""),
+        ] {
+            let (chosen, none) = streams.select(expression, hidden);
+            let names: Vec<&str> = chosen.iter().map(|(name, _)| *name).collect();
+            assert_eq!((names.join(" ").as_str(), none.join(" ").as_str()), (found, missing), "{expression}");
+        }
+        streams.delete("metrics");
 
         let read: Streams = serde_json::from_str(&serde_json::to_string(&streams).unwrap()).unwrap();
         assert_eq!(read, streams);

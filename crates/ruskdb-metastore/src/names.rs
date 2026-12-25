@@ -65,7 +65,8 @@ impl Expand {
     pub const EVERYTHING: Self = Self { closed: true, hidden: true, ..Self::INDEXES };
     /// For changes that must not reach further than whoever makes them
     /// thinks: every name has to be that of an index.
-    pub const EXACTLY: Self = Self { allow_no_indices: false, aliases: false, streams: false, ..Self::INDEXES };
+    pub const EXACTLY: Self =
+        Self { allow_no_indices: false, aliases: false, streams: false, ..Self::INDEXES };
 }
 
 /// One of the indexes a request means.
@@ -227,14 +228,17 @@ impl Metastore {
         Ok(Names { aliases, streams })
     }
 
-    /// Changes aliases. What they are after that has to go with the data
-    /// streams there are.
-    pub async fn change_aliases<T>(&self, mut edit: impl FnMut(&mut Aliases) -> Result<T>) -> Result<T> {
+    /// Changes aliases, data streams or both. After that they have to go
+    /// with each other.
+    pub async fn change_names<T>(
+        &self,
+        mut edit: impl FnMut(&mut Aliases, &mut Streams) -> Result<T>,
+    ) -> Result<T> {
         let edit = |aliases: &mut Aliases, streams: &mut Streams| {
             let before = aliases.clone();
-            let result = edit(aliases)?;
-            let changed = aliases.iter().filter(|(name, members)| before.members(name) != *members);
-            changed.map(|(name, members)| streams.check_alias(name, members)).collect::<Result<()>>()?;
+            let result = edit(aliases, streams)?;
+            let mut changed = aliases.iter().filter(|(name, members)| before.members(name) != *members);
+            changed.try_for_each(|(name, members)| streams.check_alias(name, members))?;
             Ok(result)
         };
         self.registry().update_both(edit).await
@@ -362,6 +366,19 @@ impl Metastore {
             return Err(missing(expression));
         }
         Ok(targets)
+    }
+
+    /// Whether this is an alias of something that is still there.
+    pub async fn is_alias(&self, name: &str, max_staleness: Duration) -> Result<bool> {
+        let names = self.names(max_staleness).await?;
+        for member in names.aliases.members(name) {
+            if names.stream_of(member).is_some()
+                || self.is_live(&member.index, &member.uuid, max_staleness).await?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     async fn exists(&self, name: &str, names: &Names, max_staleness: Duration) -> Result<bool> {
@@ -619,6 +636,12 @@ impl Names {
         }
         let within = self.streams.of(&name).map(|(stream, about)| within(stream, about, true));
         Destination { index: name, within }
+    }
+}
+
+impl Destination<'_> {
+    pub fn into_owned(self) -> Destination<'static> {
+        Destination { index: Cow::Owned(self.index.into_owned()), within: self.within }
     }
 }
 
@@ -897,7 +920,7 @@ mod tests {
     async fn data_streams() {
         let indexes = [("a", false, false), ("s-1", false, true), ("s-2", false, true), ("t-1", false, true)];
         let store = metastore(&indexes).await;
-        let backing = async |index: &str| Backing::of(&*store.manifest(index, FRESH).await.unwrap());
+        let backing = async |index: &str| Backing::of(&store.manifest(index, FRESH).await.unwrap());
         let gone = Backing { index: "s-0".into(), uuid: "gone".into() };
         let of_s = vec![gone, backing("s-1").await, backing("s-2").await];
         for (name, indexes, hidden) in [("s", of_s, false), ("t", vec![backing("t-1").await], true)] {
@@ -937,7 +960,7 @@ mod tests {
             alias: serde_json::from_value(options).unwrap(),
         };
         let change = async |changes: Vec<Change>| {
-            store.change_aliases(|aliases| aliases.change(changes.clone())).await.map_err(|e| e.to_string())
+            store.change_names(|aliases, _| aliases.change(changes.clone())).await.map_err(|e| e.to_string())
         };
         let filter = json!({ "term": { "k": 1 } });
         change(vec![add("s", "earlier", "old", json!({}))]).await.unwrap();
@@ -996,7 +1019,8 @@ mod tests {
             alias(&store, index, "current", json!({ "is_write_index": index == "b" })).await;
         }
         let read = async |name| store.index_to_read(name, FRESH).await.map(Cow::into_owned);
-        let write = async |name| store.index_to_write(name, false, FRESH).await.map(|to| to.index.into_owned());
+        let write =
+            async |name| store.index_to_write(name, false, FRESH).await.map(|to| to.index.into_owned());
         assert_eq!(read("one").await.unwrap(), "a");
         assert_eq!(read("new").await.unwrap(), "new");
         assert!(read("both").await.unwrap_err().to_string().contains("[a, b], can't execute"));

@@ -14,6 +14,7 @@ mod manage;
 mod node;
 mod resize;
 mod rollover;
+mod streams;
 pub mod templates;
 mod units;
 mod warnings;

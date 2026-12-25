@@ -8,6 +8,7 @@ mod bulk;
 mod cat;
 mod cluster;
 mod conditions;
+mod data_streams;
 mod documents;
 mod error;
 mod index;
@@ -129,6 +130,15 @@ pub fn router(node: Node) -> Router {
             "/{index}/_aliases/{name}",
             put(aliases::put_alias).post(aliases::put_alias).delete(aliases::delete_alias),
         )
+        .route("/_data_stream", get(data_streams::get_all))
+        .route(
+            "/_data_stream/{name}",
+            get(data_streams::get).put(data_streams::create).delete(data_streams::delete),
+        )
+        .route("/_data_stream/_stats", get(data_streams::stats_all))
+        .route("/_data_stream/{name}/_stats", get(data_streams::stats))
+        .route("/_data_stream/_migrate/{alias}", post(data_streams::migrate))
+        .route("/_data_stream/_modify", post(data_streams::modify))
         .route("/_index_template", get(templates::get_index_templates))
         .route(
             "/_index_template/{name}",
