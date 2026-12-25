@@ -316,3 +316,26 @@ async fn numbers_are_kept_exactly() {
     let shown: Vec<f64> = hits(&answer).iter().map(|hit| hit["sort"][1].as_f64().unwrap()).collect();
     assert_eq!(shown, values);
 }
+
+#[tokio::test]
+async fn zeros_and_missing_dates_have_their_place() {
+    let api = Api::new();
+    api.create("z", mapping(json!({ "d": { "type": "double" }, "at": { "type": "date_nanos" } }))).await;
+    let of = |d: f64| json!({ "d": d });
+    api.fill(
+        "z",
+        &[vec![of(0.0), of(-0.0), of(-1.0)], vec![of(-0.0), json!({ "at": "2024-01-01" }), of(0.0)]],
+    )
+    .await;
+    let sort =
+        json!({ "sort": [{ "d": "asc" }, "_doc"], "size": 5, "query": { "exists": { "field": "d" } } });
+    let order = ids(&api.search("/z/_search", sort).await);
+    assert_eq!(order[0], "2");
+    assert_eq!(
+        std::collections::BTreeSet::from_iter(&order[1..3]),
+        ["1".into(), "3".into()].iter().collect()
+    );
+    let dates = json!({ "sort": [{ "at": { "order": "asc", "missing": "_first" } }], "size": 6 });
+    let dates = api.search("/z/_search", dates).await;
+    assert_eq!((&hits(&dates)[0]["sort"], ids(&dates)[5].as_str()), (&json!([0]), "4"));
+}
