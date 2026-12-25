@@ -111,6 +111,21 @@ struct ServeArgs {
     #[arg(long, env = "RUSKDB_NO_LIFECYCLES")]
     no_lifecycles: bool,
 
+    /// Folder that repositories for snapshots of the type `fs` may be in, or
+    /// below. Has to be there, on a file system that all nodes share. Can be
+    /// given several times, or as a list with commas. There can be no such
+    /// repository without.
+    #[arg(long, env = "RUSKDB_SNAPSHOT_FOLDER", value_name = "FOLDER", value_delimiter = ',')]
+    snapshot_folder: Vec<PathBuf>,
+
+    /// Bucket that repositories for snapshots of the type `s3` may be in, as
+    /// `name` or `name/prefix`, reached the same way as the storage. The
+    /// bucket of the storage itself has to be named, too. Can be given
+    /// several times, or as a list with commas. There can be no such
+    /// repository without.
+    #[arg(long, env = "RUSKDB_SNAPSHOT_BUCKET", value_name = "BUCKET", value_delimiter = ',')]
+    snapshot_bucket: Vec<String>,
+
     /// Tell clients that this is Elasticsearch 9: in the version and tagline
     /// at `/` and in the header `X-Elastic-Product`. Its official clients
     /// refuse to work without. The real version is always told as well.
@@ -159,6 +174,10 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
 
     config.es_compatible_info = args.es_compatible_info;
     config.lifecycles = !args.no_lifecycles;
+    // A variable that is set to nothing is a list with one empty name.
+    let given = |folder: &PathBuf| !folder.as_os_str().is_empty();
+    config.snapshot_folders = args.snapshot_folder.into_iter().filter(given).collect();
+    config.snapshot_buckets = args.snapshot_bucket.into_iter().filter(|bucket| !bucket.is_empty()).collect();
 
     config.admin_key = args.admin_key.filter(|key| !key.is_empty());
     if let Some(key) = &config.admin_key

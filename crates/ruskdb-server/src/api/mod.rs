@@ -44,6 +44,7 @@ pub(crate) mod settings;
 mod shape;
 mod shards;
 mod simulate;
+mod snapshots;
 mod stats;
 mod stream_options;
 mod synonyms;
@@ -260,6 +261,7 @@ pub fn router(node: Node) -> Router {
         .merge(about_scripts())
         .merge(about_pipelines())
         .merge(about_synonyms())
+        .merge(about_snapshots())
         .route("/_refresh", get(maintain::refresh_all).post(maintain::refresh_all))
         .route("/{index}/_refresh", get(maintain::refresh).post(maintain::refresh))
         .route("/_flush", get(maintain::flush_all).post(maintain::flush_all))
@@ -366,6 +368,28 @@ fn about_synonyms() -> Router<Node> {
         .layer(DefaultBodyLimit::max(synonyms::MAX_BODY_BYTES))
 }
 
+fn about_snapshots() -> Router<Node> {
+    let repository = get(snapshots::get_repositories)
+        .put(snapshots::put_repository)
+        .post(snapshots::put_repository)
+        .delete(snapshots::delete_repositories);
+    let snapshot =
+        get(snapshots::get).put(snapshots::create).post(snapshots::create).delete(snapshots::delete);
+    Router::new()
+        .route("/_snapshot", get(snapshots::get_all_repositories))
+        .route("/_snapshot/_status", get(snapshots::status_of_all_running))
+        .route("/_snapshot/{repository}", repository)
+        .route("/_snapshot/{repository}/_verify", post(snapshots::verify))
+        .route("/_snapshot/{repository}/_cleanup", post(snapshots::clean_up))
+        .route("/_snapshot/{repository}/_status", get(snapshots::status_of_running))
+        .route("/_snapshot/{repository}/{snapshot}", snapshot)
+        .route("/_snapshot/{repository}/{snapshot}/_status", get(snapshots::status))
+        .route("/_snapshot/{repository}/_analyze", post(snapshots::not_supported))
+        .route("/_snapshot/{repository}/_verify_integrity", post(snapshots::not_supported))
+        .route("/_snapshot/{repository}/{snapshot}/_mount", post(snapshots::not_supported))
+        .route("/_snapshot/{repository}/{snapshot}/_clone/{target}", put(snapshots::not_supported))
+}
+
 fn tables() -> Router<Node> {
     Router::new()
         .route("/_cat", get(cat::list))
@@ -387,6 +411,9 @@ fn tables() -> Router<Node> {
         .route("/_cat/pending_tasks", get(cat::pending_tasks))
         .route("/_cat/plugins", get(cat::plugins))
         .route("/_cat/recovery", get(cat::recovery))
+        .route("/_cat/repositories", get(cat::repositories))
+        .route("/_cat/snapshots", get(cat::snapshots))
+        .route("/_cat/snapshots/{repository}", get(cat::snapshots_of))
         .route("/_cat/recovery/{index}", get(cat::recovery_of))
         .route("/_cat/segments", get(cat::segments))
         .route("/_cat/segments/{index}", get(cat::segments_of))

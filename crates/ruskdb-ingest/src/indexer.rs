@@ -756,7 +756,7 @@ async fn publish_split(
     report.build = started.elapsed();
 
     let split_id = ulid::Ulid::new().to_string().to_lowercase();
-    let meta = SplitMeta {
+    let mut meta = SplitMeta {
         id: split_id.clone(),
         num_docs: built.num_docs,
         size_bytes: built.size_bytes,
@@ -768,6 +768,7 @@ async fn publish_split(
         first_seq_no: 0,
         versions: None,
         vectors,
+        crc32: None,
     };
     let publisher = ctx.publisher();
 
@@ -783,7 +784,7 @@ async fn publish_split(
         found
     };
     let (stored, found) = tokio::join!(ctx.storage.put_file(&key, &built.path), warm);
-    stored?;
+    meta.crc32 = Some(stored?.crc32);
     report.upload = started.elapsed();
     // Keep the file as the local copy, so the first search of this split
     // reads memory instead of the bucket.

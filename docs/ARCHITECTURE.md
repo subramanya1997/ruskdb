@@ -312,8 +312,8 @@ hold:
   can be cloned, shrunk or split that is not blocked for writes, so what is
   being copied that way stays as well.
 - An index with a pin stays in its stream: a scroll or a point in time that
-  lasts for more than some minutes, or an operation by query.
-  Snapshots, once there are any, will have to pin what they are made of.
+  lasts for more than some minutes, an operation by query, or a snapshot, which
+  pins what it copies.
 - An index that names a policy (`index.lifecycle.name`) is left alone, unless it
   does not prefer that (`index.lifecycle.prefer_ilm`): there are no such policies
   here, but whoever named one did not ask for this. An index of time series stays
@@ -333,6 +333,83 @@ the copy has nothing in common with the original. It appears complete or not at
 all: the name is first recorded as that of a deleted index, which has the sweep
 clear up if the node stops halfway, and the manifest is written last. An index
 whose files take more than 200 seconds to copy cannot be copied yet.
+
+### Snapshots
+
+A snapshot is a copy of the files of indexes as they were at one moment, in a
+repository: a folder (`fs`) or a bucket (`s3`) that is not the cluster's. Files
+never change, so one that the repository already has is not copied again.
+
+```
+<repository>/system/registry/<version>.json   # the catalogue: one line per snapshot, one file per version
+<repository>/snapshots/<S>.json               # what is in a snapshot, with streams, aliases and cluster state
+<repository>/indexes/<index uuid>/<S>.json    # the manifest of an index, and where each of its files is
+<repository>/indexes/synonyms/<S>.json        # the same for the sets of synonyms
+<repository>/files/<S>/<ulid>                 # splits, lists of deleted documents and rules of synonyms that S has copied
+<repository>/plans/<S>.json, alive/<S>        # while S is being made
+```
+
+`S` is the id of one attempt to make a snapshot, and only that attempt ever
+writes a key with it. **A snapshot is what the catalogue has a line `complete`
+for, and nothing else.** The catalogue is changed like the registry, by putting
+the next version if nobody else has. So a crash at any moment leaves either all
+of a snapshot or something that is seen to be nothing.
+
+- **Making one.** A line `running` takes the name. The current manifest of each
+  index is read and pinned, so merges and lifecycles leave alone what it refers
+  to, and the index cannot be deleted while it is copied. Files that an earlier
+  snapshot has are referred to where they are; only snapshots that were complete
+  when the line was added count for that. The others are copied, by the store
+  itself within one bucket and else through the node, in parts. Then come the
+  lists and the record, and with the last step the line becomes `complete`, if it
+  is still there.
+- **Signs of life.** Whoever makes a snapshot writes `alive/<S>` every 30
+  seconds. After ten minutes without that, by the clock of the store, any node
+  that begins or deletes a snapshot calls it failed and removes its files. If it
+  comes back after all, its last step fails.
+- **Deleting one.** The line becomes `removed` and notes which snapshots are
+  running at that moment, as they may refer to its files. Once these have ended, a
+  file goes if no list of a snapshot that is complete, or that still waits like
+  this, has it. The lists are read between two looks at the catalogue, and again
+  if anything that is needed has gone in between: whoever deletes that could have
+  relied on lists that were on their way out. Only lists of the same indexes
+  are read.
+- **Sets of synonyms** go with the state of the cluster, as Elasticsearch has
+  them in the state of a feature: `feature_states` takes `synonyms` and `none`. A
+  snapshot has the newest rules of each set and not those that an index searched
+  with, since an index that is restored uses the sets of the cluster it is in.
+  Nothing pins them, so if one changes while it is being copied they are read
+  again.
+- **`_cleanup`** removes what belongs to no snapshot. It lists the files first and
+  reads the catalogue after, and leaves alone whoever is still at work.
+- **What is copied is what was written.** Splits have a CRC-32 in the manifest.
+  Whatever passes through the node is compared with it. What the store copies by
+  itself is not looked at then, but when it is restored. Splits from before the
+  checksum was recorded are only known by their size.
+
+A store has to refuse to create a key twice, or two nodes could overwrite each
+other's catalogue. This is tried when a repository is made, and once more by
+every node before it first writes to one; a store that does not is refused.
+
+Where repositories may be is up to the operator: only below the folders given
+with `--snapshot-folder` and in the buckets, or below the prefixes, given with
+`--snapshot-bucket`. Otherwise an admin key could have a node send all data to
+any place it can write to. That holds for prefixes of the cluster's own bucket,
+too. Locations with `..` or links in them are refused, and links that somebody
+puts into a repository later are not followed. Credentials are those the node
+was started with; settings that would carry some are refused without repeating
+their values. All routes take the admin role, reading included, since a
+repository tells names of buckets, folders and indexes of the past. Where
+repositories turn up elsewhere (`_nodes/stats`, `_health_report`), other keys are
+not told their names.
+
+A repository in the cluster's own bucket helps against mistakes, not against
+the loss of the bucket. The node says so in its log when it opens one.
+
+Left out: `_mount`, as all data is in the bucket anyway; policies that make
+snapshots by the clock, which a cron job can do; `_clone`; the states of
+features other than `synonyms`: what came of tasks stays where it is;
+`_verify_integrity` and `_analyze`. They cannot be restored yet.
 
 ### What a node tells about itself
 
@@ -1738,6 +1815,7 @@ traffic it unlocks:
   `_render/template`.
 - About queries and fields: `_validate/query`, `_explain`, `_field_caps`,
   `_termvectors`, `_mtermvectors`, `_rank_eval`.
+- Snapshots: `_snapshot` for repositories, and to make, list and delete them.
 - `_stats`, `_segments`, `_cat`, `_cluster`, `_nodes`.
 - Analysis: custom analyzers in index settings, `_analyze`, `_synonyms`,
   `_reload_search_analyzers`.
@@ -1763,12 +1841,13 @@ stays out: moving shards between nodes, and searches across clusters.
 | `ruskdb-vector` | Clustered vector index: training, quantization, scan, rerank |
 | `ruskdb-ingest` | Group commit, split building, compaction |
 | `ruskdb-search` | ES DSL parsing, pruning, fan-out, merge, hybrid fusion |
+| `ruskdb-snapshots` | Repositories: making snapshots, deleting them, cleaning up |
 | `ruskdb-server` | REST API, logging, and the `ruskdb` binary |
 | `ruskdb-testkit` | In-memory cluster and deterministic log generator, shared by tests and benchmarks |
 | `ruskdb-bench` | Load generator and benchmark report |
 
 Dependencies point one way: `common` <- `storage` <- `metastore`, `split` <-
-`ingest`, `search` <- `server`. `ruskdb-analysis` and `ruskdb-vector` are
+`ingest`, `search` <- `server`; `metastore` <- `snapshots` <- `server`. `ruskdb-analysis` and `ruskdb-vector` are
 placeholders.
 
 ## Observability

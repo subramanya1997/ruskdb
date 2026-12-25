@@ -8,7 +8,9 @@ license.workspace = true
 [dependencies]
 ruskdb-common.workspace = true
 object_store.workspace = true
+async-trait.workspace = true
 bytes.workspace = true
+crc32fast.workspace = true
 futures.workspace = true
 moka.workspace = true
 tokio.workspace = true

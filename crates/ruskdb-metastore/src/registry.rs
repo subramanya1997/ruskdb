@@ -244,6 +244,18 @@ impl Registry {
         Ok((state.get()?, state.get()?))
     }
 
+    /// Sections as they are stored, for keeping them elsewhere. Those that
+    /// nothing has been put into yet are left out.
+    pub async fn raw(
+        &self,
+        names: &[&str],
+        max_staleness: Duration,
+    ) -> Result<BTreeMap<String, Box<RawValue>>> {
+        let state = self.state(max_staleness).await?;
+        let raw = |name: &&str| Some((name.to_string(), state.sections.get(*name)?.json.clone()));
+        Ok(names.iter().filter_map(raw).collect())
+    }
+
     /// Changes a section, and returns what `edit` does once that is durable.
     /// An `edit` that fails changes nothing, and one that leaves the section
     /// as it was writes nothing. It is called again when another node was

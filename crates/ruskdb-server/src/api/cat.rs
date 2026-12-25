@@ -2,6 +2,8 @@
 
 mod table;
 
+use std::time::Duration;
+
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, header};
 use axum::response::{IntoResponse, Response};
@@ -14,9 +16,11 @@ use self::table::{Cell, Column, Table, help};
 use super::cluster::{CLUSTER_NAME, ROLES, health_status};
 use super::nodes::is_selected;
 use super::options::{Params, expand, flag, strict_flag};
+use super::snapshots::{Found, find};
 use super::stats::Wanted;
 use super::{ApiResult, settings, shards};
 use crate::counters::{Count, Tally};
+use crate::snapshots::Definition;
 use crate::tasks::Record;
 use crate::{Node, machine};
 
@@ -842,6 +846,91 @@ pub(super) async fn allocation_of(
     show(&params, &headers, columns(ALLOCATION), rows).await
 }
 
+const REPOSITORIES: Columns = &[
+    ("id", "id,repoId", "+what the repository is called"),
+    ("type", "t,type", "+fs for a folder, s3 for a bucket"),
+];
+
+pub(super) async fn repositories(
+    State(node): State<Node>,
+    Query(params): Query<Params>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    let rows = async || {
+        let known = node.repositories(Duration::ZERO).await?;
+        let row = |(name, definition): (&String, &Definition)| {
+            vec![name.clone().into(), definition.kind.clone().into()]
+        };
+        Ok(known.0.iter().map(row).collect())
+    };
+    show(&params, &headers, columns(REPOSITORIES), rows).await
+}
+
+const SNAPSHOTS: Columns = &[
+    ("id", "id,snapshot", "+what the snapshot is called"),
+    ("repository", "re,repo", "+where it is"),
+    ("status", "s,status", "+how it is doing"),
+    ("start_epoch", "ste,startEpoch", "+when it was begun, in seconds since 1970"),
+    ("start_time", "sti,startTime", "+the time of day of that in UTC"),
+    ("end_epoch", "ete,endEpoch", "+when it was done, in seconds since 1970"),
+    ("end_time", "eti,endTime", "+the time of day of that in UTC"),
+    ("duration", "dur,duration", "+how long it took"),
+    ("indices", "i,indices", "+how many indexes are in it"),
+    ("successful_shards", "ss", "+how many of their shards are: each has one"),
+    ("failed_shards", "fs", "+how many could not be copied"),
+    ("total_shards", "ts", "+how many there were to be"),
+    ("reason", "r,reason", "why it failed"),
+];
+
+pub(super) async fn snapshots(
+    node: State<Node>,
+    params: Query<Params>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    snapshots_of(node, Path("_all".into()), params, headers).await
+}
+
+pub(super) async fn snapshots_of(
+    State(node): State<Node>,
+    Path(repositories): Path<String>,
+    Query(params): Query<Params>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    let rows = async || {
+        let ignore_unavailable = strict_flag(&params, "ignore_unavailable")?.unwrap_or(false);
+        let mut found = find(&node, &repositories, "_all", ignore_unavailable).await?;
+        found.sort_by(|a, b| {
+            let of = |one: &Found| (one.line.started_at_ms, one.line.name.clone(), one.repository.clone());
+            of(a).cmp(&of(b))
+        });
+        let mut rows = Vec::with_capacity(found.len());
+        for one in &found {
+            let standing = one.standing().await?;
+            let started = one.line.started_at_ms;
+            let (done, failed, wanted) = one.shards().await?;
+            let ended = standing.ended_at_ms;
+            let seconds = |millis: u64| Cell::from((millis / 1000).to_string());
+            rows.push(vec![
+                one.line.name.clone().into(),
+                one.repository.clone().into(),
+                standing.name.into(),
+                seconds(started),
+                time_of_day(started)?,
+                ended.map_or(Cell::Empty, seconds),
+                ended.map(time_of_day).transpose()?.into(),
+                Cell::Millis(ended.unwrap_or_else(now_ms).saturating_sub(started)),
+                wanted.into(),
+                done.into(),
+                failed.into(),
+                wanted.into(),
+                standing.reason.into(),
+            ]);
+        }
+        Ok(rows)
+    };
+    show(&params, &headers, columns(SNAPSHOTS), rows).await
+}
+
 const RECOVERY: Columns = &[
     ("index", "i,idx", "+the index"),
     ("shard", "s,sh", "+always 0: there is one"),
@@ -999,9 +1088,9 @@ pub(super) async fn list() -> Response {
         /_cat/aliases\n/_cat/aliases/{alias}\n/_cat/allocation\n/_cat/allocation/{nodes}\n\
         /_cat/component_templates\n/_cat/count\n/_cat/count/{index}\n/_cat/fielddata\n/_cat/health\n\
         /_cat/indices\n/_cat/indices/{index}\n/_cat/master\n/_cat/nodeattrs\n/_cat/nodes\n\
-        /_cat/pending_tasks\n/_cat/plugins\n/_cat/recovery\n/_cat/recovery/{index}\n/_cat/segments\n\
-        /_cat/segments/{index}\n/_cat/shards\n/_cat/shards/{index}\n/_cat/tasks\n/_cat/templates\n\
-        /_cat/templates/{name}\n";
+        /_cat/pending_tasks\n/_cat/plugins\n/_cat/recovery\n/_cat/recovery/{index}\n/_cat/repositories\n\
+        /_cat/segments\n/_cat/segments/{index}\n/_cat/shards\n/_cat/shards/{index}\n/_cat/snapshots\n\
+        /_cat/snapshots/{repository}\n/_cat/tasks\n/_cat/templates\n/_cat/templates/{name}\n";
     ([(header::CONTENT_TYPE, "text/plain; charset=UTF-8")], TABLES).into_response()
 }
 
