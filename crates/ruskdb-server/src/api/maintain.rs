@@ -1,7 +1,7 @@
 //! Keeping indexes in shape: refresh, flush, merge, and emptying caches.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::body::Bytes;
@@ -14,6 +14,7 @@ use super::conditions::validation_failed;
 use super::options::{Params, expand, flag, strict_flag};
 use super::{ApiResult, json_body, settings};
 use crate::Node;
+use crate::counters::Count;
 
 /// On how many copies something was done. How many copies the bucket keeps is
 /// not known here, so only one is said to have been reached.
@@ -30,8 +31,16 @@ pub(super) async fn refresh(
     Path(index): Path<String>,
     Query(params): Query<Params>,
 ) -> ApiResult {
-    let expand = expand(&params, Expand::DOCUMENTS)?;
-    let found = node.metastore.find(&index, &expand, Duration::ZERO).await?;
+    look_again(&node, &index, &params, (Count::Refreshes, Count::RefreshMicros)).await
+}
+
+async fn look_again(node: &Node, index: &str, params: &Params, counted: (Count, Count)) -> ApiResult {
+    let started = Instant::now();
+    let expand = expand(params, Expand::DOCUMENTS)?;
+    let found = node.metastore.find(index, &expand, Duration::ZERO).await?;
+    for manifest in &found {
+        node.doing_since(started, &manifest.config.name).done(counted.0, counted.1, 1);
+    }
     Ok(Json(json!({ "_shards": shards(&found) })))
 }
 
@@ -39,12 +48,16 @@ pub(super) async fn refresh_all(state: State<Node>, params: Query<Params>) -> Ap
     refresh(state, Path("_all".into()), params).await
 }
 
-pub(super) async fn flush(state: State<Node>, index: Path<String>, params: Query<Params>) -> ApiResult {
+pub(super) async fn flush(
+    State(node): State<Node>,
+    Path(index): Path<String>,
+    Query(params): Query<Params>,
+) -> ApiResult {
     let waits = strict_flag(&params, "wait_if_ongoing")?.unwrap_or(true);
     if strict_flag(&params, "force")?.unwrap_or(false) && !waits {
         return Err(validation_failed(&["wait_if_ongoing must be true for a force flush".into()]).into());
     }
-    refresh(state, index, params).await
+    look_again(&node, &index, &params, (Count::Flushes, Count::FlushMicros)).await
 }
 
 pub(super) async fn flush_all(state: State<Node>, params: Query<Params>) -> ApiResult {

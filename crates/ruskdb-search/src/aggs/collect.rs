@@ -33,17 +33,29 @@ pub(crate) struct Collected {
     pub parts: Vec<Partial>,
 }
 
+/// A split and its place among the others.
+pub(crate) struct Place<'a> {
+    pub split: &'a SplitStats,
+    /// How many documents the index has before those of this split.
+    pub base: u64,
+    /// Whether no other split takes part in the request.
+    pub only_split: bool,
+}
+
 impl Bound {
-    /// `only_split` if no other split takes part in the request.
     pub fn run(
         &self,
-        split: &SplitStats,
+        &Place { split, base, only_split }: &Place<'_>,
         query: &dyn Query,
         pool: &rayon::ThreadPool,
-        only_split: bool,
     ) -> Result<Collected> {
         let searcher = split.searcher();
-        let segments: Vec<(u32, &SegmentReader)> = (0..).zip(searcher.segment_readers()).collect();
+        let mut segments: Vec<(u32, u64, &SegmentReader)> = Vec::new();
+        let mut next = base;
+        for (ordinal, reader) in (0..).zip(searcher.segment_readers()) {
+            segments.push((ordinal, next, reader));
+            next += u64::from(reader.max_doc());
+        }
         let scored = any_needs_scores(&self.aggs);
         let everything = !scored && query.downcast_ref::<AllQuery>().is_some();
         let weight = match (everything, scored) {
@@ -58,8 +70,8 @@ impl Bound {
         };
         let alone = only_split && self.only_index && segments.len() == 1 && !self.request.wants_sketches;
         let budget = Budget::new();
-        let per_segment = for_all(pool, &segments, |(ordinal, reader)| {
-            let segment = Segment { reader, split, ordinal: *ordinal, alone, budget: &budget };
+        let per_segment = for_all(pool, &segments, |(ordinal, base, reader)| {
+            let segment = Segment { reader, split, ordinal: *ordinal, base: *base, alone, budget: &budget };
             self.segment(&segment, weight.as_deref(), scored)
         })?;
         let count = per_segment.iter().map(|(count, _)| count).sum();

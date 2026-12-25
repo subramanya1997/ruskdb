@@ -1,14 +1,19 @@
 import { request, segment } from "./client";
 import type { BulkResponse, IndexDefinition, IndexStats, IndexSummary, Properties } from "./types";
 
-export const listIndexes = () => request<IndexSummary[]>("/_cat/indices");
+const COLUMNS = "index,health,docs.count,store.size,splits,error";
+
+export const listIndexes = () => request<IndexSummary[]>(`/_cat/indices?format=json&bytes=b&s=index&h=${COLUMNS}`);
 
 export async function getIndex(name: string): Promise<IndexDefinition> {
   const body = await request<Record<string, IndexDefinition>>(`/${segment(name)}`);
   return body[name];
 }
 
-export const getIndexStats = (name: string) => request<IndexStats>(`/${segment(name)}/_stats`);
+export async function getIndexStats(name: string): Promise<IndexStats> {
+  const body = await request<{ _all: { primaries: IndexStats } }>(`/${segment(name)}/_stats/docs,store,segments`);
+  return body._all.primaries;
+}
 
 export interface CreateIndexInput {
   name: string;

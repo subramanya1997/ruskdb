@@ -7,12 +7,12 @@ use tantivy::SegmentReader;
 
 use super::answer::{Answer, Answers, Finishing};
 use super::block::{Budget, Collector, Subs};
-use super::metric::top::Fetch;
 use super::options::{Options, closest, refused, token, unparsable};
 use super::partial::Partial;
 use super::pipeline::Pipeline;
 use super::source::{Binding, Shape};
 use crate::leaf::SplitStats;
+use crate::request::SearchRequest;
 
 /// Levels of aggregations inside each other.
 const MAX_DEPTH: usize = 32;
@@ -42,6 +42,8 @@ pub(crate) struct Segment<'a> {
     pub split: &'a SplitStats,
     /// Its place in the split.
     pub ordinal: u32,
+    /// How many documents the index has before it.
+    pub base: u64,
     /// Whether no other segment takes part in the request.
     pub alone: bool,
     pub budget: &'a std::sync::Arc<Budget>,
@@ -102,8 +104,13 @@ pub(crate) trait Aggregation: Send + Sync {
     }
 
     /// What to show of documents, if the answer has any.
-    fn fetch(&self) -> Option<&Fetch> {
+    fn section(&self) -> Option<&SearchRequest> {
         None
+    }
+
+    /// Whether what a split has to say depends on where it is in the index.
+    fn is_tied_to_place(&self) -> bool {
+        false
     }
 
     /// Checks that depend on where it stands and what is in it.

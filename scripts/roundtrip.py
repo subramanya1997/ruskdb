@@ -37,7 +37,7 @@ def response_encoding(call):
 
 text = {"multi_match": {"query": "brass ball valve", "fields": ["short_desc^3", "long_desc", "master_search"]}}
 queries = [
-    ("health check (no search)", "GET", "/_cluster/health", None),
+    ("node info (no search)", "GET", "/", None),
     ("text, top 10", "POST", f"/{index}/_search", {"query": {"match": {"short_desc": "ball valve"}}}),
     ("complex: text + filters + 3 facets", "POST", f"/{index}/_search", {
         "size": 10,

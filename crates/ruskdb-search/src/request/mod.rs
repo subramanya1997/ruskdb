@@ -1,0 +1,336 @@
+//! The search request, in Elasticsearch's JSON shape.
+
+mod options;
+mod params;
+pub(crate) mod parse;
+mod sort;
+mod source;
+
+use std::time::Duration;
+
+use ruskdb_common::{Error, Problem, Result};
+use serde_json::Value;
+
+pub use options::{Collapse, FieldAsked, InnerHits, PointInTime, Rescore, ScoreMode, Slice, StoredFields};
+pub use params::Params;
+pub use parse::time_value;
+pub use sort::{Missing, Mode, NumericType, SortKey};
+pub use source::SourceFilter;
+
+use parse::{flag, float, int, parsing, token, unknown_key};
+
+pub const DEFAULT_SIZE: usize = 10;
+
+/// Groups one search can be counted in.
+const MAX_GROUPS: usize = 32;
+
+/// Elasticsearch's default `track_total_hits`.
+pub const DEFAULT_TRACK_TOTAL: u64 = 10_000;
+
+/// How precisely the number of matches must be reported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrackTotal {
+    Exact,
+    /// What to do when nothing was said: beyond [`DEFAULT_TRACK_TOTAL`], "at
+    /// least this many" will do, but a count that costs nothing extra is
+    /// still reported exactly.
+    Enough,
+    /// Exact up to this many, and never more.
+    UpTo(u64),
+    /// Not reported at all.
+    No,
+}
+
+impl TrackTotal {
+    /// Matches after which counting may stop.
+    pub(crate) fn limit(self) -> Option<u64> {
+        match self {
+            TrackTotal::Exact => None,
+            TrackTotal::Enough => Some(DEFAULT_TRACK_TOTAL),
+            TrackTotal::UpTo(limit) => Some(limit),
+            TrackTotal::No => Some(0),
+        }
+    }
+
+    fn of(n: i64) -> Result<Self> {
+        match n {
+            -1 => Ok(TrackTotal::Exact),
+            0.. => Ok(TrackTotal::UpTo(n as u64)),
+            _ => Err(Error::invalid(format!(
+                "[track_total_hits] parameter must be positive or equals to -1, got {n}"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SearchRequest {
+    /// Query DSL. `None` means match everything.
+    pub query: Option<Value>,
+    pub from: usize,
+    pub size: usize,
+    /// Empty sorts by relevance score, descending.
+    pub sort: Vec<SortKey>,
+    /// Return only what comes after a hit with these sort values.
+    pub search_after: Option<Vec<Value>>,
+    /// Report scores even if hits are not ranked by them.
+    pub track_scores: bool,
+    pub aggs: Option<Value>,
+    pub include_source: bool,
+    /// Which fields of `_source` to return; `None` returns it whole.
+    pub source_filter: Option<SourceFilter>,
+    /// The request says itself whether to return the source.
+    pub source_asked: bool,
+    pub stored_fields: Option<StoredFields>,
+    pub fields: Vec<FieldAsked>,
+    pub docvalue_fields: Vec<FieldAsked>,
+    /// Whether to return all that is known about a document besides its JSON,
+    /// for reading documents by id.
+    pub about: bool,
+    /// Groups the search is to be counted in.
+    pub groups: Vec<String>,
+    pub version: bool,
+    pub seq_no_primary_term: bool,
+    pub explain: bool,
+    pub track_total: TrackTotal,
+    /// Write totals as plain numbers.
+    pub total_as_int: bool,
+    /// Fields to return fragments of, with the matched words marked.
+    pub highlight: Option<crate::highlight::HighlightSpec>,
+    /// Applies to the hits but not to the aggregations.
+    pub post_filter: Option<Value>,
+    pub min_score: Option<f32>,
+    /// Look at this many matches of each split and no more.
+    pub terminate_after: Option<u64>,
+    /// Answer with what has been found after this long.
+    pub timeout: Option<Duration>,
+    pub rescore: Vec<Rescore>,
+    pub collapse: Option<Collapse>,
+    pub slice: Option<Slice>,
+    /// Factors for the scores of indexes, by name or pattern.
+    pub indices_boost: Vec<(String, f32)>,
+    pub suggest: Option<crate::suggesters::SuggestRequest>,
+    pub point_in_time: Option<PointInTime>,
+    pub profile: bool,
+    /// More pages of the same will be asked for.
+    pub scrolls: bool,
+    /// Tell the score each named query gave, not only which ones matched.
+    pub named_scores: bool,
+    /// Put the kind of each aggregation and suggestion before its name.
+    pub typed_keys: bool,
+    /// Fail if any index does, rather than answer from the others.
+    pub all_or_nothing: bool,
+}
+
+impl Default for SearchRequest {
+    fn default() -> Self {
+        Self {
+            query: None,
+            from: 0,
+            size: DEFAULT_SIZE,
+            sort: Vec::new(),
+            search_after: None,
+            track_scores: false,
+            aggs: None,
+            include_source: true,
+            source_filter: None,
+            source_asked: false,
+            stored_fields: None,
+            fields: Vec::new(),
+            docvalue_fields: Vec::new(),
+            about: false,
+            groups: Vec::new(),
+            version: false,
+            seq_no_primary_term: false,
+            explain: false,
+            track_total: TrackTotal::Exact,
+            total_as_int: false,
+            highlight: None,
+            post_filter: None,
+            min_score: None,
+            terminate_after: None,
+            timeout: None,
+            rescore: Vec::new(),
+            collapse: None,
+            slice: None,
+            indices_boost: Vec::new(),
+            suggest: None,
+            point_in_time: None,
+            profile: false,
+            scrolls: false,
+            named_scores: false,
+            typed_keys: false,
+            all_or_nothing: false,
+        }
+    }
+}
+
+impl SearchRequest {
+    pub fn from_json(body: &Value) -> Result<Self> {
+        let mut request = Self { track_total: TrackTotal::Enough, ..Self::default() };
+        match body {
+            Value::Null => {}
+            Value::Object(body) => {
+                for (key, value) in body {
+                    request.read(key, value)?;
+                }
+            }
+            other => {
+                return Err(parsing(format!("Expected [START_OBJECT] but found [{}]", token(other))));
+            }
+        }
+        Ok(request)
+    }
+
+    /// Takes in one section of a search body.
+    pub(crate) fn read(&mut self, key: &str, value: &Value) -> Result<()> {
+        match (key, value) {
+            (_, Value::Null) => return Err(unknown_key(key, value)),
+            ("query", Value::Object(_)) => self.query = Some(value.clone()),
+            ("post_filter", Value::Object(_)) => self.post_filter = Some(value.clone()),
+            ("from", _) => self.from = parse::from(int(key, value)?)?,
+            ("size", _) => self.size = parse::size(int(key, value)?)?,
+            ("sort", _) => self.sort = sort::parse_sort(value)?,
+            ("search_after", _) => self.search_after = Some(sort::parse_search_after(value)?),
+            ("track_scores", _) => self.track_scores = flag(key, value)?,
+            ("aggs" | "aggregations", Value::Object(_)) => self.aggs = Some(value.clone()),
+            ("_source", _) => {
+                (self.include_source, self.source_filter) = options::source(value)?;
+                self.source_asked = true;
+            }
+            ("stored_fields", _) => {
+                self.stored_fields = Some(StoredFields::of(&parse::names(key, value)?)?);
+            }
+            ("fields", _) => self.fields = options::fields_asked(key, value)?,
+            ("docvalue_fields", _) => self.docvalue_fields = options::fields_asked(key, value)?,
+            ("version", _) => self.version = flag(key, value)?,
+            ("seq_no_primary_term", _) => self.seq_no_primary_term = flag(key, value)?,
+            ("explain", _) => self.explain = flag(key, value)?,
+            ("profile", _) => self.profile = flag(key, value)?,
+            ("track_total_hits", Value::Bool(_)) => self.track(flag(key, value)?),
+            ("track_total_hits", Value::String(text)) if matches!(text.as_str(), "true" | "false") => {
+                self.track(text == "true");
+            }
+            ("track_total_hits", _) => self.track_total = TrackTotal::of(int(key, value)?)?,
+            ("highlight", Value::Object(_)) => {
+                self.highlight = Some(crate::highlight::HighlightSpec::from_json(value)?);
+            }
+            ("min_score", _) => self.min_score = Some(float(key, value)?),
+            ("terminate_after", _) => self.terminate(int(key, value)?)?,
+            ("timeout", Value::String(text)) => self.timeout = time_value(key, text)?,
+            ("timeout", Value::Number(n)) => self.timeout = time_value(key, &n.to_string())?,
+            ("rescore", _) => self.rescore = Rescore::list(value)?,
+            ("collapse", _) => self.collapse = Some(Collapse::from_json(value)?),
+            ("slice", _) => self.slice = Some(Slice::from_json(value)?),
+            ("indices_boost", _) => self.indices_boost = options::indices_boost(value)?,
+            ("suggest", Value::Object(_)) => {
+                self.suggest = Some(crate::suggesters::SuggestRequest::from_json(value)?);
+            }
+            ("pit", _) => self.point_in_time = Some(PointInTime::from_json(value)?),
+            ("stats", Value::Array(_)) => self.count_in(parse::names(key, value)?)?,
+            ("ext" | "runtime_mappings", Value::Object(options)) if options.is_empty() => {}
+            ("script_fields", Value::Object(fields)) if fields.is_empty() => {}
+            (
+                "ext" | "runtime_mappings" | "script_fields" | "knn" | "retriever" | "rank",
+                Value::Object(_),
+            )
+            | ("knn", Value::Array(_)) => {
+                return Err(Error::invalid(format!("[{key}] is not supported yet")));
+            }
+            _ => return Err(unknown_key(key, value)),
+        }
+        Ok(())
+    }
+
+    fn track(&mut self, all: bool) {
+        self.track_total = if all { TrackTotal::Exact } else { TrackTotal::No };
+    }
+
+    fn count_in(&mut self, groups: Vec<String>) -> Result<()> {
+        if groups.len() > MAX_GROUPS {
+            return Err(Error::invalid(format!("[stats] must be a list of at most {MAX_GROUPS} names")));
+        }
+        self.groups = groups;
+        Ok(())
+    }
+
+    fn terminate(&mut self, after: i64) -> Result<()> {
+        self.terminate_after = match u64::try_from(after) {
+            Ok(after) => Some(after).filter(|after| *after > 0),
+            Err(_) => return Err(Error::invalid("terminateAfter must be > 0")),
+        };
+        Ok(())
+    }
+
+    /// Checks what no option can tell on its own.
+    pub fn validate(&self) -> Result<()> {
+        self.refuse_unsupported()?;
+        let mut wrong: Vec<&str> = Vec::new();
+        if self.search_after.is_some() && self.from > 0 {
+            wrong.push("[from] parameter must be set to 0 when [search_after] is used");
+        }
+        if self.stored_fields == Some(StoredFields::None) && self.source_asked && self.include_source {
+            wrong.push("[stored_fields] cannot be disabled if [_source] is requested");
+        }
+        if self.slice.is_some() && self.point_in_time.is_none() {
+            wrong.push("[slice] can only be used with [scroll] or [point-in-time] requests");
+        }
+        invalid(&wrong)
+    }
+
+    /// An option that is understood but not acted on is an error, never a
+    /// surprise in the results.
+    fn refuse_unsupported(&self) -> Result<()> {
+        let sliced_by_field = self.slice.as_ref().is_some_and(|slice| slice.field.is_some());
+        let unsupported = [
+            ("suggest", self.suggest.as_ref().is_some_and(|suggest| !suggest.is_empty())),
+            ("profile", self.profile),
+            ("pit", self.point_in_time.is_some()),
+            ("scroll", self.scrolls),
+            ("slice.field", sliced_by_field),
+        ];
+        match unsupported.iter().find(|(_, asked)| *asked) {
+            Some((name, _)) => Err(Error::invalid(format!("[{name}] is not supported yet"))),
+            None => Ok(()),
+        }
+    }
+
+    /// True when the query matches every document.
+    pub fn is_match_all(&self) -> bool {
+        match &self.query {
+            None => true,
+            Some(q) => q.as_object().is_some_and(|o| {
+                o.len() == 1
+                    && o.get("match_all")
+                        .is_some_and(|options| options.as_object().is_none_or(|o| o.is_empty()))
+            }),
+        }
+    }
+
+    /// Whether hits come with their source. Asking for stored fields leaves
+    /// it out unless it is asked for as well.
+    pub fn returns_source(&self) -> bool {
+        match self.stored_fields {
+            None => self.include_source,
+            Some(StoredFields::Named { source: true }) => true,
+            _ => self.source_asked && self.include_source,
+        }
+    }
+
+    /// Whether nothing but suggestions is wanted.
+    pub(crate) fn only_suggests(&self) -> bool {
+        self.suggest.is_some() && self.query.is_none() && self.aggs.is_none()
+    }
+}
+
+/// An error that lists everything that is wrong, if anything is.
+pub fn invalid(wrong: &[impl AsRef<str>]) -> Result<()> {
+    if wrong.is_empty() {
+        return Ok(());
+    }
+    let mut reason = String::from("Validation Failed:");
+    for (n, what) in wrong.iter().enumerate() {
+        reason.push_str(&format!(" {}: {};", n + 1, what.as_ref()));
+    }
+    Err(Problem::bad("action_request_validation_exception", reason).into())
+}

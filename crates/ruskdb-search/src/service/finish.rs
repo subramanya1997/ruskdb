@@ -1,0 +1,292 @@
+//! Putting together what the indexes of a search have found.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+
+use ruskdb_common::{Error, FailedShard, Problem, Result};
+use ruskdb_split::SplitNumbers;
+use serde_json::{Value, json};
+
+use super::failures::{self, Stop};
+use super::gather::{Gathered, Outcome, max_of, place_of};
+use super::{Moment, OpenSplit, Part, SearchService, join_err};
+use crate::aggs;
+use crate::fetch::{Fetcher, Opened};
+use crate::ranking::{Ranking, SortValue};
+use crate::request::{SearchRequest, TrackTotal};
+use crate::response::{Hit, SearchResponse, SearchStats};
+use crate::top::{self, Candidate};
+
+/// A hit of the page: the index it is in, its split there, and the rest.
+type Placed = (usize, (usize, Candidate));
+
+impl SearchService {
+    /// Searches indexes in the state given.
+    pub(super) async fn search_in(
+        &self,
+        parts: &[Part],
+        request: &SearchRequest,
+        aggs: Option<&Arc<aggs::Request>>,
+        moment: Moment,
+    ) -> Result<SearchResponse> {
+        let single = parts.len() == 1;
+        let searches = parts.iter().map(|part| self.gather(part, request, aggs, single, moment));
+        let mut found = Vec::with_capacity(parts.len());
+        let mut failures = Vec::new();
+        for (outcome, part) in futures::future::join_all(searches).await.into_iter().zip(parts) {
+            match outcome {
+                Ok(Outcome::Done(response)) => return Ok(*response),
+                Ok(Outcome::Gathered(gathered)) => found.push(*gathered),
+                Err(Stop::Request(error)) => return Err(error),
+                Err(Stop::Index(problem)) => {
+                    let index = &part.manifest.config.name;
+                    failures.push(FailedShard::new(problem, index, &part.manifest.uuid));
+                }
+            }
+        }
+        failures::check(&failures, parts.len(), request.all_or_nothing)?;
+        let mut response = self.finish(parts, found, request, aggs, moment).await?;
+        response.failures = failures;
+        response.took = moment.started.elapsed();
+        Ok(response)
+    }
+
+    /// Ranks the candidates of every index together, fetches the page and
+    /// finishes the aggregations.
+    async fn finish(
+        &self,
+        parts: &[Part],
+        mut gathered: Vec<Gathered>,
+        request: &SearchRequest,
+        aggs: Option<&Arc<aggs::Request>>,
+        moment: Moment,
+    ) -> Result<SearchResponse> {
+        let mut response = SearchResponse {
+            indexes: parts.len(),
+            total_untracked: request.track_total == TrackTotal::No,
+            total_as_int: request.total_as_int,
+            terminated_early: request.terminate_after.map(|_| false),
+            ..SearchResponse::default()
+        };
+        let Some(first) = gathered.first() else {
+            // The expression named no index: nothing matches.
+            response.aggregations = aggs.map(|_| json!({}));
+            return Ok(response);
+        };
+        let ranking = first.ranking.clone();
+        let collapse = first.collapse.clone();
+        for other in &gathered[1..] {
+            ranking.goes_with(&other.ranking).map_err(failures::in_fetch)?;
+        }
+        let mut stats = SearchStats::default();
+        let mut capped = false;
+        let mut contributed: Vec<Vec<aggs::Partial>> = Vec::new();
+        let mut candidates: Vec<Placed> = Vec::new();
+        for (at, found) in gathered.iter_mut().enumerate() {
+            response.total += found.total;
+            capped |= found.capped;
+            response.timed_out |= found.timed_out;
+            response.max_score = max_of(response.max_score, found.max_score);
+            if found.cut_short {
+                response.terminated_early = Some(true);
+            }
+            stats.splits_total += found.stats.splits_total;
+            stats.splits_pruned += found.stats.splits_pruned;
+            stats.splits_searched += found.stats.splits_searched;
+            stats.splits_opened += found.stats.splits_opened;
+            if let Some(aggs) = aggs {
+                let mut own = std::mem::take(&mut found.parts);
+                aggs.stamp(&mut own, |found| found.address.index = at as u32);
+                contributed.push(own);
+            }
+            candidates.extend(found.candidates.drain(..).map(|candidate| (at, candidate)));
+        }
+        response.stats = stats;
+        // Ties break on index, split and document order, so paging is stable.
+        let depth = if request.size == 0 { 0 } else { request.from + request.size };
+        let candidates =
+            top::merge(&ranking, candidates, depth, |(_, (_, hit))| hit, |(at, hit)| place_of(*at, hit));
+        let page: Vec<Placed> = candidates.into_iter().skip(request.from).collect();
+
+        response.hits = self.fetch_page(&gathered, &page, |found| &found.fetcher).await?;
+        let rankings: Vec<&Ranking> = gathered.iter().map(|found| &found.ranking).collect();
+        show_sort_values(&rankings, &page, &mut response.hits);
+        if let (Some(collapse), Some(asked)) = (&collapse, &request.collapse) {
+            for (hit, (_, (_, candidate))) in response.hits.iter_mut().zip(&page) {
+                let group = candidate.group.as_ref().map(|group| collapse.show(group)).unwrap_or_default();
+                if !group.is_null() {
+                    hit.fields.insert(collapse.field.clone(), json!([group]));
+                }
+            }
+            if !asked.inner_hits.is_empty() {
+                self.fill_groups(parts, request, asked, moment, &mut response.hits).await?;
+            }
+        }
+
+        if let Some(aggs) = aggs {
+            let bound: Vec<&aggs::Bound> =
+                gathered.iter().filter_map(|found| found.aggs.as_deref()).collect();
+            let mut answers = aggs.finish(aggs.merge(contributed)?, &bound)?;
+            self.fetch_for(&mut answers, &gathered).await?;
+            let style = aggs::Style { typed: request.typed_keys, total_as_int: request.total_as_int };
+            response.aggregations = Some(answers.render(&style));
+        }
+
+        // Counting stopped once the splits together had counted the limit.
+        // Report the limit itself, as Elasticsearch does: "at least 10,000".
+        if let Some(limit) = request.track_total.limit()
+            && (capped || (matches!(request.track_total, TrackTotal::UpTo(_)) && response.total > limit))
+        {
+            response.total = limit.max(if request.track_total == TrackTotal::Enough {
+                response.hits.len() as u64
+            } else {
+                0
+            });
+            response.total_is_lower_bound = true;
+        }
+        Ok(response)
+    }
+
+    /// Loads the hits of the final page only, each with the mapping of its
+    /// own index.
+    async fn fetch_page(
+        &self,
+        gathered: &[Gathered],
+        page: &[Placed],
+        fetcher: impl Fn(&Gathered) -> &Arc<Fetcher>,
+    ) -> Result<Vec<Hit>> {
+        struct Target {
+            fetcher: Arc<Fetcher>,
+            open: OpenSplit,
+            numbers: Option<Arc<SplitNumbers>>,
+            hit: Candidate,
+        }
+        impl Target {
+            fn load(&self, opened: &mut Opened) -> Result<Hit> {
+                self.fetcher.load(&self.open.stats, self.numbers.as_deref(), &self.hit, opened)
+            }
+        }
+        if page.is_empty() {
+            return Ok(Vec::new());
+        }
+        let targets = page.iter().map(|(at, (split, hit))| {
+            let found = &gathered[*at];
+            let fetcher = fetcher(found).clone();
+            async move {
+                let open = found.splits[split].clone();
+                // Read once for each split, and kept.
+                let numbers = match fetcher.needs_numbers() {
+                    true => Some(self.numbers(fetcher.index(), &open).await?),
+                    false => None,
+                };
+                Ok::<_, Error>(Target { fetcher, open, numbers, hit: hit.clone() })
+            }
+        });
+        let targets = futures::future::try_join_all(targets).await?;
+        if targets.iter().all(|target| target.open.directory.is_local()) {
+            // Everything is in local memory: one hop, no waiting on anything.
+            let _turn = self.inner.cores.acquire().await.map_err(Error::internal)?;
+            return tokio::task::spawn_blocking(move || {
+                let mut opened = Opened::default();
+                targets.iter().map(|target| target.load(&mut opened)).collect()
+            })
+            .await
+            .map_err(join_err)?;
+        }
+        // One task per document: each load is an independent read from the
+        // split, so on a cold cache they wait on the bucket concurrently
+        // instead of one after another.
+        let fetches = targets.into_iter().map(|target| async move {
+            let turn = self.remote_turn().await?;
+            tokio::task::spawn_blocking(move || {
+                let _turn = turn;
+                target.load(&mut Opened::default())
+            })
+            .await
+            .map_err(join_err)?
+        });
+        futures::future::try_join_all(fetches).await
+    }
+
+    /// Loads the documents that are part of aggregations.
+    async fn fetch_for(&self, answers: &mut aggs::Answers, gathered: &[Gathered]) -> Result<()> {
+        // By aggregation, as that decides how documents are shown. Each one
+        // is loaded once, whatever number of buckets it is in.
+        let mut wanted: BTreeMap<usize, Vec<aggs::Found>> = BTreeMap::new();
+        let mut count = 0;
+        answers.each_hits(&mut |hits| {
+            count += hits.list.len();
+            wanted.entry(hits.number).or_default().extend(hits.list.iter().map(|(found, _)| found.clone()));
+        });
+        if count == 0 {
+            return Ok(());
+        }
+        let too_many = |what: String| {
+            let reason = format!("the aggregations would return {what}, which is more than is allowed");
+            Error::from(Problem::bad("illegal_argument_exception", reason))
+        };
+        if count > MAX_AGGREGATED_HITS {
+            return Err(too_many(format!("[{count}] documents")));
+        }
+        let mut loaded: HashMap<(usize, aggs::Address), (Value, usize)> = HashMap::new();
+        let mut held = 0;
+        for (number, mut wanted) in wanted {
+            wanted.sort_unstable_by_key(|found| found.address);
+            wanted.dedup_by_key(|found| found.address);
+            let rankings: Vec<&Ranking> =
+                gathered.iter().filter_map(|found| found.aggs.as_ref()?.ranking(number)).collect();
+            for pair in rankings.windows(2) {
+                pair[0].goes_with(pair[1]).map_err(failures::in_fetch)?;
+            }
+            for some in wanted.chunks(HITS_AT_ONCE) {
+                let page: Vec<Placed> = some.iter().map(|found| found.candidate()).collect();
+                let mut hits = self.fetch_page(gathered, &page, |found| &found.sections[&number]).await?;
+                show_sort_values(&rankings, &page, &mut hits);
+                for (found, hit) in some.iter().zip(hits) {
+                    let size = hit.source.as_ref().map_or(0, |source| source.get().len());
+                    held += size;
+                    loaded.insert((number, found.address), (aggs::hit_json(&hit)?, size));
+                }
+                if held > MAX_AGGREGATED_BYTES {
+                    return Err(too_many(format!("[{held}] bytes of documents")));
+                }
+            }
+        }
+        let mut shown = 0;
+        answers.each_hits(&mut |hits| {
+            for (found, json) in &mut hits.list {
+                let Some((hit, size)) = loaded.get(&(hits.number, found.address)) else { continue };
+                shown += size;
+                if shown <= MAX_AGGREGATED_BYTES {
+                    *json = Some(hit.clone());
+                }
+            }
+        });
+        match shown > MAX_AGGREGATED_BYTES {
+            true => Err(too_many(format!("[{shown}] bytes of documents"))),
+            false => Ok(()),
+        }
+    }
+}
+
+/// Documents the aggregations of one search may return, and the size of
+/// their sources together.
+const MAX_AGGREGATED_HITS: usize = 100_000;
+const MAX_AGGREGATED_BYTES: usize = 128 << 20;
+
+/// Documents of aggregations that are loaded at the same time.
+const HITS_AT_ONCE: usize = 1000;
+
+/// Fills in what the hits were ranked by.
+fn show_sort_values(rankings: &[&Ranking], page: &[Placed], hits: &mut [Hit]) {
+    let widened = Ranking::widen(rankings);
+    for (hit, (at, (_, candidate))) in hits.iter_mut().zip(page) {
+        let keys = rankings[*at].keys.iter().zip(&candidate.keys).zip(&widened);
+        hit.sort = keys
+            .map(|((key, value), widened)| match value {
+                SortValue::Long(n) if *widened => Value::from(*n as f64),
+                value => key.show(value),
+            })
+            .collect();
+    }
+}

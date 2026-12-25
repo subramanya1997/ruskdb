@@ -3,7 +3,7 @@
 use std::cell::Cell;
 
 use ruskdb_common::Result;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use super::block::check_buckets;
 use super::metric::top::Found;
@@ -11,6 +11,15 @@ use super::partial::Partial;
 use super::source::Shape;
 use super::tree::Agg;
 use super::value::{Format, Key, number_json};
+use crate::response::single;
+
+/// How answers are written.
+pub(crate) struct Style {
+    /// Names say what kind of answer they are for, as in `avg#price`.
+    pub typed: bool,
+    /// Numbers of documents found are plain numbers.
+    pub total_as_int: bool,
+}
 
 /// The answers to all aggregations at one place.
 #[derive(Debug, Clone, Default)]
@@ -122,10 +131,10 @@ impl Bucket {
         Self { key, name: None, json, count, subs }
     }
 
-    fn render(self, typed: bool) -> Value {
+    fn render(self, style: &Style) -> Value {
         let mut out = self.json;
         out.insert("doc_count".into(), self.count.into());
-        self.subs.render_into(typed, &mut out);
+        self.subs.render_into(style, &mut out);
         Value::Object(out)
     }
 }
@@ -166,32 +175,36 @@ impl Answer {
         Self { kind, json: Map::new(), body: Body::Buckets { list, keyed }, kept: None }
     }
 
-    fn render(self, typed: bool) -> Value {
+    fn render(self, style: &Style) -> Value {
         let mut out = self.json;
         match self.body {
             Body::Metric(_) => {}
             Body::Hits(hits) => {
                 let list = hits.list.into_iter().filter_map(|(_, hit)| hit).collect();
+                let total = match style.total_as_int {
+                    true => json!(hits.total),
+                    false => json!({ "value": hits.total, "relation": "eq" }),
+                };
                 let hits = object([
-                    ("total", serde_json::json!({ "value": hits.total, "relation": "eq" })),
-                    ("max_score", hits.max_score.into()),
+                    ("total", total),
+                    ("max_score", hits.max_score.map_or(Value::Null, single)),
                     ("hits", Value::Array(list)),
                 ]);
                 out.insert("hits".into(), Value::Object(hits));
             }
             Body::Single(bucket) => {
                 let bucket = Bucket { json: out, ..*bucket };
-                return bucket.render(typed);
+                return bucket.render(style);
             }
             Body::Buckets { list, keyed: true } => {
                 let named = list.into_iter().map(|mut bucket| {
                     let name = bucket.name.take().unwrap_or_default();
-                    (name, bucket.render(typed))
+                    (name, bucket.render(style))
                 });
                 out.insert("buckets".into(), Value::Object(named.collect()));
             }
             Body::Buckets { list, keyed: false } => {
-                let list = list.into_iter().map(|bucket| bucket.render(typed)).collect();
+                let list = list.into_iter().map(|bucket| bucket.render(style)).collect();
                 out.insert("buckets".into(), Value::Array(list));
             }
         }
@@ -212,22 +225,21 @@ impl Answers {
         self.list.iter().find(|named| named.name == name).map(|named| &named.answer)
     }
 
-    /// The JSON of the response. With `typed`, names say what kind of
-    /// answer they are for, as in `avg#price`.
-    pub fn render(self, typed: bool) -> Value {
+    /// The JSON of the response.
+    pub fn render(self, style: &Style) -> Value {
         let mut out = Map::new();
-        self.render_into(typed, &mut out);
+        self.render_into(style, &mut out);
         Value::Object(out)
     }
 
-    fn render_into(self, typed: bool, out: &mut Map<String, Value>) {
+    fn render_into(self, style: &Style, out: &mut Map<String, Value>) {
         for named in self.list {
             let kind = named.answer.kind;
-            let mut json = named.answer.render(typed);
+            let mut json = named.answer.render(style);
             if let (Some(meta), Some(json)) = (named.meta, json.as_object_mut()) {
                 json.insert("meta".into(), meta);
             }
-            let name = if typed { format!("{kind}#{}", named.name) } else { named.name };
+            let name = if style.typed { format!("{kind}#{}", named.name) } else { named.name };
             out.insert(name, json);
         }
     }

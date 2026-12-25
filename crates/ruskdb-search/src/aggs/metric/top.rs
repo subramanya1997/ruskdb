@@ -3,61 +3,39 @@
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
-use ruskdb_common::{Problem, Result};
+use ruskdb_common::{Error, Problem, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use tantivy::columnar::MonotonicallyMappableToU64;
+use tantivy::DocAddress;
 
 use crate::aggs::answer::{Answer, Body, Finishing, Hits, object};
 use crate::aggs::block::{Block, Collector, Lease, Subs};
 use crate::aggs::column::{Column, Fetched};
-use crate::aggs::options::{Options, not_yet, refused, token, unparsable};
+use crate::aggs::options::{Options, refused};
 use crate::aggs::partial::{Partial, parts};
-use crate::aggs::source::{Accepts, Binding, Source, Values};
+use crate::aggs::source::{Accepts, Binding, Shape, Source, Values};
 use crate::aggs::tree::{Agg, Aggregation, Bound, Level, Numbers, Segment};
-use crate::aggs::value::{Format, Held, Key};
-use crate::highlight::HighlightSpec;
-use crate::request::{Hit, SourceFilter};
+use crate::aggs::value::{Format, Held, Key, Real};
+use crate::ranking::{self, By, Ranking, SortValue};
+use crate::request::parse::{int, unknown_key};
+use crate::request::{SearchRequest, SortKey};
+use crate::response::{Hit, single};
+use crate::top::{Candidate, Lane};
 
 /// The most documents of a bucket, as `index.max_inner_result_window` has it.
 const MAX_HITS: usize = 100;
 const MAX_METRICS_SIZE: usize = 10;
-const MAX_SORTS: usize = 32;
-
-/// What to order documents by.
-#[derive(Debug, Clone, PartialEq)]
-struct Sort {
-    by: By,
-    descending: bool,
-    missing_first: bool,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-enum By {
-    Score,
-    /// The order documents were added in.
-    Doc,
-    Field(String),
-}
-
-/// What to show of the documents found.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct Fetch {
-    pub include_source: bool,
-    pub source: Option<SourceFilter>,
-    pub highlight: Option<HighlightSpec>,
-}
+const MAX_METRICS: usize = 32;
 
 pub(crate) struct TopHits {
-    from: usize,
-    size: usize,
-    sorts: Vec<Sort>,
-    track_scores: bool,
-    fetch: Fetch,
+    /// What to show of which documents: a search but for the query.
+    section: SearchRequest,
+    order: Ranking,
 }
 
 pub(crate) struct TopMetrics {
-    sorts: Vec<Sort>,
+    sort: SortKey,
+    order: Ranking,
     metrics: Vec<Source>,
     size: usize,
 }
@@ -73,143 +51,74 @@ pub(crate) struct Top {
 /// A document that was found, and where.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct Found {
-    /// What it is ordered by, or `Missing`.
-    pub sort: Vec<Key>,
+    /// What it is ordered by, if not just its score.
+    pub sort: Vec<SortValue>,
     pub score: Option<f32>,
     pub metrics: Vec<Key>,
-    /// Filled in when parts are gathered, as a part can be used again.
+    pub address: Address,
+}
+
+/// Where a document is. Index and split are filled in when parts are
+/// gathered, as a part can be used again.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub(crate) struct Address {
     pub index: u32,
     pub split: u32,
     pub segment: u32,
     pub doc: u32,
 }
 
-fn parse_sorts(options: &Options<'_>) -> Result<Vec<Sort>> {
-    let one = |value: &Value| -> Result<Sort> {
-        let (name, order, missing) = match value {
-            Value::String(name) => (name.as_str(), None, None),
-            Value::Object(sort) if sort.len() == 1 => {
-                let (name, how) =
-                    sort.iter().next().map(|(name, how)| (name.as_str(), how)).unwrap_or(("", value));
-                match how {
-                    Value::String(order) => (name, Some(order.clone()), None),
-                    Value::Object(how) => {
-                        let how = Options::new("field_sort", how);
-                        let order = how.text("order")?.map(str::to_owned);
-                        let missing = how.get("missing").cloned();
-                        how.get("unmapped_type");
-                        how.done().map_err(|_| not_yet(format!("an option of the sort on [{name}]")))?;
-                        (name, order, missing)
-                    }
-                    other => {
-                        return Err(unparsable(format!(
-                            "Unexpected {} in the sort on [{name}]",
-                            token(other)
-                        )));
-                    }
-                }
-            }
-            other => return Err(unparsable(format!("malformed sort format, found {}", token(other)))),
-        };
-        let descending = match order.as_deref() {
-            None => name == "_score",
-            Some("asc") => false,
-            Some("desc") => true,
-            Some(other) => return Err(refused(format!("Unknown SortOrder [{other}]"))),
-        };
-        let missing_first = match missing.as_ref().map(|missing| missing.as_str()) {
-            None | Some(Some("_last")) => false,
-            Some(Some("_first")) => true,
-            _ => return Err(not_yet(format!("a value for [missing] in the sort on [{name}]"))),
-        };
-        let by = match name {
-            "_score" => By::Score,
-            "_doc" => By::Doc,
-            name => By::Field(name.to_owned()),
-        };
-        Ok(Sort { by, descending, missing_first })
-    };
-    let sorts = match options.get("sort") {
-        None => Vec::new(),
-        Some(Value::Array(sorts)) => sorts.iter().map(one).collect::<Result<Vec<_>>>()?,
-        Some(only) => vec![one(only)?],
-    };
-    if sorts.len() > MAX_SORTS {
-        return Err(refused(format!("[sort] takes up to [{MAX_SORTS}] keys")));
+impl Found {
+    /// The index, the split, and what a search calls such a document.
+    pub fn candidate(&self) -> (usize, (usize, Candidate)) {
+        let Address { index, split, segment, doc } = self.address;
+        let doc = DocAddress::new(segment, doc);
+        let candidate = Candidate { keys: self.sort.clone(), score: self.score, doc, group: None };
+        (index as usize, (split as usize, candidate))
     }
-    Ok(sorts)
+}
+
+/// How to order what several segments have found.
+fn order_of(keys: &[SortKey]) -> Ranking {
+    Ranking { keys: keys.iter().map(ranking::Key::order_of).collect(), ..Ranking::default() }
 }
 
 impl TopHits {
-    pub fn parse(options: &Options<'_>) -> Result<Self> {
-        let mut fetch = Fetch { include_source: true, ..Fetch::default() };
-        match options.get("_source") {
-            None => {}
-            Some(Value::Bool(include)) => fetch.include_source = *include,
-            Some(filter) => fetch.source = Some(SourceFilter::from_json(filter)?),
-        }
-        fetch.highlight = options.get("highlight").map(HighlightSpec::from_json).transpose()?;
-        const LATER: &[&str] = &[
-            "explain",
-            "version",
-            "seq_no_primary_term",
-            "stored_fields",
-            "docvalue_fields",
-            "fields",
-            "script_fields",
-        ];
-        for later in LATER {
-            if options.get(later).is_some_and(|value| *value != Value::Bool(false)) {
-                return Err(not_yet(format!("[{later}] in [top_hits]")));
+    pub fn parse(name: &str, options: &Options<'_>) -> Result<Self> {
+        let mut section = SearchRequest { size: 3, ..SearchRequest::default() };
+        for (key, value) in options.all() {
+            match key.as_str() {
+                "from" | "size" => {
+                    let count = int(key, value)?;
+                    let count = usize::try_from(count).map_err(|_| {
+                        refused(format!(
+                            "[{key}] must be greater than or equal to 0. Found [{count}] in [{name}]"
+                        ))
+                    })?;
+                    *(if key == "from" { &mut section.from } else { &mut section.size }) = count;
+                }
+                "_source"
+                | "docvalue_fields"
+                | "explain"
+                | "fields"
+                | "highlight"
+                | "script_fields"
+                | "seq_no_primary_term"
+                | "sort"
+                | "stored_fields"
+                | "track_scores"
+                | "version" => {
+                    section.read(key, value)?;
+                }
+                _ => return Err(unknown_key(key, value)),
             }
         }
-        let positive = |key: &'static str, default: usize| -> Result<usize> {
-            match options.whole(key)? {
-                None => Ok(default),
-                Some(n) => usize::try_from(n)
-                    .map_err(|_| refused(format!("[{key}] must be greater than or equal to 0. Found [{n}]"))),
-            }
-        };
-        Ok(Self {
-            from: positive("from", 0)?,
-            size: positive("size", 3)?,
-            sorts: parse_sorts(options)?,
-            track_scores: options.flag("track_scores")?.unwrap_or(false),
-            fetch,
-        })
-    }
-
-    fn sorts_by_score(&self) -> bool {
-        self.sorts.is_empty()
-            || matches!(self.sorts.as_slice(), [Sort { by: By::Score, descending: true, .. }])
+        let order = order_of(&section.sort);
+        Ok(Self { section, order })
     }
 }
 
-/// Orders by the sort values, and then by place.
-fn compare(sorts: &[Sort], a: &Found, b: &Found) -> Ordering {
-    for (sort, (a, b)) in sorts.iter().zip(a.sort.iter().zip(&b.sort)) {
-        let ordering = match (a, b) {
-            (Key::Missing, Key::Missing) => Ordering::Equal,
-            (Key::Missing, _) if sort.missing_first => Ordering::Less,
-            (_, Key::Missing) if sort.missing_first => Ordering::Greater,
-            (Key::Missing, _) => Ordering::Greater,
-            (_, Key::Missing) => Ordering::Less,
-            (a, b) if sort.descending => b.cmp(a),
-            (a, b) => a.cmp(b),
-        };
-        if ordering.is_ne() {
-            return ordering;
-        }
-    }
-    (a.index, a.split, a.segment, a.doc).cmp(&(b.index, b.split, b.segment, b.doc))
-}
-
-/// How documents are ordered if nobody says: best first.
-fn by_score() -> Vec<Sort> {
-    vec![Sort { by: By::Score, descending: true, missing_first: false }]
-}
-
-fn merge(sorts: &[Sort], keep: usize, parts: Vec<Partial>) -> Partial {
+fn merge(order: &Ranking, keep: usize, parts: Vec<Partial>) -> Partial {
     let mut all = Top::default();
     for part in parts!(parts, Top) {
         all.total += part.total;
@@ -219,14 +128,17 @@ fn merge(sorts: &[Sort], keep: usize, parts: Vec<Partial>) -> Partial {
         };
         all.found.extend(part.found);
     }
-    all.found.sort_by(|a, b| compare(sorts, a, b));
+    all.found.sort_by(|a, b| {
+        let of = |found: &Found| found.score.unwrap_or(0.0);
+        order.compare((&a.sort, of(a)), (&b.sort, of(b))).then_with(|| a.address.cmp(&b.address))
+    });
     all.found.truncate(keep);
     Partial::Top(Box::new(all))
 }
 
 impl Aggregation for TopHits {
     fn bind(&self, binding: &Binding<'_>, agg: &Agg) -> Result<Box<dyn Bound>> {
-        let keep = self.from + self.size;
+        let keep = self.section.from + self.section.size;
         if keep > MAX_HITS {
             return Err(refused(format!(
                 "Top hits result window is too large, the top hits aggregator [{}]'s from + size must be less than \
@@ -235,35 +147,41 @@ impl Aggregation for TopHits {
                 agg.name
             )));
         }
-        let sorts = if self.sorts.is_empty() { by_score() } else { self.sorts.clone() };
-        let scores = self.track_scores || self.sorts_by_score();
-        BoundTop::bind(binding, sorts, &[], keep, scores, false)
+        let SearchRequest { sort, track_scores, .. } = &self.section;
+        let mapper = binding.builder.mapper();
+        let ranking = Ranking::resolve(sort, None, *track_scores, mapper, binding.index)?;
+        let shows_scores = sort.is_empty() || *track_scores;
+        let format = Format::Plain;
+        Ok(Box::new(BoundTop { ranking: ranking.into(), format, metrics: Vec::new(), keep, shows_scores }))
     }
 
     fn merge(&self, parts: Vec<Partial>, _: &Level) -> Result<Partial> {
-        let sorts = if self.sorts.is_empty() { by_score() } else { self.sorts.clone() };
-        Ok(merge(&sorts, self.from + self.size, parts))
+        Ok(merge(&self.order, self.section.from + self.section.size, parts))
     }
 
     fn finish(&self, part: Partial, agg: &Agg, _: &Finishing<'_>) -> Result<Answer> {
-        let mut top = if let Partial::Top(top) = part { *top } else { Top::default() };
-        for found in &mut top.found {
-            if self.sorts_by_score() {
-                found.sort.clear();
-            }
-        }
+        let top = if let Partial::Top(top) = part { *top } else { Top::default() };
+        let list = top.found.into_iter().skip(self.section.from).take(self.section.size);
         let hits = Hits {
             number: agg.number,
             total: top.total,
             max_score: top.max_score,
-            list: top.found.into_iter().skip(self.from).take(self.size).map(|found| (found, None)).collect(),
+            list: list.map(|found| (found, None)).collect(),
         };
         Ok(Answer { kind: "top_hits", json: Map::new(), body: Body::Hits(Box::new(hits)), kept: None })
     }
 
-    fn fetch(&self) -> Option<&Fetch> {
-        Some(&self.fetch)
+    fn section(&self) -> Option<&SearchRequest> {
+        Some(&self.section)
     }
+
+    fn is_tied_to_place(&self) -> bool {
+        self.section.sort.iter().any(is_by_place)
+    }
+}
+
+fn is_by_place(key: &SortKey) -> bool {
+    matches!(key.field.as_str(), "_doc" | "_shard_doc")
 }
 
 impl TopMetrics {
@@ -279,22 +197,28 @@ impl TopMetrics {
             Some(Value::Array(list)) => list.iter().map(source).collect::<Result<Vec<_>>>()?,
             Some(only) => vec![source(only)?],
         };
-        let sorts = parse_sorts(options)?;
-        if sorts.is_empty() {
-            return Err(options.lacks("sort"));
+        let Some(sort) = options.get("sort") else { return Err(options.lacks("sort")) };
+        let mut section = SearchRequest::default();
+        section.read("sort", sort).map_err(|why| options.failed("sort", why))?;
+        let sort = match (section.sort.pop(), sort) {
+            (Some(key), _) if section.sort.is_empty() => key,
+            // The way every search is sorted.
+            (None, sort) if !sort.as_array().is_some_and(Vec::is_empty) => SortKey::by("_score", true),
+            _ => return Err(refused("[sort] must contain exactly one sort")),
+        };
+        if is_by_place(&sort) {
+            return Err(refused(format!("sorting by {} is not supported", sort.field)));
         }
-        if sorts.len() > 1 {
-            return Err(refused("[top_metrics] only supports sorting on a single field"));
-        }
-        if metrics.is_empty() || metrics.len() > MAX_SORTS {
-            return Err(refused(format!("[top_metrics] takes from one to [{MAX_SORTS}] metrics")));
+        if metrics.is_empty() || metrics.len() > MAX_METRICS {
+            return Err(refused(format!("[top_metrics] takes from one to [{MAX_METRICS}] metrics")));
         }
         let size = options.whole("size")?.unwrap_or(1);
         let size = usize::try_from(size)
             .ok()
             .filter(|size| *size > 0)
             .ok_or_else(|| refused(format!("[size] must be more than [0] but was [{size}]")))?;
-        Ok(Self { sorts, metrics, size })
+        let order = order_of(std::slice::from_ref(&sort));
+        Ok(Self { sort, order, metrics, size })
     }
 }
 
@@ -307,15 +231,51 @@ impl Aggregation for TopMetrics {
                 self.size
             )));
         }
-        let scores = self.sorts[0].by == By::Score;
-        BoundTop::bind(binding, self.sorts.clone(), &self.metrics, self.size, scores, true)
+        let mapper = binding.builder.mapper();
+        let name = &self.sort.field;
+        let failed = |why: Error| {
+            let cause = match why {
+                Error::Problem(problem) => *problem,
+                other => Problem::bad("illegal_argument_exception", other.to_string()),
+            };
+            let kind = mapper.mapped(name).map_or("keyword", |field| field.kind.name());
+            Error::from(
+                Problem::bad(
+                    "illegal_argument_exception",
+                    format!(
+                        "error building sort for field [{name}] of type [{kind}] in index [{}]: {}",
+                        binding.index, cause.reason
+                    ),
+                )
+                .because(cause),
+            )
+        };
+        let keys = std::slice::from_ref(&self.sort);
+        let ranking = Ranking::resolve(keys, None, false, mapper, binding.index)?;
+        if ranking.keys.iter().any(|key| !key.held.is_number()) {
+            return Err(failed(refused("only supported on numeric fields")));
+        }
+        let format = match &ranking.keys[0].by {
+            By::Column(_) => Source::of_field(name).bind(binding, Accepts::Anything, "top_metrics")?.format,
+            _ => Format::Plain,
+        };
+        let metrics =
+            self.metrics.iter().map(|source| source.bind(binding, Accepts::Anything, "top_metrics"));
+        let metrics = metrics.collect::<Result<_>>()?;
+        Ok(Box::new(BoundTop {
+            ranking: ranking.into(),
+            format,
+            metrics,
+            keep: self.size,
+            shows_scores: false,
+        }))
     }
 
     fn merge(&self, parts: Vec<Partial>, _: &Level) -> Result<Partial> {
-        Ok(merge(&self.sorts, self.size, parts))
+        Ok(merge(&self.order, self.size, parts))
     }
 
-    fn finish(&self, part: Partial, _: &Agg, _: &Finishing<'_>) -> Result<Answer> {
+    fn finish(&self, part: Partial, agg: &Agg, finishing: &Finishing<'_>) -> Result<Answer> {
         let top = if let Partial::Top(top) = part { *top } else { Top::default() };
         let names = || self.metrics.iter().map(|source| source.field.clone().unwrap_or_default());
         let first = |name: String, at: usize| {
@@ -323,9 +283,10 @@ impl Aggregation for TopMetrics {
             (name, number.unwrap_or(f64::NAN))
         };
         let numbers = names().enumerate().map(|(at, name)| first(name, at)).collect();
+        let shape = finishing.shape(agg);
         let shown = |found: &Found| {
             let metrics = names().zip(&found.metrics).map(|(name, key)| (name, key.to_json()));
-            let sort: Value = found.sort.iter().map(Key::to_json).collect();
+            let sort: Value = found.sort.iter().map(|value| sorted_by(value, shape)).collect();
             Value::Object(object([("sort", sort), ("metrics", Value::Object(metrics.collect()))]))
         };
         let json = object([("top", top.found.iter().map(shown).collect())]);
@@ -337,169 +298,110 @@ impl Aggregation for TopMetrics {
     }
 }
 
+/// A sort value the way it is shown beside metrics, where it is written in
+/// the format of the field.
+fn sorted_by(value: &SortValue, shape: &Shape) -> Value {
+    let nanos = shape.ranking.as_ref().is_some_and(|ranking| ranking.keys[0].held == ranking::Held::Nanos);
+    let is_date = matches!(shape.format, Format::Date(_));
+    let key = match value {
+        // No date, but where documents without one are.
+        SortValue::Long(i64::MIN | i64::MAX) if is_date => return Value::Null,
+        SortValue::Long(n) if nanos => Key::Long(n.div_euclid(1_000_000)),
+        SortValue::Long(n) => Key::Long(*n),
+        SortValue::Unsigned(n) => Key::Unsigned(*n),
+        SortValue::Double(n) => Key::Double(Real::new(*n)),
+        SortValue::Score(n) => Key::Double(Real::new(f64::from(*n))),
+        _ => Key::Missing,
+    };
+    as_shown(key, &shape.format).to_json()
+}
+
+/// What becomes of a value in an answer that has only one place for it.
+fn as_shown(key: Key, format: &Format) -> Key {
+    match (format, format.key(&key)) {
+        (Format::Plain, _) => key,
+        (Format::Unsigned, _) => Key::Text(key.to_json().to_string().into()),
+        (_, Some(text)) => Key::Text(text.into()),
+        (_, None) => key,
+    }
+}
+
 /// A document in an answer, once it is loaded.
-pub(crate) fn hit_json(found: &Found, index: &str, hit: Hit) -> Value {
-    let mut out = Map::new();
-    out.insert("_index".into(), index.into());
-    out.insert("_id".into(), hit.id.into());
-    out.insert("_score".into(), found.score.into());
-    if let Some(source) = &hit.source {
-        out.insert("_source".into(), serde_json::to_value(source).unwrap_or_default());
+pub(crate) fn hit_json(hit: &Hit) -> Result<Value> {
+    let mut json = serde_json::to_value(hit).map_err(Error::internal)?;
+    if let (Some(score), Some(json)) = (hit.score, json.as_object_mut()) {
+        json.insert("_score".into(), single(score));
     }
-    if !found.sort.is_empty() {
-        out.insert("sort".into(), found.sort.iter().map(Key::to_json).collect());
-    }
-    if let Some(highlight) = hit.highlight {
-        out.insert("highlight".into(), highlight);
-    }
-    Value::Object(out)
+    Ok(json)
 }
 
 struct BoundTop {
-    sorts: Vec<(Sort, Option<Values>)>,
+    ranking: std::sync::Arc<Ranking>,
+    /// Of what is sorted by.
+    format: Format,
     metrics: Vec<Values>,
     keep: usize,
-    scores: bool,
-    /// Whether documents without what they are ordered by are left out.
-    strict: bool,
-}
-
-impl BoundTop {
-    fn bind(
-        binding: &Binding<'_>,
-        sorts: Vec<Sort>,
-        metrics: &[Source],
-        keep: usize,
-        scores: bool,
-        strict: bool,
-    ) -> Result<Box<dyn Bound>> {
-        let mapper = binding.builder.mapper();
-        let sorts = sorts.into_iter().map(|sort| {
-            let By::Field(name) = &sort.by else { return Ok((sort, None)) };
-            if mapper.field(name).is_none() {
-                let reason = format!("No mapping found for [{name}] in order to sort on");
-                return Err(Problem::bad("query_shard_exception", reason).into());
-            }
-            let values = Source::of_field(name).bind(binding, Accepts::Anything, "top_hits")?;
-            if strict && matches!(values.held, Held::Word | Held::Address) {
-                let kind = values.kind.map_or("keyword", |kind| kind.name());
-                return Err(refused(format!(
-                    "error building sort for field [{name}] of type [{kind}] in index [{}]: only supported on \
-                     numeric fields",
-                    binding.index
-                )));
-            }
-            Ok((sort, Some(values)))
-        });
-        let sorts = sorts.collect::<Result<Vec<_>>>()?;
-        let metrics = metrics.iter().map(|source| source.bind(binding, Accepts::Anything, "top_metrics"));
-        Ok(Box::new(Self { sorts, metrics: metrics.collect::<Result<_>>()?, keep, scores, strict }))
-    }
+    shows_scores: bool,
 }
 
 impl Bound for BoundTop {
+    fn shape(&self) -> Shape {
+        Shape { format: self.format.clone(), ranking: Some(self.ranking.clone()), ..Shape::default() }
+    }
+
     fn needs_scores(&self) -> bool {
-        self.scores || self.sorts.iter().any(|(sort, _)| sort.by == By::Score)
+        self.ranking.scores()
     }
 
     fn collector(&self, segment: &Segment<'_>, _: Subs) -> Result<Box<dyn Collector>> {
-        let sorts = self.sorts.iter().map(|(sort, values)| {
-            let column = values.as_ref().map(|values| values.open(segment.reader)).transpose()?;
-            Ok(SortColumn { sort: sort.clone(), column, ranks: Vec::new() })
+        let open = |key: &ranking::Key| Lane::open(segment.reader, key, segment.base);
+        let lanes = match self.ranking.keys.as_slice() {
+            [] => vec![open(&ranking::Key::score())?],
+            keys => keys.iter().map(open).collect::<Result<_>>()?,
+        };
+        let metrics = self.metrics.iter().map(|values| {
+            Ok(Metric {
+                column: values.open(segment.reader)?,
+                held: values.held,
+                format: values.format.clone(),
+            })
         });
-        let metrics =
-            self.metrics.iter().map(|values| Ok((values.open(segment.reader)?, values.format.clone())));
         Ok(Box::new(TopCollector {
-            sorts: sorts.collect::<Result<_>>()?,
+            rest: Vec::with_capacity(lanes.len()),
+            lanes,
+            shows_sort: !self.ranking.keys.is_empty(),
+            shows_scores: self.shows_scores,
             metrics: metrics.collect::<Result<_>>()?,
             keep: self.keep,
-            strict: self.strict,
-            show_scores: self.scores,
             segment: segment.ordinal,
             all: Vec::new(),
-            fetched: Fetched::default(),
             lease: Lease::new(segment.budget),
         }))
     }
 }
 
-struct SortColumn {
-    sort: Sort,
-    column: Option<Column>,
-    /// Of the documents of a block. The less, the better.
-    ranks: Vec<Rank>,
-}
-
-/// Whether there is no value, and then the value, turned round if the
-/// greatest comes first.
-type Rank = (u8, u64);
-
-/// Stands in for documents without a value.
-const PRESENT: u8 = 1;
-
-impl SortColumn {
-    fn read(&mut self, block: &Block<'_>, fetched: &mut Fetched) {
-        self.ranks.clear();
-        let turn = if self.sort.descending { u64::MAX } else { 0 };
-        let docs = block.docs;
-        match (&self.column, &self.sort.by) {
-            (Some(column), _) => {
-                let none = if self.sort.missing_first { (PRESENT - 1, 0) } else { (PRESENT + 1, 0) };
-                self.ranks.resize(docs.len(), none);
-                column.fetch(docs, fetched);
-                for (i, &raw) in fetched.raws.iter().enumerate() {
-                    // The best of several counts.
-                    let rank = &mut self.ranks[fetched.at(i)];
-                    let new = (PRESENT, raw ^ turn);
-                    if rank.0 != PRESENT || new < *rank {
-                        *rank = new;
-                    }
-                }
-            }
-            (None, By::Score) => {
-                let scores = block.scores.unwrap_or_default();
-                self.ranks.extend(scores.iter().map(|&score| (PRESENT, f64::from(score).to_u64() ^ turn)));
-                self.ranks.resize(docs.len(), (PRESENT, 0));
-            }
-            (None, _) => self.ranks.extend(docs.iter().map(|&doc| (PRESENT, u64::from(doc) ^ turn))),
-        }
-    }
-
-    /// What ranks stand for.
-    fn keys(&self, ranks: &[Rank]) -> Result<Vec<Key>> {
-        let turn = if self.sort.descending { u64::MAX } else { 0 };
-        let raws = ranks.iter().map(|(present, rank)| (*present == PRESENT).then_some(rank ^ turn));
-        let Some(column) = &self.column else {
-            return Ok(raws
-                .map(|raw| match (raw, &self.sort.by) {
-                    (Some(raw), By::Score) => Held::Double.key(raw),
-                    (raw, _) => Key::Long(raw.unwrap_or(0) as i64),
-                })
-                .collect());
-        };
-        resolve(column, &raws.collect::<Vec<_>>())
-    }
-}
-
-/// The keys of raw values in any order.
-fn resolve(column: &Column, raws: &[Option<u64>]) -> Result<Vec<Key>> {
-    let mut sorted: Vec<u64> = raws.iter().flatten().copied().collect();
-    sorted.sort_unstable();
-    sorted.dedup();
-    let keys = column.keys(&sorted)?;
-    let key = |raw: &Option<u64>| match raw.map(|raw| sorted.binary_search(&raw)) {
-        Some(Ok(at)) => keys[at].clone(),
-        _ => Key::Missing,
-    };
-    Ok(raws.iter().map(key).collect())
-}
-
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
+/// A document with its ranks, of which the greatest are the best.
+#[derive(Debug, PartialEq, Eq)]
 struct Entry {
-    ranks: Vec<Rank>,
+    first: i128,
+    rest: Vec<i128>,
     doc: u32,
     /// Bits of the score.
     score: u32,
+}
+
+impl Ord for Entry {
+    /// The best is the least.
+    fn cmp(&self, other: &Self) -> Ordering {
+        let ranks = other.first.cmp(&self.first).then_with(|| other.rest.cmp(&self.rest));
+        ranks.then_with(|| self.doc.cmp(&other.doc))
+    }
+}
+
+impl PartialOrd for Entry {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 #[derive(Default)]
@@ -510,46 +412,111 @@ struct Kept {
     best: BinaryHeap<Entry>,
 }
 
+struct Metric {
+    column: Column,
+    held: Held,
+    format: Format,
+}
+
+impl Metric {
+    /// The value for each of these documents: the first word, or the mean of
+    /// numbers.
+    fn read(&self, docs: &[u32]) -> Result<Vec<Key>> {
+        let (mut fetched, mut raws, mut counts) = (Fetched::default(), Vec::new(), Vec::new());
+        for doc in docs {
+            self.column.fetch_sorted(&[*doc], &mut fetched);
+            let own = match self.held {
+                Held::Word | Held::Address => &fetched.raws[..fetched.raws.len().min(1)],
+                _ => &fetched.raws[..],
+            };
+            counts.push(own.len());
+            raws.extend_from_slice(own);
+        }
+        let mut sorted = raws.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let keys = self.column.keys(&sorted)?;
+        let mut raws = raws.iter();
+        let keys = counts.into_iter().map(|count| {
+            let mut own = raws.by_ref().take(count);
+            let mut next = || own.next().and_then(|raw| Some(keys[sorted.binary_search(raw).ok()?].clone()));
+            let key = match next() {
+                Some(first) if count > 1 => mean(first, next, count),
+                Some(only) => only,
+                None => Key::Missing,
+            };
+            as_shown(key, &self.format)
+        });
+        Ok(keys.collect())
+    }
+}
+
+/// The mean of several numbers, whole if they are.
+fn mean(first: Key, others: impl FnMut() -> Option<Key>, count: usize) -> Key {
+    let others = std::iter::from_fn(others);
+    match first {
+        Key::Long(n) => {
+            let sum = others.fold(i128::from(n), |sum, key| match key {
+                Key::Long(n) => sum + i128::from(n),
+                _ => sum,
+            });
+            Key::Long((sum as f64 / count as f64 + 0.5).floor() as i64)
+        }
+        first => {
+            let sum: f64 = std::iter::once(first).chain(others).filter_map(|key| key.number()).sum();
+            Key::Double(Real::new(sum / count as f64))
+        }
+    }
+}
+
 struct TopCollector {
-    sorts: Vec<SortColumn>,
-    metrics: Vec<(Column, Format)>,
+    lanes: Vec<Lane>,
+    /// The ranks of a document but for the first.
+    rest: Vec<i128>,
+    metrics: Vec<Metric>,
     keep: usize,
-    strict: bool,
-    show_scores: bool,
+    shows_sort: bool,
+    shows_scores: bool,
     segment: u32,
     all: Vec<Kept>,
-    fetched: Fetched,
     lease: Lease,
 }
 
 impl Collector for TopCollector {
     fn collect(&mut self, block: &Block<'_>) -> Result<()> {
         if self.all.len() < block.buckets as usize {
+            self.lease.more((block.buckets as usize - self.all.len()) * size_of::<Kept>())?;
             self.all.resize_with(block.buckets as usize, Kept::default);
         }
-        self.sorts.iter_mut().for_each(|sort| sort.read(block, &mut self.fetched));
+        let Some((first, others)) = self.lanes.split_first() else { return Ok(()) };
         let mut more = 0;
         for at in 0..block.docs.len() {
             let kept = &mut self.all[block.owners.of(at) as usize];
+            let (doc, score) = (block.docs[at], block.scores.map_or(0.0, |scores| scores[at]));
             kept.total += block.weight(at);
-            let score = block.scores.map_or(0.0, |scores| scores[at]);
             kept.max_score = kept.max_score.max(score);
-            if self.strict && self.sorts[0].ranks[at].0 != PRESENT {
+            let rank = first.rank(doc, score);
+            let is_full = kept.best.len() >= self.keep;
+            if is_full && kept.best.peek().is_none_or(|worst| rank < worst.first) {
                 continue;
             }
-            let doc = block.docs[at];
-            if kept.best.len() >= self.keep {
-                let Some(worst) = kept.best.peek() else { continue };
-                let ranks = self.sorts.iter().map(|sort| sort.ranks[at]);
-                if ranks.cmp(worst.ranks.iter().copied()).then(doc.cmp(&worst.doc)).is_ge() {
+            self.rest.clear();
+            self.rest.extend(others.iter().map(|lane| lane.rank(doc, score)));
+            let mut entry = Entry { first: rank, rest: Vec::new(), doc, score: score.to_bits() };
+            if is_full {
+                let Some(mut worst) = kept.best.peek_mut() else { continue };
+                // Of two alike the first stays.
+                if (rank, &self.rest) <= (worst.first, &worst.rest) {
                     continue;
                 }
-                kept.best.pop();
+                entry.rest = std::mem::take(&mut worst.rest);
+                entry.rest.copy_from_slice(&self.rest);
+                *worst = entry;
             } else {
-                more += size_of::<Entry>() + self.sorts.len() * size_of::<Rank>();
+                more += size_of::<Entry>() + size_of_val(&self.rest[..]);
+                entry.rest = self.rest.clone();
+                kept.best.push(entry);
             }
-            let ranks = self.sorts.iter().map(|sort| sort.ranks[at]).collect();
-            kept.best.push(Entry { ranks, doc, score: score.to_bits() });
         }
         self.lease.more(more)
     }
@@ -564,49 +531,31 @@ impl Collector for TopCollector {
             };
             let best = std::mem::take(&mut kept.best).into_sorted_vec();
             let found = best.iter().map(|entry| Found {
-                score: self.show_scores.then_some(f32::from_bits(entry.score)),
-                segment: self.segment,
-                doc: entry.doc,
+                score: self.shows_scores.then_some(f32::from_bits(entry.score)),
+                address: Address { segment: self.segment, doc: entry.doc, ..Address::default() },
                 ..Found::default()
             });
             out.push(Top {
                 total: kept.total,
-                max_score: self.show_scores.then_some(kept.max_score),
+                max_score: self.shows_scores.then_some(kept.max_score),
                 found: found.collect(),
             });
             entries.extend(best);
         }
         // All at once, column by column.
-        for (at, sort) in self.sorts.iter().enumerate() {
-            let ranks: Vec<Rank> = entries.iter().map(|entry| entry.ranks[at]).collect();
-            let keys = sort.keys(&ranks)?;
-            out.iter_mut()
-                .flat_map(|top| &mut top.found)
-                .zip(keys)
-                .for_each(|(found, key)| found.sort.push(key));
-        }
-        for (column, format) in &self.metrics {
-            let mut raws = Vec::with_capacity(entries.len());
-            for entry in &entries {
-                column.fetch_sorted(&[entry.doc], &mut self.fetched);
-                raws.push(self.fetched.raws.first().copied());
-            }
-            let as_shown = |key: Key| match format {
-                Format::Plain => key,
-                format => match (format, format.key(&key)) {
-                    (Format::Unsigned, _) => Key::Text(key.to_json().to_string().into()),
-                    (_, Some(text)) => Key::Text(text.into()),
-                    (_, None) => key,
-                },
-            };
-            let keys = resolve(column, &raws)?.into_iter().map(as_shown);
+        for (at, lane) in self.lanes.iter().enumerate().filter(|_| self.shows_sort) {
+            let rank = |entry: &Entry| if at == 0 { entry.first } else { entry.rest[at - 1] };
+            let ranks: Vec<i128> = entries.iter().map(rank).collect();
             let found = out.iter_mut().flat_map(|top| &mut top.found);
-            found.zip(keys).for_each(|(found, key)| found.metrics.push(key));
+            found.zip(lane.values_of(&ranks)?).for_each(|(found, value)| found.sort.push(value));
         }
-        Ok(out
-            .into_iter()
-            .map(|top| if top.total == 0 { Partial::Nothing } else { Partial::Top(Box::new(top)) })
-            .collect())
+        let docs: Vec<u32> = entries.iter().map(|entry| entry.doc).collect();
+        for metric in &self.metrics {
+            let found = out.iter_mut().flat_map(|top| &mut top.found);
+            found.zip(metric.read(&docs)?).for_each(|(found, key)| found.metrics.push(key));
+        }
+        let part = |top: Top| if top.total == 0 { Partial::Nothing } else { Partial::Top(Box::new(top)) };
+        Ok(out.into_iter().map(part).collect())
     }
 }
 

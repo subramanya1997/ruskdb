@@ -1,0 +1,406 @@
+//! What a search may ask for besides a query, a page and an order.
+
+use std::time::Duration;
+
+use ruskdb_common::{Error, Problem, Result};
+use serde_json::Value;
+
+use super::parse::{flag, float, int, object, parsing, token, unknown_key, x_content};
+use super::{SearchRequest, SourceFilter, TrackTotal};
+
+/// A field to return values of: a name, which may have wildcards, and how to
+/// write what it holds.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FieldAsked {
+    pub name: String,
+    pub format: Option<String>,
+    /// Whether to return what is not in the mapping as well.
+    pub include_unmapped: bool,
+}
+
+/// `fields` and `docvalue_fields`: names, or objects with a name.
+pub(super) fn fields_asked(key: &str, value: &Value) -> Result<Vec<FieldAsked>> {
+    let Value::Array(items) = value else { return Err(unknown_key(key, value)) };
+    items
+        .iter()
+        .map(|item| match item {
+            Value::Object(options) => {
+                let mut asked = FieldAsked { name: String::new(), format: None, include_unmapped: false };
+                for (option, value) in options {
+                    match (option.as_str(), value) {
+                        ("field", Value::String(name)) => asked.name = name.clone(),
+                        ("format", Value::String(format)) => asked.format = Some(format.clone()),
+                        ("format", Value::Null) => {}
+                        ("include_unmapped", value) => asked.include_unmapped = flag(option, value)?,
+                        _ => return Err(x_content(format!("[{key}] unknown field [{option}]"))),
+                    }
+                }
+                match asked.name.is_empty() {
+                    true => Err(Error::invalid("Required [field]")),
+                    false => Ok(asked),
+                }
+            }
+            Value::Array(_) | Value::Null => Err(unknown_key(key, item)),
+            name => Ok(named(&ruskdb_common::java_text(name))),
+        })
+        .collect()
+}
+
+pub(super) fn named(name: &str) -> FieldAsked {
+    FieldAsked { name: name.to_string(), format: None, include_unmapped: false }
+}
+
+/// How the score of a second query goes together with the first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScoreMode {
+    Total,
+    Multiply,
+    Avg,
+    Max,
+    Min,
+}
+
+/// Scores the best hits again with a query that would be too slow for all.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Rescore {
+    pub window: usize,
+    pub query: Value,
+    pub query_weight: f32,
+    pub rescore_weight: f32,
+    pub mode: ScoreMode,
+}
+
+impl Rescore {
+    fn from_json(value: &Value) -> Result<Self> {
+        let Value::Object(options) = value else { return Err(unknown_key("rescore", value)) };
+        let mut window = 10;
+        let mut given = None;
+        for (option, value) in options {
+            match option.as_str() {
+                "window_size" => {
+                    window = usize::try_from(int(option, value)?)
+                        .map_err(|_| Error::invalid("[window_size] must not be negative"))?;
+                }
+                "query" => given = Some(value),
+                "script" | "learning_to_rank" => {
+                    return Err(Error::invalid(format!("rescoring by [{option}] is not supported yet")));
+                }
+                _ => {
+                    let reason = format!("unknown field [{option}]");
+                    return Err(Problem::bad("named_object_not_found_exception", reason).into());
+                }
+            }
+        }
+        let mut rescore = Self {
+            window,
+            query: Value::Null,
+            query_weight: 1.0,
+            rescore_weight: 1.0,
+            mode: ScoreMode::Total,
+        };
+        for (option, value) in object("query", given.ok_or_else(|| parsing("missing rescore type"))?)? {
+            match option.as_str() {
+                "rescore_query" => rescore.query = value.clone(),
+                "query_weight" => rescore.query_weight = float(option, value)?,
+                "rescore_query_weight" => rescore.rescore_weight = float(option, value)?,
+                "score_mode" => {
+                    rescore.mode = match value.as_str().map(str::to_ascii_lowercase).as_deref() {
+                        Some("total") => ScoreMode::Total,
+                        Some("multiply") => ScoreMode::Multiply,
+                        Some("avg") => ScoreMode::Avg,
+                        Some("max") => ScoreMode::Max,
+                        Some("min") => ScoreMode::Min,
+                        _ => {
+                            let cause = format!("illegal score_mode [{}]", ruskdb_common::java_text(value));
+                            return Err(Problem::bad(
+                                "x_content_parse_exception",
+                                "[query] failed to parse field [score_mode]",
+                            )
+                            .because(Problem::bad("illegal_argument_exception", cause))
+                            .into());
+                        }
+                    }
+                }
+                _ => return Err(x_content(format!("[query] unknown field [{option}]"))),
+            }
+        }
+        match rescore.query {
+            Value::Null => Err(Error::invalid("rescore_query cannot be null")),
+            _ => Ok(rescore),
+        }
+    }
+
+    pub(super) fn list(value: &Value) -> Result<Vec<Self>> {
+        /// Passes over the best hits one search may ask for.
+        const MAX_PASSES: usize = 16;
+        let passes: Vec<Self> = match value {
+            Value::Array(items) => items.iter().map(Self::from_json).collect::<Result<_>>()?,
+            single => vec![Self::from_json(single)?],
+        };
+        match passes.len() > MAX_PASSES {
+            true => Err(Error::invalid(format!("[rescore] takes at most {MAX_PASSES} passes"))),
+            false => Ok(passes),
+        }
+    }
+}
+
+/// Some of the documents of a hit's group, or of a part of a hit.
+#[derive(Debug, Clone)]
+pub struct InnerHits {
+    pub name: String,
+    pub request: SearchRequest,
+}
+
+/// The most hits an `inner_hits` section may ask for, all pages included.
+const MAX_INNER_HITS: usize = 100;
+
+impl InnerHits {
+    /// `None` for the name leaves naming to whoever asked.
+    pub fn from_json(value: &Value) -> Result<(Option<String>, SearchRequest)> {
+        let mut name = None;
+        let mut request = SearchRequest { size: 3, track_total: TrackTotal::Exact, ..Default::default() };
+        for (option, value) in object("inner_hits", value)? {
+            match option.as_str() {
+                "name" => match value {
+                    Value::String(given) => name = Some(given.clone()),
+                    _ => return Err(x_content("[inner_hits] name must be text")),
+                },
+                // The rest is a search like any other, but for these.
+                "from"
+                | "size"
+                | "sort"
+                | "_source"
+                | "fields"
+                | "docvalue_fields"
+                | "stored_fields"
+                | "highlight"
+                | "explain"
+                | "version"
+                | "seq_no_primary_term"
+                | "track_scores" => {
+                    request.read(option, value)?;
+                }
+                "collapse" => request.collapse = Some(Collapse::nested(value)?),
+                "script_fields" => return Err(Error::invalid("[script_fields] is not supported yet")),
+                _ => return Err(x_content(format!("[inner_hits] unknown field [{option}]"))),
+            }
+        }
+        if request.from + request.size > MAX_INNER_HITS {
+            return Err(Error::invalid(format!(
+                "Inner result window is too large, the inner hit definition's [{}]'s from + size must be less than \
+                 or equal to: [{MAX_INNER_HITS}] but was [{}]. This limit can be set by changing the \
+                 [index.max_inner_result_window] index level setting.",
+                name.unwrap_or_default(),
+                request.from + request.size
+            )));
+        }
+        Ok((name, request))
+    }
+}
+
+/// One hit for each value of a field: the best.
+#[derive(Debug, Clone)]
+pub struct Collapse {
+    /// Empty if none was given.
+    pub field: String,
+    pub inner_hits: Vec<InnerHits>,
+}
+
+impl Collapse {
+    fn nested(value: &Value) -> Result<Self> {
+        let collapse = Self::from_json(value)?;
+        if !collapse.inner_hits.is_empty() {
+            return Err(Error::invalid(
+                "cannot use [inner_hits] in the [collapse] of [inner_hits]: only one level is supported",
+            ));
+        }
+        Ok(collapse)
+    }
+
+    pub(super) fn from_json(value: &Value) -> Result<Self> {
+        let Value::Object(options) = value else { return Err(unknown_key("collapse", value)) };
+        let failed = |option: &str, why: Error| -> Error {
+            let cause = match why {
+                Error::Problem(problem) => *problem,
+                other => Problem::bad("illegal_argument_exception", other.to_string()),
+            };
+            Problem::bad("x_content_parse_exception", format!("[collapse] failed to parse field [{option}]"))
+                .because(cause)
+                .into()
+        };
+        let mut collapse = Self { field: String::new(), inner_hits: Vec::new() };
+        for (option, value) in options {
+            match (option.as_str(), value) {
+                ("field", Value::String(name)) => collapse.field = name.clone(),
+                ("max_concurrent_group_searches", value) => {
+                    // How many run at once is up to the node.
+                    if int(option, value)? < 0 {
+                        let why = "maxConcurrentGroupRequests` must be positive";
+                        return Err(failed(option, Error::invalid(why)));
+                    }
+                }
+                ("inner_hits", value) => {
+                    let sections = match value {
+                        Value::Array(items) => items.iter().collect(),
+                        single => vec![single],
+                    };
+                    for section in sections {
+                        let (name, request) =
+                            InnerHits::from_json(section).map_err(|why| failed(option, why))?;
+                        let name = name.ok_or_else(|| {
+                            let why = "inner_hits must have a [name]; set the [name] field in the inner_hits \
+                                       definition";
+                            failed(option, Error::invalid(why))
+                        })?;
+                        if collapse.inner_hits.len() == MAX_INNER_SECTIONS {
+                            let why = format!("at most {MAX_INNER_SECTIONS} [inner_hits] are supported");
+                            return Err(failed(option, Error::invalid(why)));
+                        }
+                        // Of several of one name, the last one counts.
+                        collapse.inner_hits.retain(|known| known.name != name);
+                        collapse.inner_hits.push(InnerHits { name, request });
+                    }
+                }
+                _ => return Err(x_content(format!("[collapse] unknown field [{option}]"))),
+            }
+        }
+        Ok(collapse)
+    }
+}
+
+/// `inner_hits` sections one `collapse` may have.
+const MAX_INNER_SECTIONS: usize = 16;
+
+/// One of `max` parts of the documents, by their id or a number they hold.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Slice {
+    pub field: Option<String>,
+    pub id: u32,
+    pub max: u32,
+}
+
+impl Slice {
+    pub(super) fn from_json(value: &Value) -> Result<Self> {
+        let failed = |option: &str, why: &str| -> Error {
+            Problem::bad("x_content_parse_exception", format!("[slice] failed to parse field [{option}]"))
+                .because(Problem::bad("illegal_argument_exception", why))
+                .into()
+        };
+        let Value::Object(options) = value else { return Err(unknown_key("slice", value)) };
+        let (mut field, mut id, mut max) = (None, None, None);
+        for (option, value) in options {
+            match (option.as_str(), value) {
+                ("field", Value::String(name)) => field = Some(name.clone()),
+                ("id", value) => {
+                    let given = u32::try_from(int(option, value)?);
+                    id = Some(given.map_err(|_| failed("id", "id must be greater than or equal to 0"))?);
+                }
+                ("max", value) => {
+                    let given = u32::try_from(int(option, value)?).ok().filter(|max| *max > 1);
+                    max = Some(given.ok_or_else(|| failed("max", "max must be greater than 1"))?);
+                }
+                _ => return Err(x_content(format!("[slice] unknown field [{option}]"))),
+            }
+        }
+        let (Some(id), Some(max)) = (id, max) else {
+            return Err(Error::invalid("[slice] requires [id] and [max]"));
+        };
+        match id < max {
+            true => Ok(Self { field, id, max }),
+            false => Err(failed("max", "max must be greater than id")),
+        }
+    }
+}
+
+/// `[{"index-*": 2.0}]`: what the scores of an index count for.
+pub(super) fn indices_boost(value: &Value) -> Result<Vec<(String, f32)>> {
+    let Value::Array(items) = value else { return Err(unknown_key("indices_boost", value)) };
+    let mut boosts = Vec::new();
+    for item in items {
+        let Value::Object(boost) = item else {
+            return Err(parsing(format!(
+                "Expected [START_OBJECT] in [indices_boost] but found [{}]",
+                token(item)
+            )));
+        };
+        for (name, boost) in boost {
+            match boost.as_f64() {
+                Some(factor) => boosts.push((name.clone(), factor as f32)),
+                None => {
+                    return Err(parsing(format!(
+                        "Expected [VALUE_NUMBER] in [indices_boost] but found [{}]",
+                        token(boost)
+                    )));
+                }
+            }
+        }
+    }
+    Ok(boosts)
+}
+
+/// Which stored fields to return. None are stored but the source, so all
+/// that matters is whether that or anything else is wanted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoredFields {
+    /// Fields were named; the source is left out unless it is one of them.
+    Named { source: bool },
+    /// `_none_`: not even the id.
+    None,
+}
+
+impl StoredFields {
+    pub(super) fn of(names: &[String]) -> Result<Self> {
+        if names.iter().any(|name| name == "_none_") {
+            return match names.len() {
+                1 => Ok(Self::None),
+                _ => Err(Error::invalid("cannot combine _none_ with other fields")),
+            };
+        }
+        Ok(Self::Named { source: names.iter().any(|name| name == "_source") })
+    }
+}
+
+/// The search is to see an index as it was: see [`crate::context`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct PointInTime {
+    pub id: String,
+    pub keep_alive: Option<Duration>,
+}
+
+impl PointInTime {
+    pub(super) fn from_json(value: &Value) -> Result<Self> {
+        let Value::Object(options) = value else { return Err(unknown_key("pit", value)) };
+        let mut pit = Self { id: String::new(), keep_alive: None };
+        for (option, value) in options {
+            match (option.as_str(), value) {
+                ("id", Value::String(id)) => pit.id = id.clone(),
+                ("keep_alive", Value::String(time)) => {
+                    pit.keep_alive = super::parse::time_value("keep_alive", time)?;
+                }
+                _ => return Err(x_content(format!("[pit] unknown field [{option}]"))),
+            }
+        }
+        match pit.id.is_empty() {
+            true => Err(Error::invalid("Required [id]")),
+            false => Ok(pit),
+        }
+    }
+}
+
+/// What `_source` says: all, nothing, or a choice of fields.
+pub(super) fn source(value: &Value) -> Result<(bool, Option<SourceFilter>)> {
+    match value {
+        Value::Bool(include) => Ok((*include, None)),
+        Value::Null => Err(unknown_key("_source", value)),
+        other => {
+            // Where fields are named, a flag may be given as text.
+            let mut filter = SourceFilter::from_json(other)?;
+            let vectors = other.as_object().and_then(|options| options.get("exclude_vectors"));
+            if vectors.is_some() {
+                return Err(Error::invalid("[exclude_vectors] is not supported yet"));
+            }
+            filter.includes.retain(|name| !name.is_empty());
+            Ok((true, Some(filter).filter(|f| !f.includes.is_empty() || !f.excludes.is_empty())))
+        }
+    }
+}

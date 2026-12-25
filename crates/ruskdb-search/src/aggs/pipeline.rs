@@ -530,9 +530,7 @@ fn resolve(
                 return match (property, first) {
                     (_, None) => Ok(None),
                     (Some("_score"), Some(found)) => Ok(Some(found.score.map_or(f64::NAN, f64::from))),
-                    (Some("_sort"), Some(found)) if found.sort.len() == 1 => {
-                        Ok(found.sort[0].number().or(Some(f64::NAN)))
-                    }
+                    (Some("_sort"), Some(found)) if found.sort.len() == 1 => Ok(Some(found.sort[0].number())),
                     (property, _) => Err(refused(format!(
                         "path not supported for [{name}]: [{}].",
                         property.unwrap_or_default()

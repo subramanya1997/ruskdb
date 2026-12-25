@@ -1,6 +1,9 @@
 //! What the settings `index.blocks.*` forbid, and closing an index.
 
+use std::collections::BTreeMap;
+
 use ruskdb_common::{Error, IndexConfig, Problem, Result};
+use serde::Serialize;
 
 use crate::Manifest;
 
@@ -73,7 +76,46 @@ fn check(config: &IndexConfig, access: Access) -> Result<()> {
     Err(Error::from(Problem::new(status, "cluster_block_exception", reason)))
 }
 
+/// What is in the way of using an index, for those who want to know.
+#[derive(Debug, Serialize)]
+pub struct Blocked {
+    pub description: &'static str,
+    pub retryable: bool,
+    /// What cannot be done.
+    pub levels: Vec<&'static str>,
+}
+
+impl Access {
+    fn name(self) -> Option<&'static str> {
+        match self {
+            Self::Read => Some("read"),
+            Self::Write => Some("write"),
+            Self::ReadMetadata => Some("metadata_read"),
+            Self::ChangeMetadata => Some("metadata_write"),
+            Self::Delete => None,
+        }
+    }
+}
+
 impl Manifest {
+    /// All that is in the way of using the index, by the numbers clients
+    /// know it by.
+    pub fn blocks(&self) -> BTreeMap<&'static str, Blocked> {
+        let mut out = BTreeMap::new();
+        if self.config.closed {
+            let levels = vec!["read", "write"];
+            out.insert("4", Blocked { description: "index closed", retryable: false, levels });
+        }
+        for block in BLOCKS.iter().filter(|block| self.config.is_set(block.setting)) {
+            // Described as `FORBIDDEN/5/index read-only (api)`.
+            let mut parts = block.described.splitn(3, '/').skip(1);
+            let (Some(number), Some(description)) = (parts.next(), parts.next()) else { continue };
+            let levels = block.forbids.iter().filter_map(|access| access.name()).collect();
+            out.insert(number, Blocked { description, retryable: false, levels });
+        }
+        out
+    }
+
     /// Refuses what cannot be done with the index: anything that has to do
     /// with documents if it is closed, and what its settings forbid.
     pub fn check(&self, access: Access) -> Result<()> {

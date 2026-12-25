@@ -14,6 +14,7 @@ use super::decimal::Decimal;
 use super::options::{Options, no_number, not_yet, refused};
 use super::value::{Format, Held};
 use crate::query::QueryBuilder;
+use crate::ranking::Ranking;
 
 /// The index an aggregation is about to run on.
 pub(crate) struct Binding<'a> {
@@ -70,6 +71,8 @@ pub(crate) struct Shape {
     pub ranges: Option<std::sync::Arc<Vec<Range>>>,
     /// Of histograms, where there are buckets in any case.
     pub limits: Limits,
+    /// Of those that return documents.
+    pub ranking: Option<std::sync::Arc<Ranking>>,
 }
 
 fn default_date_format(kind: Option<Kind>) -> &'static str {
@@ -162,7 +165,7 @@ impl Source {
         };
         let mapped = mapper.mapped(name);
         if mapped.is_some_and(|field| !field.fast) || field_type == FieldType::Text {
-            return Err(crate::service::no_column(mapper, binding.index, name));
+            return Err(crate::ranking::no_column(mapper, binding.index, name));
         }
         let kind = mapped.map(|field| field.kind);
         let held = match field_type {

@@ -52,11 +52,14 @@ pub(crate) const KINDS: &[&str] = &[
 
 /// What Elasticsearch has besides those.
 const MISSING: &[&str] = &[
+    "auto_date_histogram",
     "bucket_correlation",
     "bucket_count_ks_test",
     "categorize_text",
     "change_point",
     "children",
+    "composite",
+    "diversified_sampler",
     "frequent_item_sets",
     "geo_bounds",
     "geo_centroid",
@@ -68,14 +71,20 @@ const MISSING: &[&str] = &[
     "inference",
     "ip_prefix",
     "moving_percentiles",
+    "multi_terms",
     "nested",
     "parent",
+    "random_sampler",
+    "rare_terms",
     "rate",
     "reverse_nested",
+    "sampler",
     "scripted_metric",
+    "significant_terms",
     "significant_text",
     "t_test",
     "time_series",
+    "variable_width_histogram",
 ];
 
 /// Reads the options of an aggregation called `name`. `None` if there is no
@@ -102,7 +111,7 @@ pub(crate) fn parse(kind: &str, name: &str, options: &Options<'_>) -> Result<Opt
         "weighted_avg" => leaf(WeightedAvg::parse(options)?),
         "matrix_stats" => leaf(MatrixStats::parse(options)?),
         "string_stats" => leaf(StringStats::parse(options)?),
-        "top_hits" => leaf(TopHits::parse(options)?),
+        "top_hits" => leaf(TopHits::parse(name, options)?),
         "top_metrics" => leaf(TopMetrics::parse(options)?),
         "filter" => agg(Single::filter(options)),
         "filters" => agg(Filters::parse(name, options)?),
