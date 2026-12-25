@@ -8,6 +8,8 @@ use serde_json::{Value, json};
 
 const TIME: &str = "2020-12-12T00:00:00Z";
 const DAY: u64 = 86_400_000;
+/// More than an index waits that its stream has given up.
+const WAITED: u64 = 600_000;
 
 /// Streams named `logs*` whose pipeline refuses documents with a field `bad`,
 /// and whose mapping wants numbers in `n`.
@@ -362,6 +364,14 @@ async fn failures_are_only_found_if_asked_for() {
     assert_eq!((stores(&api, "logs").await.len(), count(&api, &first).await), (0, 1));
     api.ok("POST", "/_data_stream/_modify", change("add_backing_index", &first)).await;
     assert_eq!(stores(&api, "logs").await, [&*first]);
+    // It is not for new ones, whose fields it may not take.
+    let next = fail(&api, "logs").await;
+    assert_eq!(stores(&api, "logs").await, [&*first, &next]);
+    api.ok("POST", "/_data_stream/_modify", change("remove_backing_index", &next)).await;
+    let store = |answer: Value| answer["data_streams"][0]["failure_store"].clone();
+    assert_eq!(store(api.get("/_data_stream/logs").await)["rollover_on_write"], true);
+    let next = fail(&api, "logs").await;
+    assert_eq!(stores(&api, "logs").await, [&*first, &next]);
     // An index that does not get in stays as it is.
     api.ok("PUT", "/other", json!({ "mappings": { "properties": { "@timestamp": { "type": "date" } } } }))
         .await;
@@ -432,8 +442,14 @@ async fn failures_are_not_kept_for_ever() {
     // Two nodes at once do it once. The last one stays, however old.
     let both = tokio::join!(at(&a, 1000), at(&b, 1000));
     assert_eq!(both, (vec![three[2].clone()], vec![three[2].clone()]));
-    assert_eq!(a.call("HEAD", &format!("/{first}"), Value::Null).await.0, 404);
-    assert_eq!(a.call("HEAD", &format!("/{second}"), Value::Null).await.0, 404);
+    // They wait for a while for those who may still read them.
+    let given_up = async |after: u64| {
+        a.node.age_streams(now + 1000 * DAY + after).await.unwrap();
+        let there = [&first, &second].map(|index| format!("/{index}"));
+        (a.call("HEAD", &there[0], Value::Null).await.0, a.call("HEAD", &there[1], Value::Null).await.0)
+    };
+    assert_eq!(given_up(299_000).await, (200, 404), "the second one went long before");
+    assert_eq!(given_up(WAITED).await, (404, 404));
 
     // An index that joined is not known to be old until its age was looked
     // at once.
@@ -443,6 +459,7 @@ async fn failures_are_not_kept_for_ever() {
     let joined = at(&a, 11).await;
     assert_eq!(joined.len(), 3, "a new one follows, as there is a document in the last: {joined:?}");
     assert_eq!(at(&a, 11).await, joined[2..]);
+    a.node.age_streams(now + 11 * DAY + WAITED).await.unwrap();
     assert_eq!(a.call("HEAD", "/plain", Value::Null).await.0, 404);
 
     // Data has no such limit, nor have indexes of their own.
@@ -456,6 +473,8 @@ async fn failures_are_not_kept_for_ever() {
         stream: "logs".into(),
         ended_at_ms: 1,
         retention: "10d".into(),
+        given_up_at_ms: Some(1),
+        sealed: true,
     };
     for (uuid, left) in [("earlier".to_string(), 200), (uuid(&a, "plain").await, 404)] {
         let note = |expired: &mut Expired| {
@@ -463,7 +482,7 @@ async fn failures_are_not_kept_for_ever() {
             Ok(())
         };
         a.node.metastore.registry().update(note).await.unwrap();
-        // Until then it cannot be put into a stream again.
+        // Once that has begun it cannot be put into a stream again.
         let about = json!({ "data_stream": "logs", "index": "plain", "failure_store": true });
         let actions = json!({ "actions": [{ "add_backing_index": about }] });
         if left == 404 {

@@ -33,7 +33,11 @@ impl Matcher {
         match dsl.as_object().is_some_and(|query| query.is_empty()) {
             true => Err(empty_query()),
             false => {
-                let query = binding.ctx.builder.build_on(dsl, binding.occasion)?.query;
+                let query = binding
+                    .root
+                    .builder
+                    .build_among(binding.ctx.builder.level(), dsl, binding.occasion)?
+                    .query;
                 Ok(Self { query, may_choose: binding.occasion.together.is_needed() })
             }
         }

@@ -309,7 +309,10 @@ impl Documents {
     fn vectors(&self, field: &str) -> ruskdb_common::Result<Option<VectorReader>> {
         let Some(segment) = &self.segment else { return Ok(None) };
         let id = segment.segment_id();
-        let searcher = self.splits.with(id)?;
+        let searcher = match self.fields.level {
+            None => self.splits.with(id)?,
+            Some(level) => self.splits.of_level(level, id)?,
+        };
         let vectors = SegmentVectors::open(searcher.index().directory(), &id.uuid_string())?;
         vectors.field(self.fields.mapper.own_name(field)).cloned().map(VectorReader::new).transpose()
     }

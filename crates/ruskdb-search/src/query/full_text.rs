@@ -910,10 +910,13 @@ impl Building<'_> {
         let (slop, expansions) = (slop(&options)?, expansions(&options)?);
         let given = options.get("fields");
         let is_said = given.is_some_and(|names| names.as_array().is_none_or(|names| !names.is_empty()));
-        let (fields, everywhere) = match is_said || self.index.is_old() {
+        let (mut fields, everywhere) = match is_said || self.index.is_old() {
             true => (self.asked_fields(given)?, true),
             false => self.default_fields()?,
         };
+        if kind == "cross_fields" {
+            self.as_one(&mut fields);
+        }
         let mut matching = Matching::parse(self, &options)?;
         matching.prefix_last = kind == "bool_prefix";
         // A word is no number, so a field of numbers cannot match. That is an
@@ -926,18 +929,20 @@ impl Building<'_> {
         let mut queries: Vec<Box<dyn Query>> = Vec::new();
         let mut everything = !fields.is_empty();
         for (name, boost) in &fields {
+            let elsewhere = self.reaching(name);
+            let there = elsewhere.as_ref().unwrap_or(self);
             let query = match kind.as_str() {
-                "phrase" => self.phrase_field(name, value, slop, analyzer, matching.all_if_empty),
+                "phrase" => there.phrase_field(name, value, slop, analyzer, matching.all_if_empty),
                 "phrase_prefix" => {
-                    self.phrase_prefix_field(name, value, slop, expansions, analyzer, matching.all_if_empty)
+                    there.phrase_prefix_field(name, value, slop, expansions, analyzer, matching.all_if_empty)
                 }
-                _ => self.match_field(name, value, &matching),
+                _ => there.match_field(name, value, &matching),
             };
             let lenient = matching.lenient && (asked || !lacks_positions(&query));
-            let query = self.of_documents(name, or_nothing(lenient, query)?);
+            let query = there.of_documents(name, or_nothing(lenient, query)?);
             everything &= query.is::<AllQuery>();
             let query = if fields.len() > 1 { everything_scored(query) } else { query };
-            let query = self.on(name, || None, query);
+            let query = self.joined_in(there.on(name, || None, query), there.index.level());
             queries.push(boosted(query, *boost));
         }
         queries.retain(|query| !query.is::<EmptyQuery>());
@@ -965,9 +970,9 @@ impl Building<'_> {
             Some(name) => self.index.is_old() && name == "*",
         };
         match (all, self.index.is_old()) {
-            (false, _) => self.index.expand_fields(spec),
+            (false, _) => self.expanded(spec),
             (true, true) => self.index.expand_fields(None),
-            (true, false) => self.index.expand_fields(Some(&Value::from("*"))),
+            (true, false) => self.expanded(Some(&Value::from("*"))),
         }
     }
 

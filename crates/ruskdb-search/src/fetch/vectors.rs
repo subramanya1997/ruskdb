@@ -12,6 +12,7 @@ use serde_json::{Map, Value};
 use tantivy::{DocId, Searcher, SegmentReader, TantivyDocument};
 
 use super::columns::Opened;
+use super::document::Part;
 use super::features::as_kept;
 use crate::request::{FieldAsked, SearchRequest, SourceFilter};
 use crate::response::single;
@@ -81,17 +82,16 @@ impl VectorPlan {
         let filter = request.source_filter.clone();
         let mut plan = Self::default();
         let mapper = ctx.builder.mapper();
-        for (list, whole) in [(&request.fields, false), (&request.docvalue_fields, true)] {
-            for asked in list {
-                for (name, field) in mapper.vectors_called(&asked.name) {
-                    plan.asked.push(Asked {
-                        name: name.to_string(),
-                        field: field.name.clone(),
-                        whole,
-                        binary: is_binary(asked, field)?,
-                    });
-                }
-            }
+        // Of nested objects these are shown among the other fields.
+        let is_nested = ctx.builder.level().is_some();
+        let lists = [(&request.fields, false), (&request.docvalue_fields, true)];
+        for (list, whole) in lists.into_iter().filter(|(_, whole)| *whole || !is_nested) {
+            plan.asked.extend(named_in(list, mapper)?.into_iter().map(|(name, field, binary)| Asked {
+                name: name.into(),
+                field: field.name.clone(),
+                whole,
+                binary,
+            }));
         }
         if ctx.long_fields.is_empty() {
             return Ok((plan, filter.filter(SourceFilter::chooses)));
@@ -101,12 +101,14 @@ impl VectorPlan {
         // Naming a field, by a pattern too, is asking for it.
         let named = !filter.includes.is_empty();
         if !named && filter.exclude_vectors.unwrap_or(!as_written) {
-            filter.excludes.extend(ctx.long_fields.iter().cloned());
+            filter.without.extend(ctx.long_fields.iter().cloned());
         } else if !as_written {
-            let sparse = mapper.given_features().iter().filter(|field| is_long(field.options.kind));
-            let sparse = sparse.map(|field| Spelled::Sparse(field.name.clone()));
-            let dense = mapper.given_vectors().iter().cloned().map(Spelled::Dense);
-            plan.spelled_out = dense.chain(sparse).collect();
+            for mapper in ctx.builder.each().map(|builder| builder.mapper()) {
+                let sparse = mapper.given_features().iter().filter(|field| is_long(field.options.kind));
+                let sparse = sparse.map(|field| Spelled::Sparse(field.name.clone()));
+                let dense = mapper.given_vectors().iter().cloned().map(Spelled::Dense);
+                plan.spelled_out.extend(dense.chain(sparse));
+            }
             if request.returns_source() {
                 let shown = mapper.left_out().iter().filter(|field| !filter.drops(&field.name));
                 plan.put_back = shown.cloned().collect();
@@ -149,6 +151,10 @@ impl VectorPlan {
         source.map(whole).transpose()
     }
 
+    pub fn spells_out(&self) -> bool {
+        !self.spelled_out.is_empty()
+    }
+
     /// The source with its vectors shown as the numbers they are: those that
     /// are written as text, and those that only happen to be whole. Whoever
     /// writes them somewhere else would get another kind of field.
@@ -169,11 +175,12 @@ impl VectorPlan {
                 continue;
             }
             let mut value: Value = serde_json::from_str(raw.get()).map_err(Error::internal)?;
-            let spelled = here.iter().filter(|field| {
+            let mut is_changed = false;
+            for field in here {
                 let path = field.name()[key.len()..].trim_start_matches('.');
-                at(&mut value, path).is_some_and(|vector| field.write(vector))
-            });
-            if spelled.count() > 0 {
+                each_at(&mut value, path, &mut |vector| is_changed |= field.write(vector));
+            }
+            if is_changed {
                 let value = serde_json::value::to_raw_value(&value).map_err(Error::internal)?;
                 changed.push((key.clone(), value));
             }
@@ -185,6 +192,49 @@ impl VectorPlan {
             fields.insert(key.clone(), value);
         }
         serde_json::value::to_raw_value(&fields).map_err(Error::internal)
+    }
+}
+
+/// What a list calls the fields of vectors in it, which these are, and whether
+/// they are to be shown as text.
+fn named_in<'m>(
+    list: &'m [FieldAsked],
+    mapper: &'m DocMapper,
+) -> Result<Vec<(&'m str, &'m VectorField, bool)>> {
+    let named = list.iter().flat_map(|asked| {
+        let called = mapper.vectors_called(&asked.name);
+        called.map(move |(name, field)| Ok((name, field, is_binary(asked, field)?)))
+    });
+    named.collect()
+}
+
+/// The vectors that `fields` shows for each of the nested objects in a hit,
+/// which are taken from these.
+#[derive(Debug, Default)]
+pub(super) struct InObjects(Vec<(Box<str>, VectorField, bool)>);
+
+impl InObjects {
+    pub fn resolve(asked: &[FieldAsked], mapper: &DocMapper) -> Result<Self> {
+        let named = named_in(asked, mapper)?.into_iter();
+        Ok(Self(named.map(|(name, field, binary)| (name.into(), field.clone(), binary)).collect()))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn read(&self, part: Part<'_>, found: &mut Map<String, Value>) {
+        for (name, field, binary) in &self.0 {
+            let given: Vec<Value> = part.values(&field.name).into_iter().cloned().collect();
+            let vector = match &given[..] {
+                [] => continue,
+                [text @ Value::String(_)] => text.clone(),
+                _ => given.into(),
+            };
+            let Some(numbers) = field.numbers(&vector) else { continue };
+            let values = if *binary { vec![ruskdb_vector::encode(&numbers).into()] } else { shown(&numbers) };
+            found.insert(name.to_string(), values.into());
+        }
     }
 }
 
@@ -209,15 +259,21 @@ fn in_numbers(vector: &mut Value, field: &VectorField) -> bool {
     }
 }
 
-/// The value at a path within another.
-fn at<'a>(value: &'a mut Value, path: &str) -> Option<&'a mut Value> {
-    if path.is_empty() {
-        return Some(value);
+/// Calls `with` for what is at a path within a value, in each of the objects
+/// of a list.
+fn each_at(value: &mut Value, path: &str, with: &mut dyn FnMut(&mut Value)) {
+    match value {
+        value if path.is_empty() => with(value),
+        Value::Array(items) => items.iter_mut().for_each(|item| each_at(item, path, with)),
+        Value::Object(object) => {
+            for end in path.match_indices('.').map(|(dot, _)| dot).chain([path.len()]) {
+                if let Some(value) = object.get_mut(&path[..end]) {
+                    each_at(value, path[end..].trim_start_matches('.'), with);
+                }
+            }
+        }
+        _ => {}
     }
-    let object = value.as_object_mut()?;
-    let dots = path.match_indices('.').map(|(dot, _)| dot).chain([path.len()]);
-    let end = dots.into_iter().find(|end| object.contains_key(&path[..*end]))?;
-    at(object.get_mut(&path[..end])?, path[end..].trim_start_matches('.'))
 }
 
 fn shown(numbers: &Numbers) -> Vec<Value> {

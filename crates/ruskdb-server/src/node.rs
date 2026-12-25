@@ -275,6 +275,7 @@ impl Node {
             Action::Update(update) => update.upsert != Upsert::No,
             Action::Delete => false,
         };
+        self.check_not_given_up(index).await?;
         if !self.is_known(index) && may_create && docs.iter().any(brings_document) {
             self.ensure_index(index).await?;
         }
@@ -314,7 +315,9 @@ impl Node {
             Err(e) => return Err(e),
         }
         self.take_out_of_stream(index).await?;
-        self.delete_exactly(index, None).await
+        self.delete_exactly(index, None).await?;
+        self.forget_given_up(index).await;
+        Ok(())
     }
 
     /// Deletes an index that is in no stream, if it still is the one that is

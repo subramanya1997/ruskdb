@@ -25,7 +25,7 @@ use crate::aggs;
 use crate::describe::describe;
 use crate::fetch::Fetcher;
 use crate::highlight::HighlightSpec;
-use crate::knn::{NearestQuery, RankedQuery};
+use crate::knn::{self, NearestQuery, RankedQuery};
 use crate::leaf::{self, CountPlan, Known, LeafRequest, LeafResponse, Limits, Separate};
 use crate::nested::inner::Shown;
 use crate::nested::query::NestedQuery;
@@ -35,6 +35,7 @@ use crate::query::mishap::{Abandoned, Mishap};
 use crate::query::telling::Boosted;
 use crate::query::{
     Built, Occasion, boosted, calls_stored_scripts, everything_scored, has_fleeting_fields, narrowed,
+    shown_twice,
 };
 use crate::ranking::{Absent, By, Held, Key, Ranking, SortValue};
 use crate::request::{Rescore, SearchRequest, Slice, TrackTotal};
@@ -208,10 +209,16 @@ impl Queries {
             true => asked.unwrap_or_else(Built::everything),
             false => {
                 let by = request.told_by().map(build).transpose()?;
-                joined(asked, request, nearest, by)
+                joined(ctx, asked, request, nearest, by, occasion)?
             }
         };
         let post_filter = request.post_filter.as_ref().map(build).transpose()?;
+        if let Some(built) = &post_filter {
+            let is_known = |new: &&Shown| shown.iter().any(|known| known.name == new.name);
+            if let Some(twice) = built.shown.iter().find(is_known) {
+                return Err(shown_twice(&twice.name));
+            }
+        }
         let post_filter = post_filter.map(|built| {
             named.extend(built.named);
             shown.extend(built.shown);
@@ -253,9 +260,16 @@ pub(super) fn filtered(request: &SearchRequest, filter: &Value) -> SearchRequest
 /// What the query of a request finds, if it has one, and what its `knn`
 /// sections have found, each with the sum of its scores. `by` is what others
 /// have found that by.
-fn joined(asked: Option<Built>, request: &SearchRequest, nearest: &Sections, by: Option<Built>) -> Built {
+fn joined(
+    ctx: &QueryContext,
+    asked: Option<Built>,
+    request: &SearchRequest,
+    nearest: &Sections,
+    by: Option<Built>,
+    occasion: &Occasion,
+) -> Result<Built> {
     let mut any: Vec<Box<dyn Query>> = Vec::new();
-    let (mut named, mut shown, mut nested): (_, Vec<_>, Vec<_>) = Default::default();
+    let (mut named, mut shown, mut nested): (_, Vec<Shown>, Vec<_>) = Default::default();
     if let Some(asked) = asked {
         any.push(everything_scored(asked.query));
         (named, shown, nested) = (asked.named, asked.shown, asked.nested);
@@ -266,18 +280,51 @@ fn joined(asked: Option<Built>, request: &SearchRequest, nearest: &Sections, by:
         by.query
     });
     by = by.filter(|_| request.explain);
-    for (knn, found) in request.knn.iter().zip(&nearest.found) {
+    for ((knn, found), clauses) in request.knn.iter().zip(&nearest.found).zip(&nearest.clauses) {
+        if let Some(objects) = ctx.builder.shown_by(knn, clauses, occasion)? {
+            if shown.iter().any(|known| known.name == objects.name) {
+                return Err(shown_twice(&objects.name));
+            }
+            shown.push(objects);
+        }
         let found = NearestQuery(found.clone());
         let query: Box<dyn Query> = match by.take() {
             Some(by) => Box::new(RankedQuery { ranked: found, by }),
             None => boosted(Box::new(found), knn.boost),
         };
-        named.extend(knn.name.clone().map(|name| (name, query.box_clone())));
+        // It is nested objects that match where these have the vectors.
+        let name = knn.name.clone().filter(|_| ctx.builder.place_of(&knn.field).level.is_none());
+        named.extend(name.map(|name| (name, query.box_clone())));
         any.push(query);
     }
     let found = nearest.named.iter().map(|(name, found)| (name.clone(), NearestQuery(found.clone())));
     named.extend(found.map(|(name, found)| (name, Box::new(found) as Box<dyn Query>)));
-    Built { query: union(any), named, shown, nested }
+    Ok(Built { query: union(any), named, shown, nested })
+}
+
+/// Where aggregations are made ready.
+struct Around<'a> {
+    ctx: &'a Arc<QueryContext>,
+    number: usize,
+    /// What an alias lets through.
+    filter: Option<&'a Value>,
+    others: &'a [Arc<QueryContext>],
+}
+
+impl Around<'_> {
+    fn bind(
+        &self,
+        aggs: &Arc<aggs::Request>,
+        occasion: &Occasion,
+        meters: Option<&Arc<aggs::Meters>>,
+        only_index: bool,
+    ) -> Result<aggs::Bound> {
+        let &Self { ctx, number, filter, others } = self;
+        let (index, root, needs) = (ctx.config.name.as_str(), ctx, &Default::default());
+        let number = number as u64;
+        let binding = aggs::Binding { index, number, root, ctx, filter, occasion, meters, needs, others };
+        aggs.bind(&binding, only_index)
+    }
 }
 
 /// What a search is made ready from, in one index.
@@ -328,13 +375,9 @@ impl Job<'_> {
         let explain = asked.explain.then(|| scoring(plan.passes.clone()));
         let bound = match self.aggs {
             Some(aggs) => {
-                let (number, filter) = (self.number as u64, self.filter);
                 let meters = self.request.profile.then(|| aggs.meters());
-                let (occasion, meters, needs) = (self.beside, meters.as_ref(), &Default::default());
-                let (root, others) = (ctx, self.others);
-                let binding =
-                    aggs::Binding { index, number, root, ctx, filter, occasion, meters, needs, others };
-                Some(Arc::new(aggs.bind(&binding, self.only_index)?))
+                let around = Around { ctx, number: self.number, filter: self.filter, others: self.others };
+                Some(Arc::new(around.bind(aggs, self.beside, meters.as_ref(), self.only_index)?))
             }
             None => None,
         };
@@ -512,7 +555,25 @@ impl SearchService {
             ..Occasion::default()
         };
         let hunt = Hunt { service: self, part, ctx: &ctx, occasion: &occasion, size: request.nearest_size() };
-        let occasion = &hunt.known(&Queries::sources(request).collect::<Vec<_>>()).await?;
+        let in_aggs = request.aggs.as_ref().filter(|_| aggs.is_some()).is_some_and(knn::mentions);
+        let in_sort = request.sort.iter().filter_map(|key| key.nested.as_deref()).any(|nested| {
+            std::iter::successors(Some(nested), |nested| nested.nested.as_deref())
+                .filter_map(|nested| nested.filter.as_ref())
+                .any(knn::mentions)
+        });
+        let filter = part.filter.as_deref();
+        let trial = |occasion: &Occasion| {
+            if in_sort {
+                Ranking::resolve(&request.sort, None, false, &ctx.builder, occasion, number as u64)?;
+            }
+            if let Some(aggs) = aggs.filter(|_| in_aggs) {
+                let around = Around { ctx: &ctx, number, filter, others };
+                around.bind(aggs, occasion, None, shortcuts)?;
+            }
+            Ok(())
+        };
+        let trial = (in_aggs || in_sort).then_some(&trial as _);
+        let occasion = &hunt.known(&Queries::sources(request).collect::<Vec<_>>(), trial).await?;
         // Aggregations may look at splits that the query finds nothing in,
         // and that have no say in what it finds and how it scores.
         let beside = match aggs {
@@ -670,6 +731,8 @@ impl SearchService {
                     && !aggs.is_fleeting()
                     && !has_fleeting_fields(&ctx.config.mapping)
                     && !request.profile
+                    // What such clauses find is up to the other splits.
+                    && !in_aggs
                     // Which words count may change with the other splits.
                     && !beside.together.is_needed() =>
             {

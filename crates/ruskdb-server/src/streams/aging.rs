@@ -2,6 +2,7 @@
 //! kept, and when each of them is followed by the next.
 
 use ruskdb_common::{Error, IndexConfig, IndexMode, Result, java_text};
+use ruskdb_dates::Interval;
 use ruskdb_metastore::{Lifecycle, Row, Stream};
 use ruskdb_split::Period;
 use serde_json::{Value, json};
@@ -178,6 +179,22 @@ pub(crate) fn describe(lifecycle: Option<&Lifecycle>, aging: Option<&Aging>, def
     out
 }
 
+/// How long one document stands for once time series are thinned out: a part
+/// of the calendar, such as `1w` or `month`, by its usual length, or a time.
+pub(crate) fn parse_interval(name: &str, text: &str) -> Result<u128> {
+    // A year has 365.2425 days, and a month is a twelfth of it.
+    const MONTH: u128 = 2_629_746_000_000_000;
+    Ok(match Interval::calendar(text) {
+        Ok(Interval::Fixed(millis) | Interval::Clock(millis)) => {
+            u128::from(millis.unsigned_abs()) * 1_000_000
+        }
+        Ok(Interval::Day) => DAY,
+        Ok(Interval::Week) => 7 * DAY,
+        Ok(Interval::Months(count)) => u128::from(count.unsigned_abs()) * MONTH,
+        Err(_) => parse_time(name, text)?,
+    })
+}
+
 /// Says what about a lifecycle makes no sense.
 pub(crate) fn check(lifecycle: &Lifecycle) -> Result<(), String> {
     if let Some(after) = &lifecycle.frozen_after
@@ -203,11 +220,11 @@ pub(crate) fn check(lifecycle: &Lifecycle) -> Result<(), String> {
             "Downsampling configuration supports maximum {MAX_ROUNDS} configured rounds. Found: {found}"
         ));
     }
-    let read = |name, time| parse_time(name, time).map_err(|error| error.to_string());
     let mut before = None;
     for round in rounds {
         let (after, interval) = (&round.after, &round.fixed_interval);
-        let (starts, nanos) = (read("after", after)?, read("fixed_interval", interval)?);
+        let starts = parse_time("after", after).map_err(|error| error.to_string())?;
+        let nanos = parse_interval("fixed_interval", interval).map_err(|error| error.to_string())?;
         if nanos < SHORTEST_INTERVAL {
             return Err(format!(
                 "A downsampling round must have a fixed interval of at least five minutes but found: {interval}"
@@ -330,6 +347,30 @@ mod tests {
     }
 
     /// As in Elasticsearch 9.6.
+    /// As in Elasticsearch 9.6.
+    #[test]
+    fn documents_stand_for_parts_of_the_calendar_too() {
+        let refused = |intervals: &[&str]| {
+            let rounds = intervals.iter().map(|it| json!({ "after": "30d", "fixed_interval": it }));
+            let rounds = rounds.collect::<Vec<_>>();
+            check(&lifecycle(json!({ "enabled": true, "downsampling": rounds }))).err()
+        };
+        for right in [&["1w"][..], &["week"], &["1M"], &["hour", "1w"], &["day", "7d"], &["1M", "1q", "1y"]] {
+            assert_eq!(refused(right), None, "{right:?}");
+        }
+        for (wrong, why) in [
+            (&["2w"][..], "unit is missing"),
+            (&["1W"], "unit is missing"),
+            (&["5M"], "unit is missing"),
+            (&["minute"], "at least five minutes"),
+            (&["7d", "1w"], "must be greater"),
+            (&["6d", "1w"], "must be a multiple"),
+            (&["1d", "1M"], "must be a multiple"),
+        ] {
+            assert!(refused(wrong).is_some_and(|reason| reason.contains(why)), "{wrong:?}");
+        }
+    }
+
     #[test]
     fn rounds_have_to_make_sense() {
         let round = |after: &str, interval: &str| json!({ "after": after, "fixed_interval": interval });
@@ -341,7 +382,7 @@ mod tests {
             (vec![round("1d", "1h"), round("5d", "90m")], "[90m] must be a multiple"),
             (vec![round("1d", "2h"), round("5d", "1h")], "[1h] must be greater than"),
             (vec![round("1d", "1s")], "at least five minutes but found: 1s"),
-            (vec![round("1d", "1y")], "with value [1y]"),
+            (vec![round("1d", "2y")], "with value [2y]"),
         ] {
             let checked = check(&lifecycle(json!({ "enabled": true, "downsampling": rounds })));
             match why {

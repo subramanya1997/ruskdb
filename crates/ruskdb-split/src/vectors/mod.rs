@@ -20,7 +20,8 @@ use crate::document::refused;
 pub use count::count_vectors;
 pub(crate) use file::vectors_path;
 pub use file::{DocIds, FieldVectors, Magnitudes, Part, SegmentVectors, join_vectors};
-pub use spool::VectorSpool;
+pub(crate) use spool::Owner;
+pub use spool::{SpooledVectors, VectorSpool};
 
 /// A field that holds vectors.
 #[derive(Debug, Clone)]
@@ -36,6 +37,11 @@ impl VectorField {
         let vector = DenseVector::of(mapping)?;
         Some(Self { name: name.into(), vector, mapping: mapping.clone() })
     }
+
+    /// The vector that a value in a source stands for, if it is one.
+    pub fn numbers(&self, value: &Value) -> Option<Numbers> {
+        read(value, &self.vector).ok()
+    }
 }
 
 /// The vector one document has in one field.
@@ -44,6 +50,9 @@ pub struct DocVector {
     pub field: Arc<str>,
     pub space: Space,
     pub vector: Encoded,
+    /// Which of the nested objects at the path of the field has it, counted
+    /// within the document. Zero for a field of the document itself.
+    pub object: u32,
     /// Whether its length is kept though comparing does not take it.
     pub keeps_length: bool,
 }
@@ -101,7 +110,7 @@ pub(crate) fn take(field: &VectorField, id: &str, value: &Value) -> Result<Taken
         }));
     }
     let (keeps_length, vector) = (vector.keeps_lengths(), space.encode(&numbers).map_err(unfit)?);
-    Ok(Taken::Vector(DocVector { field: name.clone(), space, vector, keeps_length }))
+    Ok(Taken::Vector(DocVector { field: name.clone(), space, vector, object: 0, keeps_length }))
 }
 
 /// Reads the numbers of a vector in a document. How many there are to be is

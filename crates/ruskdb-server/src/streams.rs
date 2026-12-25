@@ -24,7 +24,8 @@ use ruskdb_metastore::{Alias, Backing, Expired, Failures, Manifest, Own, Row, St
 use serde_json::json;
 
 pub(crate) use self::aging::{
-    Aging, Limits, check, describe, lifecycle_of, named_policy, origin, policy_of, prefers_policy, thins_out,
+    Aging, Limits, check, describe, lifecycle_of, named_policy, origin, parse_interval, policy_of,
+    prefers_policy, thins_out,
 };
 pub(crate) use self::failures::{Fate, Kept, Refused, fate_of, with_suppressed};
 pub use self::lifecycle::keep_to_lifecycles;
@@ -496,11 +497,13 @@ impl Node {
             indexes.push(manifest);
         }
         let edit = |streams: &mut Streams, expired: &mut Expired| {
-            let change = |(action, manifest): (&StreamAction, _)| {
+            let change = |(action, manifest): (&StreamAction, &Manifest)| {
                 let StreamAction { kind, stream, row, index } = action;
                 match kind {
-                    ActionKind::Add if expired.0.contains_key(index) => Err(no_such("index", index)),
-                    ActionKind::Add => streams.add(stream, *row, Backing::of(manifest)),
+                    ActionKind::Add => {
+                        expired.take_back(index, &manifest.uuid)?;
+                        streams.add(stream, *row, Backing::of(manifest))
+                    }
                     ActionKind::Remove | ActionKind::Delete => streams.remove_index(stream, *row, index),
                 }
             };
@@ -650,6 +653,7 @@ impl Node {
             streams.create(alias, stream.clone())
         };
         let manifests: Vec<&Manifest> = indexes.iter().map(|(manifest, _)| &**manifest).collect();
+        self.reclaim(&manifests).await?;
         self.adopting(&manifests, self.metastore.change_names(edit)).await
     }
 

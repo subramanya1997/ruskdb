@@ -14,7 +14,7 @@ use ruskdb_dates::{DateError, DateFormat, TimeZone};
 use serde_json::{Value, json};
 
 use crate::aliases::{Alias, Aliases, Member};
-use crate::streams::{Row, Stream, Streams};
+use crate::streams::{Expired, Row, Stream, Streams};
 use crate::{Access, Manifest, Metastore, missing, now_ms};
 
 /// How long a listing of the indexes is used. It takes a request to the
@@ -256,6 +256,11 @@ impl Metastore {
     }
 
     pub async fn streams(&self, max_staleness: Duration) -> Result<Arc<Streams>> {
+        self.registry().read(max_staleness).await
+    }
+
+    /// The indexes that streams have given up, and that are to be deleted.
+    pub async fn expired(&self, max_staleness: Duration) -> Result<Arc<Expired>> {
         self.registry().read(max_staleness).await
     }
 
