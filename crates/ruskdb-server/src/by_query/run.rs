@@ -162,51 +162,62 @@ pub(super) struct Run {
     task: Arc<Task>,
 }
 
+/// Pages of a slice that are being written.
+#[derive(Default)]
+struct UnderWay {
+    writes: JoinSet<Result<Written>>,
+    docs: u64,
+    /// Whether pages have been written without a failure, or with one.
+    went_well: bool,
+    failed: bool,
+}
+
 impl Run {
     async fn go_through(self: &Arc<Self>, part: &Part) -> Result<()> {
-        let mut writes = JoinSet::new();
-        let result = self.pages(part, &mut writes).await;
+        let mut under_way = UnderWay::default();
+        let result = self.pages(part, &mut under_way).await;
         // Once this is said to be over, nothing more is written.
-        while writes.join_next().await.is_some() {}
+        while let Some(Ok(Ok(written))) = under_way.writes.join_next().await {
+            self.take_in(part, &mut under_way, written);
+        }
+        while under_way.writes.join_next().await.is_some() {}
         part.over.store(true, Relaxed);
         result
     }
 
-    async fn pages(self: &Arc<Self>, part: &Part, writes: &mut JoinSet<Result<Written>>) -> Result<()> {
+    async fn pages(self: &Arc<Self>, part: &Part, under_way: &mut UnderWay) -> Result<()> {
         let mut pages = Pages::new(&self.operation.request, part);
         let page_size = pages.search.size;
-        // Documents of the pages that are being written.
-        let mut under_way = 0;
-        let (mut went_well, mut failed) = (false, false);
-        // The page that the speed is to be kept to with a pause.
+        // The page after which there is to be a pause, to keep to the speed.
         let mut last: Option<(usize, Instant)> = None;
         loop {
-            let room = part.max_docs.map(|most| most - part.tally.lock().succeeded() - under_way);
+            let room = part.max_docs.map(|most| most - part.tally.lock().succeeded() - under_way.docs);
             let cancelled = self.task.cancelled();
-            let over = pages.over || failed || cancelled.is_some() || room == Some(0);
-            let fast = went_well && !part.throttle.is_on();
-            if over || writes.len() >= if fast { AT_ONCE } else { 1 } {
-                let Some(written) = writes.join_next().await else {
-                    if cancelled.is_some() && !pages.over {
-                        *self.operation.cancelled.lock() = cancelled;
-                    }
-                    return Ok(());
-                };
-                let written = written.map_err(Error::internal)??;
-                under_way -= written.docs as u64;
-                last = Some((written.docs, written.begun));
-                failed |= !written.failures.is_empty();
-                went_well = !failed;
-                self.take_in(part, written);
-                continue;
-            }
-            if let Some((docs, begun)) = last.take()
+            let over = pages.over || under_way.failed || cancelled.is_some() || room == Some(0);
+            if !over
+                && let Some((docs, begun)) = last.take()
                 && part.throttle.is_on()
             {
-                self.pause(part, docs, begun).await?;
+                self.pause(part, docs, begun, under_way).await?;
                 continue;
             }
-            let size = if fast { page_size.max(LARGE) } else { page_size };
+            if over || under_way.writes.len() >= if under_way.went_well { AT_ONCE } else { 1 } {
+                match under_way.writes.join_next().await {
+                    Some(written) => {
+                        let written = written.map_err(Error::internal)??;
+                        self.take_in(part, under_way, written);
+                        continue;
+                    }
+                    None => {
+                        if cancelled.is_some() && !pages.over {
+                            *self.operation.cancelled.lock() = cancelled;
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+            let large = under_way.went_well && !part.throttle.is_on();
+            let size = if large { page_size.max(LARGE) } else { page_size };
             let size = room.map_or(size, |room| size.min(usize::try_from(room).unwrap_or(size)));
             let next = async {
                 let turn = self.node.pages.clone().acquire_owned().await.map_err(Error::internal)?;
@@ -220,33 +231,40 @@ impl Run {
             if hits.is_empty() {
                 continue;
             }
-            under_way += hits.len() as u64;
+            last = Some((hits.len(), begun));
+            under_way.docs += hits.len() as u64;
             part.tally.lock().batches += hits.len().div_ceil(page_size) as u64;
             let run = self.clone();
-            writes.spawn(async move {
+            under_way.writes.spawn(async move {
                 let _turn = turn;
-                run.write(hits, begun).await
+                run.write(hits).await
             });
         }
     }
 
-    /// Keeps to the speed there is to be, and the snapshot alive meanwhile.
-    async fn pause(&self, part: &Part, docs: usize, begun: Instant) -> Result<()> {
+    /// Lets as much time pass since a page was begun as its documents are to
+    /// take, while pages are being written. That ends early if one fails.
+    async fn pause(&self, part: &Part, docs: usize, begun: Instant, under_way: &mut UnderWay) -> Result<()> {
         let waiting = part.throttle.wait(docs, begun);
         tokio::pin!(waiting);
-        loop {
+        while !under_way.failed {
             tokio::select! {
                 () = &mut waiting => return Ok(()),
-                () = self.task.until_cancelled() => {
-                    part.throttle.stop();
-                    return Ok(());
+                () = self.task.until_cancelled() => break,
+                Some(written) = under_way.writes.join_next() => {
+                    self.take_in(part, under_way, written.map_err(Error::internal)??);
                 }
                 () = tokio::time::sleep(PAUSE / 5) => self.node.search.keep_snapshot(&self.snapshot).await?,
             }
         }
+        part.throttle.stop();
+        Ok(())
     }
 
-    fn take_in(&self, part: &Part, written: Written) {
+    fn take_in(&self, part: &Part, under_way: &mut UnderWay, written: Written) {
+        under_way.docs -= written.docs as u64;
+        under_way.failed |= !written.failures.is_empty();
+        under_way.went_well = !under_way.failed;
         part.tally.lock().add(&written.tally);
         let mut failures = self.operation.failures.lock();
         let room = FAILURES.max(self.operation.request.search.size).saturating_sub(failures.len());

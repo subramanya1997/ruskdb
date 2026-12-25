@@ -5,7 +5,6 @@ use std::collections::BTreeMap;
 use ruskdb_common::{Error, Problem, Result};
 use ruskdb_ingest::{Action, Condition, DocInput, ItemResult, Outcome, PRIMARY_TERM};
 use ruskdb_search::Hit;
-use tokio::time::Instant;
 
 use super::request::{Copies, Kind, Routing};
 use super::response::{Failure, Tally};
@@ -15,7 +14,6 @@ use crate::api::{describe, replicas};
 /// What has become of a page.
 pub(super) struct Written {
     pub docs: usize,
-    pub begun: Instant,
     pub tally: Tally,
     /// Of version conflicts only those that are to end the operation.
     pub failures: Vec<Failure>,
@@ -44,9 +42,9 @@ impl Written {
 }
 
 impl Run {
-    pub(super) async fn write(&self, hits: Vec<Hit>, begun: Instant) -> Result<Written> {
+    pub(super) async fn write(&self, hits: Vec<Hit>) -> Result<Written> {
         let request = &self.operation.request;
-        let mut written = Written { docs: hits.len(), begun, tally: Tally::default(), failures: Vec::new() };
+        let mut written = Written { docs: hits.len(), tally: Tally::default(), failures: Vec::new() };
         let target = match &request.kind {
             Kind::Copy(target) => Some(
                 self.node

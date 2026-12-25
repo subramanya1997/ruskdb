@@ -7,6 +7,10 @@ use ruskdb_search::{Params, SearchRequest};
 use serde_json::{Map, Value};
 
 use super::request::{COMMON, Kind, Options, Request, Routing, Target, all_found, max_docs_in, proceeds};
+use crate::warnings::warn;
+
+const SORTED: &str = "The sort option in reindex is deprecated. Instead consider using query filtering to \
+                      find the desired subset of data.";
 
 /// `error` as the reason why a field could not be read.
 fn within(what: &str, field: &str, error: Error) -> Error {
@@ -170,6 +174,9 @@ impl Request {
         let mut wrong = Vec::new();
         if search.slice.is_some() && options.slices > 1 {
             wrong.push("can't specify both manual and automatic slicing at the same time".into());
+        }
+        if !search.sort.is_empty() {
+            warn(SORTED.into());
         }
         let first = search.terminate_after;
         let search = all_found(search, &mut wrong)?;

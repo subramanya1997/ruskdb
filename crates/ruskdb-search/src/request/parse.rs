@@ -130,19 +130,25 @@ pub fn time_value(setting: &str, text: &str) -> Result<Option<Duration>> {
     if given == "0" {
         return Ok(Some(Duration::ZERO));
     }
-    let digits = given.find(|c: char| !c.is_ascii_digit() && c != '-').unwrap_or(given.len());
-    let (number, unit) = given.split_at(digits);
-    let nanos: u64 = match unit.trim() {
-        "nanos" => 1,
-        "micros" => 1_000,
-        "ms" => 1_000_000,
-        "s" => 1_000_000_000,
-        "m" => 60_000_000_000,
-        "h" => 3_600_000_000_000,
-        "d" => 86_400_000_000_000,
-        _ => return Err(fails("unit is missing or unrecognized")),
+    const UNITS: [(&str, u64); 7] = [
+        ("nanos", 1),
+        ("micros", 1_000),
+        ("ms", 1_000_000),
+        ("s", 1_000_000_000),
+        ("m", 60_000_000_000),
+        ("h", 3_600_000_000_000),
+        ("d", 86_400_000_000_000),
+    ];
+    let in_unit = |(unit, nanos): &(&str, u64)| Some((given.strip_suffix(unit)?.trim(), *nanos));
+    let Some((number, nanos)) = UNITS.iter().find_map(in_unit) else {
+        return Err(fails("unit is missing or unrecognized"));
     };
-    let number: i64 = number.parse().map_err(|_| fails("it is not a whole number"))?;
+    let number: i64 = number.parse().map_err(|_| {
+        let fraction = number.parse::<f64>().is_ok_and(f64::is_finite);
+        let why = if fraction { ", fractional time values are not supported" } else { "" };
+        let cause = Problem::bad("number_format_exception", format!("For input string: \"{number}\""));
+        Problem::bad("illegal_argument_exception", format!("failed to parse [{text}]{why}")).because(cause)
+    })?;
     match u64::try_from(number) {
         Ok(number) => Ok(Some(Duration::from_nanos(number.saturating_mul(nanos)))),
         Err(_) => Err(fails("negative durations are not supported")),

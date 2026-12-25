@@ -236,7 +236,10 @@ impl SearchService {
         }
         // One task per document: each load is an independent read from the
         // split, so on a cold cache they wait on the bucket concurrently
-        // instead of one after another.
+        // instead of one after another. They finish in any order, and a page
+        // has no gaps: it ends at the first that found no room, even if later
+        // ones did. After a very large source that may leave a single hit,
+        // which is enough to go on from.
         let (targets, room) = (Arc::new(targets), Arc::new(room));
         let fetches = (0..targets.len()).map(|at| {
             let (targets, room) = (targets.clone(), room.clone());

@@ -295,6 +295,15 @@ impl Request {
         if kind == Kind::Delete && search.query.is_none() {
             wrong.push("query is missing".into());
         }
+        // Names of indexes have no colon, unless there is a date in them.
+        let elsewhere: Vec<&str> =
+            indexes.split(',').filter(|name| name.contains(':') && !name.contains('<')).collect();
+        if !elsewhere.is_empty() {
+            wrong.push(format!(
+                "Cross-cluster calls are not supported in this context but remote indices were requested: [{}]",
+                elsewhere.join(", ")
+            ));
+        }
         if search.slice.is_some() && options.slices > 1 {
             wrong.push("can't specify both manual and automatic slicing at the same time".into());
         }

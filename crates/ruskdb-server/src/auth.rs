@@ -182,6 +182,9 @@ pub fn required_role(method: &Method, path: &str) -> Option<Role> {
         (Some("_reindex" | "_delete_by_query" | "_update_by_query"), _) if *method == Method::POST => {
             return Some(Role::Write);
         }
+        // Reading the lists and results of tasks tells names of indexes and
+        // ids of documents. That is fine for a key that may read everything;
+        // it would not be if keys were limited to some indexes.
         (Some("_tasks"), Some(id)) if *method == Method::POST && id != "_cancel" => {
             return Some(Role::Write);
         }
