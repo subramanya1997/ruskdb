@@ -12,11 +12,12 @@ use crate::fuzzy::ScoredFuzzyQuery;
 use crate::knn::{NearestQuery, VectorQuery};
 use crate::phrase::PrunedPhraseQuery;
 use crate::query::constant::ConstantQuery;
+use crate::query::functions::FunctionScoreQuery;
 use crate::query::pattern::PatternQuery;
 use crate::query::positions_text;
 use crate::query::same_word::SameWordQuery;
 use crate::query::scripts::{ScriptQuery, ScriptScoreQuery};
-use crate::query::shingles::{ShingledPhrase, ShingledQuery};
+use crate::query::shingles::{ShingledPhrase, ShingledQuery, ShingledWord};
 use crate::query::similarity::FieldQuery;
 use crate::term::CachedTermQuery;
 
@@ -211,6 +212,9 @@ fn with_parts(query: &dyn Query, schema: &Schema) -> Described {
     if let Some(query) = query.downcast_ref::<ShingledQuery>() {
         return describe(query.inner(), schema);
     }
+    if let Some(query) = query.downcast_ref::<ShingledWord>() {
+        return Described::new("SynonymQuery", query.text(schema));
+    }
     if let Some(query) = query.downcast_ref::<ShingledPhrase>() {
         return describe(query.inner(), schema);
     }
@@ -235,6 +239,11 @@ fn with_parts(query: &dyn Query, schema: &Schema) -> Described {
             boost => format!("({text})^{boost:?}"),
         };
         return Described::new("ScriptScoreQuery", text);
+    }
+    if let Some(query) = query.downcast_ref::<FunctionScoreQuery>() {
+        let inner = describe(query.inner(), schema);
+        let text = format!("function score ({}, functions: [{query}])", inner.text);
+        return Described::new("FunctionScoreQuery", text);
     }
     let Some(query) = query.downcast_ref::<BooleanQuery>() else {
         return in_its_words(query, schema);
