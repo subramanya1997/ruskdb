@@ -912,6 +912,11 @@ What is different from Elasticsearch:
 - Fields of features (`sparse_vector`, `rank_feature`, `rank_features`) cannot
   be in objects with `include_in_parent` or `include_in_root`.
 - Objects do not count as documents in `_stats` and `_cat/indices`.
+- Scores go by how common a word is among the objects of a path, or among the
+  documents. Elasticsearch counts both together, which makes a difference for
+  fields with `include_in_parent` or `include_in_root`: it counts their words
+  more than once. A search of the documents alone would have to open all
+  nested objects to do the same.
 - A split from before the mapping had the field has no such objects, until the
   documents are written again.
 
@@ -1126,6 +1131,12 @@ often a document has the one it has most often, and where they stand. Other
 patterns that score every match the same are kept the same way. To read all of
 them into memory for a phrase would take too much of it, so words in many
 documents are read as the search goes on once there are more than 262,144 places.
+
+The same documents are found, but their scores are not those of Elasticsearch.
+There, a document is worth more if several of its words begin as typed, and is
+compared with an average length that counts every beginning. Here the best of
+these words counts, and the average is one of whole words. How rare a typed
+beginning is goes by the documents that have it, as there.
 
 The rest of what a search product expects, by milestone:
 
