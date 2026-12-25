@@ -1,11 +1,12 @@
 //! Putting together what the indexes of a search have found.
 
-use std::collections::{BTreeMap, HashMap};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::Instant;
 
-use ruskdb_common::{Error, FailedShard, Problem, Result};
+use ruskdb_common::{Error, FailedShard, Kind, Problem, Result};
 use ruskdb_split::SplitNumbers;
 use serde_json::{Value, json};
 
@@ -15,8 +16,8 @@ use super::{Moment, OpenSplit, Part, SearchService, join_err};
 use crate::aggs;
 use crate::fetch::{Fetcher, Opened};
 use crate::profile::Step;
-use crate::ranking::{PLACE_BITS, Ranking, SortValue};
-use crate::request::{SearchRequest, TrackTotal};
+use crate::ranking::{PLACE_BITS, Ranking, SortValue, is_fraction};
+use crate::request::{NumericType, SearchRequest, TrackTotal};
 use crate::response::{Hit, SearchResponse, SearchStats};
 use crate::top::{self, Candidate};
 
@@ -46,28 +47,15 @@ impl SearchService {
         if parts.len() > 1 && in_order(request, moment) {
             return self.search_in_turn(parts, request, moment).await;
         }
+        let request = &*self.comparable(parts, request, moment)?;
         let single = parts.len() == 1;
         let numbered = parts.iter().enumerate();
         let searches =
             numbered.map(|(number, part)| self.gather((number, part), request, aggs, single, moment));
-        let mut found = Vec::with_capacity(parts.len());
-        let mut failures = Vec::new();
+        let (mut found, mut failures) = (Vec::with_capacity(parts.len()), Vec::new());
         for (outcome, part) in futures::future::join_all(searches).await.into_iter().zip(parts) {
-            match outcome {
-                Ok(Outcome::Done(response)) => return Ok(*response),
-                Ok(Outcome::Gathered(gathered)) => {
-                    if gathered.timed_out && request.all_or_nothing {
-                        let late = Problem::new(429, "search_timeout_exception", "Time exceeded");
-                        let index = &part.manifest.config.name;
-                        failures.push(FailedShard::new(late, index, &part.manifest.uuid));
-                    }
-                    found.push(*gathered);
-                }
-                Err(Stop::Request(error)) => return Err(error),
-                Err(Stop::Index(problem)) => {
-                    let index = &part.manifest.config.name;
-                    failures.push(FailedShard::new(problem, index, &part.manifest.uuid));
-                }
+            if let Some(response) = sort_out(outcome, part, request, &mut found, &mut failures)? {
+                return Ok(response);
             }
         }
         failures::check(&failures, parts.len(), request.all_or_nothing)?;
@@ -75,6 +63,46 @@ impl SearchService {
         response.failures = failures;
         response.took = moment.started.elapsed();
         Ok(response)
+    }
+
+    /// The request with whole numbers of one index and fractions of another
+    /// both sorted by as fractions, so that the last value of a page means the
+    /// same to each.
+    fn comparable<'a>(
+        &self,
+        parts: &[Part],
+        request: &'a SearchRequest,
+        moment: Moment<'_>,
+    ) -> Result<Cow<'a, SearchRequest>> {
+        let mut request = Cow::Borrowed(request);
+        if parts.len() < 2 {
+            return Ok(request);
+        }
+        for at in 0..request.sort.len() {
+            let key = &request.sort[at];
+            if key.numeric_type.is_some() {
+                continue;
+            }
+            let mut kinds = HashSet::new();
+            for part in parts.iter().filter(|part| part.gone.is_none()) {
+                let ctx = self.context(&part.manifest)?;
+                let kind = match ctx.builder.mapper().mapped(&key.field) {
+                    Some(field) => Some(field.kind),
+                    None => key.unmapped_type.as_deref().and_then(Kind::parse),
+                };
+                kinds.extend(kind.and_then(is_fraction));
+            }
+            // An index with fractions may have gone since the last page.
+            if !kinds.is_empty()
+                && matches!(moment.after.and_then(|after| after.get(at)), Some(SortValue::Double(_)))
+            {
+                kinds.insert(true);
+            }
+            if kinds.len() > 1 {
+                request.to_mut().sort[at].numeric_type = Some(NumericType::Double);
+            }
+        }
+        Ok(request)
     }
 
     /// The same for hits that are wanted in the order in which documents are
@@ -86,32 +114,30 @@ impl SearchService {
         request: &SearchRequest,
         moment: Moment<'_>,
     ) -> Result<SearchResponse> {
-        let mut found = Vec::new();
-        let mut enough = request.from + request.size;
+        let (mut found, mut failures) = (Vec::new(), Vec::new());
+        let enough = request.from + request.size;
         let after = match (moment.after, request.search_after.as_deref()) {
             (Some([SortValue::Long(after)]), _) => *after,
             (_, Some([after])) => after.as_i64().unwrap_or(0),
             _ => 0,
         };
-        for (number, part) in parts.iter().enumerate().skip((after >> PLACE_BITS).max(0) as usize) {
-            match self.gather((number, part), request, None, false, moment).await {
-                Ok(Outcome::Done(response)) => return Ok(*response),
-                Ok(Outcome::Gathered(gathered)) => {
-                    enough = enough.saturating_sub(gathered.candidates.len());
-                    found.push(*gathered);
-                }
-                Err(Stop::Request(error)) => return Err(error),
-                Err(Stop::Index(problem)) => {
-                    let manifest = &part.manifest;
-                    let failure = FailedShard::new(problem, &manifest.config.name, &manifest.uuid);
-                    failures::check(&[failure], 1, true)?;
-                }
+        let first = (after >> PLACE_BITS).max(0) as usize;
+        for (number, part) in parts.iter().enumerate() {
+            let hits: usize = found.iter().map(|found: &Gathered| found.candidates.len()).sum();
+            if number < first || hits >= enough {
+                // Nothing is wanted of it, and nobody should think that it
+                // is there.
+                failures.extend(part.failure());
+                continue;
             }
-            if enough == 0 {
-                break;
+            let outcome = self.gather((number, part), request, None, false, moment).await;
+            if let Some(response) = sort_out(outcome, part, request, &mut found, &mut failures)? {
+                return Ok(response);
             }
         }
+        failures::check(&failures, parts.len(), request.all_or_nothing)?;
         let mut response = self.finish(parts, found, request, None, moment).await?;
+        response.failures = failures;
         response.took = moment.started.elapsed();
         Ok(response)
     }
@@ -133,7 +159,6 @@ impl SearchService {
         };
         let Some(first) = gathered.first() else {
             // The expression named no index: nothing matches.
-            response.aggregations = aggs.map(|_| json!({}));
             limit_total(&mut response, request, false);
             return Ok(response);
         };
@@ -358,6 +383,30 @@ impl SearchService {
     }
 }
 
+/// Puts what came out of searching an index with what was found, or with the
+/// failures. Returns the answer if that is it already.
+fn sort_out(
+    outcome: Result<Outcome, Stop>,
+    part: &Part,
+    request: &SearchRequest,
+    found: &mut Vec<Gathered>,
+    failures: &mut Vec<FailedShard>,
+) -> Result<Option<SearchResponse>> {
+    match outcome {
+        Ok(Outcome::Done(response)) => return Ok(Some(*response)),
+        Ok(Outcome::Gathered(gathered)) => {
+            if gathered.timed_out && request.all_or_nothing {
+                let late = Problem::new(429, "search_timeout_exception", "Time exceeded");
+                failures.push(part.failed(late));
+            }
+            found.push(*gathered);
+        }
+        Err(Stop::Request(error)) => return Err(error),
+        Err(Stop::Index(problem)) => failures.push(part.failed(problem)),
+    }
+    Ok(None)
+}
+
 /// Documents the aggregations of one search may return, and the size of
 /// their sources together.
 const MAX_AGGREGATED_HITS: usize = 100_000;
@@ -440,14 +489,8 @@ fn account(targets: &[Target], mut hits: Vec<Hit>) -> Result<Vec<Hit>> {
 
 /// Fills in what the hits were ranked by.
 fn show_sort_values(rankings: &[&Ranking], page: &[Placed], hits: &mut [Hit]) {
-    let widened = Ranking::widen(rankings);
     for (hit, (at, (_, candidate))) in hits.iter_mut().zip(page) {
-        let keys = rankings[*at].keys.iter().zip(&candidate.keys).zip(&widened);
-        hit.sort = keys
-            .map(|((key, value), widened)| match value {
-                SortValue::Long(n) if *widened => Value::from(*n as f64),
-                value => key.show(value),
-            })
-            .collect();
+        let keys = rankings[*at].keys.iter().zip(&candidate.keys);
+        hit.sort = keys.map(|(key, value)| key.show(value)).collect();
     }
 }

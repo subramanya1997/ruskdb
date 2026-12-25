@@ -27,6 +27,9 @@ const MAX_INDEXES: usize = 10_000;
 const POINT_IN_TIME: u8 = b'p';
 const SCROLL: u8 = b's';
 
+/// The type of the error for a context that is not there, or not any more.
+pub(crate) const MISSING: &str = "search_context_missing_exception";
+
 /// Bytes of the signature that are used.
 const SIGNATURE: usize = 16;
 
@@ -72,6 +75,8 @@ pub(crate) struct Scroll {
     pub now: i64,
     pub body: Value,
     pub params: Params,
+    /// By index: what a name stood for when it began.
+    pub indices_boost: Vec<(String, f32)>,
     pub total: u64,
     pub max_score: Option<f32>,
     pub pages: u64,
@@ -132,10 +137,14 @@ impl Context {
         }
     }
 
-    /// The error for a context that has ended, or whose index has.
+    /// What to say of an index that has gone.
+    pub fn gone(&self) -> Problem {
+        Problem::new(404, MISSING, format!("No search context found for id [{}]", self.key))
+    }
+
+    /// The error for a context that has ended, or whose indexes have.
     pub fn missing(&self) -> Error {
-        let reason = format!("No search context found for id [{}]", self.key);
-        let cause = Problem::new(404, "search_context_missing_exception", reason);
+        let cause = self.gone();
         match self.indexes.first() {
             Some(index) => cause.in_search(&index.name, &index.uuid).into(),
             None => cause.into(),
@@ -193,6 +202,13 @@ impl Pages {
             }
         };
         request.sort = sort;
+        // Slices by place go together only if they are of the same state of
+        // the index, which each scroll takes for itself.
+        if let Some(slice) = &mut request.slice
+            && matches!(slice.field.as_deref(), None | Some("_seq_no"))
+        {
+            slice.field = Some("_id".into());
+        }
         Self { request, hidden, places, score }
     }
 
@@ -243,6 +259,7 @@ mod tests {
             now: 1_700_000_000_000_000_000,
             body: json!({ "query": { "match": { "title": "sch\u{f6}n" } } }),
             params: Params::new([("size".to_string(), "3".to_string())]),
+            indices_boost: vec![("logs".into(), 1.5)],
             total: 12,
             max_score: Some(1.1),
             pages: 1,
