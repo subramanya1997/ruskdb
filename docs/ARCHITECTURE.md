@@ -647,6 +647,20 @@ they did not exist.
   `ignore_malformed`, a list that is broken as such is left out as a whole.
   Distances are calculated with the tables that Lucene has, and are the same
   to the last digit on every machine.
+- `geo_shape`, `shape` and `point`: shapes on the earth, and shapes and places
+  on a flat map, given as GeoJSON or as well-known text. The corners of a shape
+  on the earth are held in the steps of `geo_point`, and those on a flat map as
+  short floating point numbers, as in Elasticsearch. What lies across the date
+  line is cut in two there. All shapes that a document has in a field are held
+  together: two columns, the second one with `..to` behind its name, have the
+  south-western and the north-eastern corner of what they lie in, and a column
+  of bytes, `..shape`, all of their edges, if they are more than one place. The
+  hidden field `..cells` has the few cells that have all of the shapes: not
+  more than 16, and one for most. A `point` is held like a `geo_point`. A
+  document's shapes may have 16 MiB as held, and a single one a million places.
+  A polygon whose edges cross each other is refused, and looking for that ends
+  with an error if the edges are so close to each other that it would take
+  long. Circles can be asked for, but not held.
 
 ### Names with dots
 
@@ -1210,6 +1224,46 @@ in a sort, where Elasticsearch leaves it out for a single place in metres; a
 nothing; and a clause with two fields is refused rather than using the last.
 A `geo_grid` query with `geohex` is refused.
 
+### Shapes
+
+`geo_shape` and `shape` ask how what a document has lies to a shape:
+`intersects`, `disjoint`, `within` or `contains`. On points this comes down to
+an area, as above. The other clauses for the earth but `geo_polygon` also find
+`geo_shape` fields, as if they asked for a shape that `intersects`.
+
+The edges of a shape are held in the order they are in, with frames around
+runs of them, and around runs of those. So a question about a shape looks only
+at the edges close to the place it is about, however many there are. On which
+side of an edge a place is, and whether two edges cross, is worked out without
+rounding errors.
+
+A document is listed under cells that have all of its shapes, in one of 15
+sizes, some times as large as the shapes are. The cells that a query touches,
+and all larger ones around these, tell which documents to look at; if they are
+too many, all are looked at. The two corners then tell of most documents
+whether they are found. Of the others the edges are read, for many documents at
+once in the order they are stored in, or one by one if another clause leaves
+few.
+
+All of this work is counted, also that of cutting up the shape that is asked
+for. It ends when the time of the request is up.
+
+What is found is exact for the coordinates as they are held. That is where it
+differs from Elasticsearch, which cuts shapes into triangles: there, edges that
+lie on one line count as meeting though they are apart, what only touches at a
+corner is not always found, and spikes without an area get lost. Among random
+shapes with corners on whole degrees that is about one hit in a hundred, and
+with corners a hundredth of a degree apart there was none in 20,000. A query
+whose polygon has a hole outside of itself makes no sense, and finds other
+things here than there.
+
+Further differences: `MULTIPOINT EMPTY` and other collections of nothing are
+taken for a field without a value, where Elasticsearch fails to index the
+document; `exists` finds `point` fields without doc values; and in `fields`,
+the parts of what is cut at the date line may come in another order. Vector
+tiles (`mvt`), scripts over these fields, runtime fields of the type
+`geo_shape` and `geohex` cells are refused.
+
 ### Retrievers
 
 A `retriever` says what finds documents, and may be made of others. `standard`
@@ -1300,7 +1354,7 @@ traffic it unlocks:
 - Stored scripts: `_scripts`, `_script_context`, `_script_language`.
 - Search: `match`, `match_phrase`, `term`, `terms`, `range`, `bool`,
   `query_string`, `exists`; `geo_distance`, `geo_bounding_box`, `geo_polygon`,
-  `geo_grid`; `from`/`size`, `sort`, also by `_geo_distance`, `search_after`.
+  `geo_grid`, `geo_shape`, `shape`; `from`/`size`, `sort`, also by `_geo_distance`, `search_after`.
 - Aggregations by an engine of our own (`ruskdb-search/src/aggs`): buckets of
   terms, histograms, ranges, filters; metrics, percentiles, `top_hits`; and
   pipeline aggregations over their results. It is bound to the mapping of each
@@ -1330,7 +1384,7 @@ stays out: moving shards between nodes, and searches across clusters.
 | `ruskdb-metastore` | Manifest versions, put-if-absent commits, epochs |
 | `ruskdb-split` | Split file format, hotcache, tantivy `Directory` |
 | `ruskdb-analysis` | Analyzers, tokenizer filters, synonym sets |
-| `ruskdb-geo` | Points: the forms they are written in, how they are held, distances; areas, and which cells lie in them |
+| `ruskdb-geo` | Points and shapes: the forms they are written in, how they are held, distances, how they lie to each other; areas, and which cells lie in them |
 | `ruskdb-script` | Painless, Lucene expressions and Mustache templates |
 | `ruskdb-extract` | Taking texts apart: grok, dissect, URIs, user agents, sizes, HTML |
 | `ruskdb-pipeline` | Ingest pipelines: processors, conditions, templates; documents in, documents out |
