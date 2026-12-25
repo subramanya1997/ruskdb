@@ -30,7 +30,7 @@ use tantivy::{DocId, DocSet, Searcher, SegmentReader, TERMINATED, Term};
 
 use crate::fetch::SystemColumns;
 use crate::ranking::{Key, Ranking};
-use crate::restrict::{Ranges, Restricted};
+use crate::restrict::{Ranges, Restricted, Share};
 use crate::top::{Candidate, Top, Wanted, top};
 
 /// Term statistics remembered per term.
@@ -177,8 +177,10 @@ pub(crate) struct LeafRequest {
 pub(crate) struct Limits {
     /// Those outside these places in the index.
     pub places: Option<Range<u64>>,
+    /// Those in other shares.
+    pub share: Option<Share>,
     pub min_score: Option<f32>,
-    /// All but the first so many of each split.
+    /// All but the first so many of the index.
     pub first: Option<u64>,
 }
 
@@ -190,6 +192,8 @@ pub(crate) struct Known {
     /// It holds at most one value per document in the field of a
     /// [`CountPlan::TermSum`].
     pub single_valued: bool,
+    /// How many of its matches count, if not all.
+    pub first: Option<u64>,
 }
 
 #[derive(Default)]
@@ -201,7 +205,9 @@ pub(crate) struct LeafResponse {
     /// The best score of any match, where that takes no extra work.
     pub max_score: Option<f32>,
     pub aggs: Option<IntermediateAggregationResults>,
-    /// There were more matches than [`Limits::first`].
+    /// How many matches counted where there is a limit, and whether there
+    /// were more.
+    pub taken: u64,
     pub cut_short: bool,
 }
 
@@ -209,15 +215,16 @@ pub(crate) struct LeafResponse {
 struct Limited {
     query: Box<dyn Query>,
     hits_query: Option<Box<dyn Query>>,
+    taken: u64,
     cut_short: bool,
 }
 
 impl Limits {
     pub fn is_none(&self) -> bool {
-        self.places.is_none() && self.min_score.is_none() && self.first.is_none()
+        self.places.is_none() && self.share.is_none() && self.min_score.is_none() && self.first.is_none()
     }
 
-    fn apply(&self, split: &Arc<SplitStats>, request: &LeafRequest, base: u64) -> Result<Limited> {
+    fn apply(&self, split: &Arc<SplitStats>, request: &LeafRequest, known: Known) -> Result<Limited> {
         let segments = split.searcher().segment_readers();
         let wrap = |wrapper: &dyn Fn(Box<dyn Query>) -> Box<dyn Query>, limited: &mut Limited| {
             limited.query = wrapper(limited.query.box_clone());
@@ -226,10 +233,11 @@ impl Limits {
         let mut limited = Limited {
             query: request.query.box_clone(),
             hits_query: request.hits_query.as_ref().map(|query| query.box_clone()),
+            taken: 0,
             cut_short: false,
         };
         if let Some(places) = &self.places {
-            let mut start = base;
+            let mut start = known.base;
             let mut ranges = Ranges::new();
             for segment in segments {
                 let within =
@@ -239,22 +247,25 @@ impl Limits {
             }
             wrap(&|query| Box::new(Restricted::to_docs(query, ranges.clone())), &mut limited);
         }
+        if let Some(share) = &self.share {
+            wrap(&|query| Box::new(Restricted::to_share(query, share.clone())), &mut limited);
+        }
         if let Some(least) = self.min_score {
             wrap(&|query| Box::new(Restricted::to_scores(query, least, split.clone())), &mut limited);
         }
-        if let Some(first) = self.first {
+        if let Some(first) = known.first {
             let query = limited.hits_query.as_ref().unwrap_or(&limited.query);
-            let (ranges, cut_short) = first_matches(split, &**query, first)?;
-            limited.cut_short = cut_short;
+            let ranges;
+            (ranges, limited.taken, limited.cut_short) = first_matches(split, &**query, first)?;
             wrap(&|query| Box::new(Restricted::to_docs(query, ranges.clone())), &mut limited);
         }
         Ok(limited)
     }
 }
 
-/// Where in each segment the first `n` matches of a split end, and whether
-/// there are more.
-fn first_matches(split: &SplitStats, query: &dyn Query, n: u64) -> Result<(Ranges, bool)> {
+/// Where in each segment the first `n` matches of a split end, how many
+/// there are up to there, and whether there are more.
+fn first_matches(split: &SplitStats, query: &dyn Query, n: u64) -> Result<(Ranges, u64, bool)> {
     let weight = weight(split.searcher(), query)?;
     let mut ranges = Ranges::new();
     let mut left = n;
@@ -265,7 +276,7 @@ fn first_matches(split: &SplitStats, query: &dyn Query, n: u64) -> Result<(Range
             if segment.alive_bitset().is_none_or(|alive| alive.is_alive(doc)) {
                 if left == 0 {
                     ranges.insert(segment.segment_id(), 0..doc);
-                    return Ok((ranges, true));
+                    return Ok((ranges, n, true));
                 }
                 left -= 1;
             }
@@ -273,7 +284,7 @@ fn first_matches(split: &SplitStats, query: &dyn Query, n: u64) -> Result<(Range
         }
         ranges.insert(segment.segment_id(), 0..segment.max_doc());
     }
-    Ok((ranges, false))
+    Ok((ranges, n - left, false))
 }
 
 pub(crate) fn agg_limits() -> AggregationLimitsGuard {
@@ -356,11 +367,11 @@ pub(crate) fn search(
 ) -> Result<LeafResponse> {
     let limited = match request.limits.is_none() {
         true => None,
-        false => Some(request.limits.apply(split, request, known.base)?),
+        false => Some(request.limits.apply(split, request, known)?),
     };
-    let (query, hits_query, cut_short) = match &limited {
-        Some(limited) => (&*limited.query, limited.hits_query.as_deref(), limited.cut_short),
-        None => (&*request.query, request.hits_query.as_deref(), false),
+    let (query, hits_query) = match &limited {
+        Some(limited) => (&*limited.query, limited.hits_query.as_deref()),
+        None => (&*request.query, request.hits_query.as_deref()),
     };
     let work = Work { split, request, query: hits_query.unwrap_or(query), pool, known };
     let single_pass = match request.count {
@@ -371,7 +382,9 @@ pub(crate) fn search(
 
     // Aggregations visit every matching document anyway, so the count rides
     // along with them.
-    let mut found = LeafResponse { cut_short, ..LeafResponse::default() };
+    let (taken, cut_short) =
+        limited.as_ref().map_or((0, false), |limited| (limited.taken, limited.cut_short));
+    let mut found = LeafResponse { taken, cut_short, ..LeafResponse::default() };
     let mut counted = None;
     if let Some(aggs) = &request.aggs {
         let context = AggContextParams::new(agg_limits(), request.tokenizers.clone());

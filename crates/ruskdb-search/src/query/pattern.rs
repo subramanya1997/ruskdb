@@ -72,6 +72,10 @@ impl PatternQuery {
         if rewrite == Rewrite::Constant { ConstantQuery::boxed(query, 1.0) } else { query }
     }
 
+    pub fn field(&self) -> Field {
+        self.field
+    }
+
     fn some(&self, searcher: &Searcher) -> tantivy::Result<Box<dyn Query>> {
         let words = words(searcher, self.field, &self.matcher, self.rewrite.limit() + 1)?;
         combined(words, self.rewrite)

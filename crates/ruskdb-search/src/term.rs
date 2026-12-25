@@ -13,6 +13,7 @@
 //! skipping does not apply: counting and aggregating (every match is
 //! visited, no scores), and the expansions of a typo-tolerant word.
 
+use std::fmt;
 use std::sync::LazyLock;
 
 use tantivy::fieldnorm::FieldNormReader;
@@ -53,12 +54,18 @@ pub(crate) fn postings(
     Ok(Some(segment.inverted_index(term.field())?.read_postings_from_terminfo(&info, option)?))
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) struct CachedTermQuery {
     term: Term,
     option: IndexRecordOption,
     /// Score through the cached path too, giving up block skipping.
     always: bool,
+}
+
+impl fmt::Debug for CachedTermQuery {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.term.fmt(f)
+    }
 }
 
 impl CachedTermQuery {
@@ -71,6 +78,10 @@ impl CachedTermQuery {
     /// for anyway.
     pub(crate) fn always(term: Term, option: IndexRecordOption) -> Box<dyn Query> {
         Box::new(Self { term, option, always: true })
+    }
+
+    pub(crate) fn term(&self) -> &Term {
+        &self.term
     }
 }
 

@@ -84,6 +84,14 @@ impl ScoredFuzzyQuery {
         Self { term, reach }
     }
 
+    pub(crate) fn term(&self) -> &Term {
+        &self.term
+    }
+
+    pub(crate) fn is_prefix(&self) -> bool {
+        self.reach.prefix
+    }
+
     /// Words that start with `term`, scored like the words they are.
     pub(crate) fn prefix(term: Term) -> Self {
         Self { term, reach: Reach { prefix: true, ..Reach::edits(0) } }

@@ -8,12 +8,17 @@ use tantivy::directory::{CompositeFile, CompositeWrite, Directory};
 use tantivy::index::SegmentComponent;
 use tantivy::schema::Field;
 
+use crate::directory::{fields, same_fields};
 use crate::index_err;
 
 /// Of the `meta.json` of several splits, the schema with the most fields.
 /// The others are beginnings of it, since a mapping only ever grows.
-pub fn widest_schema(metas: &[serde_json::Value]) -> Option<serde_json::Value> {
-    metas.iter().max_by_key(|meta| crate::directory::num_fields(meta)).map(|meta| meta["schema"].clone())
+pub fn widest_schema(metas: &[serde_json::Value]) -> Result<serde_json::Value> {
+    let schemas = || metas.iter().map(|meta| &meta["schema"]);
+    let widest = schemas().max_by_key(|schema| fields(schema).len());
+    let widest = widest.ok_or_else(|| Error::invalid("nothing to merge"))?;
+    schemas().try_for_each(|schema| same_fields(schema, widest))?;
+    Ok(widest.clone())
 }
 
 /// Records for the segments of `index` that lack them the lengths of fields

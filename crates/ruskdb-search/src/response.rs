@@ -7,6 +7,8 @@ use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 
+use crate::ranking::SortValue;
+
 #[derive(Debug, Default)]
 pub struct Hit {
     /// The index the document is in.
@@ -101,6 +103,8 @@ pub struct SearchResponse {
     pub point_in_time: Option<String>,
     pub scroll: Option<String>,
     pub stats: SearchStats,
+    /// What the last hit was ranked by.
+    pub(crate) last: Option<Vec<SortValue>>,
 }
 
 /// How to write a response.

@@ -31,6 +31,10 @@ impl SameWordQuery {
         Box::new(Self { terms: terms.into() })
     }
 
+    pub fn terms(&self) -> &[Term] {
+        &self.terms
+    }
+
     fn best(&self, scoring: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
         let exact = |term: &Term| CachedTermQuery::boxed(term.clone(), IndexRecordOption::WithFreqs);
         DisjunctionMaxQuery::new(self.terms.iter().map(exact).collect()).weight(scoring)

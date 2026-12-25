@@ -7,16 +7,16 @@
 
 mod automaton;
 mod compound;
-mod constant;
+pub(crate) mod constant;
 mod dates;
 mod full_text;
 mod intervals;
 mod options;
-mod pattern;
+pub(crate) mod pattern;
 mod phrases;
 mod positions;
 mod regexp;
-mod same_word;
+pub(crate) mod same_word;
 pub(crate) mod similarity;
 mod steps;
 mod stretches;
@@ -495,7 +495,7 @@ struct Building<'a> {
 
 /// Fields every document has in Elasticsearch and that are not kept in a
 /// form that can be searched here.
-const NOT_SEARCHED: &[&str] = &["_index", "_primary_term", "_seq_no", "_tier", "_version"];
+pub(crate) const NOT_SEARCHED: &[&str] = &["_index", "_primary_term", "_seq_no", "_tier", "_version"];
 
 /// Clauses Elasticsearch has and this does not, yet.
 const NOT_YET: &[&str] = &[

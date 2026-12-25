@@ -22,6 +22,7 @@ pub mod aliases;
 mod blocks;
 mod clone;
 pub mod names;
+mod pins;
 pub mod registry;
 
 use std::collections::{HashMap, HashSet};
@@ -395,12 +396,19 @@ pub struct Metastore {
     cache: Arc<RwLock<HashMap<String, Cached>>>,
     /// Lists of deleted documents, by id.
     deletes: moka::sync::Cache<String, Bytes>,
+    /// Manifests of earlier versions, by key.
+    earlier: moka::sync::Cache<String, (u32, Arc<Manifest>)>,
+    /// What the nodes of a cluster know and nobody else.
+    secret: Arc<tokio::sync::OnceCell<[u8; 32]>>,
     registry: Registry,
     listing: Arc<names::Listing>,
 }
 
 /// Memory for lists of deleted documents.
 const DELETES_CACHE_BYTES: u64 = 64 << 20;
+
+/// Memory for manifests of earlier versions that searches are still at.
+const EARLIER_CACHE_BYTES: u64 = 64 << 20;
 
 impl Metastore {
     pub fn new(storage: Storage) -> Self {
@@ -409,7 +417,19 @@ impl Metastore {
             .max_capacity(DELETES_CACHE_BYTES)
             .build();
         let registry = Registry::new(storage.clone());
-        Self { storage, cache: Arc::default(), deletes, registry, listing: Arc::default() }
+        let earlier = moka::sync::Cache::builder()
+            .weigher(|_, (weight, _): &(u32, Arc<Manifest>)| *weight)
+            .max_capacity(EARLIER_CACHE_BYTES)
+            .build();
+        Self {
+            storage,
+            cache: Arc::default(),
+            deletes,
+            earlier,
+            secret: Arc::default(),
+            registry,
+            listing: Arc::default(),
+        }
     }
 
     /// What belongs to the whole cluster.
@@ -629,10 +649,10 @@ impl Metastore {
         Ok(parsed)
     }
 
-    /// The splits and lists of deleted documents in an index's folder.
+    /// The splits, lists of deleted documents and pins in an index's folder.
     async fn data_objects(&self, index: &str) -> Result<Vec<String>> {
         let mut keys = Vec::new();
-        for kind in ["splits", "deletes"] {
+        for kind in ["splits", "deletes", "pins"] {
             let objects = self.storage.list(&format!("indexes/{}/{kind}", index_folder(index)), None).await?;
             keys.extend(objects.into_iter().map(|object| object.path));
         }

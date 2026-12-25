@@ -112,14 +112,21 @@ pub struct SearchRequest {
     pub suggest: Option<crate::suggesters::SuggestRequest>,
     pub point_in_time: Option<PointInTime>,
     pub profile: bool,
-    /// More pages of the same will be asked for.
-    pub scrolls: bool,
+    /// More pages of the same will be asked for. How long to wait for that,
+    /// if it was said.
+    pub scroll: Option<Option<Duration>>,
+    /// The client asked for the answer to be kept.
+    pub cacheable: bool,
     /// Tell the score each named query gave, not only which ones matched.
     pub named_scores: bool,
     /// Put the kind of each aggregation and suggestion before its name.
     pub typed_keys: bool,
     /// Fail if any index does, rather than answer from the others.
     pub all_or_nothing: bool,
+    /// End the page once its sources have this many bytes, whatever `size`
+    /// says, though not before its first hit. What a page may hold is then
+    /// not limited by the index.
+    pub page_bytes: Option<usize>,
 }
 
 impl Default for SearchRequest {
@@ -157,10 +164,12 @@ impl Default for SearchRequest {
             suggest: None,
             point_in_time: None,
             profile: false,
-            scrolls: false,
+            scroll: None,
+            cacheable: false,
             named_scores: false,
             typed_keys: false,
             all_or_nothing: false,
+            page_bytes: None,
         }
     }
 }
@@ -272,7 +281,21 @@ impl SearchRequest {
         if self.stored_fields == Some(StoredFields::None) && self.source_asked && self.include_source {
             wrong.push("[stored_fields] cannot be disabled if [_source] is requested");
         }
-        if self.slice.is_some() && self.point_in_time.is_none() {
+        if self.scroll.is_some() {
+            let tracks = matches!(self.track_total, TrackTotal::Exact | TrackTotal::Enough);
+            let not_allowed = [
+                (!tracks, "disabling [track_total_hits] is not allowed in a scroll context"),
+                (self.from > 0, "using [from] is not allowed in a scroll context"),
+                (self.size == 0, "[size] cannot be [0] in a scroll context"),
+                (!self.rescore.is_empty(), "using [rescore] is not allowed in a scroll context"),
+                (self.search_after.is_some(), "[search_after] cannot be used in a scroll context"),
+                (self.collapse.is_some(), "cannot use `collapse` in a scroll context"),
+                (self.cacheable, "[request_cache] cannot be used in a scroll context"),
+                (self.point_in_time.is_some(), "using [point in time] is not allowed in a scroll context"),
+            ];
+            wrong.extend(not_allowed.iter().filter(|(found, _)| *found).map(|(_, why)| *why));
+        }
+        if self.slice.is_some() && self.point_in_time.is_none() && self.scroll.is_none() {
             wrong.push("[slice] can only be used with [scroll] or [point-in-time] requests");
         }
         invalid(&wrong)
@@ -281,13 +304,9 @@ impl SearchRequest {
     /// An option that is understood but not acted on is an error, never a
     /// surprise in the results.
     fn refuse_unsupported(&self) -> Result<()> {
-        let sliced_by_field = self.slice.as_ref().is_some_and(|slice| slice.field.is_some());
         let unsupported = [
             ("suggest", self.suggest.as_ref().is_some_and(|suggest| !suggest.is_empty())),
             ("profile", self.profile),
-            ("pit", self.point_in_time.is_some()),
-            ("scroll", self.scrolls),
-            ("slice.field", sliced_by_field),
             ("typed_keys", self.typed_keys && self.aggs.is_some()),
         ];
         match unsupported.iter().find(|(_, asked)| *asked) {
@@ -326,12 +345,17 @@ impl SearchRequest {
 
 /// An error that lists everything that is wrong, if anything is.
 pub fn invalid(wrong: &[impl AsRef<str>]) -> Result<()> {
-    if wrong.is_empty() {
-        return Ok(());
+    match wrong.is_empty() {
+        true => Ok(()),
+        false => Err(failed(wrong)),
     }
-    let mut reason = String::from("Validation Failed:");
+}
+
+/// An error that lists everything that is wrong.
+pub fn failed(wrong: &[impl AsRef<str>]) -> Error {
+    let mut reason = String::from("Validation Failed: ");
     for (n, what) in wrong.iter().enumerate() {
-        reason.push_str(&format!(" {}: {};", n + 1, what.as_ref()));
+        reason.push_str(&format!("{}: {};", n + 1, what.as_ref()));
     }
-    Err(Problem::bad("action_request_validation_exception", reason).into())
+    Problem::bad("action_request_validation_exception", reason).into()
 }
