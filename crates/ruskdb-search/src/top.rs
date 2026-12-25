@@ -475,8 +475,8 @@ fn in_place(split: &SplitStats, query: &dyn Query, wanted: &Wanted<'_>, before: 
 // Any keys.
 
 /// Reads one key of the documents of a segment.
-struct Lane<'a> {
-    key: &'a Key,
+pub(crate) struct Lane {
+    key: Key,
     source: Source,
     /// The rank of documents without a value.
     absent: i128,
@@ -497,8 +497,9 @@ enum Source {
     Text(StrColumn),
 }
 
-impl<'a> Lane<'a> {
-    fn open(segment: &SegmentReader, key: &'a Key, place: u64) -> Result<Self> {
+impl Lane {
+    /// `place` is how many documents the index has before the segment.
+    pub(crate) fn open(segment: &SegmentReader, key: &Key, place: u64) -> Result<Self> {
         let name = key.field.as_str();
         let source = match &key.by {
             By::Score => Source::Score,
@@ -515,13 +516,14 @@ impl<'a> Lane<'a> {
                     Some(column) => Source::Ip(column),
                     None => Source::Same(key.absent_value()),
                 },
+                Held::Bytes => return Err(Error::internal("bytes have no order to sort by")),
                 Held::Text => match segment.fast_fields().str(name).map_err(err)? {
                     Some(column) => Source::Text(column),
                     None => Source::Same(key.absent_value()),
                 },
             },
         };
-        let mut lane = Self { key, source, absent: 0 };
+        let mut lane = Self { key: key.clone(), source, absent: 0 };
         lane.absent = lane.rank_of(&key.absent_value())?;
         Ok(lane)
     }
@@ -564,6 +566,29 @@ impl<'a> Lane<'a> {
         Ok(self.direct(ascending))
     }
 
+    /// The same as [`value_of`](Self::value_of) for many at once, which for
+    /// words is much less work.
+    pub(crate) fn values_of(&self, ranks: &[i128]) -> Result<Vec<SortValue>> {
+        let Source::Text(column) = &self.source else {
+            return ranks.iter().map(|rank| self.value_of(*rank)).collect();
+        };
+        let ord_of = |rank: i128| match rank {
+            i128::MIN | i128::MAX => None,
+            rank => Some(self.direct(rank)).filter(|ascending| ascending & 1 == 0).map(|n| (n / 2) as u64),
+        };
+        let mut ords: Vec<u64> = ranks.iter().filter_map(|rank| ord_of(*rank)).collect();
+        ords.sort_unstable();
+        ords.dedup();
+        let mut words = Vec::with_capacity(ords.len());
+        let mut push = |word: &[u8]| words.push(String::from_utf8_lossy(word).into_owned());
+        column.dictionary().sorted_ords_to_term_cb(&ords, &mut push).map_err(read_error)?;
+        let value = |rank: &i128| match ord_of(*rank).map(|ord| ords.binary_search(&ord)) {
+            Some(Ok(at)) if at < words.len() => Ok(SortValue::Text(words[at].clone())),
+            _ => self.value_of(*rank),
+        };
+        ranks.iter().map(value).collect()
+    }
+
     fn value_of(&self, rank: i128) -> Result<SortValue> {
         if let Source::Same(own) = &self.source {
             return Ok(own.clone());
@@ -588,7 +613,9 @@ impl<'a> Lane<'a> {
         })
     }
 
-    fn rank(&self, doc: DocId, score: f32) -> i128 {
+    /// Greater for documents that come first.
+    #[inline]
+    pub(crate) fn rank(&self, doc: DocId, score: f32) -> i128 {
         match self.ascending(doc, score) {
             Some(ascending) => self.direct(ascending),
             None => self.absent,
@@ -798,8 +825,8 @@ impl Best {
 struct Segment<'a> {
     ord: u32,
     reader: &'a SegmentReader,
-    lanes: Vec<Lane<'a>>,
-    group: Option<Lane<'a>>,
+    lanes: Vec<Lane>,
+    group: Option<Lane>,
     after: Option<Vec<i128>>,
     best: i128,
 }
@@ -886,7 +913,7 @@ impl Segment<'_> {
     }
 }
 
-impl Lane<'_> {
+impl Lane {
     fn has_several(&self, doc: DocId) -> bool {
         fn more<T>(column: &Column<T>, doc: DocId) -> bool
         where

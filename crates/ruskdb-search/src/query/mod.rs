@@ -5,17 +5,18 @@
 //! [`Building`] one request: what time it is, what has been spent on it and
 //! which clauses have names.
 
-mod automaton;
+pub(crate) mod automaton;
 mod compound;
 pub(crate) mod constant;
 mod dates;
 mod full_text;
 mod intervals;
+mod kinds;
 mod options;
 pub(crate) mod pattern;
 mod phrases;
 mod positions;
-mod regexp;
+pub(crate) mod regexp;
 pub(crate) mod same_word;
 pub(crate) mod similarity;
 mod steps;
@@ -26,7 +27,7 @@ use std::cell::{Cell, RefCell};
 use std::ops::Bound;
 
 use ruskdb_analysis::{Analyzer, Piece};
-use ruskdb_common::{Error, FieldType, IndexConfig, Problem, Result};
+use ruskdb_common::{Error, FieldType, IndexConfig, Part, Problem, Result};
 use ruskdb_split::{DocMapper, MappedField};
 use serde_json::{Map, Value};
 use tantivy::Term;
@@ -35,6 +36,7 @@ use tantivy::schema::{Field, Schema};
 use tantivy::tokenizer::{TextAnalyzer, TokenizerManager};
 
 pub(crate) use self::constant::narrowed;
+use self::kinds::is_searched_by_pattern;
 pub(crate) use self::options::{Fuzziness, ON_SHARDS, scalar_text};
 use self::options::{Options, illegal, not_yet, token, unfit, unreadable};
 use self::pattern::boosted;
@@ -203,7 +205,13 @@ impl QueryBuilder {
     /// byte range it came from.
     pub(crate) fn token_spans(&self, name: &str, text: &str) -> Vec<(usize, usize, String)> {
         if let Some(analyzer) = self.mapper.index_analyzer(name) {
-            return analyzer.words(text).into_iter().map(|t| (t.start, t.end, t.text)).collect();
+            let words = analyzer.words(text).into_iter();
+            if let Some(Part::Shingles(size)) = self.part(name) {
+                let words = words.map(|t| (t.position, (t.start, t.end), t.text)).collect();
+                let words = kinds::shingled(words, size, |first, last| (first.0, last.1)).into_iter();
+                return words.map(|(_, (start, end), text)| (start, end, text)).collect();
+            }
+            return words.map(|t| (t.start, t.end, t.text)).collect();
         }
         let mut analyzer = self.analyzer.clone();
         let mut stream = analyzer.token_stream(text);
@@ -220,8 +228,9 @@ impl QueryBuilder {
     pub(crate) fn expand_fields(&self, spec: Option<&Value>) -> Result<Vec<(String, f32)>> {
         let items = match spec {
             None | Some(Value::Null) => {
-                let top_level_text = self.mapper.fields().filter(|(_, t, sub)| *t == FieldType::Text && !sub);
-                return Ok(top_level_text.map(|(n, ..)| (n.to_string(), 1.0)).collect());
+                let is_text = |field: &&MappedField| field.field_type == FieldType::Text && !field.sub_field;
+                let top_level_text = self.mapper.all().iter().filter(is_text);
+                return Ok(top_level_text.map(|field| (field.name.clone(), 1.0)).collect());
             }
             Some(Value::Array(items)) => &items[..],
             Some(single @ Value::String(_)) => std::slice::from_ref(single),
@@ -252,7 +261,8 @@ impl QueryBuilder {
                 }
             };
             if pattern.contains('*') {
-                self.mapper.fields().filter(|(n, ..)| glob_matches(pattern, n)).for_each(|(n, ..)| add(n));
+                let fields = self.mapper.all().iter().filter(|field| glob_matches(pattern, &field.name));
+                fields.filter(|field| is_searched_by_pattern(field)).for_each(|field| add(&field.name));
             } else if self.mapper.field(pattern).is_some() {
                 add(pattern);
             }
@@ -263,7 +273,13 @@ impl QueryBuilder {
     /// The words of a query on field `name`, with their positions.
     pub(crate) fn tokens(&self, name: &str, text: &str) -> Vec<(usize, String)> {
         if let Some(analyzer) = self.mapper.search_analyzer(name) {
-            return analyzer.words(text).into_iter().map(|t| (t.position, t.text)).collect();
+            let words = analyzer.words(text).into_iter();
+            if let Some(Part::Shingles(size)) = self.part(name) {
+                let words = words.map(|t| (t.position, (), t.text)).collect();
+                let words = kinds::shingled(words, size, |_, _| ()).into_iter();
+                return words.map(|(position, (), text)| (position, text)).collect();
+            }
+            return words.map(|t| (t.position, t.text)).collect();
         }
         let mut analyzer = self.analyzer.clone();
         let mut stream = analyzer.token_stream(text);
@@ -357,6 +373,7 @@ impl QueryBuilder {
                 let tokens = match self.field(name) {
                     // Not worth finding out how many words it is for a plan.
                     Ok((_, FieldType::Text)) if own_words => 2,
+                    Ok((_, FieldType::Text)) if !matches!(self.in_dictionary(name), Ok(true)) => 2,
                     Ok((field, FieldType::Text)) => {
                         let pieces = scalar_text(value).map(|t| self.pieces(name, &t)).unwrap_or_default();
                         let as_indexed = self.mapper.index_expansion(name).is_none();
@@ -366,6 +383,7 @@ impl QueryBuilder {
                         pieces.len()
                     }
                     Err(_) => 1,
+                    Ok(_) if self.mapper.mapped(name).is_some_and(|field| field.splits_queries) => 2,
                     Ok(_) => match self.only_term(name, value) {
                         Some(term) if plain => return CountPlan::Term(term),
                         _ => 1,
@@ -411,6 +429,9 @@ impl QueryBuilder {
 
     /// The one term that finds `value`, if there is one.
     fn only_term(&self, name: &str, value: &Value) -> Option<Term> {
+        if self.part(name).is_some() {
+            return None;
+        }
         match (self.in_dictionary(name), self.term(name, value)) {
             (Ok(true), Ok(Some(term))) if !term_level::is_network(value) => Some(term),
             _ => None,

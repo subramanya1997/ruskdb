@@ -13,6 +13,7 @@ use ruskdb_split::DocMapper;
 use serde_json::{Value, json};
 
 use super::{SearchService, join_err, state_of};
+use crate::aggs;
 use crate::leaf;
 use crate::response::{SearchResponse, SearchStats};
 use crate::suggest::{self, Completion, Correction, Vocabulary};
@@ -188,6 +189,7 @@ impl SearchService {
         index: &str,
         manifest: &Manifest,
         plan: TermsFromDictionary,
+        typed_keys: bool,
         mut stats: SearchStats,
         started: Instant,
     ) -> Result<SearchResponse> {
@@ -224,6 +226,8 @@ impl SearchService {
             .take(plan.size)
             .map(|(key, count)| json!({ "key": key, "doc_count": count }))
             .collect();
+        aggs::check_buckets(shown.len())?;
+        let name = if typed_keys { format!("sterms#{}", plan.name) } else { plan.name };
         stats.splits_searched = manifest.splits.len();
         stats.splits_opened = opened.load(Relaxed);
         Ok(SearchResponse {
@@ -231,7 +235,7 @@ impl SearchService {
             total: manifest.num_docs(),
             indexes: 1,
             aggregations: Some(json!({
-                plan.name: {
+                name: {
                     "buckets": shown,
                     "sum_other_doc_count": other,
                     "doc_count_error_upper_bound": 0,
