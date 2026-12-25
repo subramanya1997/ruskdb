@@ -1,4 +1,4 @@
-//! `dissect('%{a} %{b}')`: splits text at the delimiters between its keys.
+//! Dissect: splits text at the delimiters between keys, as in `%{a} %{b}`.
 
 use std::collections::BTreeMap;
 
@@ -25,17 +25,29 @@ struct Key {
     delimiter: String,
 }
 
+/// Splits text at the delimiters between the keys of a pattern.
 #[derive(Debug)]
-pub(crate) struct Dissect {
+pub struct Dissect {
     /// What has to stand before the first key.
     start: String,
     keys: Vec<Key>,
     separator: String,
 }
 
+/// Why a pattern was refused, with the type Elasticsearch has for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Malformed {
+    pub kind: &'static str,
+    pub reason: String,
+}
+
 impl Dissect {
-    pub fn new(pattern: &str, separator: &str) -> Result<Dissect, String> {
-        let error = |why: &str| Err(format!("Unable to parse pattern: {pattern} Reason: {why}"));
+    /// Reads a pattern. The separator goes between values that are joined.
+    pub fn new(pattern: &str, separator: &str) -> Result<Dissect, Malformed> {
+        let error = |why: &str| {
+            let reason = format!("Unable to parse pattern: {pattern} Reason: {why}");
+            Err(Malformed { kind: "pattern_parse", reason })
+        };
         let (mut start, mut keys, mut rest) = (None, Vec::<Key>::new(), pattern);
         while let Some((before, after)) = rest.split_once("%{") {
             let Some((name, next)) = after.split_once('}') else { break };
@@ -43,25 +55,37 @@ impl Dissect {
                 Some(key) => key.delimiter = before.to_string(),
                 None => start = Some(before.to_string()),
             }
-            keys.push(read_key(name));
+            keys.push(read_key(name)?);
             rest = next;
         }
+        let start = start.filter(|_| keys.iter().any(|key| key.kind != Kind::Skip));
         let Some(start) = start else { return error("Unable to find any keys or delimiters.") };
         if let Some(key) = keys.last_mut() {
             key.delimiter = rest.to_string();
         }
-        for key in &keys {
-            let partner = match key.kind {
-                Kind::Name => Kind::Value,
-                Kind::Value => Kind::Name,
-                _ => continue,
-            };
-            if !keys.iter().any(|other| other.kind == partner && other.name == key.name) {
-                return error(&format!(
-                    "Found invalid key/reference associations: '{}' Please ensure each '*<key>' is matched with a \
-                     matching '&<key>",
-                    key.name
-                ));
+        let names = |kind: Kind| keys.iter().filter(move |key| key.kind == kind).map(|key| key.name.as_str());
+        let mut alone: Vec<&str> = names(Kind::Name).chain(names(Kind::Value)).collect();
+        let paired = |name: &str| {
+            let one = |kind: Kind| names(kind).filter(|other| *other == name).count() == 1;
+            one(Kind::Name) && one(Kind::Value)
+        };
+        alone.retain(|name| !paired(name));
+        if !alone.is_empty() {
+            return error(&format!(
+                "Found invalid key/reference associations: '{}' Please ensure each '*<key>' is matched with a \
+                 matching '&<key>",
+                alone.join(",")
+            ));
+        }
+        // What shares its name with values that are joined is joined to them.
+        let joined: Vec<String> = keys
+            .iter()
+            .filter(|key| matches!(key.kind, Kind::Append(_)))
+            .map(|key| key.name.clone())
+            .collect();
+        for key in &mut keys {
+            if key.kind == Kind::Plain && joined.contains(&key.name) {
+                key.kind = Kind::Append(0);
             }
         }
         Ok(Dissect { start, keys, separator: separator.to_string() })
@@ -69,6 +93,9 @@ impl Dissect {
 
     /// The keys with their values, or none if the text is made otherwise.
     pub fn extract(&self, text: &str) -> Option<Vec<(String, String)>> {
+        if text.is_empty() {
+            return None;
+        }
         let mut rest = text.strip_prefix(self.start.as_str())?;
         let mut found: Vec<(&Key, &str)> = Vec::new();
         for (at, key) in self.keys.iter().enumerate() {
@@ -123,26 +150,33 @@ fn put(into: &mut Vec<(String, String)>, name: &str, value: String) {
     }
 }
 
-fn read_key(text: &str) -> Key {
-    let (text, padded) = text.strip_suffix("->").map_or((text, false), |text| (text, true));
-    let mut kind = Kind::Plain;
-    let mut name = text;
-    if let Some(rest) = text.strip_prefix('+') {
-        let (before, order) = rest.rsplit_once('/').unwrap_or((rest, ""));
-        (name, kind) = match order.parse() {
-            Ok(order) => (before, Kind::Append(order)),
-            Err(_) => (rest, Kind::Append(0)),
-        };
-    } else if let Some(rest) = text.strip_prefix('*') {
-        (name, kind) = (rest, Kind::Name);
-    } else if let Some(rest) = text.strip_prefix('&') {
-        (name, kind) = (rest, Kind::Value);
-    } else if let Some(rest) = text.strip_prefix('?') {
-        (name, kind) = (rest, Kind::Skip);
-    } else if text.is_empty() {
-        kind = Kind::Skip;
+/// Reads what is between the braces: a name with one of the signs `+`, `*`,
+/// `&` or `?` before it, and possibly `->` behind.
+fn read_key(text: &str) -> Result<Key, Malformed> {
+    let error = |why: &str| {
+        let reason = format!("Unable to parse key: {text} Reason: {why}");
+        Err(Malformed { kind: "key_parse", reason })
+    };
+    let (rest, padded) = text.strip_suffix("->").map_or((text, false), |rest| (rest, true));
+    let signs = rest.chars().filter(|c| "/&?*+".contains(*c)).count();
+    let numbered = rest.strip_prefix('+').and_then(|rest| rest.rsplit_once('/'));
+    let numbered = numbered.and_then(|(name, order)| Some((name, order.parse::<usize>().ok()?)));
+    let (name, kind) = match (signs, numbered, rest.chars().next()) {
+        (0, ..) if rest.is_empty() => ("", Kind::Skip),
+        (0, ..) => (rest, Kind::Plain),
+        (2, Some((name, order)), _) => (name, Kind::Append(order)),
+        (1, _, Some('+')) => (&rest[1..], Kind::Append(0)),
+        (1, _, Some('*')) => (&rest[1..], Kind::Name),
+        (1, _, Some('&')) => (&rest[1..], Kind::Value),
+        (1, _, Some('?')) => (&rest[1..], Kind::Skip),
+        (1, ..) => ("", Kind::Plain),
+        _ if rest.starts_with('+') && rest.matches('/').count() == 1 && signs == 2 => ("", Kind::Plain),
+        _ => return error("multiple modifiers are not allowed."),
+    };
+    if name.is_empty() && kind != Kind::Skip {
+        return error("The key name could not be determined");
     }
-    Key { name: name.to_string(), kind, padded, delimiter: String::new() }
+    Ok(Key { name: name.to_string(), kind, padded, delimiter: String::new() })
 }
 
 #[cfg(test)]
@@ -163,13 +197,16 @@ mod tests {
         assert_eq!(show("%{a} %{b}", "", "xy"), "-");
         assert_eq!(show("%{a},%{b},%{c}", "", "1,,3"), "a=1;b=;c=3");
         assert_eq!(show("%{?a} %{} %{b}", "", "1 2 3"), "b=3");
+        assert_eq!(show("%{a}, %{b};", "", "1, 2"), "-");
     }
 
     #[test]
     fn keys_can_be_joined_and_named() {
         assert_eq!(show("%{+a/2} %{+a/1}", "-", "x y"), "a=y-x");
         assert_eq!(show("%{*k}=%{&k}", "", "x=y"), "x=y");
-        assert!(Dissect::new("%{*k}", "").is_err());
-        assert!(Dissect::new("none", "").is_err());
+        assert_eq!(show("%{a} %{b} %{+a}", "/", "x y z"), "a=x/z;b=y");
+        for pattern in ["%{*k}", "none", "%{} %{}", "%{+}", "%{+?a}", "%{+a/x}", "%{*a}%{*a}%{&a}"] {
+            assert!(Dissect::new(pattern, "").is_err(), "{pattern}");
+        }
     }
 }

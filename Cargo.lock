@@ -2189,6 +2189,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ruskdb-extract"
+version = "0.0.1"
+dependencies = [
+ "base64 0.22.1",
+ "regex",
+ "regex-syntax",
+ "ruskdb-common",
+ "sha1",
+]
+
+[[package]]
 name = "ruskdb-ingest"
 version = "0.0.1"
 dependencies = [
@@ -2244,6 +2255,7 @@ dependencies = [
  "num-traits",
  "regex",
  "ruskdb-common",
+ "ruskdb-extract",
  "serde",
  "serde_json",
  "sha1",
