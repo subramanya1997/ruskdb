@@ -215,6 +215,7 @@ async fn points_are_found_by_where_they_are() {
         (sides(1.0, 1.0, 1.0, 1.0), "b"),
         (sides(1.0, 1.0 + 1e-9, 1.0, 1.0), "b"),
         (sides(90.0, 0.0, 90.0, 0.0), "np"),
+        (sides(91.0, 0.0, 89.0, 0.0), ""),
         (sides(2.0, 0.0, -2.0, 360.0), "a b c e e1 w w1"),
         (sides(91.0, -2.0, -2.0, 2.0), "a b c e e1 w w1"),
         (json!({ "geo_bounding_box": { "p": { "top_left": "s0", "bottom_right": "s0" } } }), "a b"),
@@ -266,6 +267,13 @@ async fn places_that_make_no_sense_are_refused() {
         (json!({ "geo_distance": { "distance": "1km", "none": [0, 0] } }), "not indexed nor has doc values"),
         (json!({ "geo_bounding_box": { "p": sides } }), "top is below bottom corner: 1.0 vs. 2.0"),
         (json!({ "geo_bounding_box": { "p": { "top": 1 } } }), "bottom latitude is invalid: NaN"),
+        // Over the pole, its upper side comes down on the lower one.
+        (
+            json!({ "geo_bounding_box": {
+                "p": { "top": 100, "left": 0, "bottom": 85, "right": 1 }, "validation_method": "COERCE",
+            } }),
+            "max y cannot be less than min y",
+        ),
         (json!({ "geo_polygon": { "p": { "points": [[0, 0], [1, 1]] } } }), "too few points"),
         (json!({ "geo_grid": { "p": { "geohash": "a" } } }), "unsupported symbol [a] in geohash [a]"),
         (json!({ "geo_grid": { "p": { "geotile": "1/2/0" } } }), "Zoom/X/Y combination is not valid: 1/2/0"),

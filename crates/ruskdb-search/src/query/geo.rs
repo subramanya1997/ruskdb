@@ -425,6 +425,9 @@ impl Sides {
         // Going over a pole, a corner gets to the other side of the earth.
         let north_west = around(Point::new(top, if is_all { 0.0 } else { left }))?;
         let south_east = around(Point::new(bottom, if is_all { 0.0 } else { right }))?;
+        if north_west.lat < south_east.lat {
+            return Err(failed_to_create("max y cannot be less than min y".into()));
+        }
         let (west, east) = if is_all { (-180.0, 180.0) } else { (north_west.lon, south_east.lon) };
         Ok((Point::new(south_east.lat, west), Point::new(north_west.lat, east)))
     }
