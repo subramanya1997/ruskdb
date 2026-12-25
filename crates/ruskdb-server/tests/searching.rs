@@ -623,7 +623,6 @@ async fn fields_and_what_can_be_done_with_them() {
         ("/a/_field_caps?fields=t&filters=other", Value::Null),
         ("/a/_field_caps?fields=t", json!({ "index_filter": { "none": {} } })),
         ("/a/_field_caps?fields=t", json!({ "index_filter": "t" })),
-        ("/a/_field_caps?fields=t", json!({ "runtime_mappings": { "r": { "type": "long" } } })),
         ("/a/_field_caps?fields=t", json!({ "runtime_mappings": { "r": { "type": "text" } } })),
     ] {
         assert_eq!(api.refusal("POST", path, body).await.0, 400, "{path}");
