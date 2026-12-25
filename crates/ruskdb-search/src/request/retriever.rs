@@ -160,13 +160,9 @@ impl Retriever {
         let Some((kind, body)) = clauses.iter().next() else {
             return Err(parsing("retriever malformed, empty clause found"));
         };
-        let feature = match kind.as_str() {
-            "standard" | "knn" | "rescorer" | "diversify" | "pinned" => None,
-            "rrf" => Some(super::RRF),
-            "linear" => Some("linear retriever"),
-            "rule" => Some("Query Rules"),
-            "text_similarity_reranker" => Some("text_similarity_reranker"),
-            "random_reranker" => {
+        match kind.as_str() {
+            "standard" | "knn" | "rescorer" | "diversify" | "pinned" => {}
+            "rrf" | "linear" | "rule" | "text_similarity_reranker" | "random_reranker" => {
                 return Err(Error::invalid(format!("the retriever [{kind}] is not supported yet")));
             }
             _ => {
@@ -175,9 +171,6 @@ impl Retriever {
                 let reason = format!("unknown retriever [{kind}]");
                 return Err(Problem::bad("parsing_exception", reason).because(cause).into());
             }
-        };
-        if let Some(feature) = feature {
-            return Err(super::unlicensed(feature));
         }
         let Value::Object(body) = body else {
             let reason = format!("[{kind}] retriever malformed, no [START_OBJECT] after retriever name");
@@ -728,7 +721,7 @@ mod tests {
         let why = reason(json!({ "retriever": again(&after, 10) }));
         assert!(why.contains("[terminate_after] cannot be used in children"), "{why}");
         let why = reason(json!({ "retriever": { "rrf": { "retrievers": [all] } } }));
-        assert!(why.contains("current license is non-compliant"), "{why}");
+        assert!(why.contains("the retriever [rrf] is not supported yet"), "{why}");
 
         // What is wrong within another is told as an option of that.
         let lacking = json!({ "knn": { "field": "v", "query_vector": [1, 2] } });

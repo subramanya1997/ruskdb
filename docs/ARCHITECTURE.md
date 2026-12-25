@@ -1231,13 +1231,31 @@ The total and the aggregations are about everything the first search matches,
 and the pinned documents, not only about the list; of a `knn` retriever that
 is the documents it has found. A search that wants aggregations, or a total
 that `post_filter`, a slice or pinned documents change, therefore counts in a
-search of its own. With a `min_score` above zero only the list counts.
+search of its own. With a `min_score` above zero, of the request or of the
+first search, only the list counts, or with pinned documents those and all
+that have the score.
 
-Elasticsearch fills pages up with documents that were never ranked, with a
-score of zero, once a `post_filter`, groups or a slice leave fewer than wanted.
-That does not happen here. Parts it needs a licence for (`rrf`, `linear`,
-`rule`, `text_similarity_reranker`) are answered like by a cluster without
-one, and options it accepts and does nothing about are refused.
+`rrf`, `linear`, `rule`, `text_similarity_reranker` and `random_reranker` are
+not supported yet and are refused.
+
+What is different from Elasticsearch:
+
+- Pages are not filled up with documents that were never ranked, with a score
+  of zero, once a `post_filter`, groups or a slice leave fewer than wanted.
+- With pinned documents, those that the `min_score` of the first search leaves
+  out are not counted. There they are, though no page shows them.
+- `track_total_hits` with a number says `gte` whenever there is more than was
+  counted. There it may say `eq` with fewer than there are.
+- `pinned` over another part keeps as many documents as its own
+  `rank_window_size`, not as many as that part. Over nothing but a `filter`
+  they score 0 and not 1, and over a `standard` without a query it works.
+- What is accepted there without an effect is refused: `min_score` of `knn`,
+  `rescorer`, `diversify` and `pinned`.
+- Not supported yet, and refused: `indices_boost` and `inner_hits` with the
+  three parts that work on a list, `query_vector_builder` of `diversify`,
+  `pinned` with the lowest score first, and retrievers in requests that change
+  documents by a query.
+- Errors say the same with other words, without the line and the column.
 
 ## Performance levers
 

@@ -90,14 +90,18 @@ impl SearchService {
         aggs: Option<&Arc<aggs::Request>>,
         moment: Moment<'_>,
     ) -> Result<SearchResponse> {
-        // Only what has been ranked is there at all, if scores decide.
-        let least = request.min_score.filter(|least| *least > 0.0);
+        let base = &retriever.base;
         let has_pins = retriever.steps.iter().any(|step| matches!(step.action, Action::Pin(_)));
         let wants_total = request.track_total != TrackTotal::No;
-        let looks_at_all = least.is_none()
+        // Only what has been ranked is there at all, if scores decide.
+        // Documents that are put first are there whatever their score, so
+        // with them it is what has the score and what is put first.
+        let least = request.min_score.filter(|least| *least > 0.0);
+        let only_ranked = least.is_some() || (!has_pins && base.min_score.is_some_and(|least| least > 0.0));
+        let looks_at_all = !only_ranked
             && (aggs.is_some()
                 || (wants_total && (has_pins || request.post_filter.is_some() || request.slice.is_some())));
-        let counts = wants_total && !looks_at_all && least.is_none();
+        let counts = wants_total && !looks_at_all && !only_ranked;
 
         let mut course = Course {
             service: self,
@@ -109,7 +113,6 @@ impl SearchService {
             failures: Vec::new(),
             timed_out: false,
         };
-        let base = &retriever.base;
         let by_vector = !base.knn.is_empty();
         let mut first = SearchRequest {
             query: base.query.clone(),
@@ -179,7 +182,7 @@ impl SearchService {
             found_by: base.query.clone(),
             nearest: Some(nearest),
             min_score: least,
-            aggs: request.aggs.clone().filter(|_| least.is_some()),
+            aggs: request.aggs.clone().filter(|_| only_ranked),
             track_total: TrackTotal::Exact,
             // There is little left to do, and it would be a pity not to show
             // what has been found in time.
@@ -212,7 +215,7 @@ impl SearchService {
                 None => Ok(None),
             }
         };
-        let ranked_aggs = aggs.filter(|_| least.is_some());
+        let ranked_aggs = aggs.filter(|_| only_ranked);
         let ranked = Box::pin(self.search_with(parts, &ranked, ranked_aggs, moment));
         let (mut response, about_all) = futures::try_join!(ranked, about_all)?;
         match about_all {
@@ -225,11 +228,11 @@ impl SearchService {
                 response.failures.extend(all.failures);
             }
             None => {
-                if least.is_none() {
+                if !only_ranked {
                     response.total = total;
                 }
                 response.total_is_lower_bound = false;
-                limit_total(&mut response, request, capped && least.is_none());
+                limit_total(&mut response, request, capped && !only_ranked);
             }
         }
         response.timed_out |= course.timed_out;

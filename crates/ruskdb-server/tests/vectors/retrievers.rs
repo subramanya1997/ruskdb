@@ -133,6 +133,18 @@ async fn only_the_best_are_scored_once_more() {
         assert_eq!((ids(&answer), total(&answer)), (found, &json!(of)), "{more}");
     }
 
+    // With a score that they need in the first search, too, there is nothing
+    // but the ranked ones.
+    let mut good = numbers.clone();
+    good["standard"]["min_score"] = json!(6);
+    for (window, halves_of, of) in [(6, 6, 6), (20, 10, 10)] {
+        let body = json!({ "retriever": again(good.clone(), window), "size": 2, "aggs": halves });
+        let answer = api.ok("POST", "/a,b/_search", body).await;
+        assert_eq!((ids(&answer), total(&answer)), (vec!["a5", "b5"], &json!(of)));
+        let buckets = json!([{ "key": "high", "doc_count": halves_of }]);
+        assert_eq!(answer["aggregations"]["halves"]["buckets"], buckets);
+    }
+
     // Of the nearest there are only so many.
     let knn = json!({ "knn": { "field": "v", "query_vector": [1, 0], "k": 4 } });
     let body = json!({ "retriever": again(knn, 10), "aggs": halves });
@@ -241,11 +253,48 @@ async fn pinned_documents_come_first() {
     let docs = json!([{ "_index": "b", "_id": "a7" }, { "_index": "b", "_id": "b7" }, { "_id": "a6" }]);
     let answer = api.ok("POST", "/a,b/_search", pinned(json!({ "docs": docs }))).await;
     assert_eq!(ids(&answer), ["b7", "a6", "a4", "b4", "a3"]);
+    // Those of the query need the score, those put first do not.
+    let mut good = pinned(json!({ "ids": ["a0", "b8"] }));
+    good["retriever"]["pinned"]["retriever"]["standard"]["min_score"] = json!(4);
+    let answer = api.ok("POST", "/a,b/_search", good).await;
+    assert_eq!((ids(&answer), total(&answer)), (vec!["a0", "b8", "a4", "b4", "a3"], &json!(6)));
     // More than there is room for.
     let few =
         pinned(json!({ "ids": (0..10).map(|n| format!("a{n}")).collect::<Vec<_>>(), "rank_window_size": 5 }));
     let answer = api.ok("POST", "/a,b/_search", few).await;
     assert_eq!((ids(&answer), total(&answer)), (vec!["a0", "a1", "a2", "a3", "a4"], &json!(15)));
+}
+
+/// A total that is only counted so far is never called exact when it is not.
+#[tokio::test(flavor = "multi_thread")]
+async fn limited_totals_agree_with_exact_ones() {
+    let api = world().await;
+    let numbers = json!({ "standard": { "query": by_number() } });
+    let again = json!({ "rescorer": { "retriever": numbers, "rescore": turned(4) } });
+    let differing = json!({ "diversify": {
+        "retriever": numbers, "type": "mmr", "field": "v", "lambda": 0.5, "rank_window_size": 8, "size": 3 } });
+    let pinned = json!({ "pinned": { "retriever": numbers, "ids": ["b0", "a1"] } });
+    for retriever in [&numbers, &again, &differing, &pinned] {
+        for more in
+            [json!({}), json!({ "post_filter": { "term": { "half": "low" } } }), json!({ "min_score": 3 })]
+        {
+            let mut body = more.clone();
+            (body["retriever"], body["size"]) = (retriever.clone(), json!(2));
+            body["track_total_hits"] = json!(true);
+            let all = api.ok("POST", "/a,b/_search", body.clone()).await["hits"]["total"].clone();
+            let exact = all["value"].as_u64().unwrap();
+            for limit in [1, 2, 3, 4, 5, 10, 16, 19, 20, 21] {
+                body["track_total_hits"] = json!(limit);
+                let told = &api.ok("POST", "/a,b/_search", body.clone()).await["hits"]["total"];
+                if exact <= limit {
+                    assert_eq!(told, &all, "{body}");
+                } else {
+                    assert_eq!(told["relation"], "gte", "{body}: {told}, not {exact}");
+                    assert!((limit..=exact).contains(&told["value"].as_u64().unwrap()), "{body}: {told}");
+                }
+            }
+        }
+    }
 }
 
 /// A retriever says which documents an operation is about, so leaving it out

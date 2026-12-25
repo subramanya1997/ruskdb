@@ -300,7 +300,6 @@ impl SearchRequest {
             }
             ("script_fields", Value::Object(fields)) => self.script_fields = options::script_fields(fields)?,
             ("retriever", _) => self.retriever = Some(Arc::new(Retriever::from_json(value)?)),
-            ("rank", Value::Object(kinds)) if kinds.contains_key("rrf") => return Err(unlicensed(RRF)),
             ("ext" | "rank", Value::Object(_)) => {
                 return Err(Error::invalid(format!("[{key}] is not supported yet")));
             }
@@ -407,15 +406,6 @@ impl SearchRequest {
     pub(crate) fn only_suggests(&self) -> bool {
         self.suggest.is_some() && self.query.is_none() && self.knn.is_empty() && self.aggs.is_none()
     }
-}
-
-/// What the licences are called that Elasticsearch asks for.
-const RRF: &str = "Reciprocal Rank Fusion (RRF)";
-
-/// The answer of a cluster without the licence for something.
-fn unlicensed(feature: &str) -> Error {
-    let reason = format!("current license is non-compliant for [{feature}]");
-    Problem::new(403, "security_exception", reason).with("license.expired.feature", feature).into()
 }
 
 /// An error that lists everything that is wrong, if anything is.
