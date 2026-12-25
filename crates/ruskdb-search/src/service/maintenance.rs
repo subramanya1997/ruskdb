@@ -11,8 +11,11 @@ use ruskdb_common::{Error, Result};
 use ruskdb_metastore::{Manifest, SplitMeta, split_key};
 use ruskdb_split::SplitCache;
 use serde_json::Value;
+use tantivy::Searcher;
 
 use super::{SearchService, join_err};
+use crate::leaf::err;
+use crate::nested::levels::levels_of;
 
 /// Size of the ranges a split is downloaded in when preloading.
 const PRELOAD_CHUNK: u64 = 8 << 20;
@@ -74,7 +77,8 @@ impl SearchService {
     /// Bytes each field takes in the index, by kind of data, summed over
     /// splits: the dictionary of terms, the lists of documents per term,
     /// word positions, columns (for sorting and aggregations) and length
-    /// norms. `store` is the compressed documents.
+    /// norms. `store` is the compressed documents. Fields of nested objects
+    /// are among them.
     pub async fn disk_usage(&self, index: &str) -> Result<Value> {
         let manifest = self.inner.metastore.refresh(index).await?;
         let ctx = self.context(&manifest)?;
@@ -84,13 +88,22 @@ impl SearchService {
         let (mut store, mut total) = (0u64, 0u64);
         for split in &manifest.splits {
             let open = self.reader(index, split, mapper, &opened).await?;
-            let searcher = open.searcher.clone();
-            let usage = tokio::task::spawn_blocking(move || searcher.space_usage())
-                .await
-                .map_err(join_err)?
-                .map_err(|e| Error::Index(e.to_string()))?;
-            total += usage.total().get_bytes();
-            for segment in usage.segments() {
+            let num_levels = mapper.levels().len();
+            let look = move || {
+                let of =
+                    |searcher: &Searcher| searcher.space_usage().map_err(|e| Error::Index(e.to_string()));
+                let mut usages = vec![of(&open.searcher)?];
+                if let Some(levels) = levels_of(&open.searcher).map_err(err)? {
+                    for level in 0..num_levels {
+                        let Some(level) = levels.level(level)? else { continue };
+                        usages.push(of(level.stats.searcher())?);
+                    }
+                }
+                Ok::<_, Error>(usages)
+            };
+            let usages = tokio::task::spawn_blocking(look).await.map_err(join_err)??;
+            total += usages.iter().map(|usage| usage.total().get_bytes()).sum::<u64>();
+            for segment in usages.iter().flat_map(|usage| usage.segments()) {
                 store += segment.store().total().get_bytes();
                 let kinds = [
                     segment.termdict(),

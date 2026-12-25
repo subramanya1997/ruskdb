@@ -645,8 +645,7 @@ What is different from Elasticsearch:
   which would become a `dense_vector`.
 - Inner hits cannot be sorted by a field of the document around them.
 - Fields of objects are only highlighted in `inner_hits`, by their full names.
-- Objects do not count as documents in `_stats` and `_cat/indices`, and
-  `_disk_usage` leaves them out.
+- Objects do not count as documents in `_stats` and `_cat/indices`.
 - A split from before the mapping had the field has no such objects, until the
   documents are written again.
 

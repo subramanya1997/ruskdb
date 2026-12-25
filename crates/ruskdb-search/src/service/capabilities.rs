@@ -13,6 +13,7 @@ use tantivy::schema::Field;
 
 use super::{Part, Scope, SearchService, join_err};
 use crate::leaf::err;
+use crate::nested::levels::levels_of;
 use crate::query::NOT_SEARCHED;
 
 /// Which fields to tell about.
@@ -95,7 +96,8 @@ impl Capability {
             path = field.text("path")?;
             field = mapping.get(path)?;
         }
-        let (searchable, aggregatable) = match mapper.mapped(path) {
+        let mapped = held_by(mapper, path).mapped(path);
+        let (searchable, aggregatable) = match mapped {
             Some(mapped) => (mapped.indexed || mapped.fast, mapped.fast && field.kind != Kind::Binary),
             None => {
                 let unordered = matches!(
@@ -120,7 +122,6 @@ impl Capability {
             }
         };
         let meta = field.options.get("meta").and_then(Value::as_object).into_iter().flatten();
-        let mapped = mapper.mapped(path);
         Some(Self {
             dimension: mapped.is_some_and(|field| field.dimension),
             metric: mapped.and_then(|field| field.metric.clone()),
@@ -131,6 +132,11 @@ impl Capability {
             ..Self::default()
         })
     }
+}
+
+/// The one that knows the field at `path`, which may be in nested objects.
+fn held_by<'a>(mapper: &'a DocMapper, path: &str) -> &'a DocMapper {
+    mapper.level_around(path).map_or(mapper, |level| &level.mapper)
 }
 
 /// Filters, taken apart.
@@ -191,17 +197,14 @@ fn fields_of(mapping: &Mapping, mapper: &DocMapper, asked: &FieldsAsked, filters
     }
     if filters.metadata != Some(true) {
         // What fields bring along is not in the mapping.
-        let parts = mapper.all().iter().filter(|field| field.part.is_some() && !filters.no_sub_fields);
-        for field in parts.filter(|field| named(&field.name)) {
+        let all = mapper.all().iter().chain(mapper.levels().iter().flat_map(|level| level.mapper.all()));
+        let parts = all.filter(|field| field.part.is_some() && !filters.no_sub_fields);
+        let left_out = |path: &str| filters.no_nested && mapper.level_around(path).is_some();
+        for field in parts.filter(|field| named(&field.name) && !left_out(&field.name)) {
             fields.insert(field.name.clone(), Capability::of_part(field));
         }
         for leaf in mapping.leaves() {
-            let in_nested =
-                || parents(&leaf.path).any(|path| mapping.get(path).is_some_and(|f| f.kind == Kind::Nested));
-            if !named(&leaf.path)
-                || (filters.no_sub_fields && leaf.sub_field)
-                || (filters.no_nested && in_nested())
-            {
+            if !named(&leaf.path) || (filters.no_sub_fields && leaf.sub_field) || left_out(&leaf.path) {
                 continue;
             }
             if let Some(found) = Capability::of_field(&leaf.path, mapping, mapper) {
@@ -387,16 +390,21 @@ impl SearchService {
         let ctx = self.context(manifest)?;
         let mapper = ctx.builder.mapper();
         let mapping = &manifest.config.mapping;
-        let mut wanted: Vec<(String, Field)> = Vec::new();
+        // With the path of the nested objects they are in.
+        let mut wanted: Vec<(String, Option<Arc<str>>, Field)> = Vec::new();
         let mut filled = HashSet::new();
         for path in fields.keys() {
             let target = mapping.get(path).filter(|field| field.kind == Kind::Alias);
-            match mapper.mapped(target.and_then(|field| field.text("path")).unwrap_or(path)) {
+            let own = target.and_then(|field| field.text("path")).unwrap_or(path);
+            let level = mapper.level_around(own);
+            match level.map_or(mapper, |level| &level.mapper).mapped(own) {
                 // Not known, so it is not left out.
                 Some(MappedField { kept: true, kind: Kind::Binary, .. }) | None => {
                     filled.insert(path.clone());
                 }
-                Some(MappedField { field, .. }) => wanted.push((path.clone(), *field)),
+                Some(MappedField { field, .. }) => {
+                    wanted.push((path.clone(), level.map(|level| level.path.clone()), *field));
+                }
             }
         }
         // Most splits have values for most fields, so the largest settle
@@ -419,10 +427,20 @@ impl SearchService {
                     let (asked, opened) = (asked.clone(), &opened);
                     async move {
                         let index = manifest.config.name.as_str();
-                        let searcher = self.reader(index, split, mapper, opened).await?.searcher;
+                        let split = self.reader(index, split, mapper, opened).await?;
                         let look = move || {
-                            let has = |field: &Field| is_filled(&searcher, *field).map_err(err);
-                            asked.iter().map(|(_, field)| has(field)).collect::<Result<Vec<bool>>>()
+                            let levels = levels_of(&split.searcher).map_err(err)?;
+                            let has = |(_, path, field): &(String, Option<Arc<str>>, Field)| {
+                                let level = match (path, &levels) {
+                                    (None, _) => return is_filled(&split.searcher, *field).map_err(err),
+                                    (Some(path), Some(levels)) => levels.at(path)?,
+                                    (Some(_), None) => None,
+                                };
+                                level.map_or(Ok(false), |level| {
+                                    is_filled(level.stats.searcher(), *field).map_err(err)
+                                })
+                            };
+                            asked.iter().map(has).collect::<Result<Vec<bool>>>()
                         };
                         tokio::task::spawn_blocking(look).await.map_err(join_err)?
                     }
@@ -431,7 +449,7 @@ impl SearchService {
             let seen: Vec<Vec<bool>> =
                 futures::stream::iter(looks).buffer_unordered(wave).try_collect().await?;
             let mut at = 0;
-            wanted.retain(|(path, _)| {
+            wanted.retain(|(path, ..)| {
                 let found = seen.iter().any(|seen| seen[at]);
                 at += 1;
                 if found {
@@ -536,6 +554,21 @@ mod tests {
         assert_eq!(fields(&["*"], &[], &["long"]), "user user.age");
         assert!(fields(&["*"], &["+metadata"], &[]).starts_with("_id _ignored _index"));
         assert!(Filters::parse(&["metadata".into()]).is_err());
+    }
+
+    #[test]
+    fn fields_of_nested_objects_are_told_like_others() {
+        let inner = json!({
+            "t": { "type": "text" }, "l": { "type": "long", "index": false },
+            "s": { "type": "search_as_you_type", "max_shingle_size": 2 },
+        });
+        let index =
+            [config("a", json!({ "o": { "type": "nested", "properties": inner }, "n": { "type": "long" } }))];
+        let all = told(&index, &asked(&["*"], &["-metadata"], &[]));
+        assert_eq!(names(&all), ["n", "o", "o.l", "o.s", "o.s._2gram", "o.s._index_prefix", "o.t"]);
+        assert_eq!(all["o.t"]["text"]["aggregatable"], false);
+        assert_eq!(all["o.l"]["long"]["searchable"], true);
+        assert_eq!(names(&told(&index, &asked(&["*"], &["-metadata", "-nested"], &[]))), ["n"]);
     }
 
     #[test]

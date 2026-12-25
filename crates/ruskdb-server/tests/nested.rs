@@ -669,3 +669,29 @@ async fn documents_stand_for_several_but_objects_do_not() {
     assert_eq!(counts.map(|bucket| bucket["doc_count"].as_u64()), [5, 2, 2, 5, 5].map(Some), "{answer}");
     assert_eq!(word["back"]["sum"]["value"], 7.0);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_fields_that_objects_have_are_filled() {
+    let api = shop().await;
+    let told = async || {
+        let path = "/s/_field_caps?fields=*&filters=-metadata&include_empty_fields=false";
+        let (_, answer) = api.call("GET", path, Value::Null).await;
+        answer["fields"].as_object().unwrap().keys().cloned().collect::<Vec<_>>().join(" ")
+    };
+    let more = json!({ "properties": {
+        "none": { "type": "nested", "properties": { "x": { "type": "long" } } },
+        "items": { "type": "nested", "properties": { "new": { "type": "long" } } },
+    } });
+    api.ok("PUT", "/s/_mapping", more).await;
+    let filled = "items items.kw items.o items.o.z items.o.z.y items.parts items.parts.p items.parts.w items.q \
+                  items.t n";
+    assert_eq!(told().await, filled);
+    api.ok("PUT", "/s/_doc/new?refresh", json!({ "none": { "x": 1 } })).await;
+    assert_eq!(told().await, format!("{filled} none none.x"));
+
+    let (_, usage) = api.call("GET", "/s/_disk_usage", Value::Null).await;
+    let sizes =
+        |name: &str| usage["fields"].as_array().unwrap().iter().find(|row| row["field"] == name).cloned();
+    let (of_text, of_number) = (sizes("items.t").unwrap(), sizes("items.parts.w").unwrap());
+    assert!(of_text["postings"].as_u64() > Some(0) && of_number["columns"].as_u64() > Some(0), "{usage}");
+}
