@@ -13,7 +13,6 @@ use crate::knn::{NearestQuery, VectorQuery};
 use crate::phrase::PrunedPhraseQuery;
 use crate::query::constant::ConstantQuery;
 use crate::query::functions::FunctionScoreQuery;
-use crate::query::nearness::NearnessQuery;
 use crate::query::parts::{BestOf, Boosted};
 use crate::query::pattern::PatternQuery;
 use crate::query::positions_text;
@@ -257,9 +256,6 @@ fn with_parts(query: &dyn Query, schema: &Schema) -> Described {
         let inner = describe(query.inner(), schema);
         let text = format!("function score ({}, functions: [{query}])", inner.text);
         return Described::new("FunctionScoreQuery", text);
-    }
-    if let Some(query) = query.downcast_ref::<NearnessQuery>() {
-        return Described::new("LongDistanceFeatureQuery", query.to_string());
     }
     if let Some(query) = query.downcast_ref::<Boosted>() {
         let inner = describe(query.inner(), schema);

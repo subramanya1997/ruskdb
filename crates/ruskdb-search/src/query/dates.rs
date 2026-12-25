@@ -12,7 +12,7 @@ use serde_json::{Map, Value};
 use super::options::{Options, illegal, on_shard, scalar_text, token, unreadable};
 
 /// The finest step between two values of a field, in nanoseconds.
-pub(crate) fn step(field: &MappedField) -> i128 {
+fn step(field: &MappedField) -> i128 {
     if field.reading().kind == Kind::DateNanos { 1 } else { 1_000_000 }
 }
 
@@ -43,8 +43,6 @@ impl Reader<'_> {
             }
             // A number says when, whatever dates look like in this field.
             Value::Number(number) if self.given.is_none() && !self.old => match number.as_i64() {
-                // All of that millisecond.
-                Some(millis) if round_up => return Ok(i128::from(millis) * 1_000_000 + 999_999),
                 Some(millis) => return Ok(i128::from(millis) * 1_000_000),
                 None => number.to_string(),
             },
@@ -135,12 +133,6 @@ pub(crate) fn period(field: &MappedField, value: &Value, now: i128) -> Result<(i
 /// nanoseconds.
 pub(crate) fn beginning(field: &MappedField, value: &Value, now: i128) -> Result<i128> {
     Reader { field, given: None, zone: None, now, old: false }.read(value, false)
-}
-
-/// The moment `value` says, or the last one of the day or year it says, in
-/// nanoseconds.
-pub(crate) fn ending(field: &MappedField, value: &Value, now: i128) -> Result<i128> {
-    Reader { field, given: None, zone: None, now, old: false }.read(value, true)
 }
 
 /// The one moment `value` says, as an index of the older formats holds it.

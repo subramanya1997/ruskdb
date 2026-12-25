@@ -17,7 +17,6 @@ mod intervals;
 mod kinds;
 pub(crate) mod lookups;
 pub(crate) mod mishap;
-pub(crate) mod nearness;
 mod options;
 pub(crate) mod parts;
 pub(crate) mod pattern;
@@ -602,8 +601,7 @@ impl QueryBuilder {
         };
         match kind {
             _ if self.is_old() => true,
-            "match_all" | "match_none" | "constant_score" | "distance_feature" | "range" | "exists"
-            | "ids" | "terms" => false,
+            "match_all" | "match_none" | "constant_score" | "range" | "exists" | "ids" | "terms" => false,
             "bool" => any("must") || any("should"),
             _ => true,
         }
@@ -819,7 +817,6 @@ const CLAUSES: &[&str] = &[
     "constant_score",
     "dense_vector",
     "dis_max",
-    "distance_feature",
     "exists",
     "function_score",
     "fuzzy",
@@ -898,7 +895,6 @@ impl Building<'_> {
             "match_phrase_prefix" => self.match_phrase_prefix(body),
             "multi_match" => self.multi_match(body),
             "dis_max" => self.dis_max(body),
-            "distance_feature" => self.distance_feature(body),
             "constant_score" => self.constant_score(body),
             "boosting" => self.boosting(body),
             "function_score" => self.function_score(body),

@@ -12,7 +12,7 @@ use crate::ranking::Held;
 
 /// A field and the column its values are in.
 #[derive(Debug, Clone)]
-pub(crate) struct FieldColumn {
+pub(super) struct FieldColumn {
     pub name: String,
     column: String,
     held: Held,
@@ -40,7 +40,7 @@ impl FieldColumn {
 
 impl Building<'_> {
     /// None if the field is not mapped.
-    pub(in crate::query) fn field_column(&self, name: &str) -> Result<Option<FieldColumn>> {
+    pub(super) fn field_column(&self, name: &str) -> Result<Option<FieldColumn>> {
         let Some((found, kind)) = self.index.fields.find(name).map_err(failed_to_create)? else {
             return Ok(None);
         };

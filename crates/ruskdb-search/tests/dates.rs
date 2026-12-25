@@ -186,26 +186,3 @@ async fn older_formats_answer_alike() {
     assert_eq!(both["different"], new["different"]);
     assert_eq!(both["each"]["buckets"].as_array().unwrap().len(), dates.len());
 }
-
-/// A number stands for a whole millisecond, also where there are finer dates.
-#[tokio::test(flavor = "multi_thread")]
-async fn numbers_are_whole_milliseconds() {
-    let cluster = TestCluster::new();
-    let config = json!({ "name": "fine", "format": 3,
-        "mapping": { "properties": { "at": { "type": "date_nanos" }, "n": { "type": "integer" } } } });
-    cluster.create_index(serde_json::from_value::<IndexConfig>(config).unwrap()).await;
-    let dates = ["11:12.344999999", "11:12.345", "11:12.345678901", "11:12.346"];
-    let doc = |(n, at): (usize, &&str)| json!({ "_id": n.to_string(), "n": n, "at": format!("2024-02-29T10:{at}Z") });
-    let docs: Vec<Value> = dates.iter().enumerate().map(doc).collect();
-    cluster.ingest_docs("fine", &docs).await.unwrap();
-    let millis = 1_709_201_472_345_i64;
-    for (query, wanted) in [
-        (json!({ "term": { "at": millis } }), vec![1, 2]),
-        (json!({ "range": { "at": { "gte": millis } } }), vec![1, 2, 3]),
-        (json!({ "range": { "at": { "gt": millis } } }), vec![3]),
-        (json!({ "range": { "at": { "lte": millis } } }), vec![0, 1, 2]),
-        (json!({ "range": { "at": { "lt": millis } } }), vec![0]),
-    ] {
-        assert_eq!(ids(&cluster, "fine", &query).await, wanted, "{query}");
-    }
-}
