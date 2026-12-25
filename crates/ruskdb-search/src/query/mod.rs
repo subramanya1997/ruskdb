@@ -11,6 +11,7 @@ pub(crate) mod constant;
 mod dates;
 mod full_text;
 pub(crate) mod functions;
+mod geo;
 mod intervals;
 mod kinds;
 pub(crate) mod mishap;
@@ -769,10 +770,6 @@ pub(crate) const NOT_SEARCHED: &[&str] = &["_index", "_primary_term", "_seq_no",
 
 /// Clauses Elasticsearch has and this does not, yet.
 const NOT_YET: &[&str] = &[
-    "geo_bounding_box",
-    "geo_distance",
-    "geo_grid",
-    "geo_polygon",
     "geo_shape",
     "has_child",
     "has_parent",
@@ -797,6 +794,10 @@ const CLAUSES: &[&str] = &[
     "exists",
     "function_score",
     "fuzzy",
+    "geo_bounding_box",
+    "geo_distance",
+    "geo_grid",
+    "geo_polygon",
     "ids",
     "intervals",
     "knn",
@@ -888,6 +889,10 @@ impl Building<'_> {
             "script" => self.script(body),
             "script_score" => self.script_score(body),
             "intervals" => self.intervals(body),
+            "geo_bounding_box" => self.geo_bounding_box(body),
+            "geo_distance" => self.geo_distance(body),
+            "geo_grid" => self.geo_grid(body),
+            "geo_polygon" => self.geo_polygon(body),
             "knn" => self.knn(body),
             "dense_vector" => self.dense_vector(body),
             "query_string" => self.query_string(body),

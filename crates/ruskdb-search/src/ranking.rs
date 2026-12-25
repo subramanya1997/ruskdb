@@ -11,8 +11,10 @@ use ruskdb_split::{DocMapper, MappedField, ip_text, parse_ip};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::query::{Occasion, QueryBuilder};
-use crate::request::{Missing, Mode, NumericType, ScriptKind, SortKey, SortScript};
+use crate::geo::Measure;
+use crate::query::mishap::Mishap;
+use crate::query::{Occasion, QueryBuilder, on_shard};
+use crate::request::{Missing, Mode, NumericType, ScriptKind, SortDistance, SortKey, SortScript};
 use crate::response::single;
 use crate::scripts::Ready;
 use crate::software_version::SoftwareVersion;
@@ -225,6 +227,8 @@ pub(crate) enum By {
     Index(String),
     /// What a script says.
     Script(Ready),
+    /// How far away the points of a column are.
+    Distance(Measure),
     /// A field this index does not have.
     Nothing,
 }
@@ -301,6 +305,15 @@ impl Key {
             };
             let ready = Ready::new(script.clone(), context, builder.fields(), occasion)?;
             return Ok(plain(By::Script(ready), held));
+        }
+        if let Some(asked) = &key.distance {
+            let by = distance(asked, mapper, index, &key.field, &occasion.mishap)?;
+            // A document without a point is infinitely far away.
+            let absent = match key.descending {
+                true => Absent::As(SortValue::Double(f64::INFINITY)),
+                false => Absent::Last,
+            };
+            return Ok(Self { absent, mode: key.mode, ..plain(by, Held::Double) });
         }
         match key.field.as_str() {
             "_score" => return Ok(plain(By::Score, Held::Float)),
@@ -564,6 +577,26 @@ impl Key {
     /// Whether a script makes words to order by, which no column has.
     pub(crate) fn is_worded(&self) -> bool {
         matches!(self.by, By::Script(_)) && !self.held.is_number()
+    }
+}
+
+fn distance(
+    asked: &SortDistance,
+    mapper: &DocMapper,
+    index: &str,
+    name: &str,
+    mishap: &Mishap,
+) -> Result<By> {
+    let illegal = |reason: String| on_shard(Problem::bad("illegal_argument_exception", reason));
+    match mapper.mapped(name) {
+        None if asked.ignores_unmapped => Ok(By::Nothing),
+        None => Err(illegal(format!("failed to find mapper for [{name}] for geo distance based sort"))),
+        Some(field) if field.field_type != FieldType::Point => Err(illegal(format!(
+            "unable to apply geo distance sort to field [{name}] of type [{}]",
+            field.kind.name()
+        ))),
+        Some(field) if !field.fast => Err(no_column(mapper, index, name)),
+        Some(_) => Ok(By::Distance(Measure { distance: asked.distance.clone(), mishap: mishap.clone() })),
     }
 }
 
