@@ -353,6 +353,12 @@ async fn shingles_are_counted_in_all_splits() {
         json!({ "match": { "title": { "query": "coper pipes elbow", "fuzziness": "AUTO" } } }),
         json!({ "match_bool_prefix": { "title": "large blue pi" } }),
         json!({ "match": { "title.only": "copper pipe elbow" } }),
+        json!({ "bool": { "should": [
+            { "match_phrase": { "title.only": { "query": "copper elbow steel", "slop": 3 } } },
+            { "match_phrase": { "title.only": "glove nitrile" } },
+        ] } }),
+        json!({ "match_bool_prefix": { "title.only": "large blue pi" } }),
+        json!({ "term": { "title.only": "copper pipe" } }),
         json!({ "multi_match": { "query": "small copper pipe", "fields": ["title^2", "title.only"] } }),
         json!({ "query_string": { "query": "copper pipe \"brass valves\" -nitrile" } }),
         json!({ "simple_query_string": { "query": "\"blue copper\"~1 | elbow", "fields": ["title*"] } }),

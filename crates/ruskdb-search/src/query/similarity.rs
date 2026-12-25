@@ -67,6 +67,16 @@ impl<'a> FieldStats<'a> {
         Ok(Self { inner, field, docs, tokens })
     }
 
+    /// How many documents have words in the field.
+    pub fn docs(&self) -> u64 {
+        self.docs
+    }
+
+    /// How many words they have.
+    pub fn tokens(&self) -> u64 {
+        self.tokens
+    }
+
     /// What a word is worth that so many documents hold.
     pub fn idf(&self, doc_freq: u64) -> Score {
         idf(doc_freq, self.docs)
@@ -221,6 +231,8 @@ pub(crate) struct Similarity {
     /// What a document's length does, by its code.
     lengths: Arc<[Score; 256]>,
     average: Score,
+    /// How many words more than the field a document has.
+    fewer: u32,
 }
 
 impl Similarity {
@@ -246,14 +258,18 @@ impl Similarity {
     }
 
     pub fn new(idf: Score, average: Score) -> Self {
+        Self::shortened(idf, average, 0)
+    }
+
+    /// For a field that is so many places shorter than its text has words.
+    pub fn shortened(idf: Score, average: Score, fewer: u32) -> Self {
         let mut lengths = [K1; 256];
         if average > 0.0 {
             for (code, length) in lengths.iter_mut().enumerate() {
-                *length =
-                    K1 * (1.0 - B + B * FieldNormReader::id_to_fieldnorm(code as u8) as Score / average);
+                *length = K1 * (1.0 - B + B * length_of(code as u8, fewer) as Score / average);
             }
         }
-        Self { weight: idf * (1.0 + K1), idf, lengths: Arc::new(lengths), average }
+        Self { weight: idf * (1.0 + K1), idf, lengths: Arc::new(lengths), average, fewer }
     }
 
     #[inline]
@@ -272,10 +288,22 @@ impl Similarity {
         frequencies.add_const("freq, how often it occurs, less for loose matches", frequency);
         frequencies.add_const("k1, term saturation parameter", K1);
         frequencies.add_const("b, length normalization parameter", B);
-        frequencies.add_const("dl, length of field", FieldNormReader::id_to_fieldnorm(length) as Score);
+        frequencies.add_const("dl, length of field", length_of(length, self.fewer) as Score);
         frequencies.add_const("avgdl, average length of field", self.average);
         out.add_detail(frequencies);
         out
+    }
+}
+
+/// The length a code stands for, or what is kept of it with so many places
+/// fewer.
+fn length_of(code: u8, fewer: u32) -> u32 {
+    match FieldNormReader::id_to_fieldnorm(code) {
+        length if fewer == 0 => length,
+        length => {
+            let shorter = FieldNormReader::fieldnorm_to_id(length.saturating_sub(fewer));
+            FieldNormReader::id_to_fieldnorm(shorter)
+        }
     }
 }
 

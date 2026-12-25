@@ -13,6 +13,7 @@ use tantivy::schema::{Field, IndexRecordOption};
 use super::Building;
 use super::full_text::Matching;
 use super::same_word::SameWordQuery;
+use super::shingles::Made;
 use crate::fuzzy::{MAX_EXPANSIONS, ScoredFuzzyQuery};
 use crate::phrase::PrunedPhraseQuery;
 use crate::term::CachedTermQuery;
@@ -20,6 +21,7 @@ use crate::together::Together;
 
 /// Finds single words in a field of text.
 pub(super) struct Finder<'a, 'm> {
+    pub name: &'a str,
     pub field: Field,
     pub matching: &'a Matching<'m>,
     pub splits: &'a Arc<Together>,
@@ -27,6 +29,8 @@ pub(super) struct Finder<'a, 'm> {
     /// word, which is not in the index.
     pub indexed: Option<Expansion>,
     pub searched: Option<Expansion>,
+    /// The shingles that the field has beside its words.
+    pub shingled: Option<Made>,
     /// The word is the whole query, on an index of an older format.
     pub alone: bool,
 }
@@ -163,6 +167,13 @@ impl Building<'_> {
         }
         words.sort_unstable();
         words.dedup();
+        // An analyzer may leave several words as one.
+        if let (Some(_), [only]) = (finder.shingled, &words[..])
+            && only.contains(' ')
+            && phrases.is_empty()
+        {
+            return self.exact_shingle(finder.name, only);
+        }
         self.count(words.len() + phrases.iter().map(|phrase| phrase.len()).sum::<usize>())?;
         if phrases.is_empty() && words.len() > 1 {
             if matches!(finder.indexed, Some(Expansion::Prefix { .. })) {

@@ -637,7 +637,7 @@ impl Building<'_> {
                 self.type_name(&name)
             )));
         }
-        self.whole_words(&name, "intervals")?;
+        self.no_part(&name, "intervals")?;
         if !self.index.has_positions(field) {
             let why = format!("Cannot create intervals over field [{name}] with no positions indexed");
             return Err(failed_to_create(why));

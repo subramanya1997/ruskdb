@@ -16,6 +16,7 @@ use super::Building;
 use super::automaton::{prefixes, states_of};
 use super::compound::with_beside;
 use super::constant::{ConstantQuery, everything_scored};
+use super::kinds::Shingling;
 use super::options::{
     Fuzziness, Minimum, Options, conjunction, failed_to_create, field_clause, illegal, not_yet, scalar_text,
     token, unfit, unreadable,
@@ -24,10 +25,11 @@ use super::pattern::{PatternQuery, Rewrite, boosted};
 use super::phrases::{Phrase, Place};
 use super::positions::{PositionalQuery, TooMany, Wanted};
 use super::same_word::SameWordQuery;
-use super::shingles::{ADJACENT_WORDS_BOOST, ShingledPhrase, ShingledQuery, ShingledWord, Sizes, runs};
+use super::shingles::{ADJACENT_WORDS_BOOST, Made, ShingledPhrase, ShingledQuery, ShingledWord, Sizes, runs};
 use super::similarity::FieldQuery;
 use super::steps::{Finder, side_by_side, steps, written_out};
 use super::term_level::{reach_options, union};
+use crate::describe::value_of;
 use crate::fuzzy::{Reach, ScoredFuzzyQuery};
 use crate::limits::{fields_named, parse_query_string};
 use crate::phrase::PrunedPhraseQuery;
@@ -291,7 +293,7 @@ impl Building<'_> {
                     self.starting(name, text, false, Rewrite::Constant)
                 }
                 FieldType::Keyword if edits > 0 => {
-                    self.whole_words(name, "fuzzy")?;
+                    self.whole_words(name, "fuzzy", &text)?;
                     let text = self.index.keyword(name, text);
                     Ok(matching.near(Term::from_field_text(field, &text), edits, self.splits()))
                 }
@@ -373,18 +375,15 @@ impl Building<'_> {
         value: &Value,
         matching: &Matching<'_>,
     ) -> Result<Found> {
-        let steps = steps(self.pieces_of(name, &scalar_text(value)?, matching.analyzer.as_ref()));
+        let text = scalar_text(value)?;
+        let steps = steps(self.pieces_of(name, &text, matching.analyzer.as_ref()));
         let index_expansion = self.index.mapper.index_expansion(name);
         let search_expansion = match &matching.analyzer {
             Some(analyzer) => analyzer.expansion(),
             None => self.index.mapper.search_expansion(name),
         };
-        if let Some(Part::Shingles(size)) = self.index.part(name) {
-            if matching.fuzziness != Fuzziness::Exact {
-                return Err(not_yet(format!("[fuzziness] on the field [{name}]")));
-            }
-            return Ok(Found::plain(self.shingles_of(name, &steps, size, matching.prefix_last)?));
-        }
+        let shingled = self.index.shingles(name);
+        let typed_shingles = Made::of(search_expansion).filter(|_| !self.index.is_old());
         // Words have to be the whole value where only that is known.
         if !self.index.is_old() && !self.index.in_dictionary(name)? {
             let words = steps.iter().flatten().filter_map(|piece| match piece {
@@ -393,51 +392,48 @@ impl Building<'_> {
             });
             return Ok(Found::plain(words.collect::<Result<_>>()?));
         }
-        // Indexed or searched as phrases only: the typed words count only
+        // Where there are only shingles, on one side at least, words count
         // side by side.
+        if let Some(how) = Shingling::between(shingled, typed_shingles) {
+            if matching.fuzziness != Fuzziness::Exact && self.index.part(name).is_some() {
+                return Err(not_yet(format!("[fuzziness] on the field [{name}]")));
+            }
+            let each = self.match_shingles(name, &text, matching, how)?;
+            return Ok(Found::plain(each));
+        }
+        if let (true, Some(Expansion::Shingle { min, max, unigrams: false })) =
+            (self.index.is_old(), index_expansion)
+        {
+            let shared = match search_expansion {
+                Some(Expansion::Shingle { min: typed_min, max: typed_max, .. }) => {
+                    side_by_side(&steps, field, (min.max(typed_min), max.min(typed_max)), as_phrase)
+                }
+                _ => Vec::new(),
+            };
+            let occur = if matching.conjunction { Occur::Must } else { Occur::Should };
+            let each: Vec<_> = shared.into_iter().map(|query| (occur, query)).collect();
+            return Ok(Found::plain(vec![match each.len() {
+                0 => Box::new(EmptyQuery),
+                // These never heeded a minimum.
+                _ => Box::new(BooleanQuery::new(each)),
+            }]));
+        }
         let sizes = shingles_beside_words(index_expansion).filter(|_| !self.index.is_old());
         let long = |query| match sizes {
             Some(sizes) => ShingledQuery::boxed(field, sizes, query, self.splits()),
             None => query,
         };
-        let phrases_only = |expansion| matches!(expansion, Some(Expansion::Shingle { unigrams: false, .. }));
-        if phrases_only(index_expansion) || (!self.index.is_old() && phrases_only(search_expansion)) {
-            let wanted = match (index_expansion, search_expansion) {
-                (
-                    Some(Expansion::Shingle { min, max, .. }),
-                    Some(Expansion::Shingle { min: typed_min, max: typed_max, .. }),
-                ) => {
-                    let both = (min.max(typed_min), max.min(typed_max));
-                    match self.index.is_old() {
-                        true => side_by_side(&steps, field, both, as_phrase),
-                        false => side_by_side(&steps, field, both, |words| {
-                            ShingledPhrase::single(words, self.splits())
-                        }),
-                    }
-                }
-                _ => Vec::new(),
-            };
-            let each: Vec<Box<dyn Query>> = match wanted.len() {
-                0 => vec![Box::new(EmptyQuery)],
-                // These never heeded a minimum.
-                _ if self.index.is_old() => {
-                    let occur = if matching.conjunction { Occur::Must } else { Occur::Should };
-                    let wanted = wanted.into_iter().map(|query| (occur, query));
-                    vec![Box::new(BooleanQuery::new(wanted.collect()))]
-                }
-                _ => wanted.into_iter().map(long).collect(),
-            };
-            return Ok(Found::plain(each));
-        }
         // Typed words that stand side by side in a document count for more,
         // as their shingles would have.
         let typed = shingles_beside_words(search_expansion);
         let finder = Finder {
+            name,
             field,
             matching,
             splits: self.splits(),
             indexed: index_expansion,
             searched: search_expansion,
+            shingled,
             alone: steps.len() == 1 && self.index.is_old(),
         };
         let each = if self.index.is_old() {
@@ -556,17 +552,23 @@ impl Building<'_> {
         analyzer: Option<&Analyzer>,
         all_if_empty: bool,
     ) -> Result<Box<dyn Query>> {
-        let analyzer = analyzer.or(self.index.mapper.quote_analyzer(name));
-        let pieces = self.pieces_of(name, &scalar_text(value)?, analyzer);
-        let typed = self.typed(field, pieces.clone(), begun, false)?;
-        match self.index.part(name) {
-            Some(Part::Shingles(size)) if typed.len() < size => return Ok(Box::new(EmptyQuery)),
-            Some(Part::Beginnings(_)) => {
-                let why = format!("field:[{name}] {NO_POSITIONS}; cannot run PhraseQuery");
-                return Err(failed_to_create(why));
-            }
-            _ => {}
+        if let Some(Part::Beginnings(_)) = self.index.part(name) {
+            let why = format!("field:[{name}] {NO_POSITIONS}; cannot run PhraseQuery");
+            return Err(failed_to_create(why));
         }
+        let analyzer = analyzer.or(self.index.mapper.quote_analyzer(name));
+        let expansion = match (self.index.part(name), analyzer) {
+            (None, Some(analyzer)) => analyzer.expansion(),
+            _ => self.index.mapper.search_expansion(name),
+        };
+        let text = scalar_text(value)?;
+        let shingled = self.index.shingles(name);
+        if let Some(how) = Shingling::between(shingled, Made::of(expansion)) {
+            let phrase = self.phrase_of_shingles(name, &text, (slop, begun), analyzer, how)?;
+            return Ok(phrase.unwrap_or_else(|| self.nothing_typed(all_if_empty)));
+        }
+        let pieces = self.pieces_of(name, &text, analyzer);
+        let typed = self.typed(field, pieces.clone(), begun, false)?;
         let plain = typed.iter().all(|step| step.length == 1 && step.ways.len() == 1);
         if (typed.len() > 1 || !plain) && !self.index.has_positions(field) {
             let several = |step: &Typed| {
@@ -588,10 +590,13 @@ impl Building<'_> {
         if plain {
             let word = |step: Typed| step.ways.into_iter().flatten().map(move |(_, words)| (step.at, words));
             let words: Way = typed.into_iter().flat_map(word).collect();
-            let expansion = match analyzer {
-                Some(analyzer) => analyzer.expansion(),
-                None => self.index.mapper.search_expansion(name),
-            };
+            // An analyzer may leave several words as one.
+            if let (Some(_), [(_, Wanted::These(only))]) = (shingled, &words[..])
+                && let [text] = &only.iter().map(value_of).collect::<Vec<_>>()[..]
+                && text.contains(' ')
+            {
+                return self.exact_shingle(name, text);
+            }
             let shared = sizes.zip(shingles_beside_words(expansion)).map(|(a, b)| a.shared(b));
             if let Some(phrase) =
                 shared.and_then(|sizes| shingled_phrase(field, &words, sizes, slop, self.splits()))
@@ -670,6 +675,13 @@ impl Building<'_> {
         steps.into_iter().enumerate().map(typed).collect()
     }
 
+    /// At most so many words that begin with any of `texts`.
+    pub(super) fn beginning_of(&self, field: Field, texts: &[&str], most: usize) -> Result<Wanted> {
+        let states = texts.iter().map(|text| states_of(text)).fold(0, u32::saturating_add);
+        let matcher = self.compile(states, |effort| prefixes(texts, false, effort))?;
+        Ok(Wanted::Like { field, matcher: Arc::new(matcher), most, too_many: TooMany::KeepFirst })
+    }
+
     pub(super) fn typed_step(
         &self,
         field: Field,
@@ -678,16 +690,7 @@ impl Building<'_> {
         apart: bool,
     ) -> Result<Typed> {
         let word = |text: &str| Wanted::These(vec![Term::from_field_text(field, text)]);
-        let beginning = |texts: &[&str], most: usize| {
-            let states = texts.iter().map(|text| states_of(text)).fold(0, u32::saturating_add);
-            let matcher = self.compile(states, |effort| prefixes(texts, false, effort))?;
-            Ok::<_, Error>(Wanted::Like {
-                field,
-                matcher: Arc::new(matcher),
-                most,
-                too_many: TooMany::KeepFirst,
-            })
-        };
+        let beginning = |texts: &[&str], most: usize| self.beginning_of(field, texts, most);
         let (mut at, mut length) = (0, 1);
         let mut short: Vec<String> = Vec::new();
         let mut ways: Vec<Way> = Vec::new();
