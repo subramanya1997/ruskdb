@@ -1,0 +1,859 @@
+//! Aggregations over the answers of others: over the buckets next to them,
+//! or over those of the aggregation they are in.
+
+use std::cmp::Ordering;
+use std::collections::VecDeque;
+
+use ruskdb_common::{Problem, Result};
+use ruskdb_dates::Interval;
+use serde_json::{Map, Value};
+
+use super::answer::{Answer, Answers, Body, Bucket};
+use super::metric::sketch::Sketch;
+use super::metric::stats::Stats;
+use super::metric::{by_number, or_null};
+use super::moving::Formula;
+use super::options::{Options, not_yet, refused, token, unparsable};
+use super::order::Path;
+use super::partial::Partial;
+use super::source::decimal;
+use super::tree::{Agg, Level};
+use super::value::{Format, Key, java_double};
+
+pub(crate) struct Pipeline {
+    pub name: String,
+    pub meta: Option<Value>,
+    pub kind: String,
+    pub what: Kind,
+}
+
+/// What to do where there is no number.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Gaps {
+    Skip,
+    Zeros,
+}
+
+pub(crate) struct Kind {
+    /// What it needs. Just one, except for sorting.
+    paths: Vec<Path>,
+    gaps: Gaps,
+    format: Format,
+    does: Does,
+}
+
+enum Does {
+    Beside(Beside),
+    Inside(Inside),
+}
+
+/// Computes from buckets next to it.
+enum Beside {
+    Avg,
+    Sum,
+    Min,
+    Max,
+    Stats,
+    Extended(f64),
+    Percentiles { percents: Vec<f64>, keyed: bool },
+}
+
+/// Changes the buckets it is in.
+enum Inside {
+    /// With the milliseconds the slope is for.
+    Derivative(Option<f64>),
+    Sum,
+    Cardinality,
+    Difference(usize),
+    Moving {
+        window: i64,
+        shift: i64,
+        formula: Formula,
+    },
+    Normalize(Method),
+    /// Whether the greatest come first, for each path.
+    Sort {
+        descending: Vec<bool>,
+        from: usize,
+        size: Option<usize>,
+    },
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Method {
+    ToOne,
+    ToHundred,
+    Share,
+    Mean,
+    Deviations,
+    SoftMax,
+}
+
+pub(crate) const KINDS: &[&str] = &[
+    "avg_bucket",
+    "sum_bucket",
+    "min_bucket",
+    "max_bucket",
+    "stats_bucket",
+    "extended_stats_bucket",
+    "percentiles_bucket",
+    "derivative",
+    "cumulative_sum",
+    "cumulative_cardinality",
+    "serial_diff",
+    "moving_fn",
+    "normalize",
+    "bucket_sort",
+    "bucket_script",
+    "bucket_selector",
+];
+
+fn invalid(reason: String) -> ruskdb_common::Error {
+    let reason = format!("Validation Failed: 1: {reason};");
+    Problem::bad("action_request_validation_exception", reason).into()
+}
+
+/// The error for something that is wrong with several options at once.
+fn late(kind: &str, reason: String) -> ruskdb_common::Error {
+    let cause = Problem::bad("illegal_argument_exception", reason);
+    let reason = format!("Failed to build [{kind}] after last required field arrived");
+    Problem::bad("x_content_parse_exception", reason).because(cause).into()
+}
+
+/// Milliseconds of `1h` or `hour`.
+fn milliseconds(unit: &str) -> Result<f64> {
+    let fixed = match unit {
+        "second" | "1s" => "1s",
+        "minute" | "1m" => "1m",
+        "hour" | "1h" => "1h",
+        "day" | "1d" => "1d",
+        "week" | "1w" => "7d",
+        "month" | "1M" => "30d",
+        "quarter" | "1q" => "90d",
+        "year" | "1y" => "365d",
+        other => other,
+    };
+    match Interval::fixed(fixed) {
+        Ok(Interval::Fixed(millis)) => Ok(millis as f64),
+        _ => Err(refused(format!(
+            "failed to parse setting [unit] with value [{unit}] as a time value: unit is missing or unrecognized"
+        ))),
+    }
+}
+
+/// Reads one of these, or `None` if `kind` is something else.
+pub(crate) fn parse(kind: &str, name: &str, options: &Options<'_>) -> Result<Option<Kind>> {
+    if !KINDS.contains(&kind) {
+        return Ok(None);
+    }
+    if matches!(kind, "bucket_script" | "bucket_selector") {
+        return Err(not_yet(format!("Aggregation [{name}] of type [{kind}], which takes a script,")));
+    }
+    let gaps = match options.text("gap_policy")? {
+        None | Some("skip" | "keep_values") => Gaps::Skip,
+        Some("insert_zeros") => Gaps::Zeros,
+        Some(other) => {
+            return Err(unparsable(format!(
+                "Invalid gap policy: [{other}], accepted values: [insert_zeros, skip, keep_values]"
+            )));
+        }
+    };
+    if kind == "bucket_sort" {
+        return parse_sort(name, options, gaps).map(Some);
+    }
+    let path = match options.get("buckets_path") {
+        None => {
+            let reason = format!("Missing required field [buckets_path] for aggregation [{name}]");
+            return Err(unparsable(reason));
+        }
+        Some(Value::String(path)) => path,
+        Some(Value::Array(list)) => match list.as_slice() {
+            [Value::String(path)] => path,
+            _ => {
+                return Err(refused(format!(
+                    "buckets_path must contain a single entry for aggregation [{name}]"
+                )));
+            }
+        },
+        Some(other) => {
+            return Err(unparsable(format!("Unexpected token {} [buckets_path] in [{name}]", token(other))));
+        }
+    };
+    let format = options.text("format")?.map(decimal).transpose()?.unwrap_or(Format::Plain);
+    let does = match kind {
+        "avg_bucket" => Does::Beside(Beside::Avg),
+        "sum_bucket" => Does::Beside(Beside::Sum),
+        "min_bucket" => Does::Beside(Beside::Min),
+        "max_bucket" => Does::Beside(Beside::Max),
+        "stats_bucket" => Does::Beside(Beside::Stats),
+        "extended_stats_bucket" => {
+            let sigma = options.number("sigma")?.unwrap_or(2.0);
+            if sigma < 0.0 || sigma.is_nan() {
+                return Err(refused("sigma must be a non-negative double"));
+            }
+            Does::Beside(Beside::Extended(sigma))
+        }
+        "percentiles_bucket" => {
+            let percents = options.numbers("percents")?;
+            let percents = percents.unwrap_or_else(|| vec![1.0, 5.0, 25.0, 50.0, 75.0, 95.0, 99.0]);
+            if percents.iter().any(|percent| !(0.0..=100.0).contains(percent)) {
+                return Err(refused("percents must only contain non-null doubles from 0.0-100.0 inclusive"));
+            }
+            let keyed = options.flag("keyed")?.unwrap_or(true);
+            Does::Beside(Beside::Percentiles { percents, keyed })
+        }
+        "derivative" => {
+            let unit = options.text("unit")?.map(milliseconds).transpose()?;
+            Does::Inside(Inside::Derivative(unit))
+        }
+        "cumulative_sum" => Does::Inside(Inside::Sum),
+        "cumulative_cardinality" => Does::Inside(Inside::Cardinality),
+        "serial_diff" => match options.whole("lag")?.unwrap_or(1) {
+            lag if (1..=i64::from(i32::MAX)).contains(&lag) => Does::Inside(Inside::Difference(lag as usize)),
+            lag => {
+                return Err(unparsable(format!(
+                    "Lag must be a positive, non-zero integer.  Value supplied was{lag} in [{name}]: [lag]."
+                )));
+            }
+        },
+        "moving_fn" => {
+            let window = options.whole("window")?.ok_or_else(|| options.lacks("window"))?;
+            if window <= 0 {
+                return Err(late(kind, "[window] must be a positive, non-zero integer.".into()));
+            }
+            let script = match options.get("script") {
+                Some(Value::String(script)) => script.as_str(),
+                Some(Value::Object(script)) => match (script.get("source"), script.get("params")) {
+                    (Some(Value::String(source)), None) => source,
+                    _ => return Err(not_yet("A [script] of [moving_fn] with more than its [source]")),
+                },
+                _ => return Err(options.lacks("script")),
+            };
+            let shift = options.whole("shift")?.unwrap_or(0);
+            Does::Inside(Inside::Moving { window, shift, formula: Formula::parse(script)? })
+        }
+        "normalize" => Does::Inside(Inside::Normalize(match options.required("method")? {
+            "rescale_0_1" => Method::ToOne,
+            "rescale_0_100" => Method::ToHundred,
+            "percent_of_sum" => Method::Share,
+            "mean" => Method::Mean,
+            "z-score" => Method::Deviations,
+            "softmax" => Method::SoftMax,
+            other => return Err(late(kind, format!("invalid method [{other}]"))),
+        })),
+        _ => return Ok(None),
+    };
+    Ok(Some(Kind { paths: vec![Path::parse(path)?], gaps, format, does }))
+}
+
+fn parse_sort(name: &str, options: &Options<'_>, gaps: Gaps) -> Result<Kind> {
+    let list = match options.get("sort") {
+        None => &[][..],
+        Some(Value::Array(list)) => list,
+        Some(one) => std::slice::from_ref(one),
+    };
+    let (mut paths, mut descending) = (Vec::new(), Vec::new());
+    for sort in list {
+        let one = |order: &Value| match order.as_str() {
+            Some("asc") => Ok(false),
+            Some("desc") => Ok(true),
+            _ => Err(refused(format!("Unknown SortOrder [{order}]"))),
+        };
+        match sort {
+            Value::String(path) => {
+                paths.push(Path::parse(path)?);
+                // The greatest score, but the least of anything else.
+                descending.push(path == "_score");
+            }
+            Value::Object(sorts) => {
+                for (path, order) in sorts {
+                    paths.push(Path::parse(path)?);
+                    descending.push(match order {
+                        Value::Object(inner) => {
+                            let inner = Options::new("bucket_sort", inner);
+                            let order = inner.get("order").map_or(Ok(false), one)?;
+                            inner.done()?;
+                            order
+                        }
+                        order => one(order)?,
+                    });
+                }
+            }
+            other => {
+                return Err(unparsable(format!(
+                    "Unexpected token {} in the [sort] of [{name}]",
+                    token(other)
+                )));
+            }
+        }
+    }
+    let from = options.whole("from")?.unwrap_or(0);
+    let from = usize::try_from(from).map_err(|_| {
+        options.failed("from", refused(format!("[from] must be a non-negative integer: [{from}]")))
+    })?;
+    let size = match options.whole("size")? {
+        Some(size) if size <= 0 => {
+            return Err(
+                options.failed("size", refused(format!("[size] must be a positive integer: [{size}]")))
+            );
+        }
+        size => size.map(|size| size as usize),
+    };
+    Ok(Kind {
+        paths,
+        gaps,
+        format: Format::Plain,
+        does: Does::Inside(Inside::Sort { descending, from, size }),
+    })
+}
+
+impl Path {
+    /// Whether it says something about the bucket itself.
+    fn is_own(&self) -> bool {
+        matches!(self.text.as_str(), "_count" | "_key")
+    }
+}
+
+/// Checks the pipeline aggregations of a level, which is inside `parent`.
+pub(crate) fn check(level: &Level, parent: Option<&Agg>) -> Result<()> {
+    if level.pipelines.is_empty() {
+        return Ok(());
+    }
+    for pipeline in &level.pipelines {
+        for path in &pipeline.what.paths {
+            check_path(level, path)?;
+        }
+    }
+    ordered(level)?;
+    for pipeline in &level.pipelines {
+        let (name, kind) = (&pipeline.name, &pipeline.kind);
+        match &pipeline.what.does {
+            Does::Beside(_) => {
+                let path = &pipeline.what.paths[0];
+                let first = level.aggs.iter().find(|agg| agg.name == path.steps[0].0);
+                if first.is_none_or(|agg| !agg.what.is_single_bucket() && !agg.what.has_buckets()) {
+                    return Err(invalid(format!(
+                        "Unable to find unqualified multi-bucket aggregation in buckets_path. Path must include a \
+                         multi-bucket aggregation for aggregation [{name}] found for buckets path: {}",
+                        path.text
+                    )));
+                }
+            }
+            Does::Inside(Inside::Sort { descending, from: 0, size: None }) if descending.is_empty() => {
+                return Err(invalid(format!(
+                    "[{name}] is configured to perform nothing. Please set either of [sort, size, from] to use \
+                     bucket_sort"
+                )));
+            }
+            Does::Inside(Inside::Sort { .. } | Inside::Normalize(_)) => {
+                if parent.is_none() {
+                    return Err(invalid(format!(
+                        "{kind} aggregation [{name}] must be declared inside of another aggregation"
+                    )));
+                }
+            }
+            Does::Inside(_) => {
+                if parent.is_none_or(|parent| !parent.what.is_histogram()) {
+                    let none = if parent.is_none() { " but doesn't have a parent" } else { "" };
+                    return Err(invalid(format!(
+                        "{kind} aggregation [{name}] must have a histogram, date_histogram or auto_date_histogram \
+                         as parent{none}"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_path(level: &Level, path: &Path) -> Result<()> {
+    if path.is_own() {
+        return Ok(());
+    }
+    let (first, rest) = path.steps.split_first().ok_or_else(|| refused("Empty path"))?;
+    let Some(mut agg) = level.aggs.iter().find(|agg| agg.name == first.0) else {
+        return match level.pipelines.iter().any(|pipeline| pipeline.name == first.0) {
+            true => Ok(()),
+            false => Err(invalid(format!("No aggregation found for path [{}]", path.text))),
+        };
+    };
+    for (at, (name, _)) in rest.iter().enumerate() {
+        let last = at + 1 == rest.len();
+        if last && (name == "_count" || name == "_key") {
+            return Ok(());
+        }
+        if let Some(sub) = agg.subs.aggs.iter().find(|sub| sub.name == *name) {
+            agg = sub;
+        } else if !last || !agg.subs.pipelines.iter().any(|sub| sub.name == *name) {
+            return Err(invalid(format!("No aggregation [{name}] found for path [{}]", path.text)));
+        }
+    }
+    Ok(())
+}
+
+/// The pipeline aggregations of a level, each after those it needs.
+fn ordered(level: &Level) -> Result<Vec<&Pipeline>> {
+    let mut left: Vec<&Pipeline> = level.pipelines.iter().collect();
+    let mut order: Vec<&Pipeline> = Vec::with_capacity(left.len());
+    while !left.is_empty() {
+        let waits = |pipeline: &&Pipeline| {
+            let needs = |path: &Path| left.iter().any(|other| other.name == path.steps[0].0);
+            pipeline.what.paths.iter().any(needs)
+        };
+        let (later, now): (Vec<&Pipeline>, Vec<&Pipeline>) = left.iter().partition(|p| waits(p));
+        if now.is_empty() {
+            let name = &later[0].name;
+            return Err(invalid(format!("Cyclical dependency found with pipeline aggregator [{name}]")));
+        }
+        order.extend(now);
+        left = later;
+    }
+    Ok(order)
+}
+
+/// What Elasticsearch calls an answer in errors.
+fn class_name(answer: &Answer) -> String {
+    match answer.kind {
+        "sterms" => "StringTerms".into(),
+        "lterms" => "LongTerms".into(),
+        "dterms" => "DoubleTerms".into(),
+        "sum" => "Sum".into(),
+        kind => {
+            let words = kind.split('_').map(|word| {
+                let (first, rest) = word.split_at(word.len().min(1));
+                first.to_uppercase() + rest
+            });
+            format!("Internal{}", words.collect::<String>())
+        }
+    }
+}
+
+fn no_number(what: &str, name: &str) -> ruskdb_common::Error {
+    refused(format!(
+        "buckets_path must reference either a number value or a single value numeric metric aggregation, got: \
+         [{what}] at aggregation [{name}]"
+    ))
+}
+
+/// The name of a bucket, by which paths and `keys` have it.
+fn key_text(bucket: &Bucket) -> String {
+    if let Some(name) = &bucket.name {
+        return name.clone();
+    }
+    if let Some(Value::String(text)) = bucket.json.get("key_as_string") {
+        return text.clone();
+    }
+    match &bucket.key {
+        Key::Double(number) => java_double(number.get()),
+        key => match key.to_json() {
+            Value::String(text) => text,
+            other => other.to_string(),
+        },
+    }
+}
+
+/// The number a path leads to from a bucket of `parent`. `None` if there is
+/// nothing there, which is not the same as what is no number.
+fn resolve(
+    bucket: &Bucket,
+    steps: &[(String, Option<String>)],
+    path: &Path,
+    parent: &str,
+) -> Result<Option<f64>> {
+    let property = path.property.as_deref();
+    let (mut count, mut subs, mut within) = (bucket.count, &bucket.subs, bucket);
+    if steps.is_empty() {
+        return match property {
+            Some("_count" | "doc_count") => Ok(Some(count as f64)),
+            Some("_key") => Ok(bucket.key.number()),
+            _ => Err(no_number("Bucket", parent)),
+        };
+    }
+    for (at, (name, key)) in steps.iter().enumerate() {
+        let last = at + 1 == steps.len();
+        match name.as_str() {
+            "_count" if last => return Ok(Some(count as f64)),
+            "_key" if last => return Ok(within.key.number()),
+            _ => {}
+        }
+        let Some(answer) = subs.get(name) else { return Ok(None) };
+        let next = match (&answer.body, key) {
+            (Body::Metric(numbers), _) if last => {
+                return match answer.numeric(property) {
+                    Some(number) => Ok(Some(number)),
+                    None if property.is_none() && numbers.len() > 1 => Err(refused(format!(
+                        "buckets_path must reference either a number value or a single value numeric metric \
+                         aggregation, but [{name}] contains multiple values. Please specify which to use."
+                    ))),
+                    None => Err(refused(format!(
+                        "path not supported for [{name}]: [{}].",
+                        property.unwrap_or_default()
+                    ))),
+                };
+            }
+            (Body::Single(_), _) if last && property.is_none() => {
+                return Err(no_number(&class_name(answer), name));
+            }
+            (Body::Single(_), _) if last => {
+                return match answer.numeric(property) {
+                    None => Err(refused(format!("path not supported for [{name}]: [{}].", path.text))),
+                    number => Ok(number),
+                };
+            }
+            (Body::Single(inner), _) => &**inner,
+            (Body::Buckets { list, .. }, Some(key)) => {
+                let Some(found) = list.iter().find(|bucket| key_text(bucket) == *key) else {
+                    return Ok(None);
+                };
+                if last {
+                    return match property {
+                        None | Some("_count") => Ok(Some(found.count as f64)),
+                        _ => Err(no_number("Bucket", name)),
+                    };
+                }
+                found
+            }
+            (Body::Buckets { list, .. }, None) => {
+                return match property {
+                    Some("_bucket_count") if last => Ok(Some(list.len() as f64)),
+                    None if last => Err(no_number(&class_name(answer), name)),
+                    _ => Err(no_number("Object[]", name)),
+                };
+            }
+            (Body::Hits(hits), _) if last => {
+                if hits.list.len() > 1 {
+                    return Err(refused(format!(
+                        "property paths for top_hits [{name}] require configuring it with size to 1"
+                    )));
+                }
+                let first = hits.list.first().map(|(found, _)| found);
+                return match (property, first) {
+                    (_, None) => Ok(None),
+                    (Some("_score"), Some(found)) => Ok(Some(found.score.map_or(f64::NAN, f64::from))),
+                    (Some("_sort"), Some(found)) if found.sort.len() == 1 => {
+                        Ok(found.sort[0].number().or(Some(f64::NAN)))
+                    }
+                    (property, _) => Err(refused(format!(
+                        "path not supported for [{name}]: [{}].",
+                        property.unwrap_or_default()
+                    ))),
+                };
+            }
+            _ => return Err(no_number(&class_name(answer), name)),
+        };
+        (count, subs, within) = (next.count, &next.subs, next);
+    }
+    Ok(None)
+}
+
+impl Kind {
+    /// The number for a bucket, with gaps treated as asked.
+    fn number(
+        &self,
+        bucket: &Bucket,
+        steps: &[(String, Option<String>)],
+        path: &Path,
+        parent: &str,
+    ) -> Result<Option<f64>> {
+        Ok(match resolve(bucket, steps, path, parent)? {
+            Some(number) if number.is_finite() => Some(number),
+            Some(_) if self.gaps == Gaps::Zeros => Some(0.0),
+            Some(_) => Some(f64::NAN),
+            None => None,
+        })
+    }
+}
+
+/// Runs the aggregations of a level that compute from the ones next to
+/// them, and adds their answers.
+pub(crate) fn run_beside(level: &Level, answers: &mut Answers) -> Result<()> {
+    for pipeline in ordered(level)? {
+        let Does::Beside(does) = &pipeline.what.does else { continue };
+        let path = &pipeline.what.paths[0];
+        let mut found = Vec::new();
+        gather(pipeline, answers, &path.steps, &mut found)?;
+        let answer = summarize(does, &pipeline.what.format, found);
+        answers.push(&pipeline.name, pipeline.meta.as_ref(), answer);
+    }
+    Ok(())
+}
+
+/// The numbers of all buckets a path leads through, with the buckets' names.
+fn gather(
+    pipeline: &Pipeline,
+    answers: &Answers,
+    steps: &[(String, Option<String>)],
+    found: &mut Vec<(String, f64)>,
+) -> Result<()> {
+    let Some(((name, key), rest)) = steps.split_first() else { return Ok(()) };
+    match answers.get(name).map(|answer| &answer.body) {
+        Some(Body::Single(bucket)) => gather(pipeline, &bucket.subs, rest, found),
+        Some(Body::Buckets { list, .. }) => {
+            for bucket in list {
+                let text = key_text(bucket);
+                if key.as_ref().is_some_and(|key| *key != text) {
+                    continue;
+                }
+                match pipeline.what.number(bucket, rest, &pipeline.what.paths[0], name)? {
+                    Some(number) if !number.is_nan() => found.push((text, number)),
+                    _ => {}
+                }
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn summarize(does: &Beside, format: &Format, found: Vec<(String, f64)>) -> Answer {
+    let numbers = || found.iter().map(|(_, number)| *number);
+    let extreme = |best: Option<f64>| {
+        let keys: Vec<&str> =
+            found.iter().filter(|(_, number)| Some(*number) == best).map(|(key, _)| key.as_str()).collect();
+        let mut answer = Answer::number("bucket_metric_value", best.unwrap_or(f64::NAN), format);
+        answer.json.insert("keys".into(), keys.into());
+        answer
+    };
+    match does {
+        Beside::Avg => {
+            let sum: f64 = numbers().sum();
+            Answer::number("simple_value", sum / found.len() as f64, format)
+        }
+        Beside::Sum => Answer::number("simple_value", numbers().fold(0.0, |sum, n| sum + n), format),
+        Beside::Min => extreme(numbers().reduce(f64::min)),
+        Beside::Max => extreme(numbers().reduce(f64::max)),
+        Beside::Stats | Beside::Extended(_) => {
+            let mut stats = Stats::default();
+            numbers().for_each(|number| stats.add(number));
+            match does {
+                Beside::Extended(sigma) => stats.answer("extended_stats_bucket", Some(*sigma), format),
+                _ => stats.answer("stats_bucket", None, format),
+            }
+        }
+        Beside::Percentiles { percents, keyed } => {
+            let mut sorted: Vec<f64> = numbers().collect();
+            sorted.sort_unstable_by(f64::total_cmp);
+            let at = |percent: f64| {
+                // The closest there is, halves upwards.
+                let place = (percent / 100.0 * (sorted.len() as f64 - 1.0) + 0.5).floor().max(0.0);
+                sorted.get(place as usize).copied().unwrap_or(f64::NAN)
+            };
+            let list: Vec<(f64, f64)> = percents.iter().map(|&percent| (percent, at(percent))).collect();
+            let json = Map::from_iter([("values".to_string(), by_number(&list, *keyed, format))]);
+            let named = list.iter().map(|(percent, number)| (java_double(*percent), *number));
+            Answer::metric("percentiles_bucket", json, named.collect())
+        }
+    }
+}
+
+/// Runs the aggregations of a level that change the buckets they are in.
+/// `name` is the name of the aggregation with the buckets.
+pub(crate) fn run_inside(level: &Level, name: &str, answer: &mut Answer) -> Result<()> {
+    for pipeline in ordered(level)? {
+        let Does::Inside(does) = &pipeline.what.does else { continue };
+        let class = class_name(answer);
+        let Body::Buckets { list, .. } = &mut answer.body else {
+            return Err(refused(format!(
+                "Expected a multi bucket aggregation but got [{class}] for aggregation [{}]",
+                pipeline.name
+            )));
+        };
+        change(pipeline, does, name, list)?;
+    }
+    Ok(())
+}
+
+fn change(pipeline: &Pipeline, does: &Inside, parent: &str, buckets: &mut Vec<Bucket>) -> Result<()> {
+    let what = &pipeline.what;
+    if let Inside::Sort { descending, from, size } = does {
+        return sort(what, parent, buckets, descending, *from, *size);
+    }
+    let path = &what.paths[0];
+    let steps = &path.steps[..];
+    if let Inside::Cardinality = does {
+        return add_sketches(pipeline, path, buckets);
+    }
+    let numbers =
+        buckets.iter().map(|bucket| what.number(bucket, steps, path, parent)).collect::<Result<Vec<_>>>()?;
+    let mut put = |at: usize, answer: Answer| {
+        buckets[at].subs.push(&pipeline.name, pipeline.meta.as_ref(), answer);
+    };
+    let simple = |number: f64| Answer::number("simple_value", number, &what.format);
+    match does {
+        Inside::Sort { .. } | Inside::Cardinality => {}
+        Inside::Derivative(unit) => {
+            let keys: Vec<Option<f64>> = buckets.iter().map(|bucket| bucket.key.number()).collect();
+            for at in 1..numbers.len() {
+                let (Some(before), Some(now)) = (numbers[at - 1], numbers[at]) else { continue };
+                let slope = now - before;
+                let mut answer = Answer::number("derivative", slope, &what.format);
+                if let (Some(unit), Some(from), Some(to)) = (unit, keys[at - 1], keys[at]) {
+                    // Units may be larger than the distance.
+                    let units = (to - from) / unit;
+                    if units > 0.0 {
+                        let slope = slope / units;
+                        answer.json.insert("normalized_value".into(), or_null(slope));
+                        if let Some(text) = what.format.number(slope).filter(|_| slope.is_finite()) {
+                            answer.json.insert("normalized_value_as_string".into(), text.into());
+                        }
+                        answer.add_number("normalized_value", slope);
+                    }
+                }
+                buckets[at].subs.push(&pipeline.name, pipeline.meta.as_ref(), answer);
+            }
+        }
+        Inside::Sum => {
+            let mut sum = 0.0;
+            for (at, number) in numbers.into_iter().enumerate() {
+                sum += number.filter(|number| number.is_finite()).unwrap_or(0.0);
+                put(at, simple(sum));
+            }
+        }
+        Inside::Difference(lag) => {
+            let mut window: VecDeque<f64> = VecDeque::new();
+            for (at, number) in numbers.into_iter().enumerate() {
+                let now = number.unwrap_or(f64::NAN);
+                window.push_back(now);
+                if window.len() > *lag {
+                    let before = window.pop_front().unwrap_or(f64::NAN);
+                    if !now.is_nan() && !before.is_nan() {
+                        put(at, simple(now - before));
+                    }
+                }
+            }
+        }
+        Inside::Moving { window, shift, formula } => {
+            let known: Vec<f64> = numbers.iter().flatten().copied().filter(|n| !n.is_nan()).collect();
+            let clamp = |place: i64| place.clamp(0, known.len() as i64) as usize;
+            let mut place = 0i64;
+            // Windows may overlap a lot.
+            let mut work = 0;
+            for (at, number) in numbers.iter().enumerate() {
+                if number.is_none_or(f64::is_nan) {
+                    continue;
+                }
+                let end = place.saturating_add(*shift);
+                let values = &known[clamp(end.saturating_sub(*window))..clamp(end)];
+                work += values.len();
+                if work > MAX_WORK {
+                    return Err(refused(format!(
+                        "[window] of [{}] is too large for this many buckets",
+                        pipeline.name
+                    )));
+                }
+                put(at, simple(formula.compute(values)?));
+                place += 1;
+            }
+        }
+        Inside::Normalize(method) => {
+            let known: Vec<f64> = numbers.iter().flatten().copied().filter(|n| !n.is_nan()).collect();
+            let normalize = method.over(&known);
+            for (at, number) in numbers.into_iter().enumerate() {
+                put(at, simple(normalize(number.unwrap_or(f64::NAN))));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Values the windows of a moving function may have in total.
+const MAX_WORK: usize = 100_000_000;
+
+impl Method {
+    fn over(self, values: &[f64]) -> impl Fn(f64) -> f64 {
+        let count = values.len() as f64;
+        let sum: f64 = values.iter().sum();
+        let mean = sum / count;
+        let least = values.iter().copied().fold(f64::INFINITY, f64::min);
+        let most = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let deviation = (values.iter().map(|value| (value - mean).powi(2)).sum::<f64>() / count).sqrt();
+        let powers: f64 = values.iter().map(|value| value.exp()).sum();
+        move |value| match self {
+            Method::ToOne => (value - least) / (most - least),
+            Method::ToHundred => 100.0 * (value - least) / (most - least),
+            Method::Share => value / sum,
+            Method::Mean => (value - mean) / (most - least),
+            Method::Deviations => (value - mean) / deviation,
+            Method::SoftMax => value.exp() / powers,
+        }
+    }
+}
+
+fn add_sketches(pipeline: &Pipeline, path: &Path, buckets: &mut [Bucket]) -> Result<()> {
+    let mut all: Option<(Sketch, u32)> = None;
+    for bucket in buckets {
+        let (mut subs, mut found) = (&bucket.subs, None);
+        for (at, (name, _)) in path.steps.iter().enumerate() {
+            let Some(answer) = subs.get(name) else { break };
+            match &answer.body {
+                Body::Single(inner) if at + 1 < path.steps.len() => subs = &inner.subs,
+                _ if answer.kind == "cardinality" => found = answer.kept.as_deref(),
+                _ => {
+                    let reason = format!(
+                        "buckets_path must reference a cardinality aggregation, got: [{}] at aggregation [{name}]",
+                        class_name(answer)
+                    );
+                    return Err(Problem::bad("invalid_path", reason).into());
+                }
+            }
+        }
+        if let Some((Partial::Sketch(sketch), precision)) = found {
+            all = Some(match all.take() {
+                None => (sketch.clone(), *precision),
+                Some((before, precision)) => (before.merge(sketch.clone(), precision), precision),
+            });
+        }
+        let count = all.as_ref().map_or(0, |(sketch, _)| sketch.count());
+        let mut json = Map::from_iter([("value".to_string(), count.into())]);
+        if let Some(text) = pipeline.what.format.number(count as f64) {
+            json.insert("value_as_string".into(), text.into());
+        }
+        let answer = Answer::metric("simple_long_value", json, vec![("value".into(), count as f64)]);
+        bucket.subs.push(&pipeline.name, pipeline.meta.as_ref(), answer);
+    }
+    Ok(())
+}
+
+fn sort(
+    what: &Kind,
+    parent: &str,
+    buckets: &mut Vec<Bucket>,
+    descending: &[bool],
+    from: usize,
+    size: Option<usize>,
+) -> Result<()> {
+    let mut with: Vec<(Bucket, Vec<Option<Key>>)> = Vec::with_capacity(buckets.len());
+    for bucket in buckets.drain(..) {
+        let mut keys = Vec::with_capacity(what.paths.len());
+        for path in &what.paths {
+            keys.push(match path.text.as_str() {
+                "_key" => Some(bucket.key.clone()),
+                _ => what
+                    .number(&bucket, &path.steps, path, parent)?
+                    .filter(|number| !number.is_nan())
+                    .map(|number| Key::Double(super::value::Real::new(number))),
+            });
+        }
+        // One that has nothing to sort by is left out.
+        if keys.is_empty() || keys.iter().any(Option::is_some) {
+            with.push((bucket, keys));
+        }
+    }
+    with.sort_by(|(_, a), (_, b)| {
+        for ((a, b), descending) in a.iter().zip(b).zip(descending) {
+            let ordering = match (a, b) {
+                (Some(a), Some(b)) if *descending => b.cmp(a),
+                (Some(a), Some(b)) => a.cmp(b),
+                // Those without come last.
+                (a, b) => b.is_some().cmp(&a.is_some()),
+            };
+            if ordering.is_ne() {
+                return ordering;
+            }
+        }
+        Ordering::Equal
+    });
+    let sorted = with.into_iter().map(|(bucket, _)| bucket);
+    buckets.extend(sorted.skip(from).take(size.unwrap_or(usize::MAX)));
+    Ok(())
+}

@@ -28,6 +28,7 @@ fn affixes(part: &str) -> Result<(String, String, String), String> {
     let mut quoted = false;
     let mut chars = part.chars().peekable();
     while let Some(c) = chars.next() {
+        let more = after.is_empty();
         let text = if digits.is_empty() { &mut before } else { &mut after };
         match c {
             '\'' if chars.peek() == Some(&'\'') => {
@@ -36,8 +37,8 @@ fn affixes(part: &str) -> Result<(String, String, String), String> {
             }
             '\'' => quoted = !quoted,
             c if quoted => text.push(c),
-            '#' | '0' | ',' | '.' if after.is_empty() => digits.push(c),
-            'E' if after.is_empty() && !digits.is_empty() && chars.peek() == Some(&'0') => digits.push(c),
+            '#' | '0' | ',' | '.' if more => digits.push(c),
+            'E' if more && !digits.is_empty() && chars.peek() == Some(&'0') => digits.push(c),
             '#' | '0' | ',' | '.' => {
                 return Err(format!("Malformed pattern \"{part}\""));
             }
@@ -77,7 +78,10 @@ impl Decimal {
         let plain = whole.replace(',', "");
         let must = plain.trim_start_matches('#');
         let least = fraction.trim_end_matches('#');
-        if must.contains('#') || least.contains(|c| c != '0') || fraction.contains(',') || whole.ends_with(',')
+        if must.contains('#')
+            || least.contains(|c| c != '0')
+            || fraction.contains(',')
+            || whole.ends_with(',')
         {
             return Err(bad());
         }

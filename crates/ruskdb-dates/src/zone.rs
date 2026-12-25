@@ -122,6 +122,11 @@ impl TimeZone {
         (1..=longest).rev().find_map(|n| Some((TimeZone(Kind::Region(region(&id[..n])?)), n)))
     }
 
+    /// Whether the offset is always the same.
+    pub(crate) fn is_fixed(&self) -> bool {
+        self.region().is_none_or(|region| region.starts.len() == 1)
+    }
+
     /// Seconds to add to UTC at `seconds` since the epoch.
     pub(crate) fn offset_at(&self, seconds: i64) -> i32 {
         match &self.0 {

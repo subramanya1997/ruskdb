@@ -25,12 +25,19 @@ impl Cardinality {
     pub fn parse(name: &str, options: &Options<'_>) -> Result<Self> {
         let threshold = options.whole("precision_threshold")?.unwrap_or(3000);
         if threshold < 0 {
-            let reason =
-                format!("[precisionThreshold] must be greater than or equal to 0. Found [{threshold}] in [{name}]");
+            let reason = format!(
+                "[precisionThreshold] must be greater than or equal to 0. Found [{threshold}] in [{name}]"
+            );
             return Err(options.failed("precision_threshold", refused(reason)));
         }
         // Says how, not what.
-        const HINTS: &[&str] = &["global_ordinals", "segment_ordinals", "direct", "save_memory_heuristic", "save_time_heuristic"];
+        const HINTS: &[&str] = &[
+            "global_ordinals",
+            "segment_ordinals",
+            "direct",
+            "save_memory_heuristic",
+            "save_time_heuristic",
+        ];
         if let Some(hint) = options.text("execution_hint")?
             && !HINTS.contains(&hint.to_lowercase().as_str())
         {
@@ -54,12 +61,14 @@ impl Aggregation for Cardinality {
     }
 
     fn finish(&self, part: Partial, _: &Agg, _: &Finishing<'_>) -> Result<Answer> {
-        let count = match part {
+        let count = match &part {
             Partial::Sketch(sketch) => sketch.count(),
             _ => 0,
         };
         let json = Map::from_iter([("value".to_string(), count.into())]);
-        Ok(Answer::metric("cardinality", json, vec![("value".into(), count as f64)]))
+        let mut answer = Answer::metric("cardinality", json, vec![("value".into(), count as f64)]);
+        answer.kept = Some(Box::new((part, self.precision)));
+        Ok(answer)
     }
 
     fn numbers(&self) -> Numbers {
@@ -122,16 +131,19 @@ impl Codes {
         let Seen::Bits(bits) = &self.seen else { return };
         let mut pairs = NumberSet::default();
         for (owner, bits) in bits.chunks(self.words.max(1)).enumerate() {
-            each_bit(bits, |code| drop(pairs.insert((owner as u32, code))));
+            each_bit(bits, |code| {
+                pairs.insert((owner as u32, code));
+            });
         }
         self.seen = Seen::Pairs(pairs);
     }
 
     fn counts(&mut self) -> &[u32] {
         self.counts.get_or_insert_with(|| match &self.seen {
-            Seen::Bits(bits) => {
-                bits.chunks(self.words.max(1)).map(|bits| bits.iter().map(|word| word.count_ones()).sum()).collect()
-            }
+            Seen::Bits(bits) => bits
+                .chunks(self.words.max(1))
+                .map(|bits| bits.iter().map(|word| word.count_ones()).sum())
+                .collect(),
             Seen::Pairs(pairs) => {
                 let mut counts = Vec::new();
                 for (owner, _) in pairs {

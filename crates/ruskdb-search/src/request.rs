@@ -169,6 +169,9 @@ pub struct SearchRequest {
     /// `None` sorts by relevance score, descending.
     pub sort: Option<SortSpec>,
     pub aggs: Option<Value>,
+    /// Whether the names of aggregations say of what type they are, as in
+    /// `avg#price`.
+    pub typed_keys: bool,
     pub include_source: bool,
     /// Which fields of `_source` to return; `None` returns it whole.
     pub source_filter: Option<SourceFilter>,
@@ -187,6 +190,7 @@ impl Default for SearchRequest {
             size: DEFAULT_SIZE,
             sort: None,
             aggs: None,
+            typed_keys: false,
             include_source: true,
             source_filter: None,
             track_total: TrackTotal::Exact,

@@ -7,6 +7,7 @@ use serde_json::{Map, Value};
 
 use super::block::check_buckets;
 use super::metric::top::Found;
+use super::partial::Partial;
 use super::source::Shape;
 use super::tree::Agg;
 use super::value::{Format, Key, number_json};
@@ -31,6 +32,9 @@ pub(crate) struct Answer {
     /// What it says besides its buckets.
     pub json: Map<String, Value>,
     pub body: Body,
+    /// What a sketch was made with, and the sketch, for those that go on
+    /// computing with it.
+    pub kept: Option<Box<(Partial, u32)>>,
 }
 
 #[derive(Debug, Clone)]
@@ -41,7 +45,10 @@ pub(crate) enum Body {
     Hits(Box<Hits>),
     /// One bucket.
     Single(Box<Bucket>),
-    Buckets { list: Vec<Bucket>, keyed: bool },
+    Buckets {
+        list: Vec<Bucket>,
+        keyed: bool,
+    },
 }
 
 #[derive(Debug, Clone, Default)]
@@ -140,16 +147,23 @@ impl Answer {
     }
 
     pub fn metric(kind: &'static str, json: Map<String, Value>, numbers: Vec<(String, f64)>) -> Self {
-        Self { kind, json, body: Body::Metric(numbers) }
+        Self { kind, json, body: Body::Metric(numbers), kept: None }
+    }
+
+    /// One more number others can refer to.
+    pub fn add_number(&mut self, name: &str, number: f64) {
+        if let Body::Metric(numbers) = &mut self.body {
+            numbers.push((name.to_string(), number));
+        }
     }
 
     pub fn single(kind: &'static str, count: u64, subs: Answers) -> Self {
         let bucket = Bucket::new(Key::Missing, count, subs);
-        Self { kind, json: Map::new(), body: Body::Single(Box::new(bucket)) }
+        Self { kind, json: Map::new(), body: Body::Single(Box::new(bucket)), kept: None }
     }
 
     pub fn buckets(kind: &'static str, list: Vec<Bucket>, keyed: bool) -> Self {
-        Self { kind, json: Map::new(), body: Body::Buckets { list, keyed } }
+        Self { kind, json: Map::new(), body: Body::Buckets { list, keyed }, kept: None }
     }
 
     fn render(self, typed: bool) -> Value {

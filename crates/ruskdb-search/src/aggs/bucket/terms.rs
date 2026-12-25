@@ -3,8 +3,9 @@
 use ruskdb_common::{Problem, Result};
 use tantivy::DocId;
 
-use super::counter::{Counted, Counter};
+use super::counter::Counter;
 use super::include::Filter;
+use super::tally::Counted;
 use crate::aggs::answer::{Answer, Bucket, Finishing, object};
 use crate::aggs::block::{Block, Collector, NOWHERE, Subs};
 use crate::aggs::options::{Options, refused};
@@ -43,27 +44,21 @@ impl Sizes {
                 _ => options.count(name, key, 1),
             }
         };
-        let any = |key: &'static str, shown: &str| -> Result<Option<u64>> {
-            match options.whole(key)? {
-                None => Ok(None),
-                Some(n) => u64::try_from(n).map(Some).map_err(|_| {
-                    options.failed(
-                        key,
-                        refused(format!(
-                            "[{shown}] must be greater than or equal to 0. Found [{n}] in [{name}]"
-                        )),
-                    )
-                }),
-            }
-        };
         let size = positive("size", "size")?.unwrap_or(10);
         let shard_size = positive("shard_size", "shardSize")?.unwrap_or(size.saturating_mul(3) / 2 + 10);
         Ok(Self {
             size,
             shard_size: shard_size.max(size),
-            least: any("min_doc_count", "minDocCount")?.unwrap_or(least),
-            shard_least: any("shard_min_doc_count", "shardMinDocCount")?.unwrap_or(0),
+            least: Self::least(name, options, "min_doc_count", "minDocCount")?.unwrap_or(least),
+            shard_least: Self::least(name, options, "shard_min_doc_count", "shardMinDocCount")?.unwrap_or(0),
         })
+    }
+
+    /// A number of documents, which is called `shown` in errors.
+    pub fn least(name: &str, options: &Options<'_>, key: &'static str, shown: &str) -> Result<Option<u64>> {
+        let Some(n) = options.whole(key)? else { return Ok(None) };
+        let reason = || format!("[{shown}] must be greater than or equal to 0. Found [{n}] in [{name}]");
+        u64::try_from(n).map(Some).map_err(|_| options.failed(key, refused(reason())))
     }
 
     /// Buckets a segment tells of. More than a shard of Elasticsearch would,
@@ -212,12 +207,26 @@ pub(crate) fn error_json(error: u64) -> serde_json::Value {
 }
 
 impl Aggregation for Terms {
+    fn has_buckets(&self) -> bool {
+        true
+    }
+
+    fn needs_all_splits(&self) -> bool {
+        self.sizes.floor() == 0
+    }
+
     fn bind(&self, binding: &Binding<'_>, agg: &Agg) -> Result<Box<dyn Bound>> {
         let order = Order::resolve(&self.order, &agg.subs)?;
         let values = self.source.bind(binding, Accepts::Anything, "terms")?;
         self.filter.check(&agg.name, values.held, &values.format)?;
         let cut = self.sizes.cut(&order);
-        Ok(Box::new(BoundTerms { values, order, cut, filter: self.filter.clone(), zeros: self.sizes.floor() == 0 }))
+        Ok(Box::new(BoundTerms {
+            values,
+            order,
+            cut,
+            filter: self.filter.clone(),
+            zeros: self.sizes.floor() == 0,
+        }))
     }
 
     fn merge(&self, mut parts: Vec<Partial>, subs: &Level) -> Result<Partial> {
@@ -295,9 +304,8 @@ pub(crate) fn cut_down(
         by_target.push(subs.peek(&numbers, &target.steps, target.property.as_deref())?);
     }
     let first_out = if by_target.is_empty() {
-        let compare = |a: &Counted, b: &Counted| {
-            order.compare((a.count, &[]), (b.count, &[]), || a.raw.cmp(&b.raw))
-        };
+        let compare =
+            |a: &Counted, b: &Counted| order.compare((a.count, &[]), (b.count, &[]), || a.code.cmp(&b.code));
         *buckets.select_nth_unstable_by(cut, compare).1
     } else {
         let mut with: Vec<(Counted, Vec<f64>)> = buckets
@@ -306,7 +314,7 @@ pub(crate) fn cut_down(
             .map(|(at, bucket)| (*bucket, by_target.iter().map(|numbers| numbers[at]).collect()))
             .collect();
         with.select_nth_unstable_by(cut, |(a, na), (b, nb)| {
-            order.compare((a.count, na), (b.count, nb), || a.raw.cmp(&b.raw))
+            order.compare((a.count, na), (b.count, nb), || a.code.cmp(&b.code))
         });
         *buckets = with.into_iter().map(|(bucket, _)| bucket).collect();
         buckets[cut]
@@ -327,14 +335,14 @@ impl Collector for TermsCollector {
     }
 
     fn finish(&mut self, owners: &[u32]) -> Result<Vec<Partial>> {
-        let mut wanted = self.counter.counted(owners);
+        let mut wanted = self.counter.tally.counted(owners);
         if let Some(docs) = self.zeros {
             let all = self.counter.everything(docs);
             let backwards = matches!(self.order.0.first(), Some((order::By::Key, true)));
             for buckets in &mut wanted {
-                buckets.sort_unstable_by_key(|bucket| bucket.raw);
-                let has = |raw: &u64| buckets.binary_search_by_key(raw, |bucket| bucket.raw).is_ok();
-                let none = |raw: u64| Counted { raw, number: NOWHERE, count: 0 };
+                buckets.sort_unstable_by_key(|bucket| bucket.code);
+                let has = |code: &u64| buckets.binary_search_by_key(code, |bucket| bucket.code).is_ok();
+                let none = |code: u64| Counted { code, number: NOWHERE, count: 0 };
                 // No more than could be kept.
                 let more: Vec<Counted> = match backwards {
                     true => all.iter().rev().copied().filter(|r| !has(r)).take(self.cut).map(none).collect(),
@@ -345,7 +353,7 @@ impl Collector for TermsCollector {
         }
         let mut cuts = Vec::with_capacity(owners.len());
         for buckets in &mut wanted {
-            cuts.push(cut_down(buckets, self.cut, &self.order, &mut self.counter.subs)?);
+            cuts.push(cut_down(buckets, self.cut, &self.order, &mut self.counter.tally.subs)?);
         }
         let groups = self.counter.groups(wanted)?;
         let part = |(buckets, (other, error)): (Vec<(Key, Group)>, (u64, u64))| match buckets.is_empty() {

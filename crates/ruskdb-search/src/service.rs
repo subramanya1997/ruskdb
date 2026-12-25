@@ -17,12 +17,11 @@ use ruskdb_split::{
 use ruskdb_storage::Storage;
 use serde_json::Value;
 use serde_json::value::RawValue;
-use tantivy::aggregation::agg_req::Aggregations;
-use tantivy::aggregation::intermediate_agg_result::IntermediateAggregationResults;
 use tantivy::schema::{Schema, Value as _};
 use tantivy::{DocAddress, Executor, Index, ReloadPolicy, Searcher, TantivyDocument};
 use tokio::sync::OnceCell;
 
+use crate::aggs;
 use crate::highlight::Highlighter;
 use crate::leaf::{self, CountPlan, LeafRequest, LeafResponse, Ranking, SortValue, SplitStats};
 use crate::query::QueryBuilder;
@@ -119,7 +118,7 @@ struct Inner {
     /// How often this node was told that the names changed.
     name_changes: AtomicU64,
     /// Aggregations over all of a split, by (view, aggregations).
-    whole_aggs: moka::sync::Cache<(String, String), Arc<IntermediateAggregationResults>>,
+    whole_aggs: moka::sync::Cache<(String, String), Arc<Vec<aggs::Partial>>>,
     /// Turns at the cores, see `SearchConfig::max_concurrent_searches`.
     cores: tokio::sync::Semaphore,
     /// Turns at building queries that take a while to build.
@@ -560,8 +559,10 @@ impl SearchService {
         let started = Instant::now();
         let names = self.resolve(index).await?;
         let single = names.len() == 1;
+        let aggs = request.aggs.as_ref().map(aggs::Request::parse).transpose()?.map(Arc::new);
+        let aggs = aggs.as_ref();
         let outcomes = futures::future::try_join_all(names.iter().map(|name| async move {
-            match self.gather(name, request, single, started).await {
+            match self.gather(name, request, aggs, single, started).await {
                 // A pattern matches what there is. An index deleted since the
                 // names were listed is not missing, only gone.
                 Err(Error::NotFound(_))
@@ -581,7 +582,7 @@ impl SearchService {
                 Outcome::Gathered(found) => gathered.push(*found),
             }
         }
-        self.finish(gathered, request, started).await
+        self.finish(gathered, request, aggs, started).await
     }
 
     /// Searches the splits of one index and returns its candidates for the
@@ -591,6 +592,7 @@ impl SearchService {
         &self,
         index: &str,
         request: &SearchRequest,
+        aggs: Option<&Arc<aggs::Request>>,
         shortcuts: bool,
         started: Instant,
     ) -> Result<Outcome> {
@@ -619,11 +621,12 @@ impl SearchService {
                 Ranking::Field { name: sort.field.clone(), field_type, descending: sort.descending }
             }
         };
-        let aggs: Option<Aggregations> = match &request.aggs {
-            Some(aggs) => Some(
-                serde_json::from_value(aggs.clone())
-                    .map_err(|e| Error::InvalidRequest(format!("invalid aggregations: {e}")))?,
-            ),
+        let aggs = match aggs {
+            Some(aggs) => {
+                let (config, builder) = (&ctx.config, &ctx.builder);
+                let binding = aggs::Binding { index, config, builder, now: now_nanos() };
+                Some(Arc::new(aggs.bind(&binding, shortcuts)?))
+            }
             None => None,
         };
 
@@ -638,7 +641,7 @@ impl SearchService {
                 aggs,
                 candidates: Vec::new(),
                 searchers: HashMap::new(),
-                merged_aggs: None,
+                parts: Vec::new(),
                 total: manifest.num_docs(),
                 capped: false,
                 stats,
@@ -665,9 +668,14 @@ impl SearchService {
             }
             _ => (None, None),
         };
+        let needs_all = aggs.as_ref().is_some_and(|aggs| aggs.request.needs_all_splits);
         // Owned, so the fan-out futures below borrow nothing from this frame.
-        let mut splits: Vec<SplitMeta> =
-            manifest.splits.iter().filter(|split| overlaps(split.time_range, bounds)).cloned().collect();
+        let mut splits: Vec<SplitMeta> = manifest
+            .splits
+            .iter()
+            .filter(|split| needs_all || overlaps(split.time_range, bounds))
+            .cloned()
+            .collect();
 
         let top_k = request.from + request.size;
         let count = match &request.query {
@@ -683,7 +691,7 @@ impl SearchService {
             top_k,
             ranking: ranking.clone(),
             aggs: aggs.clone(),
-            tokenizers: ctx.builder.tokenizers().clone(),
+            only_split: splits.len() == 1,
             count,
             counted: Default::default(),
             count_limit: match request.track_total {
@@ -694,8 +702,10 @@ impl SearchService {
         let opened = Arc::new(AtomicUsize::new(0));
         // Aggregations over every document of a split depend on nothing
         // but the split and what is deleted from it: computed once, kept.
-        let whole_aggs: Option<String> = match (&request.aggs, match_all && top_k == 0) {
-            (Some(aggs), true) => Some(aggs.to_string()),
+        let whole_aggs: Option<String> = match (&request.aggs, &aggs) {
+            (Some(json), Some(aggs)) if match_all && top_k == 0 && !aggs.request.is_fleeting => {
+                Some(format!("{json}{}{}", aggs.reading(), shortcuts && splits.len() == 1))
+            }
             _ => None,
         };
         let run = |i: usize, split: SplitMeta| {
@@ -826,7 +836,7 @@ impl SearchService {
 
         // Merge: totals add, aggregations merge, hits are re-ranked globally.
         let mut total = 0u64;
-        let mut merged_aggs: Option<IntermediateAggregationResults> = None;
+        let mut parts: Vec<Vec<aggs::Partial>> = Vec::new();
         let mut candidates: Vec<(SortValue, usize, DocAddress)> = Vec::new();
         let mut searchers: HashMap<usize, OpenSplit> = HashMap::new();
         let mut capped = false;
@@ -836,15 +846,17 @@ impl SearchService {
         for (i, searcher, leaf) in leaves {
             total += leaf.total;
             capped |= leaf.total_capped;
-            if let Some(leaf_aggs) = leaf.aggs {
-                match &mut merged_aggs {
-                    None => merged_aggs = Some(leaf_aggs),
-                    Some(all) => all.merge_fruits(leaf_aggs).map_err(|e| Error::Index(e.to_string()))?,
-                }
+            if let (Some(aggs), Some(mut found)) = (&aggs, leaf.aggs) {
+                aggs.request.stamp(&mut found, |found| found.split = i as u32);
+                parts.push(found);
             }
             candidates.extend(leaf.hits.into_iter().map(|(value, doc)| (value, i, doc)));
             searchers.insert(i, searcher);
         }
+        let parts = match &aggs {
+            Some(aggs) => aggs.request.merge(parts)?,
+            None => Vec::new(),
+        };
         Ok(Outcome::Gathered(Box::new(Gathered {
             index: index.to_string(),
             ctx,
@@ -852,7 +864,7 @@ impl SearchService {
             aggs,
             candidates,
             searchers,
-            merged_aggs,
+            parts,
             total,
             capped,
             stats,
@@ -865,6 +877,7 @@ impl SearchService {
         &self,
         mut gathered: Vec<Gathered>,
         request: &SearchRequest,
+        aggs: Option<&Arc<aggs::Request>>,
         started: Instant,
     ) -> Result<SearchResponse> {
         let Some(first) = gathered.first() else {
@@ -875,12 +888,11 @@ impl SearchService {
                 total_is_lower_bound: false,
                 max_score: None,
                 hits: Vec::new(),
-                aggregations: request.aggs.as_ref().map(|_| serde_json::json!({})),
+                aggregations: aggs.map(|_| serde_json::json!({})),
                 stats: SearchStats::default(),
             });
         };
         let ranking = first.ranking.clone();
-        let aggs = first.aggs.clone();
         if let Some(other) = gathered.iter().find(|g| g.ranking != ranking) {
             return Err(Error::InvalidRequest(format!(
                 "sort field has different types in [{}] and [{}]",
@@ -890,7 +902,7 @@ impl SearchService {
         let descending = ranking.descending();
         let mut stats = SearchStats::default();
         let (mut total, mut capped) = (0u64, false);
-        let mut merged_aggs: Option<IntermediateAggregationResults> = None;
+        let mut parts: Vec<Vec<aggs::Partial>> = Vec::new();
         // (value, which index, which of its splits, document).
         let mut candidates: Vec<(SortValue, usize, usize, DocAddress)> = Vec::new();
         for (at, found) in gathered.iter_mut().enumerate() {
@@ -900,13 +912,10 @@ impl SearchService {
             stats.splits_pruned += found.stats.splits_pruned;
             stats.splits_searched += found.stats.splits_searched;
             stats.splits_opened += found.stats.splits_opened;
-            if let Some(index_aggs) = found.merged_aggs.take() {
-                match &mut merged_aggs {
-                    None => merged_aggs = Some(index_aggs),
-                    Some(all) => {
-                        all.merge_fruits(index_aggs).map_err(|e| Error::InvalidRequest(e.to_string()))?
-                    }
-                }
+            if let Some(aggs) = aggs {
+                let mut own = std::mem::take(&mut found.parts);
+                aggs.stamp(&mut own, |found| found.index = at as u32);
+                parts.push(own);
             }
             candidates.extend(found.candidates.drain(..).map(|(value, split, doc)| (value, at, split, doc)));
         }
@@ -945,16 +954,14 @@ impl SearchService {
         }
         let hits: Vec<Hit> = hits.into_iter().flatten().collect();
 
-        let aggregations = match (merged_aggs, aggs) {
-            (Some(merged), Some(aggs)) => {
-                let result = merged
-                    .into_final_result(aggs, leaf::agg_limits())
-                    .map_err(|e| Error::InvalidRequest(e.to_string()))?;
-                Some(serde_json::to_value(result).map_err(Error::internal)?)
+        let aggregations = match aggs {
+            Some(aggs) => {
+                let bound: Vec<&aggs::Bound> = gathered.iter().filter_map(|g| g.aggs.as_deref()).collect();
+                let mut answers = aggs.finish(aggs.merge(parts)?, &bound)?;
+                self.fetch_for(aggs, &mut answers, &gathered, request).await?;
+                Some(answers.render(request.typed_keys))
             }
-            // No split was searched: an aggregation over nothing.
-            (None, Some(_)) => Some(serde_json::json!({})),
-            _ => None,
+            None => None,
         };
 
         // Counting stopped once the splits together had counted the limit.
@@ -971,6 +978,64 @@ impl SearchService {
             aggregations,
             stats,
         })
+    }
+
+    /// Loads the documents that are part of aggregations.
+    async fn fetch_for(
+        &self,
+        aggs: &aggs::Request,
+        answers: &mut aggs::Answers,
+        gathered: &[Gathered],
+        request: &SearchRequest,
+    ) -> Result<()> {
+        // By aggregation and index, as those share how documents are shown.
+        let mut shares: BTreeMap<(usize, u32), Vec<aggs::Found>> = BTreeMap::new();
+        let mut count = 0;
+        answers.each_hits(&mut |hits| {
+            for (found, _) in &hits.list {
+                count += 1;
+                shares.entry((hits.number, found.index)).or_default().push(found.clone());
+            }
+        });
+        if count > MAX_AGGREGATED_HITS {
+            return Err(Error::InvalidRequest(format!(
+                "the aggregations would return [{count}] documents, which is more than [{MAX_AGGREGATED_HITS}]"
+            )));
+        }
+        let mut loaded: HashMap<(usize, u32, u32, u32, u32), Value> = HashMap::new();
+        for ((number, index), share) in shares {
+            let (Some(from), Some(shown)) = (gathered.get(index as usize), aggs.fetch(number)) else {
+                continue;
+            };
+            let highlighter = shown
+                .highlight
+                .as_ref()
+                .map(|spec| Arc::new(Highlighter::new(&from.ctx.builder, spec, request.query.as_ref())));
+            let returning = Returning {
+                source: shown.source.clone().map(Arc::new),
+                include_source: shown.include_source,
+                about: false,
+            };
+            let page = share.iter().map(|found| {
+                let score = SortValue::Score(found.score.unwrap_or_default());
+                (score, found.split as usize, DocAddress::new(found.segment, found.doc))
+            });
+            let hits = self
+                .fetch(&from.ctx, &from.searchers, page.collect(), returning, &Ranking::Score, highlighter)
+                .await?;
+            for (found, hit) in share.into_iter().zip(hits) {
+                let place = (number, index, found.split, found.segment, found.doc);
+                loaded.insert(place, aggs::hit_json(&found, &from.index, hit));
+            }
+        }
+        answers.each_hits(&mut |hits| {
+            for (found, json) in &mut hits.list {
+                let place = (hits.number, found.index, found.split, found.segment, found.doc);
+                // The same document may be in several buckets.
+                *json = loaded.get(&place).cloned();
+            }
+        });
+        Ok(())
     }
 
     /// Loads `_id` and `_source` for the final page only.
@@ -1178,16 +1243,26 @@ const INDEX_NAMES_TTL: Duration = Duration::from_secs(5);
 /// Times the reader of a split is opened again because the mapping has grown.
 const MAX_REOPENINGS: usize = 8;
 
+/// Documents the aggregations of one search may return.
+const MAX_AGGREGATED_HITS: usize = 100_000;
+
+/// What `now` stands for in a request.
+fn now_nanos() -> i128 {
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    since.map_or(0, |since| since.as_nanos() as i128)
+}
+
 /// What one index contributes to a search before hits are fetched.
 struct Gathered {
     index: String,
     ctx: Arc<QueryContext>,
     ranking: Ranking,
-    aggs: Option<Aggregations>,
+    aggs: Option<Arc<aggs::Bound>>,
     /// (value, which split, document) of its best candidates.
     candidates: Vec<(SortValue, usize, DocAddress)>,
     searchers: HashMap<usize, OpenSplit>,
-    merged_aggs: Option<IntermediateAggregationResults>,
+    /// What its splits contribute to the aggregations.
+    parts: Vec<aggs::Partial>,
     total: u64,
     capped: bool,
     stats: SearchStats,
@@ -1558,7 +1633,7 @@ fn sortable(mapper: &DocMapper, index: &str, name: &str) -> Result<ruskdb_common
 }
 
 /// The error for a field whose values cannot be read document by document.
-fn no_column(mapper: &DocMapper, index: &str, name: &str) -> Error {
+pub(crate) fn no_column(mapper: &DocMapper, index: &str, name: &str) -> Error {
     let kind = mapper.mapped(name).map_or("keyword", |field| field.kind.name());
     let reason = match mapper.field(name) {
         Some((_, ruskdb_common::FieldType::Text)) => format!(

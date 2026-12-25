@@ -17,7 +17,7 @@ use crate::aggs::source::{Accepts, Binding, Source, Values};
 use crate::aggs::tree::{Agg, Aggregation, Bound, Level, Numbers, Segment};
 use crate::aggs::value::{Format, Held, Key};
 use crate::highlight::HighlightSpec;
-use crate::request::SourceFilter;
+use crate::request::{Hit, SourceFilter};
 
 /// The most documents of a bucket, as `index.max_inner_result_window` has it.
 const MAX_HITS: usize = 100;
@@ -89,7 +89,8 @@ fn parse_sorts(options: &Options<'_>) -> Result<Vec<Sort>> {
         let (name, order, missing) = match value {
             Value::String(name) => (name.as_str(), None, None),
             Value::Object(sort) if sort.len() == 1 => {
-                let (name, how) = sort.iter().next().map(|(name, how)| (name.as_str(), how)).unwrap_or(("", value));
+                let (name, how) =
+                    sort.iter().next().map(|(name, how)| (name.as_str(), how)).unwrap_or(("", value));
                 match how {
                     Value::String(order) => (name, Some(order.clone()), None),
                     Value::Object(how) => {
@@ -100,7 +101,12 @@ fn parse_sorts(options: &Options<'_>) -> Result<Vec<Sort>> {
                         how.done().map_err(|_| not_yet(format!("an option of the sort on [{name}]")))?;
                         (name, order, missing)
                     }
-                    other => return Err(unparsable(format!("Unexpected {} in the sort on [{name}]", token(other)))),
+                    other => {
+                        return Err(unparsable(format!(
+                            "Unexpected {} in the sort on [{name}]",
+                            token(other)
+                        )));
+                    }
                 }
             }
             other => return Err(unparsable(format!("malformed sort format, found {}", token(other)))),
@@ -160,9 +166,8 @@ impl TopHits {
         let positive = |key: &'static str, default: usize| -> Result<usize> {
             match options.whole(key)? {
                 None => Ok(default),
-                Some(n) => usize::try_from(n).map_err(|_| {
-                    refused(format!("[{key}] must be greater than or equal to 0. Found [{n}]"))
-                }),
+                Some(n) => usize::try_from(n)
+                    .map_err(|_| refused(format!("[{key}] must be greater than or equal to 0. Found [{n}]"))),
             }
         };
         Ok(Self {
@@ -253,7 +258,7 @@ impl Aggregation for TopHits {
             max_score: top.max_score,
             list: top.found.into_iter().skip(self.from).take(self.size).map(|found| (found, None)).collect(),
         };
-        Ok(Answer { kind: "top_hits", json: Map::new(), body: Body::Hits(Box::new(hits)) })
+        Ok(Answer { kind: "top_hits", json: Map::new(), body: Body::Hits(Box::new(hits)), kept: None })
     }
 
     fn fetch(&self) -> Option<&Fetch> {
@@ -285,9 +290,10 @@ impl TopMetrics {
             return Err(refused(format!("[top_metrics] takes from one to [{MAX_SORTS}] metrics")));
         }
         let size = options.whole("size")?.unwrap_or(1);
-        let size = usize::try_from(size).ok().filter(|size| *size > 0).ok_or_else(|| {
-            refused(format!("[size] must be more than [0] but was [{size}]"))
-        })?;
+        let size = usize::try_from(size)
+            .ok()
+            .filter(|size| *size > 0)
+            .ok_or_else(|| refused(format!("[size] must be more than [0] but was [{size}]")))?;
         Ok(Self { sorts, metrics, size })
     }
 }
@@ -319,7 +325,7 @@ impl Aggregation for TopMetrics {
         let numbers = names().enumerate().map(|(at, name)| first(name, at)).collect();
         let shown = |found: &Found| {
             let metrics = names().zip(&found.metrics).map(|(name, key)| (name, key.to_json()));
-            let sort: Value = found.sort.iter().map(sort_json).collect();
+            let sort: Value = found.sort.iter().map(Key::to_json).collect();
             Value::Object(object([("sort", sort), ("metrics", Value::Object(metrics.collect()))]))
         };
         let json = object([("top", top.found.iter().map(shown).collect())]);
@@ -331,9 +337,22 @@ impl Aggregation for TopMetrics {
     }
 }
 
-/// A sort value the way hits show it.
-pub(crate) fn sort_json(key: &Key) -> Value {
-    key.to_json()
+/// A document in an answer, once it is loaded.
+pub(crate) fn hit_json(found: &Found, index: &str, hit: Hit) -> Value {
+    let mut out = Map::new();
+    out.insert("_index".into(), index.into());
+    out.insert("_id".into(), hit.id.into());
+    out.insert("_score".into(), found.score.into());
+    if let Some(source) = &hit.source {
+        out.insert("_source".into(), serde_json::to_value(source).unwrap_or_default());
+    }
+    if !found.sort.is_empty() {
+        out.insert("sort".into(), found.sort.iter().map(Key::to_json).collect());
+    }
+    if let Some(highlight) = hit.highlight {
+        out.insert("highlight".into(), highlight);
+    }
+    Value::Object(out)
 }
 
 struct BoundTop {
@@ -388,7 +407,8 @@ impl Bound for BoundTop {
             let column = values.as_ref().map(|values| values.open(segment.reader)).transpose()?;
             Ok(SortColumn { sort: sort.clone(), column, ranks: Vec::new() })
         });
-        let metrics = self.metrics.iter().map(|values| Ok((values.open(segment.reader)?, values.format.clone())));
+        let metrics =
+            self.metrics.iter().map(|values| Ok((values.open(segment.reader)?, values.format.clone())));
         Ok(Box::new(TopCollector {
             sorts: sorts.collect::<Result<_>>()?,
             metrics: metrics.collect::<Result<_>>()?,
@@ -560,7 +580,10 @@ impl Collector for TopCollector {
         for (at, sort) in self.sorts.iter().enumerate() {
             let ranks: Vec<Rank> = entries.iter().map(|entry| entry.ranks[at]).collect();
             let keys = sort.keys(&ranks)?;
-            out.iter_mut().flat_map(|top| &mut top.found).zip(keys).for_each(|(found, key)| found.sort.push(key));
+            out.iter_mut()
+                .flat_map(|top| &mut top.found)
+                .zip(keys)
+                .for_each(|(found, key)| found.sort.push(key));
         }
         for (column, format) in &self.metrics {
             let mut raws = Vec::with_capacity(entries.len());
@@ -580,24 +603,27 @@ impl Collector for TopCollector {
             let found = out.iter_mut().flat_map(|top| &mut top.found);
             found.zip(keys).for_each(|(found, key)| found.metrics.push(key));
         }
-        Ok(out.into_iter().map(|top| if top.total == 0 { Partial::Nothing } else { Partial::Top(Box::new(top)) }).collect())
+        Ok(out
+            .into_iter()
+            .map(|top| if top.total == 0 { Partial::Nothing } else { Partial::Top(Box::new(top)) })
+            .collect())
     }
 }
 
 impl Partial {
-    /// Says of every document in here which index and split it is from.
-    pub fn stamp(&mut self, index: u32, split: u32) {
+    /// Calls `with` for every document in here.
+    pub fn each_found(&mut self, with: &mut dyn FnMut(&mut Found)) {
         match self {
             Partial::Top(top) => {
-                top.found.iter_mut().for_each(|found| (found.index, found.split) = (index, split));
+                top.found.iter_mut().for_each(with);
             }
-            Partial::Group(group) => group.subs.iter_mut().for_each(|part| part.stamp(index, split)),
+            Partial::Group(group) => group.subs.iter_mut().for_each(|part| part.each_found(with)),
             Partial::Groups(groups) => {
-                groups.iter_mut().flat_map(|group| &mut group.subs).for_each(|part| part.stamp(index, split));
+                groups.iter_mut().flat_map(|group| &mut group.subs).for_each(|part| part.each_found(with));
             }
             Partial::Keyed(keyed) => {
                 let subs = keyed.buckets.iter_mut().flat_map(|(_, group)| &mut group.subs);
-                subs.for_each(|part| part.stamp(index, split));
+                subs.for_each(|part| part.each_found(with));
             }
             _ => {}
         }

@@ -81,7 +81,8 @@ impl Histogram {
                 }
                 // The greatest number that is told apart from the next step:
                 // one unit less, which is a step at the least number.
-                let unit = self.steps.first().map_or(0.0, |(first, _)| self.start(first + 1) - self.start(*first));
+                let unit =
+                    self.steps.first().map_or(0.0, |(first, _)| self.start(first + 1) - self.start(*first));
                 return self.start(step + 1) - unit;
             }
         }

@@ -1,0 +1,193 @@
+//! Runs aggregations over the documents of a split.
+
+use std::sync::Arc;
+
+use ruskdb_common::Result;
+use ruskdb_split::read_error;
+use tantivy::query::{AllQuery, EnableScoring, Query, Weight};
+use tantivy::{DocId, SegmentReader};
+
+use super::block::{BLOCK, Block, Budget, Owners, Subs};
+use super::partial::Partial;
+use super::source::Shape;
+use super::tree::{BoundAgg, Segment, any_needs_scores, collectors};
+use crate::aggs::Request;
+use crate::leaf::{SplitStats, for_all};
+
+/// The aggregations of a request on one index.
+pub(crate) struct Bound {
+    pub request: Arc<Request>,
+    pub aggs: Vec<BoundAgg>,
+    /// By number of the aggregation.
+    pub shapes: Vec<Shape>,
+    /// Whether no other index takes part.
+    pub only_index: bool,
+}
+
+/// What a split has to say.
+pub(crate) struct Collected {
+    /// Documents the query matches.
+    pub count: u64,
+    pub parts: Vec<Partial>,
+}
+
+impl Bound {
+    /// `only_split` if no other split takes part in the request.
+    pub fn run(
+        &self,
+        split: &SplitStats,
+        query: &dyn Query,
+        pool: &rayon::ThreadPool,
+        only_split: bool,
+    ) -> Result<Collected> {
+        let searcher = split.searcher();
+        let segments: Vec<(u32, &SegmentReader)> = (0..).zip(searcher.segment_readers()).collect();
+        let scored = any_needs_scores(&self.aggs);
+        let everything = !scored && query.downcast_ref::<AllQuery>().is_some();
+        let weight = match (everything, scored) {
+            (true, _) => None,
+            (_, true) => {
+                let scoring = EnableScoring::enabled_from_statistics_provider(split, searcher);
+                Some(query.weight(scoring).map_err(crate::leaf::err)?)
+            }
+            (_, false) => Some(
+                query.weight(EnableScoring::disabled_from_searcher(searcher)).map_err(crate::leaf::err)?,
+            ),
+        };
+        let alone = only_split && self.only_index && segments.len() == 1 && !self.request.wants_sketches;
+        let budget = Budget::new();
+        let per_segment = for_all(pool, &segments, |(ordinal, reader)| {
+            let segment = Segment { reader, split, ordinal: *ordinal, alone, budget: &budget };
+            self.segment(&segment, weight.as_deref(), scored)
+        })?;
+        let count = per_segment.iter().map(|(count, _)| count).sum();
+        let sets = per_segment.into_iter().map(|(_, parts)| parts).collect();
+        Ok(Collected { count, parts: self.request.level.merge(sets)? })
+    }
+
+    fn segment(
+        &self,
+        segment: &Segment<'_>,
+        weight: Option<&dyn Weight>,
+        scored: bool,
+    ) -> Result<(u64, Vec<Partial>)> {
+        let mut pass = Pass { aggs: &self.aggs, global: false, segment, subs: None, count: 0 };
+        match weight {
+            None => pass.everything()?,
+            Some(weight) => pass.matches(weight, scored)?,
+        }
+        let count = pass.count;
+        let own = pass.finish(self.request.needs_all_splits)?;
+        if !self.aggs.iter().any(|agg| agg.global) {
+            return Ok((count, own));
+        }
+        let mut pass = Pass { aggs: &self.aggs, global: true, segment, subs: None, count: 0 };
+        pass.everything()?;
+        let global = pass.finish(true)?;
+        let (mut own, mut global) = (own.into_iter(), global.into_iter());
+        let next = |agg: &BoundAgg| {
+            let part = if agg.global { global.next() } else { own.next() };
+            part.unwrap_or(Partial::Nothing)
+        };
+        Ok((count, self.aggs.iter().map(next).collect()))
+    }
+}
+
+/// One walk over the documents of a segment.
+struct Pass<'a> {
+    aggs: &'a [BoundAgg],
+    /// Whether this is for the aggregations that look at everything, or for
+    /// the others.
+    global: bool,
+    segment: &'a Segment<'a>,
+    /// Made when the first document is seen, as that opens columns.
+    subs: Option<Subs>,
+    count: u64,
+}
+
+impl Pass<'_> {
+    fn subs(&mut self) -> Result<&mut Subs> {
+        if self.subs.is_none() {
+            let aggs = self.aggs.iter().filter(|agg| agg.global == self.global);
+            self.subs = Some(collectors(aggs, self.segment)?);
+        }
+        Ok(self.subs.get_or_insert_with(|| Subs::new(Vec::new(), false)))
+    }
+
+    fn hand_on(&mut self, docs: &[DocId], scores: Option<&[f32]>) -> Result<()> {
+        if docs.is_empty() {
+            return Ok(());
+        }
+        self.count += docs.len() as u64;
+        self.subs()?.collect(&Block { docs, owners: Owners::All(0), buckets: 1, scores, weights: None })
+    }
+
+    fn everything(&mut self) -> Result<()> {
+        let last = self.segment.reader.max_doc();
+        let mut docs = Vec::with_capacity(BLOCK);
+        let mut from = 0;
+        while from < last {
+            let to = last.min(from + BLOCK as u32);
+            docs.clear();
+            match self.segment.reader.alive_bitset() {
+                None => docs.extend(from..to),
+                Some(alive) => docs.extend((from..to).filter(|&doc| alive.is_alive(doc))),
+            }
+            self.hand_on(&docs, None)?;
+            from = to;
+        }
+        Ok(())
+    }
+
+    fn matches(&mut self, weight: &dyn Weight, scored: bool) -> Result<()> {
+        let reader = self.segment.reader;
+        let alive = reader.alive_bitset();
+        let mut docs: Vec<DocId> = Vec::with_capacity(BLOCK + 64);
+        let mut scores: Vec<f32> = Vec::new();
+        let mut result = Ok(());
+        if scored {
+            weight
+                .for_each(reader, &mut |doc, score| {
+                    if result.is_err() || alive.is_some_and(|alive| !alive.is_alive(doc)) {
+                        return;
+                    }
+                    docs.push(doc);
+                    scores.push(score);
+                    if docs.len() == BLOCK {
+                        result = self.hand_on(&docs, Some(&scores));
+                        docs.clear();
+                        scores.clear();
+                    }
+                })
+                .map_err(read_error)?;
+            result?;
+            return self.hand_on(&docs, Some(&scores));
+        }
+        weight
+            .for_each_no_score(reader, &mut |found| {
+                if result.is_err() {
+                    return;
+                }
+                match alive {
+                    None => docs.extend_from_slice(found),
+                    Some(alive) => docs.extend(found.iter().copied().filter(|&doc| alive.is_alive(doc))),
+                }
+                if docs.len() >= BLOCK {
+                    result = self.hand_on(&docs, None);
+                    docs.clear();
+                }
+            })
+            .map_err(read_error)?;
+        result?;
+        self.hand_on(&docs, None)
+    }
+
+    /// With `always`, collectors have their say even if no document came.
+    fn finish(mut self, always: bool) -> Result<Vec<Partial>> {
+        if self.subs.is_none() && !always {
+            let own = self.aggs.iter().filter(|agg| agg.global == self.global);
+            return Ok(own.map(|_| Partial::Nothing).collect());
+        }
+        Ok(self.subs()?.finish(&[0])?.pop().unwrap_or_default())
+    }
+}

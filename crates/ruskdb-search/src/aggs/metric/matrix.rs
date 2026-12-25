@@ -49,9 +49,9 @@ impl MatrixStats {
             Some(Value::String(name)) => Some(vec![name.as_str()]),
             _ => None,
         };
-        let names = names.filter(|names| !names.is_empty()).ok_or_else(|| {
-            refused("Required at least one field name in [fields] of [matrix_stats]")
-        })?;
+        let names = names
+            .filter(|names| !names.is_empty())
+            .ok_or_else(|| refused("Required at least one field name in [fields] of [matrix_stats]"))?;
         if names.len() > MAX_FIELDS {
             return Err(refused(format!("[matrix_stats] takes up to [{MAX_FIELDS}] fields")));
         }
@@ -139,10 +139,8 @@ impl Matrix {
                 + d2 * d2 * both * (na * na - both + nb * nb) / (n * n * n)
                 + 6.0 * d2 * (na * na * b[1] + nb * nb * a[1]) / (n * n)
                 + 4.0 * d * (na * b[2] - nb * a[2]) / n;
-            let m3 = a[2]
-                + b[2]
-                + d2 * d * both * (na - nb) / (n * n)
-                + 3.0 * d * (na * b[1] - nb * a[1]) / n;
+            let m3 =
+                a[2] + b[2] + d2 * d * both * (na - nb) / (n * n) + 3.0 * d * (na * b[1] - nb * a[1]) / n;
             *a = [a[0] + d * nb / n, a[1] + b[1] + d2 * both / n, m3, m4];
         }
         self.count += other.count;

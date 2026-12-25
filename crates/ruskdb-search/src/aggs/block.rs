@@ -139,6 +139,7 @@ impl Drop for Lease {
 /// The collectors below an aggregation, or the ones at the top.
 pub(crate) struct Subs {
     list: Vec<Box<dyn Collector>>,
+    heavy: bool,
     docs: Vec<DocId>,
     owners: Vec<u32>,
     scores: Vec<f32>,
@@ -156,9 +157,11 @@ struct Later {
 }
 
 impl Subs {
-    pub fn new(list: Vec<Box<dyn Collector>>) -> Self {
+    /// `heavy` if it is worth to [`defer`](Self::defer) them.
+    pub fn new(list: Vec<Box<dyn Collector>>, heavy: bool) -> Self {
         Self {
             list,
+            heavy,
             docs: Vec::new(),
             owners: Vec::new(),
             scores: Vec::new(),
@@ -169,6 +172,10 @@ impl Subs {
 
     pub fn is_empty(&self) -> bool {
         self.list.is_empty()
+    }
+
+    pub fn is_heavy(&self) -> bool {
+        self.heavy
     }
 
     /// Has the collectors see only the documents of buckets that

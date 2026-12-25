@@ -158,7 +158,9 @@ impl Column {
         let (mut names, mut codes) = (Names::Numbers, 0);
         if held == Held::Address {
             let Ok(addresses) = column.values.clone().downcast_arc::<CompactSpaceU64Accessor>() else {
-                return Err(ruskdb_common::Error::Index(format!("unexpected column of addresses in [{name}]")));
+                return Err(ruskdb_common::Error::Index(format!(
+                    "unexpected column of addresses in [{name}]"
+                )));
             };
             codes = addresses.max_value() + 1;
             names = Names::Addresses(addresses);
@@ -226,6 +228,18 @@ impl Column {
         matches!(self.index, ColumnIndex::Empty { .. }) && self.fill.is_none()
     }
 
+    /// Whether a document has a value, or a stand-in.
+    #[inline]
+    pub fn has(&self, doc: DocId) -> bool {
+        self.fill.is_some()
+            || match &self.index {
+                ColumnIndex::Full => true,
+                ColumnIndex::Empty { .. } => false,
+                ColumnIndex::Optional(present) => present.contains(doc),
+                index @ ColumnIndex::Multivalued(_) => !index.value_row_ids(doc).is_empty(),
+            }
+    }
+
     /// Whether every document has exactly one value, as stored.
     pub fn is_full(&self) -> bool {
         matches!(self.index, ColumnIndex::Full)
@@ -257,7 +271,9 @@ impl Column {
     pub fn fetch(&self, docs: &[DocId], out: &mut Fetched) {
         self.read(docs, out);
         if self.held == Held::DateNanos {
-            out.raws.iter_mut().for_each(|raw| *raw = Held::Date.raw_of_millis(self.held.whole(*raw)).unwrap_or(*raw));
+            out.raws
+                .iter_mut()
+                .for_each(|raw| *raw = Held::Date.raw_of_millis(self.held.whole(*raw)).unwrap_or(*raw));
         }
     }
 
@@ -394,6 +410,12 @@ impl Column {
 }
 
 impl Fetched {
+    /// One value for each document.
+    #[cfg(test)]
+    pub fn one_each(raws: Vec<u64>) -> Self {
+        Self { raws, aligned: true, ..Self::default() }
+    }
+
     /// Orders the values of each document, and drops repeated ones with
     /// `distinct`.
     fn sort_each(&mut self, distinct: bool) {

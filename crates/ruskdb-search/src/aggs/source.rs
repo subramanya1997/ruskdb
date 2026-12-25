@@ -7,6 +7,8 @@ use ruskdb_split::parse_ip;
 use serde_json::Value;
 use tantivy::SegmentReader;
 
+use super::bucket::histogram::Limits;
+use super::bucket::range::Range;
 use super::column::{Column, Filler};
 use super::decimal::Decimal;
 use super::options::{Options, no_number, not_yet, refused};
@@ -64,6 +66,10 @@ pub(crate) struct Shape {
     /// None if no index has the field.
     pub held: Option<Held>,
     pub format: Format,
+    /// Of those that have ranges, in the order of the answer.
+    pub ranges: Option<std::sync::Arc<Vec<Range>>>,
+    /// Of histograms, where there are buckets in any case.
+    pub limits: Limits,
 }
 
 fn default_date_format(kind: Option<Kind>) -> &'static str {
@@ -74,9 +80,7 @@ fn default_date_format(kind: Option<Kind>) -> &'static str {
 }
 
 pub(crate) fn date_format(pattern: &str) -> Result<DateFormat> {
-    DateFormat::parse_pattern(pattern).map_err(|e| {
-        refused(format!("Invalid format: [{pattern}]: {e}"))
-    })
+    DateFormat::parse_pattern(pattern).map_err(|e| refused(format!("Invalid format: [{pattern}]: {e}")))
 }
 
 pub(crate) fn time_zone(zone: &str) -> Result<TimeZone> {
@@ -108,9 +112,10 @@ impl Source {
         let zone = match options.get("time_zone") {
             None => None,
             Some(Value::Number(hours)) => {
-                let hours = hours.as_i64().filter(|h| h.abs() <= 18).ok_or_else(|| {
-                    refused(format!("Invalid time zone offset [{hours}]"))
-                })?;
+                let hours = hours
+                    .as_i64()
+                    .filter(|h| h.abs() <= 18)
+                    .ok_or_else(|| refused(format!("Invalid time zone offset [{hours}]")))?;
                 Some(format!("{}{:02}:00", if hours < 0 { '-' } else { '+' }, hours.abs()))
             }
             Some(_) => options.text("time_zone")?.map(str::to_owned),
@@ -220,8 +225,8 @@ impl Source {
         }
         if held == Held::Address {
             let text = java_text(missing);
-            let address = parse_ip(&text)
-                .ok_or_else(|| refused(format!("'{text}' is not an IP string literal.")))?;
+            let address =
+                parse_ip(&text).ok_or_else(|| refused(format!("'{text}' is not an IP string literal.")))?;
             return Ok((Some(Filler::Address(address)), held));
         }
         let number = parse_number(missing, format)?;
@@ -278,8 +283,8 @@ impl Values {
 
     pub fn shape(&self) -> Shape {
         match self.is_unmapped() {
-            true => Shape { held: None, format: self.format.clone() },
-            false => Shape { held: Some(self.held), format: self.format.clone() },
+            true => Shape { format: self.format.clone(), ..Shape::default() },
+            false => Shape { held: Some(self.held), format: self.format.clone(), ..Shape::default() },
         }
     }
 }

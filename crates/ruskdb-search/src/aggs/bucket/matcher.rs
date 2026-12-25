@@ -1,0 +1,61 @@
+//! Whether documents match a query, asked for one block after another.
+
+use ruskdb_common::Result;
+use ruskdb_split::read_error;
+use serde_json::Value;
+use tantivy::query::{AllQuery, EnableScoring, Query, Scorer};
+use tantivy::{DocId, DocSet};
+
+use super::single::empty_query;
+use crate::aggs::source::Binding;
+use crate::aggs::tree::Segment;
+
+/// A query as part of an aggregation.
+pub(crate) struct Matcher(Box<dyn Query>);
+
+/// The same on a segment.
+pub(crate) enum Matches {
+    All,
+    Some(Box<dyn Scorer>),
+}
+
+impl Matcher {
+    pub fn bind(dsl: &Value, binding: &Binding<'_>) -> Result<Self> {
+        match dsl.as_object().is_some_and(|query| query.is_empty()) {
+            true => Err(empty_query()),
+            false => Ok(Self(binding.builder.build(dsl)?)),
+        }
+    }
+
+    pub fn open(&self, segment: &Segment<'_>) -> Result<Matches> {
+        if self.0.downcast_ref::<AllQuery>().is_some() {
+            return Ok(Matches::All);
+        }
+        let scoring = EnableScoring::disabled_from_searcher(segment.split.searcher());
+        let weight = self.0.weight(scoring).map_err(crate::leaf::err)?;
+        Ok(Matches::Some(weight.scorer(segment.reader, 1.0).map_err(read_error)?))
+    }
+}
+
+impl Matches {
+    /// Tells for each of these whether it matches. They must not decrease,
+    /// neither here nor from call to call.
+    #[inline]
+    pub fn mark(&mut self, docs: &[DocId], mut with: impl FnMut(usize, bool)) {
+        let Matches::Some(scorer) = self else {
+            (0..docs.len()).for_each(|at| with(at, true));
+            return;
+        };
+        let mut next = scorer.doc();
+        for (at, &doc) in docs.iter().enumerate() {
+            if next < doc {
+                // The next one is often the one.
+                next = scorer.advance();
+                if next < doc {
+                    next = scorer.seek(doc);
+                }
+            }
+            with(at, next == doc);
+        }
+    }
+}

@@ -45,9 +45,12 @@ const PERCENTS: &[f64] = &[1.0, 5.0, 25.0, 50.0, 75.0, 95.0, 99.0];
 
 fn late(options: &Options<'_>, reason: String) -> ruskdb_common::Error {
     let kind = options.kind();
-    Problem::bad("x_content_parse_exception", format!("Failed to build [{kind}] after last required field arrived"))
-        .because(Problem::bad("illegal_argument_exception", reason))
-        .into()
+    Problem::bad(
+        "x_content_parse_exception",
+        format!("Failed to build [{kind}] after last required field arrived"),
+    )
+    .because(Problem::bad("illegal_argument_exception", reason))
+    .into()
 }
 
 fn compression(options: &Options<'_>) -> Result<f64> {
@@ -66,7 +69,8 @@ impl Percentiles {
         if kind == "median_absolute_deviation" || kind == "boxplot" {
             let compression = compression(options)?;
             if compression <= 0.0 || compression.is_nan() {
-                let reason = format!("[compression] must be greater than 0. Found [{compression:?}] in [{name}]");
+                let reason =
+                    format!("[compression] must be greater than 0. Found [{compression:?}] in [{name}]");
                 return Err(options.failed("compression", refused(reason)));
             }
             let asked = if kind == "boxplot" { Asked::Boxplot } else { Asked::Deviation };
@@ -256,9 +260,16 @@ impl Bound for BoundPercentiles {
         let (held, lease, asked) = (column.held(), Lease::new(segment.budget), self.asked.clone());
         let fetched = Fetched::default();
         Ok(match self.method {
-            Method::Digest(compression) => {
-                Box::new(Digests { column, held, compression, asked, digests: Vec::new(), added: 0, fetched, lease })
-            }
+            Method::Digest(compression) => Box::new(Digests {
+                column,
+                held,
+                compression,
+                asked,
+                digests: Vec::new(),
+                added: 0,
+                fetched,
+                lease,
+            }),
             Method::Hdr(digits) => {
                 let (zeros, steps) = Default::default();
                 let bits = hdr::bits_of(digits);
@@ -295,7 +306,9 @@ impl Digests {
 fn peek(part: &Partial, asked: &Asked, property: Option<&str>) -> f64 {
     let name = property.unwrap_or_default();
     match asked {
-        Asked::Boxplot => box_of(part).iter().find(|(known, _)| *known == name).map_or(f64::NAN, |found| found.1),
+        Asked::Boxplot => {
+            box_of(part).iter().find(|(known, _)| *known == name).map_or(f64::NAN, |found| found.1)
+        }
         _ => evaluate(part, asked, name.parse().unwrap_or(f64::NAN)),
     }
 }

@@ -31,7 +31,8 @@ impl Path {
             let (name, key) = match part.rfind('[') {
                 Some(0) => return Err(bad()),
                 Some(open) => {
-                    let key = part[open + 1..].strip_suffix(']').filter(|key| !key.is_empty()).ok_or_else(bad)?;
+                    let key =
+                        part[open + 1..].strip_suffix(']').filter(|key| !key.is_empty()).ok_or_else(bad)?;
                     (&part[..open], Some(key))
                 }
                 None => (*part, None),
@@ -209,7 +210,9 @@ fn target(path: &str, subs: &Level) -> Result<Target> {
         if at + 1 < parsed.steps.len() {
             if !agg.what.is_single_bucket() {
                 let next = &parsed.steps[at + 1].0;
-                return Err(bad(format!("Can't sort by a descendant of a multi-bucket aggregation [{next}]")));
+                return Err(bad(format!(
+                    "Can't sort by a descendant of a multi-bucket aggregation [{next}]"
+                )));
             }
             continue;
         }
@@ -231,12 +234,14 @@ fn target(path: &str, subs: &Level) -> Result<Target> {
                 "Unknown value key [{key}] for single-value metric aggregation [{name}]. Either use [value] as key \
                  or drop the key all together"
             ))),
-            (Numbers::Named(_), None) => {
-                Err(bad("When ordering on a multi-value metrics aggregation a metric name must be specified.".into()))
-            }
+            (Numbers::Named(_), None) => Err(bad(
+                "When ordering on a multi-value metrics aggregation a metric name must be specified.".into(),
+            )),
             (Numbers::Named(names), Some(key)) => match known(&names, &key) {
                 Some(property) => Ok(Target { steps, property: Some(property.to_owned()) }),
-                None => Err(bad(format!("Unknown metric name [{key}] on multi-value metrics aggregation [{name}]"))),
+                None => Err(bad(format!(
+                    "Unknown metric name [{key}] on multi-value metrics aggregation [{name}]"
+                ))),
             },
         };
     }
@@ -263,7 +268,8 @@ impl Answer {
             (Body::Metric(numbers), Some(property)) => {
                 let found = numbers.iter().find(|(name, _)| name == property);
                 let parsed: Option<f64> = property.parse().ok();
-                let equal = || numbers.iter().find(|(name, _)| parsed.is_some() && name.parse().ok() == parsed);
+                let equal =
+                    || numbers.iter().find(|(name, _)| parsed.is_some() && name.parse().ok() == parsed);
                 found.or_else(equal).map(|(_, number)| *number)
             }
             (Body::Single(bucket), None | Some("_count" | "doc_count")) => Some(bucket.count as f64),

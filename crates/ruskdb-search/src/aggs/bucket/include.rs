@@ -37,7 +37,11 @@ pub(crate) enum Allowed {
     AllBut(NumberSet<u64>),
     /// Those of these that are not of those.
     Between(NumberSet<u64>, NumberSet<u64>),
-    Part { held: Held, part: i64, parts: i64 },
+    Part {
+        held: Held,
+        part: i64,
+        parts: i64,
+    },
 }
 
 impl Allowed {
@@ -80,7 +84,10 @@ fn murmur(bytes: &[u8]) -> i32 {
     let mut hash = 31u32;
     let (chunks, rest) = bytes.as_chunks::<4>();
     for chunk in chunks {
-        hash = (hash ^ scramble(u32::from_le_bytes(*chunk))).rotate_left(13).wrapping_mul(5).wrapping_add(0xe654_6b64);
+        hash = (hash ^ scramble(u32::from_le_bytes(*chunk)))
+            .rotate_left(13)
+            .wrapping_mul(5)
+            .wrapping_add(0xe654_6b64);
     }
     if !rest.is_empty() {
         let mut last = [0u8; 4];
@@ -129,7 +136,10 @@ impl Filter {
             Some(Value::Object(part)) => {
                 let inner = Options::new("include", part);
                 let missing = |key: &str| {
-                    options.failed("include", refused(format!("Missing [{key}] parameter for partition-based include")))
+                    options.failed(
+                        "include",
+                        refused(format!("Missing [{key}] parameter for partition-based include")),
+                    )
                 };
                 let part = inner.whole("partition")?.ok_or_else(|| missing("partition"))?;
                 let parts = inner.whole("num_partitions")?.ok_or_else(|| missing("num_partitions"))?;
@@ -265,7 +275,9 @@ impl Filter {
                 Some(Rule::Values(values)) => {
                     for value in values {
                         let word = java_text(value);
-                        if let Some(code) = words.dictionary().term_ord(word.as_bytes()).map_err(read_error)? {
+                        if let Some(code) =
+                            words.dictionary().term_ord(word.as_bytes()).map_err(read_error)?
+                        {
                             bits.set(code, on);
                         }
                     }
@@ -287,9 +299,11 @@ impl Filter {
 
     /// Whether a word is let through.
     pub fn has_word(&self, word: &str) -> Result<bool> {
-        let has = |rule: &Rule| match rule {
-            Rule::Values(values) => Ok(values.iter().any(|value| java_text(value) == word)),
-            Rule::Pattern(pattern) => Ok(matches(&compile(pattern)?, word.as_bytes())),
+        let has = |rule: &Rule| -> Result<bool> {
+            Ok(match rule {
+                Rule::Values(values) => values.iter().any(|value| java_text(value) == word),
+                Rule::Pattern(pattern) => matches(&compile(pattern)?, word.as_bytes()),
+            })
         };
         if let Some((part, parts)) = self.part {
             return Ok(i64::from(murmur(word.as_bytes())).rem_euclid(parts) == part);

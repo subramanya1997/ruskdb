@@ -97,7 +97,9 @@ impl Held {
         let raws = raws as i128;
         match self {
             Held::Long => raws - (i128::from(count) << 63),
-            Held::Date | Held::DateNanos => (raws - (i128::from(count) << 63)).div_euclid(i128::from(NANOS_PER_MILLI)),
+            Held::Date | Held::DateNanos => {
+                (raws - (i128::from(count) << 63)).div_euclid(i128::from(NANOS_PER_MILLI))
+            }
             _ => raws,
         }
     }

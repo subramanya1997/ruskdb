@@ -1,7 +1,7 @@
 //! Reading the options of an aggregation, with the errors Elasticsearch has
 //! for those that are wrong.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use ruskdb_common::{Error, Problem, Result, java_text};
 use serde_json::{Map, Value};
@@ -12,6 +12,8 @@ pub(crate) struct Options<'a> {
     kind: &'a str,
     map: &'a Map<String, Value>,
     known: RefCell<Vec<&'static str>>,
+    /// Whether someone else looks at all of it.
+    all_known: Cell<bool>,
 }
 
 pub(crate) fn refused(reason: impl Into<String>) -> Error {
@@ -77,7 +79,7 @@ pub(crate) fn closest<'n>(name: &str, known: impl Iterator<Item = &'n str>) -> O
 
 impl<'a> Options<'a> {
     pub fn new(kind: &'a str, map: &'a Map<String, Value>) -> Self {
-        Self { kind, map, known: RefCell::default() }
+        Self { kind, map, known: RefCell::default(), all_known: Cell::new(false) }
     }
 
     /// The options in `value`, which has to be an object.
@@ -92,7 +94,9 @@ impl<'a> Options<'a> {
         self.kind
     }
 
-    pub fn map(&self) -> &'a Map<String, Value> {
+    /// Everything there is, for what is not a list of options.
+    pub fn all(&self) -> &'a Map<String, Value> {
+        self.all_known.set(true);
         self.map
     }
 
@@ -223,6 +227,9 @@ impl<'a> Options<'a> {
 
     /// Refuses whatever nobody asked for.
     pub fn done(self) -> Result<()> {
+        if self.all_known.get() {
+            return Ok(());
+        }
         let known = self.known.into_inner();
         let Some(unknown) = self.map.keys().find(|key| !known.contains(&key.as_str())) else {
             return Ok(());

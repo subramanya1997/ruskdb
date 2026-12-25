@@ -108,7 +108,8 @@ pub(crate) fn join_keyed(parts: Vec<Partial>, subs: &Level) -> Result<Keyed> {
     };
     // What a bucket may lack: what the lists without it may have left out.
     let cut = out.error > 0 || lists.iter().any(|list| !list.errors.is_empty());
-    let mut all: Vec<(Key, Group, u64, u64)> = Vec::with_capacity(lists.iter().map(|l| l.buckets.len()).sum());
+    let mut all: Vec<(Key, Group, u64, u64)> =
+        Vec::with_capacity(lists.iter().map(|l| l.buckets.len()).sum());
     for list in lists {
         for (at, (key, group)) in list.buckets.into_iter().enumerate() {
             all.push((key, group, list.error, list.errors.get(at).copied().unwrap_or(0)));

@@ -165,9 +165,10 @@ impl Collector for StringsCollector {
     fn finish(&mut self, owners: &[u32]) -> Result<Vec<Partial>> {
         let places: NumberMap<u32, usize> =
             owners.iter().enumerate().map(|(place, owner)| (*owner, place)).collect();
-        let wanted = self.seen.iter().filter_map(|((owner, raw), times)| {
-            places.get(owner).map(|place| (*raw, *place, *times))
-        });
+        let wanted = self
+            .seen
+            .iter()
+            .filter_map(|((owner, raw), times)| places.get(owner).map(|place| (*raw, *place, *times)));
         let mut wanted: Vec<(u64, usize, u64)> = wanted.collect();
         wanted.sort_unstable();
         let mut out = vec![Strings::default(); owners.len()];

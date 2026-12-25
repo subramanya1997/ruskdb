@@ -28,9 +28,9 @@ pub(crate) struct Weighted {
 impl WeightedAvg {
     pub fn parse(options: &Options<'_>) -> Result<Self> {
         let source = |key: &'static str| -> Result<Source> {
-            let inner = options.object(key)?.ok_or_else(|| {
-                refused(format!("Could not find field name [{key}] in multiValuesSource"))
-            })?;
+            let inner = options
+                .object(key)?
+                .ok_or_else(|| refused(format!("Could not find field name [{key}] in multiValuesSource")))?;
             let source = Source::parse(&inner)?;
             inner.done()?;
             Ok(source)

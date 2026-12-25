@@ -74,6 +74,17 @@ pub(crate) trait Aggregation: Send + Sync {
         false
     }
 
+    /// Whether the answer is a list of buckets.
+    fn has_buckets(&self) -> bool {
+        false
+    }
+
+    /// Whether documents the query does not match matter, so that no split
+    /// can be left out.
+    fn needs_all_splits(&self) -> bool {
+        self.is_global()
+    }
+
     /// The numbers of the answer that others can refer to.
     fn numbers(&self) -> Numbers {
         Numbers::None
@@ -241,7 +252,9 @@ fn unknown(kind: &str) -> ruskdb_common::Error {
         None => String::new(),
     };
     let cause = Problem::bad("named_object_not_found_exception", format!("unknown field [{kind}]{hint}"));
-    Problem::bad("parsing_exception", format!("Unknown aggregation type [{kind}]{hint}")).because(cause).into()
+    Problem::bad("parsing_exception", format!("Unknown aggregation type [{kind}]{hint}"))
+        .because(cause)
+        .into()
 }
 
 impl Level {
@@ -278,7 +291,8 @@ impl Level {
         if sets.len() <= 1 {
             return Ok(sets.pop().unwrap_or_else(|| self.nothing()));
         }
-        let mut by_agg: Vec<Vec<Partial>> = self.aggs.iter().map(|_| Vec::with_capacity(sets.len())).collect();
+        let mut by_agg: Vec<Vec<Partial>> =
+            self.aggs.iter().map(|_| Vec::with_capacity(sets.len())).collect();
         for set in sets {
             for (all, part) in by_agg.iter_mut().zip(set) {
                 if !matches!(part, Partial::Nothing) {
@@ -307,7 +321,7 @@ impl Level {
         for (agg, part) in self.aggs.iter().zip(parts) {
             let mut answer = agg.what.finish(part, agg, finishing)?;
             if !agg.subs.pipelines.is_empty() {
-                super::pipeline::run_inside(&agg.subs, &mut answer)?;
+                super::pipeline::run_inside(&agg.subs, &agg.name, &mut answer)?;
             }
             answers.push(&agg.name, agg.meta.as_ref(), answer);
         }
@@ -327,9 +341,20 @@ impl Level {
 }
 
 /// Collectors for these aggregations on a segment.
-pub(crate) fn collectors(aggs: &[BoundAgg], segment: &Segment<'_>) -> Result<Subs> {
-    let list = aggs.iter().map(|agg| agg.what.collector(segment, collectors(&agg.subs, segment)?));
-    Ok(Subs::new(list.collect::<Result<Vec<_>>>()?))
+pub(crate) fn collectors<'a>(
+    aggs: impl Iterator<Item = &'a BoundAgg>,
+    segment: &Segment<'_>,
+) -> Result<Subs> {
+    let (mut list, mut heavy) = (Vec::new(), false);
+    for agg in aggs {
+        list.push(agg.what.collector(segment, collectors_of(&agg.subs, segment)?)?);
+        heavy |= agg.what.is_heavy();
+    }
+    Ok(Subs::new(list, heavy))
+}
+
+fn collectors_of(aggs: &[BoundAgg], segment: &Segment<'_>) -> Result<Subs> {
+    collectors(aggs.iter(), segment)
 }
 
 pub(crate) fn any_needs_scores(aggs: &[BoundAgg]) -> bool {

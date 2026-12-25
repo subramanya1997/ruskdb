@@ -97,7 +97,7 @@ impl Digest {
         }
         (self.means, self.weights) = (means, weights);
         let compression = self.compression.max(20.0);
-        let most = if exact { (compression * EXACT).min(MOST_EXACT) } else { compression * 4.0 };
+        let most = if exact { (compression * EXACT).min(MOST_EXACT) } else { compression * 8.0 };
         if self.means.len() as f64 > most {
             self.compress(compression.min(MOST_EXACT / 10.0));
         }
@@ -107,10 +107,9 @@ impl Digest {
     /// the less, the closer to an end.
     fn compress(&mut self, compression: f64) {
         let count = self.count();
-        let normalizer = compression / (4.0 * (count / compression).max(1.0).ln() + 24.0);
         let limit = |before: f64| {
             let q = before / count;
-            count * q * (1.0 - q) / normalizer
+            4.0 * count * q * (1.0 - q) / compression
         };
         let (mut means, mut weights): (Vec<f64>, Vec<f64>) = Default::default();
         let mut before = 0.0;

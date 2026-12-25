@@ -15,20 +15,19 @@
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashMap};
+use std::sync::Arc;
 
 use rayon::prelude::*;
 use ruskdb_common::{Error, FieldType, Result};
 use ruskdb_split::{TokenCounts, read_error};
-use tantivy::aggregation::agg_req::Aggregations;
-use tantivy::aggregation::intermediate_agg_result::IntermediateAggregationResults;
-use tantivy::aggregation::{AggContextParams, AggregationLimitsGuard, DistributedAggregationCollector};
 use tantivy::collector::{Count, TopDocs};
 use tantivy::columnar::{Column, DynamicColumn, HasAssociatedColumnType};
 use tantivy::query::{Bm25StatisticsProvider, EnableScoring, Query, Weight};
 use tantivy::schema::Field;
 use tantivy::schema::IndexRecordOption;
-use tantivy::tokenizer::TokenizerManager;
 use tantivy::{DateTime, DocAddress, DocId, DocSet, Order, Searcher, SegmentReader, TERMINATED, Term};
+
+use crate::aggs;
 
 /// A hit's rank key. All keys in one search are the same variant.
 #[derive(Debug, Clone, PartialEq)]
@@ -220,8 +219,9 @@ pub(crate) struct LeafRequest {
     /// How many top hits to return; zero skips hit collection.
     pub top_k: usize,
     pub ranking: Ranking,
-    pub aggs: Option<Aggregations>,
-    pub tokenizers: TokenizerManager,
+    pub aggs: Option<Arc<aggs::Bound>>,
+    /// Whether no other split takes part.
+    pub only_split: bool,
     pub count: CountPlan,
     /// Stop counting once this many matches are known, where counting is
     /// work of its own. `None` counts everything.
@@ -240,20 +240,14 @@ pub(crate) struct LeafResponse {
     /// Counting stopped at the limit: there are at least `total` matches.
     pub total_capped: bool,
     pub hits: Vec<(SortValue, DocAddress)>,
-    pub aggs: Option<IntermediateAggregationResults>,
+    pub aggs: Option<Vec<aggs::Partial>>,
 }
 
-pub(crate) fn agg_limits() -> AggregationLimitsGuard {
-    // 500 MB of aggregation state and Elasticsearch's default bucket cap.
-    AggregationLimitsGuard::new(Some(500 << 20), Some(65_535))
-}
-
-fn err(e: tantivy::TantivyError) -> Error {
+pub(crate) fn err(e: tantivy::TantivyError) -> Error {
     match e {
         tantivy::TantivyError::InvalidArgument(msg) | tantivy::TantivyError::SchemaError(msg) => {
             Error::InvalidRequest(msg)
         }
-        tantivy::TantivyError::AggregationError(e) => Error::InvalidRequest(e.to_string()),
         other => read_error(other),
     }
 }
@@ -333,14 +327,12 @@ pub(crate) fn search(
     // Aggregations visit every matching document anyway, so the count rides
     // along with them.
     if let Some(aggs) = &request.aggs {
-        let context = AggContextParams::new(agg_limits(), request.tokenizers.clone());
-        let collector = (Count, DistributedAggregationCollector::from_aggs(aggs.clone(), context));
-        let (count, aggs) = split.run(&*request.query, &collector)?;
+        let aggs::Collected { count, parts } = aggs.run(split, &*request.query, pool, request.only_split)?;
         let hits = match request.top_k {
             0 => Vec::new(),
             _ => top_hits(split, request, top, pool, false)?.0,
         };
-        return Ok(LeafResponse { total: count as u64, total_capped: false, hits, aggs: Some(aggs) });
+        return Ok(LeafResponse { total: count, total_capped: false, hits, aggs: Some(parts) });
     }
     if request.top_k == 0 {
         let (total, total_capped) = count(split, request, pool, single_valued)?;
@@ -404,7 +396,7 @@ fn top_hits(
 /// Runs `work` for every item, on the pool when there is more than one.
 /// A hop onto the pool costs tens of microseconds, which is most of the
 /// time a selective query takes on a single-segment split.
-fn for_all<T: Sync, R: Send>(
+pub(crate) fn for_all<T: Sync, R: Send>(
     pool: &rayon::ThreadPool,
     items: &[T],
     work: impl Fn(&T) -> Result<R> + Sync + Send,

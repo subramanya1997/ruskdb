@@ -71,7 +71,8 @@ impl Slots {
             }
             How::Listed(list) if possible <= LISTED => {
                 if (list.len() as u64) < possible {
-                    let mut wider = vec![0; possible as usize];
+                    let room = possible.max(2 * list.len() as u64).min(LISTED);
+                    let mut wider = vec![0; room as usize];
                     if list.is_empty() {
                         for (number, (owner, code)) in self.known.iter().enumerate() {
                             wider[(u64::from(*owner) * self.width + code) as usize] = number as u32 + 1;
@@ -123,19 +124,6 @@ impl Slots {
         }
     }
 
-    /// The number of one bucket.
-    pub fn number(&mut self, owner: u32, code: u64) -> Result<u32> {
-        let mut out = Vec::new();
-        let fetched = Fetched { raws: vec![code], aligned: true, ..Fetched::default() };
-        let buckets = match &self.how {
-            // As many as there are already, so that none is taken away.
-            How::Direct => (u64::from(self.count).checked_div(self.width).unwrap_or(0) as u32).max(owner + 1),
-            _ => owner + 1,
-        };
-        self.assign(&fetched, Owners::All(owner), buckets, |raw| Some(raw), &mut out)?;
-        Ok(out[0])
-    }
-
     /// The number of the bucket each value belongs to. `code` tells its code,
     /// or that it belongs to none.
     #[inline(always)]
@@ -153,9 +141,9 @@ impl Slots {
         let width = self.width;
         let known = &mut self.known;
         match &mut self.how {
-            How::Direct => each(fetched, owners, code, out, |owner, code| {
-                (u64::from(owner) * width + code) as u32
-            }),
+            How::Direct => {
+                each(fetched, owners, code, out, |owner, code| (u64::from(owner) * width + code) as u32)
+            }
             How::Listed(list) => each(fetched, owners, code, out, |owner, code| {
                 let place = &mut list[(u64::from(owner) * width + code) as usize];
                 if *place == 0 {
@@ -238,8 +226,9 @@ mod tests {
             for round in 1..60u32 {
                 let buckets = round * 3;
                 let owners: Vec<u32> = (0..900).map(|i| mix(i + u64::from(round)) as u32 % buckets).collect();
-                let raws: Vec<u64> = owners.iter().map(|&o| mix(u64::from(o * 7 % 50)) % width.min(1 << 40)).collect();
-                let fetched = Fetched { raws, aligned: true, ..Fetched::default() };
+                let raws: Vec<u64> =
+                    owners.iter().map(|&o| mix(u64::from(o * 7 % 50)) % width.min(1 << 40)).collect();
+                let fetched = Fetched::one_each(raws);
                 let odd = |raw: u64| (raw % 10 != 7).then_some(raw);
                 slots.assign(&fetched, Owners::Each(&owners), buckets, odd, &mut out).unwrap();
                 for ((number, owner), raw) in out.iter().zip(&owners).zip(&fetched.raws) {
