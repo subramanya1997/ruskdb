@@ -1,0 +1,418 @@
+//! What this node has done for each index since it started, counted in
+//! memory. Other nodes on the same bucket count for themselves.
+
+use std::collections::{BTreeMap, HashMap};
+use std::ops::{Index, IndexMut};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::Instant;
+
+use parking_lot::{Mutex, RwLock};
+use ruskdb_common::{Error, Result};
+use ruskdb_ingest::{Action, DocInput, ItemResult, Outcome};
+use ruskdb_metastore::{Expand, Manifest};
+use ruskdb_search::Scope;
+
+use crate::Node;
+
+macro_rules! counted {
+    ($($(#[$about:meta])* $name:ident,)*) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum Count { $($(#[$about])* $name,)* }
+
+        const COUNTS: usize = [$(Count::$name,)*].len();
+    };
+}
+
+counted! {
+    // From the manifest.
+    Shards,
+    Docs,
+    DeletedDocs,
+    Splits,
+    Bytes,
+    // Operations of writes.
+    Indexed,
+    IndexMicros,
+    IndexingNow,
+    IndexFailed,
+    VersionConflicts,
+    Deleted,
+    DeleteMicros,
+    Noops,
+    /// Requests, or the parts of them that went to one index.
+    Bulks,
+    BulkMicros,
+    BulkBytes,
+    // Documents looked up by id.
+    Found,
+    FoundMicros,
+    Missing,
+    MissingMicros,
+    Queries,
+    QueryMicros,
+    QueriesNow,
+    QueryFailures,
+    /// Queries that returned documents. What that took is in the time of the
+    /// query.
+    Fetches,
+    // Of whole responses.
+    CacheHits,
+    CacheMisses,
+    CacheBytes,
+    Refreshes,
+    RefreshMicros,
+    Flushes,
+    FlushMicros,
+}
+
+/// Names that searches give in `stats`, for each index. More are not told
+/// apart from searches without.
+const MAX_GROUPS: usize = 1000;
+
+/// Counted for a group of searches.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Group {
+    pub queries: u64,
+    pub micros: u64,
+    pub failures: u64,
+    pub fetches: u64,
+}
+
+impl Group {
+    fn add(&mut self, more: Self) {
+        self.queries += more.queries;
+        self.micros += more.micros;
+        self.failures += more.failures;
+        self.fetches += more.fetches;
+    }
+}
+
+pub struct Counters {
+    counts: [AtomicU64; COUNTS],
+    groups: Mutex<BTreeMap<String, Group>>,
+}
+
+impl Default for Counters {
+    fn default() -> Self {
+        Self { counts: std::array::from_fn(|_| AtomicU64::new(0)), groups: Mutex::default() }
+    }
+}
+
+impl Counters {
+    fn add(&self, count: Count, n: u64) {
+        self.counts[count as usize].fetch_add(n, Relaxed);
+    }
+}
+
+/// What was counted, at one moment and for one index or several.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Tally {
+    counts: [u64; COUNTS],
+    pub groups: BTreeMap<String, Group>,
+    /// Bytes of the smallest and the largest split.
+    pub split_sizes: Option<(u64, u64)>,
+}
+
+impl Index<Count> for Tally {
+    type Output = u64;
+
+    fn index(&self, count: Count) -> &u64 {
+        &self.counts[count as usize]
+    }
+}
+
+impl IndexMut<Count> for Tally {
+    fn index_mut(&mut self, count: Count) -> &mut u64 {
+        &mut self.counts[count as usize]
+    }
+}
+
+impl Tally {
+    pub fn add(&mut self, other: &Self) {
+        for (count, more) in self.counts.iter_mut().zip(other.counts) {
+            *count += more;
+        }
+        for (name, more) in &other.groups {
+            self.groups.entry(name.clone()).or_default().add(*more);
+        }
+        self.split_sizes = match (self.split_sizes, other.split_sizes) {
+            (Some((least, most)), Some((a, b))) => Some((least.min(a), most.max(b))),
+            (one, other) => one.or(other),
+        };
+    }
+
+    pub fn millis(&self, micros: Count) -> u64 {
+        self[micros] / 1000
+    }
+}
+
+/// The counters of every index, with the uuid of the index they are of:
+/// another one of that name starts at zero.
+#[derive(Clone, Default)]
+pub struct AllCounters(Arc<RwLock<HashMap<String, OfIndex>>>);
+
+/// The id of an index, and its counters.
+type OfIndex = (String, Arc<Counters>);
+
+impl AllCounters {
+    fn of(&self, manifest: &Manifest) -> Arc<Counters> {
+        let (name, uuid) = (&manifest.config.name, &manifest.uuid);
+        if let Some((known, counters)) = self.0.read().get(name)
+            && known == uuid
+        {
+            return counters.clone();
+        }
+        let mut all = self.0.write();
+        let entry = all.entry(name.clone()).or_default();
+        if entry.0 != *uuid {
+            *entry = (uuid.clone(), Arc::default());
+        }
+        entry.1.clone()
+    }
+
+    /// Forgets the indexes that are no longer there.
+    pub fn retain(&self, is_there: impl Fn(&str) -> bool) {
+        self.0.write().retain(|name, _| is_there(name));
+    }
+}
+
+/// Something that is going on for some indexes, and counted as such until
+/// this is dropped.
+pub struct Doing {
+    counters: Vec<Arc<Counters>>,
+    now: Option<Count>,
+    started: Instant,
+}
+
+impl Doing {
+    fn new(counters: Vec<Arc<Counters>>, now: Option<Count>) -> Self {
+        if let Some(now) = now {
+            counters.iter().for_each(|counters| counters.add(now, 1));
+        }
+        Self { counters, now, started: Instant::now() }
+    }
+
+    fn micros(&self) -> u64 {
+        u64::try_from(self.started.elapsed().as_micros()).unwrap_or(u64::MAX)
+    }
+
+    /// Counts `n` of something that has taken the time since it began.
+    pub fn done(&self, count: Count, micros: Count, n: u64) {
+        let took = self.micros();
+        for counters in &self.counters {
+            counters.add(count, n);
+            counters.add(micros, took);
+        }
+    }
+
+    pub fn count(&self, count: Count, n: u64) {
+        self.counters.iter().for_each(|counters| counters.add(count, n));
+    }
+
+    /// Counts a search: whether it went well, whether it was for documents,
+    /// and the groups it says it belongs to.
+    pub fn searched(&self, succeeded: bool, fetched: bool, groups: &[String]) {
+        let one = Group {
+            queries: 1,
+            micros: self.micros(),
+            failures: (!succeeded).into(),
+            fetches: (succeeded && fetched).into(),
+        };
+        for counters in &self.counters {
+            counters.add(Count::Queries, one.queries);
+            counters.add(Count::QueryMicros, one.micros);
+            counters.add(Count::QueryFailures, one.failures);
+            counters.add(Count::Fetches, one.fetches);
+            if groups.is_empty() {
+                continue;
+            }
+            let mut all = counters.groups.lock();
+            for name in groups {
+                if all.len() < MAX_GROUPS || all.contains_key(name) {
+                    all.entry(name.clone()).or_default().add(one);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for Doing {
+    fn drop(&mut self) {
+        let Some(now) = self.now else { return };
+        for counters in &self.counters {
+            counters.counts[now as usize].fetch_sub(1, Relaxed);
+        }
+    }
+}
+
+impl Node {
+    /// The counters of an index, if this node has heard of it.
+    fn counters_of(&self, index: &str) -> Option<Arc<Counters>> {
+        let manifest = self.metastore.cached(index).filter(|manifest| !manifest.deleted)?;
+        Some(self.counters.of(&manifest))
+    }
+
+    /// Begins to count something done to one index.
+    pub(crate) fn doing(&self, index: &str, now: Option<Count>) -> Doing {
+        Doing::new(self.counters_of(index).into_iter().collect(), now)
+    }
+
+    /// To count something that was done to one index and began earlier.
+    pub(crate) fn doing_since(&self, started: Instant, index: &str) -> Doing {
+        let mut doing = self.doing(index, None);
+        doing.started = started;
+        doing
+    }
+
+    /// Begins to count a search. Whether what it asks for exists is found out
+    /// by the search itself.
+    pub(crate) async fn searching(&self, scope: Scope<'_>) -> Doing {
+        let targets = self.search.resolve(scope).await.unwrap_or_default();
+        let counters = targets.iter().filter_map(|target| self.counters_of(&target.index)).collect();
+        Doing::new(counters, Some(Count::QueriesNow))
+    }
+
+    /// The same for the next page of a scroll, or a point in time.
+    pub(crate) async fn searching_held(&self, id: &str) -> Doing {
+        let indexes = self.search.indexes_held(id).await.unwrap_or_default();
+        let counters = indexes.iter().filter_map(|index| self.counters_of(index)).collect();
+        Doing::new(counters, Some(Count::QueriesNow))
+    }
+
+    /// Writes documents to an index there is, and counts them.
+    pub(crate) async fn write_counted(&self, index: &str, docs: Vec<DocInput>) -> Result<Vec<ItemResult>> {
+        let doing = self.doing(index, Some(Count::IndexingNow));
+        let only_deletes = docs.iter().all(|doc| doc.action == Action::Delete);
+        let bytes: usize = docs.iter().map(|doc| doc.raw.len()).sum();
+        let results = self.ingest.write(index, docs).await;
+        let Some(counters) = doing.counters.first() else { return results };
+        let took = doing.micros();
+        let (mut indexed, mut deleted, mut noops, mut failed, mut conflicts) = (0, 0, 0, 0, 0);
+        for item in results.iter().flatten() {
+            match item.outcome {
+                Outcome::Created | Outcome::Updated => indexed += 1,
+                Outcome::Deleted => deleted += 1,
+                Outcome::Missing if item.error.is_none() => deleted += 1,
+                Outcome::Missing => {}
+                Outcome::Unchanged => noops += 1,
+                Outcome::Exists | Outcome::Conflict => (failed, conflicts) = (failed + 1, conflicts + 1),
+                Outcome::Invalid | Outcome::Failed => failed += 1,
+            }
+        }
+        for (count, n) in [
+            (Count::Bulks, 1),
+            (Count::BulkMicros, took),
+            (Count::BulkBytes, bytes as u64),
+            (if only_deletes { Count::DeleteMicros } else { Count::IndexMicros }, took),
+            (Count::Indexed, indexed),
+            (Count::Deleted, deleted),
+            (Count::Noops, noops),
+            (Count::IndexFailed, failed),
+            (Count::VersionConflicts, conflicts),
+        ] {
+            counters.add(count, n);
+        }
+        results
+    }
+
+    /// What there is to say about one index.
+    pub(crate) fn tally(&self, manifest: &Manifest) -> Tally {
+        let counters = self.counters.of(manifest);
+        let sizes = || manifest.splits.iter().map(|split| split.size_bytes);
+        let mut tally = Tally {
+            counts: std::array::from_fn(|i| counters.counts[i].load(Relaxed)),
+            groups: counters.groups.lock().clone(),
+            split_sizes: sizes().min().zip(sizes().max()),
+        };
+        for (count, n) in [
+            (Count::Shards, 1),
+            (Count::Docs, manifest.num_docs()),
+            (Count::DeletedDocs, manifest.num_deleted()),
+            (Count::Splits, manifest.splits.len() as u64),
+            (Count::Bytes, manifest.size_bytes()),
+        ] {
+            tally[count] = n;
+        }
+        tally
+    }
+
+    /// Bytes of cached responses by the index they are about, or by the first
+    /// of several.
+    pub(crate) fn cached_bytes(&self) -> HashMap<String, u64> {
+        let mut out = HashMap::new();
+        for (key, response) in self.results.iter().flat_map(|results| results.iter()) {
+            let (expression, versions, request) = &*key;
+            let index = versions.split('@').next().unwrap_or(expression);
+            let bytes = expression.len() + versions.len() + request.len() + response.len();
+            *out.entry(index.to_string()).or_default() += bytes as u64;
+        }
+        out
+    }
+
+    /// The indexes an expression means, and the names of those among them
+    /// whose manifest is damaged.
+    pub(crate) async fn survey(
+        &self,
+        expression: &str,
+        expand: &Expand,
+    ) -> Result<(Vec<Arc<Manifest>>, Vec<(String, Error)>)> {
+        let staleness = self.config.search.manifest_staleness;
+        let (mut found, mut damaged) = (Vec::new(), Vec::new());
+        for target in self.metastore.resolve(expression, expand, staleness).await? {
+            match self.metastore.manifest_of(&target, expand, staleness).await {
+                Ok(manifest) => found.extend(manifest),
+                Err(error @ Error::Internal(_)) => damaged.push((target.index, error)),
+                Err(error) => return Err(error),
+            }
+        }
+        Ok((found, damaged))
+    }
+
+    /// Everything about every index that can be read.
+    pub(crate) async fn tally_all(&self) -> Result<Tally> {
+        let mut all = Tally::default();
+        for manifest in self.survey("*", &Expand::EVERYTHING).await?.0 {
+            all.add(&self.tally(&manifest));
+        }
+        all[Count::CacheBytes] = self.cached_bytes().values().sum();
+        Ok(all)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_is_going_on_ends() {
+        let counters: Arc<Counters> = Arc::default();
+        let count = |count: Count| counters.counts[count as usize].load(Relaxed);
+        let doing = Doing::new(vec![counters.clone()], Some(Count::QueriesNow));
+        assert_eq!(count(Count::QueriesNow), 1);
+        doing.searched(true, true, &["a".into()]);
+        doing.searched(false, true, &["a".into(), "b".into()]);
+        drop(doing);
+        let counts = [Count::QueriesNow, Count::Queries, Count::QueryFailures, Count::Fetches].map(count);
+        assert_eq!(counts, [0, 2, 1, 1]);
+        let groups = counters.groups.lock().clone();
+        assert_eq!((groups["a"].queries, groups["a"].failures, groups["b"].queries), (2, 1, 1));
+
+        let one = Tally { groups, split_sizes: Some((3, 5)), ..Tally::default() };
+        let mut both = one.clone();
+        both.add(&one);
+        both.add(&Tally { split_sizes: Some((1, 4)), ..Tally::default() });
+        assert_eq!((both.groups["a"].queries, both.split_sizes), (4, Some((1, 5))));
+    }
+
+    #[test]
+    fn groups_are_not_without_end() {
+        let counters: Arc<Counters> = Arc::default();
+        let doing = Doing::new(vec![counters.clone()], None);
+        for n in 0..MAX_GROUPS + 10 {
+            doing.searched(true, false, &[n.to_string()]);
+        }
+        assert_eq!(counters.groups.lock().len(), MAX_GROUPS);
+        assert_eq!(counters.counts[Count::Queries as usize].load(Relaxed), (MAX_GROUPS + 10) as u64);
+    }
+}

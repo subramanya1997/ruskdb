@@ -380,7 +380,9 @@ pub struct Metastore {
     /// Lists of deleted documents, by id.
     deletes: moka::sync::Cache<String, Bytes>,
     /// Manifests of earlier versions, by key.
-    earlier: moka::sync::Cache<String, Arc<Manifest>>,
+    earlier: moka::sync::Cache<String, (u32, Arc<Manifest>)>,
+    /// What the nodes of a cluster know and nobody else.
+    secret: Arc<tokio::sync::OnceCell<[u8; 32]>>,
     registry: Registry,
     listing: Arc<names::Listing>,
 }
@@ -388,8 +390,8 @@ pub struct Metastore {
 /// Memory for lists of deleted documents.
 const DELETES_CACHE_BYTES: u64 = 64 << 20;
 
-/// Manifests of earlier versions that are kept for searches still at them.
-const EARLIER_VERSIONS: u64 = 256;
+/// Memory for manifests of earlier versions that searches are still at.
+const EARLIER_CACHE_BYTES: u64 = 64 << 20;
 
 impl Metastore {
     pub fn new(storage: Storage) -> Self {
@@ -398,8 +400,19 @@ impl Metastore {
             .max_capacity(DELETES_CACHE_BYTES)
             .build();
         let registry = Registry::new(storage.clone());
-        let earlier = moka::sync::Cache::builder().max_capacity(EARLIER_VERSIONS).build();
-        Self { storage, cache: Arc::default(), deletes, earlier, registry, listing: Arc::default() }
+        let earlier = moka::sync::Cache::builder()
+            .weigher(|_, (weight, _): &(u32, Arc<Manifest>)| *weight)
+            .max_capacity(EARLIER_CACHE_BYTES)
+            .build();
+        Self {
+            storage,
+            cache: Arc::default(),
+            deletes,
+            earlier,
+            secret: Arc::default(),
+            registry,
+            listing: Arc::default(),
+        }
     }
 
     /// What belongs to the whole cluster.

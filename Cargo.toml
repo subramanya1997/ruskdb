@@ -45,6 +45,7 @@ ulid = "1"
 jiff = { version = "0.2", default-features = false, features = ["std", "tzdb-bundle-always"] }
 rayon = "1"
 sha2 = "0.10"
+hmac = "0.12"
 base64 = "0.22"
 zstd = { version = "0.14", default-features = false }
 rand = "0.9"

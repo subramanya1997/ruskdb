@@ -13,6 +13,7 @@ use super::ApiResult;
 use super::asked::Asked;
 use super::contexts::check_point_in_time;
 use crate::Node;
+use crate::counters::Count;
 
 /// A JSON body already serialized, with whether it came from the cache.
 fn json_bytes(body: Bytes, cache: &'static str) -> Response {
@@ -47,6 +48,7 @@ async fn answer(State(node): State<Node>, named: Option<String>, asked: Asked) -
     let scope = asked.scope(index)?;
     // The same request against the same versions of the same indexes has
     // the same answer.
+    let doing = node.searching(scope).await;
     let options = asked.params.key();
     let unwanted = asked.params.flag("request_cache")? == Some(false);
     let mut key = match &node.results {
@@ -59,6 +61,8 @@ async fn answer(State(node): State<Node>, named: Option<String>, asked: Asked) -
     if let (Some(results), Some(key)) = (&node.results, &key)
         && let Some(found) = results.get(key)
     {
+        doing.searched(true, false, &[]);
+        doing.count(Count::CacheHits, 1);
         return Ok(json_bytes(found, "hit"));
     }
     let body = asked.json()?;
@@ -69,12 +73,22 @@ async fn answer(State(node): State<Node>, named: Option<String>, asked: Asked) -
     if !asked.params.is_empty() {
         request.apply(&asked.params)?;
     }
+    if !request.groups.is_empty() {
+        // Answered from the cache, it would not be counted in them.
+        key = None;
+    }
     check_point_in_time(&request, named.as_deref(), &asked.params)?;
-    let before = node.storage.stats();
-    let response = match request.scroll {
-        Some(_) => node.search.open_scroll(scope, &request, &body, &asked.params).await?,
-        None => node.search.search(scope, &request).await?,
+    let doing = match &request.point_in_time {
+        Some(pit) => node.searching_held(&pit.id).await,
+        None => doing,
     };
+    let before = node.storage.stats();
+    let result = match request.scroll {
+        Some(_) => node.search.open_scroll(scope, &request, &body, &asked.params).await,
+        None => node.search.search(scope, &request).await,
+    };
+    doing.searched(result.is_ok(), request.size > 0, &request.groups);
+    let response = result?;
     let after = node.storage.stats();
     let (gets, get_bytes) = (after.gets - before.gets, after.get_bytes - before.get_bytes);
     log(&node, index, &asked.body, &response, (gets, get_bytes));
@@ -87,6 +101,7 @@ async fn answer(State(node): State<Node>, named: Option<String>, asked: Asked) -
         && response.failures.is_empty()
     {
         results.insert(key, serialized.clone());
+        doing.count(Count::CacheMisses, 1);
     }
     Ok(json_bytes(serialized, if node.results.is_some() { "miss" } else { "off" }))
 }
@@ -137,7 +152,11 @@ pub(super) async fn count(State(node): State<Node>, Path(index): Path<String>, a
         }
     }
     request.track_total = TrackTotal::Exact;
-    let response = node.search.search(asked.scope(&index)?, &request).await?;
+    let scope = asked.scope(&index)?;
+    let doing = node.searching(scope).await;
+    let result = node.search.search(scope, &request).await;
+    doing.searched(result.is_ok(), false, &request.groups);
+    let response = result?;
     let mut out = json!({ "count": response.total, "_shards": response.shards() });
     if let Some(early) = response.terminated_early {
         out["terminated_early"] = json!(early);

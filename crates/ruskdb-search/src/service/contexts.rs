@@ -10,13 +10,16 @@ use ruskdb_metastore::{Access, Manifest, SplitMeta, now_ms};
 use serde_json::Value;
 
 use super::{Moment, Part, Scope, SearchService};
-use crate::context::{Context, HeldIndex, Pages, Scroll};
+use crate::context::{Context, HeldIndex, Pages, Scroll, Secret};
 use crate::ranking::SortValue;
 use crate::request::{Params, PointInTime, SearchRequest, SortKey, TrackTotal};
 use crate::response::SearchResponse;
 
 /// The longest a context stays without being used. Elasticsearch's limit.
 const MAX_KEEP_ALIVE: Duration = Duration::from_secs(24 * 3600);
+/// The longest it stays however often it is used: what it is about is kept
+/// from being removed all the while.
+const MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
 /// For who does not say how long.
 const KEEP_ALIVE: Duration = Duration::from_secs(300);
 
@@ -118,23 +121,34 @@ impl SearchService {
         keep_alive: Option<Duration>,
         filter: Option<&Value>,
     ) -> Result<(String, usize)> {
+        let begun = now_ms();
         let mut parts = self.parts(scope.into()).await?;
         if let Some(filter) = filter {
             parts = self.possible(parts, filter).await?;
         }
-        let context = self.hold(&parts, keep_alive).await?;
-        Ok((context.to_id()?, parts.len()))
+        let context = self.hold(&parts, begun, keep_alive).await?;
+        Ok((context.to_id(&self.secret().await?)?, parts.len()))
+    }
+
+    async fn secret(&self) -> Result<Secret> {
+        self.inner.metastore.secret().await
+    }
+
+    /// The indexes that a point in time or a scroll is about.
+    pub async fn indexes_held(&self, id: &str) -> Result<Vec<String>> {
+        let context = Context::of_either(id, &self.secret().await?)?;
+        Ok(context.indexes.into_iter().map(|index| index.name).collect())
     }
 
     /// Ends what an id stands for, as far as this node is concerned.
     /// Returns how many indexes that lets go of.
-    pub fn close_point_in_time(&self, id: &str) -> Result<usize> {
-        Ok(self.close(&Context::from_id(id)?))
+    pub async fn close_point_in_time(&self, id: &str) -> Result<usize> {
+        Ok(self.close(&Context::from_id(id, &self.secret().await?)?))
     }
 
     /// The same for a scroll.
-    pub fn close_scroll(&self, id: &str) -> Result<usize> {
-        Ok(self.close(&Scroll::from_id(id)?.context))
+    pub async fn close_scroll(&self, id: &str) -> Result<usize> {
+        Ok(self.close(&Scroll::from_id(id, &self.secret().await?)?.context))
     }
 
     /// Ends every scroll that this node knows of.
@@ -158,8 +172,8 @@ impl SearchService {
         context.indexes.len()
     }
 
-    async fn hold(&self, parts: &[Part], keep_alive: Option<Duration>) -> Result<Context> {
-        let now = now_ms();
+    /// `begun` is when finding the parts was begun.
+    async fn hold(&self, parts: &[Part], begun: u64, keep_alive: Option<Duration>) -> Result<Context> {
         let index = |part: &Part| HeldIndex {
             name: part.manifest.config.name.clone(),
             uuid: part.manifest.uuid.clone(),
@@ -169,8 +183,8 @@ impl SearchService {
         let mut context = Context {
             key: format!("{:032x}", rand::random::<u128>()),
             // The manifests may be older than the request.
-            opened: now.saturating_sub(millis(self.inner.config.manifest_staleness)),
-            until: now,
+            opened: begun.saturating_sub(millis(self.inner.config.manifest_staleness)),
+            until: begun,
             pinned: 0,
             indexes: parts.iter().map(index).collect(),
         };
@@ -186,20 +200,36 @@ impl SearchService {
             None => problem,
         })?;
         let now = now_ms();
-        context.until = context.until.max(now + millis(keep_alive));
+        let latest = context.opened + millis(MAX_AGE);
+        context.until = context.until.max(now + millis(keep_alive)).min(latest);
         // Whatever the indexes have replaced since stays for a while.
         let unpinned = context.opened + millis(self.inner.config.retired_grace.saturating_sub(MARGIN));
-        if context.until <= unpinned.max(context.pinned) {
+        let kept = unpinned.max(context.pinned);
+        if context.until <= kept {
             return Ok(());
         }
-        let until = context.until.max(now + millis(RESERVE));
-        let metastore = &self.inner.metastore;
-        let pins: Vec<_> =
-            context.indexes.iter().map(|index| metastore.pin(&index.name, index.version, until)).collect();
+        let until = context.until.max(now + millis(RESERVE)).min(latest);
+        let first = context.pinned == 0;
+        let pins: Vec<_> = context.indexes.iter().map(|index| self.pin(index, until, first)).collect();
         let pinned: Vec<u64> =
             futures::stream::iter(pins).buffer_unordered(CONCURRENCY).try_collect().await?;
         context.pinned = pinned.into_iter().min().unwrap_or(until);
+        if now_ms() > kept {
+            // Too late to be sure that nobody removed anything before the
+            // pins were there to see.
+            for index in &context.indexes {
+                self.inner.metastore.refresh(&index.name).await?;
+            }
+            self.held_parts(context).await?;
+        }
         Ok(())
+    }
+
+    async fn pin(&self, index: &HeldIndex, until: u64, first: bool) -> Result<u64> {
+        match first {
+            true => self.inner.metastore.pin_first(&index.name, index.version, until).await,
+            false => self.inner.metastore.pin(&index.name, index.version, until).await,
+        }
     }
 
     /// The indexes of a context as they were when it was opened.
@@ -236,7 +266,8 @@ impl SearchService {
         pit: &PointInTime,
         request: &SearchRequest,
     ) -> Result<SearchResponse> {
-        let mut context = Context::from_id(&pit.id)?;
+        let secret = self.secret().await?;
+        let mut context = Context::from_id(&pit.id, &secret)?;
         let parts = self.held_parts(&context).await?;
         if pit.keep_alive.is_some() {
             self.extend(&mut context, pit.keep_alive).await?;
@@ -253,7 +284,7 @@ impl SearchService {
         }
         self.make_comparable(&parts, &mut request.sort)?;
         let mut response = self.search_in(&parts, &request, Moment::begin()).await?;
-        response.point_in_time = Some(context.to_id()?);
+        response.point_in_time = Some(context.to_id(&secret)?);
         Ok(response)
     }
 
@@ -268,11 +299,13 @@ impl SearchService {
     ) -> Result<SearchResponse> {
         request.validate()?;
         let scope = scope.into();
+        let secret = &self.secret().await?;
         self.settled(scope, || async {
+            let begun = now_ms();
             let moment = Moment::begin();
             let parts = self.parts(scope).await?;
             let mut scroll = Scroll {
-                context: self.hold(&parts, request.scroll.flatten()).await?,
+                context: self.hold(&parts, begun, request.scroll.flatten()).await?,
                 now: i64::try_from(moment.now).map_err(Error::internal)?,
                 body: body.clone(),
                 params: params.clone(),
@@ -290,7 +323,7 @@ impl SearchService {
                 response.max_score = pages.score().or(response.max_score);
             }
             (scroll.total, scroll.max_score) = (response.total, response.max_score);
-            self.turn_page(&mut scroll, &mut response, true)?;
+            self.turn_page(&mut scroll, &mut response, Some(secret))?;
             Ok(response)
         })
         .await
@@ -299,7 +332,9 @@ impl SearchService {
     /// The next page of a scroll, and the last one if nothing is said about
     /// how long to wait for another.
     pub async fn scroll(&self, id: &str, keep_alive: Option<Option<Duration>>) -> Result<SearchResponse> {
-        let mut scroll = Scroll::from_id(id)?;
+        let secret = self.secret().await?;
+        let goes_on = keep_alive.map(|_| &secret);
+        let mut scroll = Scroll::from_id(id, &secret)?;
         if let Some(Remembered::At(seen)) = self.inner.contexts_seen.get(&scroll.context.key)
             && seen.pages > scroll.pages
         {
@@ -319,7 +354,7 @@ impl SearchService {
                 max_score: scroll.max_score,
                 ..SearchResponse::default()
             };
-            self.turn_page(&mut scroll, &mut response, keep_alive.is_some())?;
+            self.turn_page(&mut scroll, &mut response, goes_on)?;
             return Ok(response);
         };
         let mut request = SearchRequest::from_json(&scroll.body)?;
@@ -332,20 +367,26 @@ impl SearchService {
         pages.restore(&mut response.hits);
         (response.total, response.max_score) = (scroll.total, scroll.max_score);
         (response.total_untracked, response.total_is_lower_bound) = (false, false);
-        self.turn_page(&mut scroll, &mut response, keep_alive.is_some())?;
+        self.turn_page(&mut scroll, &mut response, goes_on)?;
         Ok(response)
     }
 
-    /// Notes how far a scroll has come, or that it is over.
-    fn turn_page(&self, scroll: &mut Scroll, response: &mut SearchResponse, goes_on: bool) -> Result<()> {
+    /// Notes how far a scroll has come, or that it is over: then there is
+    /// nothing to sign an id with.
+    fn turn_page(
+        &self,
+        scroll: &mut Scroll,
+        response: &mut SearchResponse,
+        goes_on: Option<&Secret>,
+    ) -> Result<()> {
         let key = scroll.context.key.clone();
-        if !goes_on {
+        let Some(secret) = goes_on else {
             self.inner.contexts_seen.insert(key, Remembered::Closed);
             return Ok(());
-        }
+        };
         scroll.pages += 1;
         scroll.after = response.last.take();
-        response.scroll = Some(scroll.to_id()?);
+        response.scroll = Some(scroll.to_id(secret)?);
         let Context { until, pinned, .. } = scroll.context;
         let position = Position { pages: scroll.pages, after: scroll.after.clone(), until, pinned };
         self.inner.contexts_seen.insert(key, Remembered::At(Arc::new(position)));

@@ -207,6 +207,9 @@ impl SearchRequest {
                 *option = given;
             }
         }
+        if let Some(groups) = params.list("stats") {
+            self.count_in(groups)?;
+        }
         if let Some(partial) = params.flag("allow_partial_search_results")? {
             self.all_or_nothing = !partial;
         }

@@ -447,28 +447,24 @@ async fn settle(client: &Client, source_bytes: u64) -> anyhow::Result<IndexState
     let mut state = IndexState::default();
     if !client.ruskdb {
         let _ = client.post(&format!("/{INDEX}/_refresh"), &json!({})).await;
-        let stats = client.get(&format!("/{INDEX}/_stats")).await?;
-        let all = &stats["_all"]["primaries"];
-        state.docs = all["docs"]["count"].as_u64().unwrap_or(0);
-        state.splits = all["segments"]["count"].as_u64().unwrap_or(0);
-        state.splits_before_merge = state.splits;
-        state.index_mb = round(all["store"]["size_in_bytes"].as_f64().unwrap_or(0.0) / 1048576.0);
-        state.size_ratio = round(state.index_mb * 1048576.0 / source_bytes as f64);
-        return Ok(state);
     }
-    let stats = client.get(&format!("/{INDEX}/_stats")).await?;
-    state.splits_before_merge = stats["splits"]["count"].as_u64().unwrap_or(0);
-    let started = Instant::now();
-    // Force-merge waits for any background compaction, then runs the merge
-    // policy to a fixed point. Repeat until a call finds nothing to do.
-    while client.post(&format!("/{INDEX}/_forcemerge"), &json!({})).await?["merges"].as_u64().unwrap_or(0) > 0
-    {
+    let mut stats = client.get(&format!("/{INDEX}/_stats")).await?;
+    let splits = |stats: &Value| stats["_all"]["primaries"]["segments"]["count"].as_u64().unwrap_or(0);
+    state.splits_before_merge = splits(&stats);
+    if client.ruskdb {
+        let started = Instant::now();
+        // Force-merge waits for any background compaction, then runs the
+        // merge policy to a fixed point. Repeat until a call finds nothing
+        // to do.
+        let path = format!("/{INDEX}/_forcemerge");
+        while client.post(&path, &json!({})).await?["merges"].as_u64().unwrap_or(0) > 0 {}
+        state.merge_seconds = round(started.elapsed().as_secs_f64());
+        stats = client.get(&format!("/{INDEX}/_stats")).await?;
     }
-    state.merge_seconds = round(started.elapsed().as_secs_f64());
-    let stats = client.get(&format!("/{INDEX}/_stats")).await?;
-    state.docs = stats["docs"]["count"].as_u64().unwrap_or(0);
-    state.splits = stats["splits"]["count"].as_u64().unwrap_or(0);
-    state.index_mb = round(stats["store"]["size_in_bytes"].as_f64().unwrap_or(0.0) / 1048576.0);
+    let all = &stats["_all"]["primaries"];
+    state.docs = all["docs"]["count"].as_u64().unwrap_or(0);
+    state.splits = splits(&stats);
+    state.index_mb = round(all["store"]["size_in_bytes"].as_f64().unwrap_or(0.0) / 1048576.0);
     state.size_ratio = round(state.index_mb * 1048576.0 / source_bytes as f64);
     Ok(state)
 }

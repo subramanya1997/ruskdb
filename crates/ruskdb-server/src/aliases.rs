@@ -316,7 +316,7 @@ pub(crate) fn read_property(alias: &mut Alias, key: &str, value: &Value) -> Opti
                 Value::Object(_) => "START_OBJECT",
                 _ => "VALUE_BOOLEAN",
             };
-            Err(Error::invalid(format!("Unexpected token [{token}] for [{key}]")))
+            Err(Error::invalid(format!("[{key}] of an alias must be text: Unexpected token [{token}]")))
         }
     };
     let flag = |value: &Value| match value {
@@ -335,9 +335,10 @@ pub(crate) fn read_property(alias: &mut Alias, key: &str, value: &Value) -> Opti
             }
             other => Err(Error::invalid(format!("[filter] of an alias must be an object, not {other}"))),
         },
+        // The more special ones count wherever they stand.
         "routing" => text(value).map(|routing| {
-            alias.index_routing = routing.clone();
-            alias.search_routing = routing;
+            alias.index_routing = alias.index_routing.take().or_else(|| routing.clone());
+            alias.search_routing = alias.search_routing.take().or(routing);
         }),
         "index_routing" | "indexRouting" | "index-routing" => {
             text(value).map(|routing| alias.index_routing = routing)

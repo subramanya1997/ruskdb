@@ -234,9 +234,31 @@ impl<S: Send + Sync> axum::extract::FromRequestParts<S> for MayCreate {
     }
 }
 
+/// Whether whoever sent a request has shown a key, where one is needed. For
+/// what is open to anyone but tells some more than others.
+#[derive(Clone, Copy)]
+pub struct Known(pub bool);
+
+impl<S: Send + Sync> axum::extract::FromRequestParts<S> for Known {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _: &S,
+    ) -> Result<Self, Self::Rejection> {
+        Ok(parts.extensions.get::<Known>().copied().unwrap_or(Known(true)))
+    }
+}
+
 pub async fn require_key(State(node): State<Node>, mut request: Request, next: Next) -> Response {
     let Some(keys) = &node.auth else { return next.run(request).await };
     let Some(needed) = required_role(request.method(), request.uri().path()) else {
+        let known = match presented_key(&request) {
+            // Probes must get their answer even when keys cannot be read.
+            Some(key) => matches!(keys.authenticate(key).await, Ok(Some(_))),
+            None => false,
+        };
+        request.extensions_mut().insert(Known(known));
         return next.run(request).await;
     };
     let granted = match presented_key(&request) {
@@ -301,6 +323,15 @@ mod tests {
             (Method::HEAD, "/logs"),
             (Method::GET, "/logs/_stats"),
             (Method::GET, "/_cat/indices"),
+            (Method::GET, "/_cat/aliases/a"),
+            (Method::GET, "/_stats/docs"),
+            (Method::GET, "/logs/_stats/docs"),
+            (Method::GET, "/logs/_segments"),
+            (Method::GET, "/_cluster/health/logs"),
+            (Method::GET, "/_cluster/settings"),
+            (Method::GET, "/_cluster/state/metadata"),
+            (Method::GET, "/_nodes/stats"),
+            (Method::GET, "/_tasks"),
             (Method::GET, "/_ruskdb/stats"),
             (Method::POST, "/_ui/_msearch"),
             (Method::GET, "/_ui/anything"),
@@ -349,6 +380,8 @@ mod tests {
         }
         for (method, path) in [
             (Method::PUT, "/logs"),
+            (Method::PUT, "/_cluster/settings"),
+            (Method::POST, "/_tasks/_cancel"),
             (Method::DELETE, "/logs"),
             (Method::POST, "/logs/_forcemerge"),
             (Method::POST, "/_ruskdb/cache/clear"),

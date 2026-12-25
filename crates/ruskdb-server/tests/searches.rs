@@ -90,6 +90,13 @@ async fn scrolls_and_points_in_time() {
         .ok("GET", &format!("/_search/scroll/{id}?scroll=1m&rest_total_hits_as_int=true"), Value::Null)
         .await;
     assert_eq!((ids(&third), &third["hits"]["total"]), (vec!["0"], &json!(5)));
+    // Each page is a search of the index.
+    let stats = api.ok("GET", "/a/_stats", Value::Null).await;
+    assert_eq!(stats["indices"]["a"]["total"]["search"]["query_total"], 3);
+    // An id that somebody has changed is none.
+    let changed = id.replace(&id[id.len() - 9..], &"A".repeat(9));
+    let body = json!({ "scroll": "1m", "scroll_id": changed });
+    assert_eq!(api.refused("POST", "/_search/scroll", body).await.0, 400);
     let cleared = json!({ "scroll_id": [third["_scroll_id"]] });
     let answer = api.ok("DELETE", "/_search/scroll", cleared.clone()).await;
     assert_eq!(answer, json!({ "succeeded": true, "num_freed": 1 }));
@@ -135,4 +142,52 @@ async fn scrolls_and_points_in_time() {
         let (status, found) = api.refused(method, path, body).await;
         assert!(status == 400 && found.contains(reason), "{method} {path}: {found}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn queries_are_looked_at_without_running_them() {
+    let api = Api::new();
+    let properties = json!({ "t": { "type": "text" }, "n": { "type": "long" } });
+    api.fill("a", properties, &[json!({ "t": "quick fox", "n": 1 }), json!({ "t": "dog" })]).await;
+    let query = |query: Value| json!({ "query": query });
+
+    let sound = query(json!({ "match": { "t": "quick fox" } }));
+    let answer = api.ok("POST", "/a/_validate/query", sound.clone()).await;
+    assert_eq!(answer["valid"], true);
+    assert_eq!(answer.get("explanations"), None);
+    let answer = api.ok("GET", "/a/_validate/query?explain=true", sound).await;
+    assert_eq!(
+        answer["explanations"],
+        json!([{ "index": "a", "valid": true, "explanation": "t:quick t:fox" }])
+    );
+    let answer = api.ok("GET", "/_validate/query?q=n:1&rewrite=true", Value::Null).await;
+    assert_eq!(answer["explanations"][0]["valid"], true);
+    // What is wrong with the query itself, and what is wrong for an index.
+    let answer = api.ok("POST", "/a/_validate/query?explain=true", query(json!({ "no": {} }))).await;
+    assert_eq!((&answer["valid"], answer.get("_shards")), (&json!(false), None));
+    assert!(answer["error"].as_str().unwrap().contains("unknown query [no]"));
+    let wrong = query(json!({ "range": { "n": { "gte": "abc" } } }));
+    let answer = api.ok("POST", "/a/_validate/query?explain=true", wrong.clone()).await;
+    assert_eq!((&answer["valid"], &answer["_shards"]["total"]), (&json!(false), &json!(1)));
+    assert!(answer["explanations"][0]["error"].as_str().unwrap().contains("abc"));
+    assert_eq!(api.refused("POST", "/a/_validate/query", json!({})).await.0, 400);
+    assert_eq!(api.refused("POST", "/none/_validate/query", wrong.clone()).await.0, 404);
+
+    let fox = query(json!({ "match": { "t": "fox" } }));
+    let answer = api.ok("POST", "/a/_explain/0", fox.clone()).await;
+    let score = api.ok("POST", "/a/_search", fox.clone()).await["hits"]["max_score"].as_f64().unwrap();
+    let explained = answer["explanation"]["value"].as_f64().unwrap();
+    assert!(answer["matched"] == true && (explained - score).abs() < 1e-6, "{answer}");
+    assert!(answer["explanation"]["description"].as_str().unwrap().contains("t:fox"), "{answer}");
+    assert_eq!(answer.get("get"), None);
+    let answer = api.ok("GET", "/a/_explain/0?q=fox&df=t&_source=n", Value::Null).await;
+    assert_eq!(answer["get"]["_source"], json!({ "n": 1 }));
+    let answer = api.ok("POST", "/a/_explain/1", fox.clone()).await;
+    assert_eq!((&answer["matched"], &answer["explanation"]["value"]), (&json!(false), &json!(0.0)));
+    let (status, answer) = api.call("POST", "/a/_explain/2", fox.clone()).await;
+    assert_eq!((status, answer), (404, json!({ "_index": "a", "_id": "2", "matched": false })));
+    assert_eq!(api.refused("POST", "/a/_explain/0", json!({})).await.0, 400);
+    assert_eq!(api.refused("POST", "/a*/_explain/0", fox).await.0, 404);
+    let (status, answer) = api.call("POST", "/a/_explain/0", wrong).await;
+    assert_eq!((status, &answer["error"]["type"]), (400, &json!("query_shard_exception")));
 }

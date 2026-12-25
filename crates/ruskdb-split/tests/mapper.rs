@@ -247,3 +247,48 @@ fn numbers_become_words_as_they_are_written() {
     };
     assert_eq!((numbers("n"), numbers("m")), (vec![7, 7, 3], vec![]));
 }
+
+#[test]
+fn dynamic_templates_are_checked_before_they_are_needed() {
+    let check = |rule: Value| {
+        let mapping = json!({ "dynamic_templates": [{ "t": rule }] });
+        DocMapper::check(&config(mapping)).err().map(|error| error.to_string())
+    };
+    for works in [
+        json!({ "match": "ip*", "mapping": { "type": "ip" } }),
+        json!({ "match_mapping_type": "string", "mapping": { "type": "keyword", "ignore_above": 9 } }),
+        json!({ "match_mapping_type": "object", "mapping": { "dynamic": "strict" } }),
+        json!({ "match": "*", "mapping": { "type": "{dynamic_type}", "index": false } }),
+        json!({ "match": "*", "mapping": { "type": "text", "analyzer": "{name}" } }),
+        json!({ "mapping": {} }),
+    ] {
+        assert_eq!(check(works.clone()), None, "{works}");
+    }
+    for breaks in [
+        json!({ "match": "a", "mapping": { "type": "foo" } }),
+        json!({ "match_mapping_type": "*", "mapping": { "type": "scaled_float" } }),
+        json!({ "match_mapping_type": "string", "mapping": { "type": "text", "analyzer": "no" } }),
+    ] {
+        let error = check(breaks.clone()).unwrap_or_default();
+        let expected = "Failed to parse mapping: dynamic template [t] has invalid content";
+        assert!(error.starts_with(expected), "{breaks}: {error}");
+    }
+}
+
+#[test]
+fn numbers_in_text_are_read_as_java_does() {
+    let mapper = DocMapper::new(&config(json!({ "properties": {
+        "d": { "type": "double" }, "l": { "type": "long" },
+    }})))
+    .unwrap();
+    let read = |field: &str, text: &str| build(&mapper, json!({ field: text })).is_ok();
+    for text in ["1f", "1.5D", " 5 ", "+5", ".5", "5.", "-1e3"] {
+        assert!(read("d", text), "{text:?}");
+    }
+    for text in ["1_0", "inf", "nan", "NaN", "Infinity", "f", "1ff", "--1", "+-1"] {
+        assert!(!read("d", text), "{text:?}");
+    }
+    for (text, works) in [("+5", true), ("1e2", true), ("5.9", true), ("1f", false), (" 5 ", false)] {
+        assert_eq!(read("l", text), works, "{text:?}");
+    }
+}

@@ -2,16 +2,17 @@
 //!
 //! No node keeps a search that goes on. Its id says which versions of which
 //! indexes it is about, and for a scroll also what was asked and how far it
-//! has come, so any node can go on with it. Whoever may search may search
-//! everything, so an id made up by a client gives it nothing it could not
-//! have asked for; it only has to be sound.
+//! has come, so any node can go on with it. It is signed with a secret of the
+//! cluster, so what is in it need not be doubted again.
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use hmac::{Hmac, Mac};
 use ruskdb_common::{Error, Problem, Result};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::Sha256;
 
 use crate::ranking::{PLACE_BITS, SortValue};
 use crate::request::{Params, SearchRequest, SortKey, TrackTotal};
@@ -25,6 +26,19 @@ const MAX_INDEXES: usize = 10_000;
 
 const POINT_IN_TIME: u8 = b'p';
 const SCROLL: u8 = b's';
+
+/// Bytes of the signature that are used.
+const SIGNATURE: usize = 16;
+
+/// What ids are signed with.
+pub(crate) type Secret = [u8; 32];
+
+fn signature(secret: &Secret, kind: u8, packed: &[u8]) -> Hmac<Sha256> {
+    let mut signature = Hmac::<Sha256>::new_from_slice(secret).expect("keys of any length will do");
+    signature.update(&[kind]);
+    signature.update(packed);
+    signature
+}
 
 /// An index as it was at a version.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -65,11 +79,12 @@ pub(crate) struct Scroll {
     pub after: Option<Vec<SortValue>>,
 }
 
-fn pack(kind: u8, content: &impl Serialize) -> Result<String> {
+/// The kind, the signature and the content, compressed.
+fn pack(kind: u8, content: &impl Serialize, secret: &Secret) -> Result<String> {
     let json = serde_json::to_vec(content).map_err(Error::internal)?;
-    let mut packed = vec![kind];
-    packed.extend(zstd::bulk::compress(&json, 1).map_err(Error::internal)?);
-    let id = URL_SAFE_NO_PAD.encode(packed);
+    let packed = zstd::bulk::compress(&json, 1).map_err(Error::internal)?;
+    let signature = signature(secret, kind, &packed).finalize().into_bytes();
+    let id = URL_SAFE_NO_PAD.encode([&[kind], &signature[..SIGNATURE], &packed].concat());
     match json.len() > MAX_UNPACKED || id.len() > MAX_ID_LEN {
         true => Err(Error::invalid(format!(
             "the search is too large to go on with: what has to be kept of it takes {} bytes, and an id has room \
@@ -80,30 +95,34 @@ fn pack(kind: u8, content: &impl Serialize) -> Result<String> {
     }
 }
 
-fn unpack<T: DeserializeOwned>(kind: u8, id: &str) -> Option<T> {
+fn unpack<T: DeserializeOwned>(kind: u8, id: &str, secret: &Secret) -> Option<T> {
     if id.len() > MAX_ID_LEN {
         return None;
     }
-    let packed = URL_SAFE_NO_PAD.decode(id).ok()?;
-    let (found, packed) = packed.split_first()?;
+    let id = URL_SAFE_NO_PAD.decode(id).ok()?;
+    let (found, signed) = id.split_first()?;
     if *found != kind {
         return None;
     }
+    let (signed, packed) = signed.split_at_checked(SIGNATURE)?;
+    signature(secret, kind, packed).verify_truncated_left(signed).ok()?;
     // Refuses to unpack more than this.
     let json = zstd::bulk::decompress(packed, MAX_UNPACKED).ok()?;
     serde_json::from_slice(&json).ok()
 }
 
 impl Context {
-    pub fn to_id(&self) -> Result<String> {
-        pack(POINT_IN_TIME, self)
+    pub fn to_id(&self, secret: &Secret) -> Result<String> {
+        pack(POINT_IN_TIME, self, secret)
     }
 
-    pub fn from_id(id: &str) -> Result<Self> {
-        let context: Option<Self> = unpack(POINT_IN_TIME, id);
-        context
-            .filter(|context| context.indexes.len() <= MAX_INDEXES)
-            .ok_or_else(|| Error::invalid("Cannot parse point in time id"))
+    pub fn from_id(id: &str, secret: &Secret) -> Result<Self> {
+        unpack(POINT_IN_TIME, id, secret).ok_or_else(|| Error::invalid("Cannot parse point in time id"))
+    }
+
+    /// The context of a point in time or a scroll.
+    pub fn of_either(id: &str, secret: &Secret) -> Result<Self> {
+        Self::from_id(id, secret).or_else(|_| Ok(Scroll::from_id(id, secret)?.context))
     }
 
     pub fn check(&self) -> Result<()> {
@@ -125,15 +144,12 @@ impl Context {
 }
 
 impl Scroll {
-    pub fn to_id(&self) -> Result<String> {
-        pack(SCROLL, self)
+    pub fn to_id(&self, secret: &Secret) -> Result<String> {
+        pack(SCROLL, self, secret)
     }
 
-    pub fn from_id(id: &str) -> Result<Self> {
-        let scroll: Option<Self> = unpack(SCROLL, id);
-        scroll
-            .filter(|scroll| scroll.context.indexes.len() <= MAX_INDEXES)
-            .ok_or_else(|| Error::invalid("Cannot parse scroll id"))
+    pub fn from_id(id: &str, secret: &Secret) -> Result<Self> {
+        unpack(SCROLL, id, secret).ok_or_else(|| Error::invalid("Cannot parse scroll id"))
     }
 }
 
@@ -212,6 +228,8 @@ mod tests {
 
     use super::*;
 
+    const SECRET: Secret = [7; 32];
+
     fn scroll() -> Scroll {
         let index = |filter| HeldIndex { name: "logs".into(), uuid: "u".into(), version: 7, filter };
         Scroll {
@@ -243,23 +261,31 @@ mod tests {
     #[test]
     fn ids_hold_everything() {
         let scroll = scroll();
-        assert_eq!(Scroll::from_id(&scroll.to_id().unwrap()), Ok(scroll.clone()));
-        assert_eq!(Context::from_id(&scroll.context.to_id().unwrap()), Ok(scroll.context));
+        let (id, of_context) = (scroll.to_id(&SECRET).unwrap(), scroll.context.to_id(&SECRET).unwrap());
+        assert_eq!(Context::of_either(&id, &SECRET), Ok(scroll.context.clone()));
+        assert_eq!(Context::of_either(&of_context, &SECRET), Ok(scroll.context.clone()));
+        assert_eq!(Scroll::from_id(&id, &SECRET), Ok(scroll));
     }
 
     #[test]
     fn what_is_no_id_is_refused() {
-        let id = scroll().to_id().unwrap();
-        // One kind is not taken for the other.
-        assert!(Context::from_id(&id).is_err());
+        let id = scroll().to_id(&SECRET).unwrap();
+        // One kind is not taken for the other, nor that of another cluster.
+        assert!(Context::from_id(&id, &SECRET).is_err());
+        assert!(Scroll::from_id(&id, &[8; 32]).is_err());
+        let bytes = URL_SAFE_NO_PAD.decode(&id).unwrap();
+        for place in 0..bytes.len() {
+            let mut other = bytes.clone();
+            other[place] ^= 1 << (place % 8);
+            assert!(Scroll::from_id(&URL_SAFE_NO_PAD.encode(other), &SECRET).is_err(), "{place}");
+            assert!(Scroll::from_id(&URL_SAFE_NO_PAD.encode(&bytes[..place]), &SECRET).is_err());
+        }
+        let as_the_other = [&[POINT_IN_TIME], &bytes[1..]].concat();
+        assert!(Context::from_id(&URL_SAFE_NO_PAD.encode(as_the_other), &SECRET).is_err());
         for wrong in ["", "s", "abc", "\u{e4}", &id[..id.len() / 2], &format!("{id}A"), &"A".repeat(2 << 20)]
         {
-            assert!(Scroll::from_id(wrong).is_err(), "{wrong:.20}");
+            assert!(Scroll::from_id(wrong, &SECRET).is_err(), "{wrong:.20}");
         }
-        // Much in little space.
-        let bomb = zstd::bulk::compress(&vec![b' '; 64 << 20], 1).unwrap();
-        let bomb = URL_SAFE_NO_PAD.encode([&[SCROLL][..], &bomb].concat());
-        assert!(bomb.len() < MAX_ID_LEN && Scroll::from_id(&bomb).is_err());
         let mut large = scroll();
         let mut state = 1u64;
         let noise = std::iter::repeat_with(|| {
@@ -267,7 +293,7 @@ mod tests {
             char::from(b' ' + (state >> 58) as u8)
         });
         large.body = json!(noise.take(2 << 20).collect::<String>());
-        assert!(large.to_id().unwrap_err().to_string().contains("too large"));
+        assert!(large.to_id(&SECRET).unwrap_err().to_string().contains("too large"));
     }
 
     #[test]

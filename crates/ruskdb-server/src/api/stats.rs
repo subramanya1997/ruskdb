@@ -1,0 +1,434 @@
+//! `_stats`: what indexes hold, and what this node has done for them.
+
+use axum::Json;
+use axum::extract::{Path, Query, State};
+use axum::http::Uri;
+use ruskdb_common::{Error, Result};
+use ruskdb_metastore::names::matches;
+use ruskdb_metastore::{Expand, Manifest};
+use serde_json::{Map, Value, json};
+
+use super::ApiResult;
+use super::maintain::shards;
+use super::options::{Params, expand, flag, strict_flag, unrecognized};
+use crate::Node;
+use crate::counters::{Count, Group, Tally};
+use crate::units::add_readable;
+
+/// What can be asked for, and under which name it is returned.
+const METRICS: &[(&str, &str)] = &[
+    ("bulk", "bulk"),
+    ("completion", "completion"),
+    ("docs", "docs"),
+    ("fielddata", "fielddata"),
+    ("flush", "flush"),
+    ("get", "get"),
+    ("indexing", "indexing"),
+    ("query_cache", "query_cache"),
+    ("recovery", "recovery"),
+    ("refresh", "refresh"),
+    ("request_cache", "request_cache"),
+    ("search", "search"),
+    ("segments", "segments"),
+    ("shard_stats", "shard_stats"),
+    ("store", "store"),
+    ("translog", "translog"),
+    ("warmer", "warmer"),
+];
+
+/// Known elsewhere, and nothing that is counted here.
+const NOT_COUNTED: &[&str] = &["dense_vector", "merge", "sparse_vector"];
+
+/// Parameters of every request about statistics.
+const PARAMS: &[&str] = &[
+    "allow_no_indices",
+    "error_trace",
+    "expand_wildcards",
+    "filter_path",
+    "forbid_closed_indices",
+    "format",
+    "human",
+    "ignore_unavailable",
+    "include_segment_file_sizes",
+    "include_unloaded_segments",
+    "level",
+    "pretty",
+    "timeout",
+];
+
+/// Which statistics, and in how much detail.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Wanted {
+    metrics: Vec<&'static str>,
+    /// Patterns for the groups of searches to list.
+    groups: Vec<String>,
+    /// Whether fields were asked for, of which there is nothing to list.
+    fields: (bool, bool),
+    file_sizes: bool,
+}
+
+impl Wanted {
+    pub(super) fn everything() -> Self {
+        Self { metrics: METRICS.iter().map(|(name, _)| *name).collect(), ..Self::default() }
+    }
+
+    /// Reads the names of metrics from the path of a request.
+    pub(super) fn read(path: &str, names: Option<&str>) -> Result<Self> {
+        let names: Vec<&str> = names.into_iter().flat_map(|names| names.split(',')).collect();
+        if names.is_empty() || names == ["_all"] {
+            return Ok(Self::everything());
+        }
+        if names.contains(&"_all") {
+            let names = names.join(",");
+            return Err(Error::invalid(format!(
+                "request [{path}] contains _all and individual metrics [{names}]"
+            )));
+        }
+        let mut wanted = Self::default();
+        let mut unknown = Vec::new();
+        for name in names {
+            match METRICS.iter().find(|(known, _)| *known == name) {
+                Some((known, _)) => wanted.metrics.push(known),
+                None if NOT_COUNTED.contains(&name) => {
+                    return Err(Error::invalid(format!("the metric [{name}] is not supported yet")));
+                }
+                None => unknown.push(name),
+            }
+        }
+        if !unknown.is_empty() {
+            let known = METRICS.iter().map(|(name, _)| *name);
+            return Err(unrecognized(path, "metric", &unknown, known));
+        }
+        Ok(wanted)
+    }
+
+    pub(super) fn wants(&self, metric: &str) -> bool {
+        self.metrics.contains(&metric)
+    }
+
+    /// Reads what is wanted of single metrics. A parameter that has nothing
+    /// to do with any of them is refused.
+    pub(super) fn with_details(mut self, path: &str, params: &Params, others: &[&str]) -> Result<Self> {
+        let list = |name: &str| params.get(name).map(|names| names.split(',').map(str::to_string).collect());
+        let mut known: Vec<&str> = PARAMS.iter().chain(others).copied().collect();
+        if self.wants("search") {
+            known.push("groups");
+            self.groups = list("groups").unwrap_or_default();
+        }
+        for (metric, name) in [("completion", "completion_fields"), ("fielddata", "fielddata_fields")] {
+            if self.wants(metric) {
+                known.extend(["fields", name]);
+            }
+        }
+        let has = |names: [&str; 2]| names.iter().any(|name| params.contains_key(*name));
+        self.fields = (has(["fields", "completion_fields"]), has(["fields", "fielddata_fields"]));
+        self.file_sizes = strict_flag(params, "include_segment_file_sizes")?.unwrap_or(false);
+        let mut unknown: Vec<&str> =
+            params.keys().map(String::as_str).filter(|name| !known.contains(name)).collect();
+        if unknown.is_empty() {
+            return Ok(self);
+        }
+        unknown.sort_unstable();
+        Err(unrecognized(path, "parameter", &unknown, known.iter().copied()))
+    }
+
+    /// The statistics as they are returned.
+    pub(super) fn describe(&self, tally: &Tally) -> Value {
+        let mut out = Map::new();
+        for (metric, name) in METRICS.iter().filter(|(metric, _)| self.wants(metric)) {
+            out.insert(name.to_string(), self.metric(metric, tally));
+        }
+        Value::Object(out)
+    }
+
+    fn metric(&self, metric: &str, tally: &Tally) -> Value {
+        let n = |count: Count| tally[count];
+        let millis = |count: Count| tally.millis(count);
+        match metric {
+            "bulk" => json!({
+                "total_operations": n(Count::Bulks),
+                "total_time_in_millis": millis(Count::BulkMicros),
+                "total_size_in_bytes": n(Count::BulkBytes),
+                "avg_time_in_millis": millis(Count::BulkMicros) / n(Count::Bulks).max(1),
+                "avg_size_in_bytes": n(Count::BulkBytes) / n(Count::Bulks).max(1),
+            }),
+            "docs" => json!({
+                "count": n(Count::Docs),
+                "deleted": n(Count::DeletedDocs),
+                "total_size_in_bytes": n(Count::Bytes),
+            }),
+            // Columns are read from the files of the splits, and nothing is
+            // built from them that would be kept.
+            "fielddata" => {
+                let mut out = json!({ "memory_size_in_bytes": 0, "evictions": 0 });
+                if self.fields.1 {
+                    out["fields"] = json!({});
+                }
+                out
+            }
+            "completion" => {
+                let mut out = json!({ "size_in_bytes": 0 });
+                if self.fields.0 {
+                    out["fields"] = json!({});
+                }
+                out
+            }
+            "flush" => json!({
+                "total": n(Count::Flushes),
+                "periodic": 0,
+                "total_time_in_millis": millis(Count::FlushMicros),
+            }),
+            "get" => json!({
+                "total": n(Count::Found) + n(Count::Missing),
+                "time_in_millis": millis(Count::FoundMicros) + millis(Count::MissingMicros),
+                "exists_total": n(Count::Found),
+                "exists_time_in_millis": millis(Count::FoundMicros),
+                "missing_total": n(Count::Missing),
+                "missing_time_in_millis": millis(Count::MissingMicros),
+                "current": 0,
+            }),
+            "indexing" => json!({
+                "index_total": n(Count::Indexed),
+                "index_time_in_millis": millis(Count::IndexMicros),
+                "index_current": n(Count::IndexingNow),
+                "index_failed": n(Count::IndexFailed),
+                "index_failed_due_to_version_conflict": n(Count::VersionConflicts),
+                "delete_total": n(Count::Deleted),
+                "delete_time_in_millis": millis(Count::DeleteMicros),
+                "delete_current": 0,
+                "noop_update_total": n(Count::Noops),
+                "is_throttled": false,
+                "throttle_time_in_millis": 0,
+            }),
+            // Only whole responses are cached, see `request_cache`.
+            "query_cache" => json!({
+                "memory_size_in_bytes": 0, "total_count": 0, "hit_count": 0, "miss_count": 0,
+                "cache_size": 0, "cache_count": 0, "evictions": 0,
+            }),
+            // Any node can use the files in the bucket as they are.
+            "recovery" => json!({
+                "current_as_source": 0, "current_as_target": 0, "throttle_time_in_millis": 0,
+            }),
+            "refresh" => json!({
+                "total": n(Count::Refreshes),
+                "total_time_in_millis": millis(Count::RefreshMicros),
+                "external_total": n(Count::Refreshes),
+                "external_total_time_in_millis": millis(Count::RefreshMicros),
+                "listeners": 0,
+            }),
+            "request_cache" => json!({
+                "memory_size_in_bytes": n(Count::CacheBytes),
+                "hit_count": n(Count::CacheHits),
+                "miss_count": n(Count::CacheMisses),
+            }),
+            "search" => {
+                let all = Group {
+                    queries: n(Count::Queries),
+                    micros: n(Count::QueryMicros),
+                    failures: n(Count::QueryFailures),
+                    fetches: n(Count::Fetches),
+                };
+                let mut out = searches(&all);
+                out["open_contexts"] = 0.into();
+                out["query_current"] = n(Count::QueriesNow).into();
+                if !self.groups.is_empty() {
+                    let is_wanted = |name: &str| {
+                        self.groups.iter().any(|pattern| pattern == "_all" || matches(pattern, name))
+                    };
+                    let groups = tally.groups.iter().filter(|(name, _)| is_wanted(name));
+                    let groups: Map<String, Value> =
+                        groups.map(|(name, group)| (name.clone(), searches(group))).collect();
+                    if !groups.is_empty() {
+                        out["groups"] = groups.into();
+                    }
+                }
+                out
+            }
+            "segments" => json!({
+                "count": n(Count::Splits),
+                "memory_in_bytes": 0,
+                "index_writer_memory_in_bytes": 0,
+                "version_map_memory_in_bytes": 0,
+                "fixed_bit_set_memory_in_bytes": 0,
+                "file_sizes": self.split_files(tally),
+            }),
+            "shard_stats" => json!({ "total_count": n(Count::Shards) }),
+            "store" => json!({
+                "size_in_bytes": n(Count::Bytes),
+                "total_data_set_size_in_bytes": n(Count::Bytes),
+                "reserved_in_bytes": 0,
+            }),
+            // There is no log: a write is in a split before it is
+            // acknowledged.
+            "translog" => json!({
+                "operations": 0, "size_in_bytes": 0, "uncommitted_operations": 0,
+                "uncommitted_size_in_bytes": 0, "earliest_last_modified_age": 0,
+            }),
+            "warmer" => json!({ "current": 0, "total": 0, "total_time_in_millis": 0 }),
+            _ => Value::Null,
+        }
+    }
+
+    /// Splits are the only kind of file.
+    fn split_files(&self, tally: &Tally) -> Value {
+        match tally.split_sizes {
+            Some((least, most)) if self.file_sizes => {
+                let (bytes, count) = (tally[Count::Bytes], tally[Count::Splits]);
+                json!({ "split": {
+                    "description": "Splits", "size_in_bytes": bytes, "min_size_in_bytes": least,
+                    "max_size_in_bytes": most, "average_size_in_bytes": bytes / count.max(1), "count": count,
+                } })
+            }
+            _ => json!({}),
+        }
+    }
+}
+
+fn searches(group: &Group) -> Value {
+    json!({
+        "query_total": group.queries,
+        "query_time_in_millis": group.micros / 1000,
+        "query_current": 0,
+        "query_failure": group.failures,
+        "fetch_total": group.fetches,
+        // Part of the time of the queries.
+        "fetch_time_in_millis": 0,
+        "fetch_current": 0,
+        "fetch_failure": 0,
+        "scroll_total": 0,
+        "scroll_time_in_millis": 0,
+        "scroll_current": 0,
+        "suggest_total": 0,
+        "suggest_time_in_millis": 0,
+        "suggest_current": 0,
+    })
+}
+
+/// How far statistics are broken down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Level {
+    Cluster,
+    Indices,
+    Shards,
+}
+
+impl Level {
+    pub(super) fn read(params: &Params, usual: Self) -> Result<Self> {
+        match params.get("level").map(String::as_str) {
+            None => Ok(usual),
+            Some("cluster") => Ok(Self::Cluster),
+            Some("indices") => Ok(Self::Indices),
+            Some("shards") => Ok(Self::Shards),
+            Some(other) => Err(Error::invalid(format!(
+                "level parameter must be one of [cluster] or [indices] or [shards] but was [{other}]"
+            ))),
+        }
+    }
+}
+
+/// Where the one shard of an index is: on whichever node is asked.
+pub(super) fn routing(node: &Node) -> Value {
+    json!({ "state": "STARTED", "primary": true, "node": node.identity.id, "relocating_node": null })
+}
+
+/// What there is to say about the one shard of an index besides its
+/// statistics.
+fn shard(node: &Node, manifest: &Manifest, mut stats: Value) -> Value {
+    let last = manifest.next_seq_no.checked_sub(1).map_or(-1, |last| i64::try_from(last).unwrap_or(i64::MAX));
+    stats["routing"] = routing(node);
+    stats["commit"] = json!({
+        "id": format!("{}/{}", manifest.uuid, manifest.version),
+        "generation": manifest.version,
+        "user_data": {},
+        "num_docs": manifest.num_docs(),
+    });
+    stats["seq_no"] = json!({ "max_seq_no": last, "local_checkpoint": last, "global_checkpoint": last });
+    stats["search_idle"] = false.into();
+    stats["search_idle_time"] = 0.into();
+    stats
+}
+
+/// `GET /{index}/_stats/{metrics}`.
+async fn show(node: &Node, uri: &Uri, index: &str, metrics: Option<&str>, params: &Params) -> ApiResult {
+    let wanted = Wanted::read(uri.path(), metrics)?.with_details(uri.path(), params, &[])?;
+    let level = Level::read(params, Level::Indices)?;
+    let usual = match strict_flag(params, "forbid_closed_indices")?.unwrap_or(true) {
+        true => Expand::DOCUMENTS,
+        false => Expand::INDEXES,
+    };
+    let unloaded = strict_flag(params, "include_unloaded_segments")?.unwrap_or(false);
+    let (found, damaged) = node.survey(index, &expand(params, usual)?).await?;
+    let cached = if wanted.wants("request_cache") { node.cached_bytes() } else { Default::default() };
+    let mut all = Tally::default();
+    let mut indexes = Map::new();
+    for manifest in &found {
+        let config = &manifest.config;
+        let mut tally = node.tally(manifest);
+        tally[Count::CacheBytes] = cached.get(&config.name).copied().unwrap_or(0);
+        if config.closed && !unloaded {
+            tally[Count::Splits] = 0;
+            tally.split_sizes = None;
+        }
+        all.add(&tally);
+        if level == Level::Cluster {
+            continue;
+        }
+        let stats = wanted.describe(&tally);
+        let mut out = json!({
+            "uuid": manifest.uuid,
+            "health": "green",
+            "status": if config.closed { "close" } else { "open" },
+            "primaries": stats,
+            "total": stats,
+        });
+        if level == Level::Shards {
+            out["shards"] = json!({ "0": [shard(node, manifest, stats)] });
+        }
+        indexes.insert(config.name.clone(), out);
+    }
+    let all = if found.is_empty() { json!({}) } else { wanted.describe(&all) };
+    let mut shards = shards(&found);
+    if !damaged.is_empty() {
+        shards["total"] = (shards["total"].as_u64().unwrap_or(0) + damaged.len() as u64).into();
+        shards["failed"] = damaged.len().into();
+    }
+    let mut out = json!({ "_shards": shards, "_all": { "primaries": all, "total": all } });
+    if level > Level::Cluster {
+        out["indices"] = indexes.into();
+    }
+    if flag(params, "human") {
+        add_readable(&mut out);
+    }
+    Ok(Json(out))
+}
+
+pub(super) async fn all(State(node): State<Node>, uri: Uri, Query(params): Query<Params>) -> ApiResult {
+    show(&node, &uri, "_all", None, &params).await
+}
+
+pub(super) async fn all_metrics(
+    State(node): State<Node>,
+    uri: Uri,
+    Path(metrics): Path<String>,
+    Query(params): Query<Params>,
+) -> ApiResult {
+    show(&node, &uri, "_all", Some(&metrics), &params).await
+}
+
+pub(super) async fn of_index(
+    State(node): State<Node>,
+    uri: Uri,
+    Path(index): Path<String>,
+    Query(params): Query<Params>,
+) -> ApiResult {
+    show(&node, &uri, &index, None, &params).await
+}
+
+pub(super) async fn of_index_metrics(
+    State(node): State<Node>,
+    uri: Uri,
+    Path((index, metrics)): Path<(String, String)>,
+    Query(params): Query<Params>,
+) -> ApiResult {
+    show(&node, &uri, &index, Some(&metrics), &params).await
+}

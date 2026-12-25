@@ -225,7 +225,7 @@ impl Metastore {
         let aliases = self.aliases(max_staleness).await?;
         let plain = !expression.contains([',', '*', '<']) && !expression.starts_with(['-', '_']);
         if plain && !expression.is_empty() && aliases.members(expression).is_empty() {
-            let named = !expand.ignore_unavailable;
+            let named = !(expand.ignore_unavailable && expand.allow_no_indices);
             return Ok(vec![Target { index: expression.to_string(), filter: None, named }]);
         }
         self.expand(expression, expand, &aliases, max_staleness).await

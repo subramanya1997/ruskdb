@@ -28,6 +28,7 @@ use super::options::strict_flag;
 use super::{ApiError, ApiResult, settings};
 use crate::Node;
 use crate::auth::MayCreate;
+use crate::counters::Count;
 
 pub(super) type Params = HashMap<String, String>;
 
@@ -319,7 +320,12 @@ async fn read(
     let max_staleness = max_staleness(node, params)?;
     let index = node.metastore.index_to_read(index, node.config.search.manifest_staleness).await?;
     let ids = vec![id.to_string()];
+    let doing = node.doing(&index, None);
     let hit = node.search.documents(&index, ids, source.filter(), max_staleness).await?.remove(id);
+    match &hit {
+        Some(_) => doing.done(Count::Found, Count::FoundMicros, 1),
+        None => doing.done(Count::Missing, Count::MissingMicros, 1),
+    }
     Ok((index.into_owned(), hit))
 }
 
@@ -500,7 +506,11 @@ async fn get_many(node: &Node, index: Option<&str>, params: &Params, body: &[u8]
         ids.sort_unstable();
         ids.dedup();
         let index = node.metastore.index_to_read(&index, node.config.search.manifest_staleness).await?;
+        let (doing, asked) = (node.doing(&index, None), ids.len());
         let hits = node.search.documents(&index, ids, source.filter(), max_staleness).await?;
+        doing.done(Count::Found, Count::FoundMicros, hits.len() as u64);
+        // Looked for in the same time.
+        doing.count(Count::Missing, asked.saturating_sub(hits.len()) as u64);
         Ok((index.into_owned(), hits))
     });
     let mut found = Vec::with_capacity(indexes.len());

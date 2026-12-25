@@ -27,6 +27,34 @@ pub(super) fn strict_flag(params: &Params, name: &str) -> Result<Option<bool>> {
     }
 }
 
+/// Refuses names that a request has and that mean nothing, together with
+/// those that were probably meant.
+pub(super) fn unrecognized<'a>(
+    path: &str,
+    what: &str,
+    names: &[&str],
+    known: impl Iterator<Item = &'a str> + Clone,
+) -> Error {
+    let describe = |name: &&str| {
+        let likeness = |known: &str| strsim::normalized_levenshtein(name, known);
+        let mut like: Vec<(f64, &str)> = Vec::new();
+        // Comparing takes as long as both names together.
+        if name.len() <= 100 && names.len() <= 100 {
+            like.extend(known.clone().map(|known| (likeness(known), known)).filter(|(like, _)| *like > 0.5));
+        }
+        like.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let like: Vec<&str> = like.into_iter().map(|(_, known)| known).collect();
+        match like[..] {
+            [] => format!("[{name}]"),
+            [one] => format!("[{name}] -> did you mean [{one}]?"),
+            _ => format!("[{name}] -> did you mean any of [{}]?", like.join(", ")),
+        }
+    };
+    let described = names.iter().map(describe).collect::<Vec<_>>().join(", ");
+    let plural = if names.len() > 1 { "s" } else { "" };
+    Error::invalid(format!("request [{path}] contains unrecognized {what}{plural}: {described}"))
+}
+
 /// What patterns match and what may be missing, where the request says so,
 /// and otherwise as in `usual`.
 pub(super) fn expand(params: &Params, usual: Expand) -> Result<Expand> {
@@ -51,4 +79,19 @@ pub(super) fn expand(params: &Params, usual: Expand) -> Result<Expand> {
         expand.allow_no_indices = allow;
     }
     Ok(expand)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_was_probably_meant() {
+        let refuse =
+            |names: &[&str]| unrecognized("/x", "metric", names, ["docs", "store", "score"].into_iter());
+        assert!(refuse(&["doc"]).to_string().ends_with("unrecognized metric: [doc] -> did you mean [docs]?"));
+        let two = refuse(&["scor", "xyz"]).to_string();
+        assert!(two.ends_with("metrics: [scor] -> did you mean any of [score, store]?, [xyz]"), "{two}");
+        assert!(refuse(&[&"doc".repeat(100)]).to_string().ends_with("doc]"));
+    }
 }

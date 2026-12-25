@@ -78,7 +78,10 @@ async fn next_page(State(node): State<Node>, asked: Asked, id: Option<String>) -
         return Err(failed(&["scrollId is missing"]).into());
     };
     let keep_alive = keep_alive.map(|time| time_value("scroll", &time)).transpose()?;
-    let mut response = node.search.scroll(&id, keep_alive).await?;
+    let doing = node.searching_held(&id).await;
+    let result = node.search.scroll(&id, keep_alive).await;
+    doing.searched(result.is_ok(), true, &[]);
+    let mut response = result?;
     response.total_as_int = asked.params.flag("rest_total_hits_as_int")? == Some(true);
     let body = serde_json::to_vec(&response.viewed(&View::default())).map_err(Error::internal)?;
     Ok(([(axum::http::header::CONTENT_TYPE, "application/json")], body).into_response())
@@ -122,7 +125,7 @@ async fn clear(State(node): State<Node>, asked: Asked, id: Option<String>) -> Ap
     for id in &found {
         freed += match id.as_str() {
             "_all" => node.search.close_scrolls(),
-            id => node.search.close_scroll(id)?,
+            id => node.search.close_scroll(id).await?,
         };
     }
     Ok(closed(true, freed))
@@ -186,7 +189,7 @@ pub(super) async fn close(State(node): State<Node>, asked: Asked) -> ApiResult<R
     let Some(id) = id.filter(|id| !id.is_empty()) else {
         return Err(Error::invalid("search context id is is not provided").into());
     };
-    let freed = node.search.close_point_in_time(&id)?;
+    let freed = node.search.close_point_in_time(&id).await?;
     Ok(closed(freed > 0, freed))
 }
 

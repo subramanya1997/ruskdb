@@ -182,8 +182,8 @@ async fn contexts_end() {
     let (id, _) = node.search.open_point_in_time("whole", MINUTE, None).await.unwrap();
     let body = json!({ "pit": { "id": id } });
     node.search("", body.clone()).await.unwrap();
-    assert_eq!(node.search.close_point_in_time(&id).unwrap(), 1);
-    assert_eq!(node.search.close_point_in_time(&id).unwrap(), 0);
+    assert_eq!(node.search.close_point_in_time(&id).await.unwrap(), 1);
+    assert_eq!(node.search.close_point_in_time(&id).await.unwrap(), 0);
     let gone = cause(node.search("", body).await.unwrap_err());
     assert_eq!((gone.status, gone.kind), (404, "search_context_missing_exception"));
 

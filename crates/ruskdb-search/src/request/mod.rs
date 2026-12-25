@@ -21,6 +21,9 @@ use parse::{flag, float, int, parsing, token, unknown_key};
 
 pub const DEFAULT_SIZE: usize = 10;
 
+/// Groups one search can be counted in.
+const MAX_GROUPS: usize = 32;
+
 /// Elasticsearch's default `track_total_hits`.
 pub const DEFAULT_TRACK_TOTAL: u64 = 10_000;
 
@@ -84,6 +87,8 @@ pub struct SearchRequest {
     /// Whether to return all that is known about a document besides its JSON,
     /// for reading documents by id.
     pub about: bool,
+    /// Groups the search is to be counted in.
+    pub groups: Vec<String>,
     pub version: bool,
     pub seq_no_primary_term: bool,
     pub explain: bool,
@@ -137,6 +142,7 @@ impl Default for SearchRequest {
             fields: Vec::new(),
             docvalue_fields: Vec::new(),
             about: false,
+            groups: Vec::new(),
             version: false,
             seq_no_primary_term: false,
             explain: false,
@@ -225,8 +231,7 @@ impl SearchRequest {
                 self.suggest = Some(crate::suggesters::SuggestRequest::from_json(value)?);
             }
             ("pit", _) => self.point_in_time = Some(PointInTime::from_json(value)?),
-            // Names for statistics, which are not kept.
-            ("stats", Value::Array(_)) => {}
+            ("stats", Value::Array(_)) => self.count_in(parse::names(key, value)?)?,
             ("ext" | "runtime_mappings", Value::Object(options)) if options.is_empty() => {}
             ("script_fields", Value::Object(fields)) if fields.is_empty() => {}
             (
@@ -243,6 +248,14 @@ impl SearchRequest {
 
     fn track(&mut self, all: bool) {
         self.track_total = if all { TrackTotal::Exact } else { TrackTotal::No };
+    }
+
+    fn count_in(&mut self, groups: Vec<String>) -> Result<()> {
+        if groups.len() > MAX_GROUPS {
+            return Err(Error::invalid(format!("[stats] must be a list of at most {MAX_GROUPS} names")));
+        }
+        self.groups = groups;
+        Ok(())
     }
 
     fn terminate(&mut self, after: i64) -> Result<()> {

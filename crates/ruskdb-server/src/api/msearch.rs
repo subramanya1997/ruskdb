@@ -177,5 +177,11 @@ async fn search(
     let named = (target != "_all").then_some(target.as_str());
     check_point_in_time(&request, named, &params)?;
     let scope = Scope { expression: &target, expand: expand(&params, Expand::DOCUMENTS)? };
-    node.search.search(scope, &request).await
+    let doing = match &request.point_in_time {
+        Some(pit) => node.searching_held(&pit.id).await,
+        None => node.searching(scope).await,
+    };
+    let result = node.search.search(scope, &request).await;
+    doing.searched(result.is_ok(), request.size > 0, &request.groups);
+    result
 }
