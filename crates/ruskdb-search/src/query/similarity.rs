@@ -126,6 +126,10 @@ impl FieldQuery {
     pub fn boxed(field: Field, inner: Box<dyn Query>) -> Box<dyn Query> {
         Box::new(Self { field, inner: inner.into() })
     }
+
+    pub fn inner(&self) -> &dyn Query {
+        &*self.inner
+    }
 }
 
 impl Query for FieldQuery {

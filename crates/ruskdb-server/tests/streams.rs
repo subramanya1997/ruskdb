@@ -233,6 +233,33 @@ async fn indexes_join_and_leave() {
     assert_eq!(indexes(&api, "logs").await[0], "old-2");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn by_query() {
+    let api = with_template().await;
+    for (id, k) in [("1", "a"), ("2", "b")] {
+        api.ok("PUT", &format!("/old/_doc/{id}?refresh=true"), json!({ "@timestamp": TIME, "k": k })).await;
+    }
+    let copy = |from: &str, to: Value| json!({ "source": { "index": from }, "dest": to });
+    let to = json!({ "index": "logs", "op_type": "create" });
+    let copied = api.ok("POST", "/_reindex?refresh=true", copy("old", to.clone())).await;
+    assert_eq!((&copied["created"], &copied["failures"]), (&json!(2), &json!([])));
+    assert_eq!(api.get("/logs/_count").await["count"], 2);
+    // Documents of a stream are not replaced, nor is it copied to itself.
+    let (status, refused) = api.call("POST", "/_reindex", copy("old", json!({ "index": "logs" }))).await;
+    assert_eq!((status, refused["failures"].as_array().unwrap().len()), (400, 2), "{refused}");
+    assert_eq!(refused["failures"][0]["index"], "logs");
+    assert_eq!(api.refused("POST", "/_reindex", copy("logs", to)).await.0, 400);
+
+    // What is in earlier indexes can be changed too.
+    api.ok("POST", "/logs/_rollover", Value::Null).await;
+    api.ok("POST", "/logs/_doc?refresh=true", json!({ "@timestamp": TIME, "k": "a" })).await;
+    let all = api.ok("POST", "/logs/_update_by_query?refresh=true", Value::Null).await;
+    assert_eq!(all["updated"], 3, "{all}");
+    let a = json!({ "query": { "term": { "k": "a" } } });
+    assert_eq!(api.ok("POST", "/logs/_delete_by_query?refresh=true", a).await["deleted"], 2);
+    assert_eq!(api.get("/logs/_count").await["count"], 1);
+}
+
 /// However many nodes create a stream, or have it go on, at the same time:
 /// it is one stream, no document is lost, and no index is left over.
 #[tokio::test(flavor = "multi_thread")]

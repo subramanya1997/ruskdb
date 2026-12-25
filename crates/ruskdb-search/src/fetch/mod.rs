@@ -11,9 +11,10 @@ use ruskdb_split::{DocNumbers, SplitNumbers, read_error};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 use tantivy::query::{EnableScoring, Explanation, Query, Scorer};
-use tantivy::schema::Value as _;
+use tantivy::schema::{Schema, Value as _};
 use tantivy::{DocAddress, TantivyDocument};
 
+use crate::describe::with_names;
 use crate::highlight::Highlighter;
 use crate::leaf::{SplitStats, err};
 use crate::request::{SearchRequest, SourceFilter, StoredFields};
@@ -139,6 +140,11 @@ impl Fetcher {
         if let Some(raw) = text(mapper.source_field()) {
             self.read_source(raw, &mut hit)?;
         }
+        // What `fields` shows is not shown again as `docvalue_fields` would.
+        let from_source: Vec<String> = match self.columns.is_empty() {
+            true => Vec::new(),
+            false => hit.fields.keys().cloned().collect(),
+        };
         if mapper.system_fields().is_some() && self.with_id {
             let system = split.system_columns()?;
             let at = address.segment_ord as usize;
@@ -166,7 +172,7 @@ impl Fetcher {
                 hit.fields.insert(name.clone(), values.into());
             }
         }
-        for column in &self.columns {
+        for column in self.columns.iter().filter(|column| !from_source.contains(&column.name)) {
             let values = opened.show(segment, column, doc, numbers)?;
             if !values.is_empty() {
                 hit.fields.insert(column.name.clone(), values.into());
@@ -211,7 +217,8 @@ impl Fetcher {
         let weight = query.weight(scoring).map_err(err)?;
         for (candidate, hit) in hits {
             let segment = split.searcher().segment_reader(candidate.doc.segment_ord);
-            let first = explained(&weight.explain(segment, candidate.doc.doc_id).map_err(err)?)?;
+            let first =
+                explained(&weight.explain(segment, candidate.doc.doc_id).map_err(err)?, segment.schema())?;
             hit.explanation = Some(rescore::explain(passes, first, split, candidate)?);
         }
         Ok(())
@@ -245,16 +252,24 @@ impl Fetcher {
 }
 
 /// How a score came about, in Elasticsearch's shape.
-pub(crate) fn explained(explanation: &Explanation) -> Result<Value> {
-    fn shape(node: &Value) -> Value {
-        let mut description = node["description"].as_str().unwrap_or_default().to_string();
+pub(crate) fn explained(explanation: &Explanation, schema: &Schema) -> Result<Value> {
+    fn shape(node: &Value, schema: &Schema) -> Value {
+        let mut description = match node["description"].as_str().unwrap_or_default() {
+            "AllQuery" => "*:*".to_string(),
+            description => with_names(description, schema),
+        };
         for context in node["context"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-            description.push_str(&format!(" [{context}]"));
+            let context = with_names(context, schema);
+            match context.strip_prefix("Term=") {
+                Some(term) => description = format!("weight({term}), product of:"),
+                None => description.push_str(&format!(" [{context}]")),
+            }
         }
-        let details: Vec<Value> = node["details"].as_array().into_iter().flatten().map(shape).collect();
+        let details = node["details"].as_array().into_iter().flatten();
+        let details: Vec<Value> = details.map(|node| shape(node, schema)).collect();
         json!({ "value": node["value"], "description": description, "details": details })
     }
     // Its parts cannot be reached but by writing it.
     let text = serde_json::to_string(explanation).map_err(Error::internal)?;
-    Ok(shape(&serde_json::from_str(&text).map_err(Error::internal)?))
+    Ok(shape(&serde_json::from_str(&text).map_err(Error::internal)?, schema))
 }

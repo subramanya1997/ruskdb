@@ -5,6 +5,7 @@
 mod aliases;
 pub mod api;
 pub mod auth;
+mod by_query;
 mod cluster;
 mod counters;
 mod identity;
@@ -15,6 +16,7 @@ mod node;
 mod resize;
 mod rollover;
 mod streams;
+mod tasks;
 pub mod templates;
 mod units;
 mod warnings;

@@ -11,12 +11,15 @@ use ruskdb_metastore::{Access, Alias, Manifest, Metastore};
 use ruskdb_search::{SearchConfig, SearchService};
 use ruskdb_split::SplitCache;
 use ruskdb_storage::{Storage, StorageOptions};
+use tokio::sync::Semaphore;
 
 use crate::api::settings;
 use crate::auth::KeyStore;
+use crate::by_query;
 use crate::cluster::Transient;
 use crate::counters::AllCounters;
 use crate::identity::Identity;
+use crate::tasks::Tasks;
 use crate::templates::Content;
 use crate::warnings;
 
@@ -87,6 +90,10 @@ pub struct Node {
     pub(crate) counters: AllCounters,
     /// Settings of the cluster that are forgotten when the node stops.
     pub(crate) transient: Transient,
+    /// What takes a while and is going on.
+    pub(crate) tasks: Tasks,
+    /// Turns at holding a page of documents, for what goes through many.
+    pub(crate) pages: Arc<Semaphore>,
     /// Finished search responses by (indexes, their versions, request).
     pub results: Option<ResultCache>,
 }
@@ -121,6 +128,7 @@ impl Node {
             config.ingest.split_cache = Some(cache.clone());
             config.search.split_cache = Some(cache);
         }
+        config.search.retired_grace = config.ingest.retired_grace;
         let storage = Storage::from_uri(&config.storage_uri, config.storage.clone())?;
         let metastore = Metastore::new(storage.clone());
         let ingest = IngestService::new(storage.clone(), metastore.clone(), config.ingest.clone());
@@ -145,6 +153,8 @@ impl Node {
             identity,
             counters: AllCounters::default(),
             transient: Transient::default(),
+            tasks: Tasks::default(),
+            pages: Arc::new(Semaphore::new(by_query::PAGES)),
             results,
         })
     }
@@ -251,6 +261,9 @@ impl Node {
         if let Err(error) = self.metastore.registry().purge(SWEEP_GRACE).await {
             tracing::warn!(%error, "could not remove old versions of the registry");
         }
+        if let Err(error) = self.sweep_tasks().await {
+            tracing::warn!(%error, "could not look through the records of tasks");
+        }
         self.counters.retain(|name| self.is_known(name));
         for name in self.metastore.list_names().await? {
             let removed = match self.metastore.manifest(&name, Duration::MAX).await {
@@ -273,8 +286,16 @@ impl Node {
         self.metastore.manifest(index, self.config.search.manifest_staleness).await
     }
 
+    /// Ends what takes a while, so that nobody has to wait for it, and lets
+    /// nothing of the kind begin.
+    pub fn stop_tasks(&self) {
+        self.tasks.stop();
+    }
+
     /// Flushes pending writes. Call before the process exits.
     pub async fn shutdown(&self) {
+        self.stop_tasks();
+        self.tasks.stopped().await;
         self.ingest.shutdown().await;
     }
 }
