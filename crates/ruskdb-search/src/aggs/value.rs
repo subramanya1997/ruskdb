@@ -2,9 +2,11 @@
 
 use std::hash::{Hash, Hasher};
 use std::net::Ipv6Addr;
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 
-use ruskdb_dates::{DateFormat, TimeZone};
+use ruskdb_common::{Problem, Result};
+use ruskdb_dates::{DateError, DateFormat, TimeZone};
 use ruskdb_split::ip_text;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -201,8 +203,29 @@ pub(crate) struct DateText {
 
 impl DateText {
     pub fn write(&self, millis: i64) -> String {
-        let nanos = i128::from(millis) * i128::from(NANOS_PER_MILLI);
-        self.format.format(nanos, self.zone.as_ref()).unwrap_or_else(|_| millis.to_string())
+        self.try_write(millis).unwrap_or_else(|_| millis.to_string())
+    }
+
+    fn try_write(&self, millis: i64) -> std::result::Result<String, DateError> {
+        self.format.format(i128::from(millis) * i128::from(NANOS_PER_MILLI), self.zone.as_ref())
+    }
+
+    /// Refuses a number that the format has no way to write, such as a sum
+    /// of dates in a year of more than four digits.
+    pub fn check(&self, name: &str, number: f64) -> Result<()> {
+        const WRITTEN_BY_ALL: RangeInclusive<f64> = -62_167_219_200_000.0..=253_402_300_799_999.0;
+        if WRITTEN_BY_ALL.contains(&number) || !number.is_finite() {
+            return Ok(());
+        }
+        let Err(cause) = self.try_write(number as i64) else { return Ok(()) };
+        let zone = self.zone.as_ref().map_or("Z".into(), ToString::to_string);
+        let reason = format!(
+            "Cannot format stat [{name}] with format [DocValueFormat.DateTime(format[{}] locale[en], {zone}, \
+             MILLISECONDS)]",
+            self.format.pattern(),
+        );
+        let cause = Problem::bad("illegal_argument_exception", cause.to_string());
+        Err(Problem::bad("illegal_argument_exception", reason).because(cause).into())
     }
 }
 

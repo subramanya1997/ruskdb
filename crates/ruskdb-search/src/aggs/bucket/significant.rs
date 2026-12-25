@@ -396,6 +396,7 @@ impl Collector for TextCollector {
             })?;
             self.found.sort_unstable();
             self.found.dedup();
+            self.source.found(self.found.len());
             self.fetched.raws.extend(self.found.iter().map(|&code| u64::from(code)));
             self.fetched.at.resize(self.fetched.raws.len(), at);
         }
@@ -412,6 +413,10 @@ impl Collector for TextCollector {
             Partial::Keyed(Box::new(Keyed { buckets, seen: self.seen.of(*owner), ..Keyed::default() }))
         };
         Ok(most_frequent(&self.tally, owners).into_iter().zip(owners).map(part).collect())
+    }
+
+    fn details(&self) -> Vec<(&'static str, Value)> {
+        self.source.details()
     }
 }
 

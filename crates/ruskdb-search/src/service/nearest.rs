@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
 use futures::{FutureExt, StreamExt, TryStreamExt};
@@ -18,13 +18,16 @@ use tantivy::query::Query;
 use super::failures::Stop;
 use super::gather::overlaps;
 use super::lookups::{self, Taken};
-use super::{Moment, OpenSplit, Part, QueryContext, SearchService, join_err};
+use super::{Moment, OpenSplit, Part, QueryContext, Scope, SearchService, join_err};
+use crate::describe::Described;
 use crate::features::{Ask, Tally};
 use crate::knn::{self, Best, Findings, Found, Given, Knn, Lookup, Nearest, Needs, Place, Sought, Unit};
 use crate::limits;
+use crate::profile::Effort;
 use crate::query::mishap::{Abandoned, Mishap};
 use crate::query::{Built, Clauses, Occasion, calls_stored_scripts, in_filter, narrowed};
-use crate::request::{Rescore, SearchRequest};
+use crate::request::{FieldAsked, Rescore, SearchRequest};
+use crate::response::Hit;
 use crate::together::Together;
 use crate::turn;
 
@@ -36,6 +39,8 @@ const REMOTE_UNIT: usize = 4 << 20;
 const REMOTE_UNITS: usize = 8;
 /// Documents one search may ask to be found, however many there are.
 const MAX_FOUND: usize = 1_000_000;
+/// The type of the error if what is to be looked up is not there.
+pub(super) const LOOKUP_FAILED: &str = "status_exception";
 
 /// What the `knn` sections of a request have found in one index: documents,
 /// also where the vectors are in nested objects.
@@ -44,6 +49,8 @@ pub(super) struct Sections {
     pub found: Vec<Arc<Nearest>>,
     /// What the filters of each can be built with.
     pub clauses: Vec<Clauses>,
+    /// What each has taken, if that is asked for.
+    pub efforts: Vec<(Described, Effort)>,
     pub timed_out: bool,
 }
 
@@ -68,6 +75,7 @@ struct Hits {
     found: Vec<Found>,
     segments: HashMap<(u32, u32), Home>,
     clauses: Clauses,
+    effort: Effort,
     timed_out: bool,
 }
 
@@ -232,6 +240,7 @@ impl Hunt<'_> {
         let Self { service, part, ctx, occasion, .. } = self;
         let mishap = &occasion.mishap;
         let manifest = &part.manifest;
+        let started = Instant::now();
         let sought = ctx.builder.of_place(place).map(|builder| builder.sought(knn)).transpose();
         let sought = sought.map_err(Stop::of_query)?.flatten();
         let filter = self.filter(knn, place).await?;
@@ -273,6 +282,8 @@ impl Hunt<'_> {
             let open = open.iter().map(|open| open.stats.split().clone()).collect();
             service.open_together(&filter.together, open, Vec::new(), pool, mishap).await?;
         }
+        let mut effort = Effort { planning: started.elapsed(), ..Effort::default() };
+        let started = Instant::now();
         let mut best = Best::new(wanted, place);
         let mut segments = HashMap::new();
         let mut units = Vec::new();
@@ -282,7 +293,10 @@ impl Hunt<'_> {
                 async move { chase.open(number, &split).await }
             })
             .buffer_unordered(concurrency);
-        while let Some(Opened { segments: of_split, found, rest }) = opened.try_next().await? {
+        while let Some(Opened { segments: of_split, found, rest, effort: of_opening }) =
+            opened.try_next().await?
+        {
+            effort.add(of_opening);
             segments.extend(of_split);
             found.into_iter().for_each(|found| best.push(found));
             units.extend(rest);
@@ -293,12 +307,14 @@ impl Hunt<'_> {
             let mut compared = futures::stream::iter(units)
                 .map(|(is_local, unit)| chase.clone().compare(is_local, unit))
                 .buffer_unordered(concurrency);
-            while let Some(found) = compared.try_next().await? {
+            while let Some((found, of_unit)) = compared.try_next().await? {
+                effort.add(of_unit);
                 found.into_iter().for_each(|found| best.push(found));
             }
         }
         let (found, clauses) = (best.into_sorted(), filter.clauses);
-        Ok(Hits { found, segments, clauses, timed_out: mishap.is_set() })
+        effort.searching = started.elapsed();
+        Ok(Hits { found, segments, clauses, effort, timed_out: mishap.is_set() })
     }
 }
 
@@ -322,6 +338,7 @@ struct Opened {
     /// What is too much to be done at once, and whether it is on this
     /// machine.
     rest: Vec<(bool, Unit)>,
+    effort: Effort,
 }
 
 impl Chase {
@@ -337,7 +354,9 @@ impl Chase {
             return Ok(Opened::default());
         }
         let mapper = self.ctx.builder.mapper();
+        let started = Instant::now();
         let open: OpenSplit = self.service.reader(&self.index, split, mapper, &AtomicUsize::new(0)).await?;
+        let mut effort = Effort { opening: started.elapsed(), splits: 1, ..Effort::default() };
         let id = split.id.clone();
         let chase = self.clone();
         let opened = self.service.compute(move || {
@@ -368,8 +387,11 @@ impl Chase {
                 chase.service.warm(&open, searcher, &id, filter);
             }
             let size = if is_local { UNIT } else { REMOTE_UNIT };
+            let started = Instant::now();
             let place = (levels.as_deref(), &chase.place);
             let units = Unit::divide(number, searcher, place, &chase.sought, filter, size)?;
+            effort.choosing = started.elapsed();
+            effort.vectors = units.iter().map(Unit::len).sum();
             let mut segments = Vec::new();
             for (at, segment) in (0..).zip(searcher.segment_readers()) {
                 let home = match (&levels, objects) {
@@ -382,23 +404,31 @@ impl Chase {
             }
             if units.iter().map(Unit::size).sum::<usize>() > size {
                 let rest = units.into_iter().map(|unit| (is_local, unit)).collect();
-                return Ok(Opened { segments, found: Vec::new(), rest });
+                return Ok(Opened { segments, found: Vec::new(), rest, effort });
             }
+            let started = Instant::now();
             let mut best = Best::new(chase.wanted, &chase.place);
-            units.iter().try_for_each(|unit| unit.compare(&chase.sought, &mut best))?;
-            Ok(Opened { segments, found: best.into_sorted(), rest: Vec::new() })
+            for unit in &units {
+                effort.compared += unit.compare(&chase.sought, &mut best)?;
+            }
+            let found = best.into_sorted();
+            effort.comparing = started.elapsed();
+            Ok(Opened { segments, found, rest: Vec::new(), effort })
         });
         opened.await?
     }
 
-    async fn compare(self: Arc<Self>, is_local: bool, unit: Unit) -> Result<Vec<Found>> {
+    async fn compare(self: Arc<Self>, is_local: bool, unit: Unit) -> Result<(Vec<Found>, Effort)> {
         let chase = self.clone();
         let work = move || {
             let mut best = Best::new(chase.wanted, &chase.place);
+            let (started, mut effort) = (Instant::now(), Effort::default());
             if !chase.is_late() {
-                unit.compare(&chase.sought, &mut best)?;
+                effort.compared = unit.compare(&chase.sought, &mut best)?;
             }
-            Ok(best.into_sorted())
+            let found = best.into_sorted();
+            effort.comparing = started.elapsed();
+            Ok((found, effort))
         };
         if is_local {
             return self.service.compute(work).await?;
@@ -461,6 +491,7 @@ impl SearchService {
                     _ => None,
                 })
                 .collect();
+            let started = Instant::now();
             let mut all: Vec<(usize, Found)> = Vec::new();
             for (part, hits) in hits.iter().enumerate() {
                 all.extend(hits.iter().flat_map(|hits| &hits.found).map(|found| (part, *found)));
@@ -475,6 +506,10 @@ impl SearchService {
                     sections.found.push(Arc::new(hits.documents(own)));
                     sections.clauses.push(hits.clauses.clone());
                     sections.timed_out |= hits.timed_out;
+                    if request.profile {
+                        let query = Described::of_nearest(&knn.field);
+                        sections.efforts.push((query, Effort { keeping: started.elapsed(), ..hits.effort }));
+                    }
                 }
             }
         }
@@ -548,26 +583,24 @@ impl SearchService {
         Ok(request)
     }
 
+    /// The vector a document has in a field, whether or not its source has
+    /// it.
     async fn look_up(&self, lookup: &Lookup, expand: Expand, taken: &mut Taken) -> Result<Value> {
         taken.one_more()?;
         let Lookup { index, id, path, .. } = lookup;
-        let index = self.only_index(index, expand).await?;
         let missing = |what: String| {
             let reason = format!("{what} for lookup query vector builder.");
-            Error::from(Problem::new(404, "status_exception", reason))
+            Error::from(Problem::new(404, LOOKUP_FAILED, reason))
         };
-        let hit = self.document(index.clone(), id.clone(), path.clone()).await?;
+        // An alias may hide the document, so it is looked for by the name
+        // that was given, if that stands for one index only.
+        let one = self.only_index(index, expand).await?;
+        let hit = self.with_column(one, Lookup::clone(lookup), expand).await?;
         let hit =
             hit.ok_or_else(|| missing(format!("Document with id [{id}] not found in index [{index}]")))?;
-        let source: Value = match &hit.source {
-            Some(source) => serde_json::from_str(source.get()).map_err(Error::internal)?,
-            None => Value::Null,
-        };
-        match value_at(&source, path) {
-            None | Some(Value::Null) => {
-                Err(missing(format!("Field [{path}] not found in document with id [{id}]")))
-            }
-            Some(vector @ (Value::Array(_) | Value::String(_))) => Ok(vector.clone()),
+        match hit.fields.get(path).and_then(|values| values.get(0)) {
+            None => Err(missing(format!("Field [{path}] not found in document with id [{id}]"))),
+            Some(vector @ Value::Array(_)) => Ok(vector.clone()),
             Some(other) => {
                 let reason = format!(
                     "Field [{path}] in document with id [{id}] is of unsupported type [{}] for lookup query \
@@ -578,15 +611,31 @@ impl SearchService {
             }
         }
     }
-}
 
-/// The value at a path like `a.b`, whose names may have dots in them.
-fn value_at<'a>(value: &'a Value, path: &str) -> Option<&'a Value> {
-    let object = value.as_object()?;
-    if let Some(value) = object.get(path) {
-        return Some(value);
+    /// A document with the values of the field it is looked up for, which is
+    /// in the index `one`. Boxed, as this is a search within a search.
+    fn with_column(
+        &self,
+        one: String,
+        Lookup { index, id, path, .. }: Lookup,
+        expand: Expand,
+    ) -> BoxFuture<'static, Result<Option<Hit>>> {
+        let service = self.clone();
+        async move {
+            // This is what makes the search see the latest.
+            service.inner.metastore.manifest(&one, Duration::ZERO).await?;
+            let request = SearchRequest {
+                size: 1,
+                query: Some(json!({ "ids": { "values": [id] } })),
+                include_source: false,
+                docvalue_fields: vec![FieldAsked { name: path, format: None, include_unmapped: false }],
+                ..SearchRequest::default()
+            };
+            let found = service.search(Scope { expression: &index, expand }, &request).await?;
+            Ok(found.hits.into_iter().next())
+        }
+        .boxed()
     }
-    path.match_indices('.').find_map(|(dot, _)| value_at(object.get(&path[..dot])?, &path[dot + 1..]))
 }
 
 fn java_type(value: &Value) -> &'static str {
@@ -594,6 +643,7 @@ fn java_type(value: &Value) -> &'static str {
         Value::Bool(_) => "java.lang.Boolean",
         Value::Number(n) if n.is_f64() => "java.lang.Double",
         Value::Number(_) => "java.lang.Long",
+        Value::String(_) => "java.lang.String",
         _ => "java.util.Map",
     }
 }

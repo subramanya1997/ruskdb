@@ -11,7 +11,7 @@ use ruskdb_common::{
     java_text, mapping_error, name_length, name_too_long, settle_runtime,
 };
 use ruskdb_dates::DateFormat;
-use ruskdb_geo::points_in;
+use ruskdb_geo::{NOT_NUMBERS, points_in};
 use serde_json::{Map, Value, json};
 
 use crate::document::{NOT_GIVEN, no_object, not_an_object, unreadable};
@@ -143,7 +143,14 @@ impl Template {
 
     /// The field it makes, which would be of the type `kind` without it.
     fn field(&self, path: &str, name: &str, kind: &str) -> Result<FieldMapping> {
-        FieldMapping::defined(path, filled(&self.mapping, name, kind))
+        let mut mapping = filled(&self.mapping, name, kind);
+        // A template that leaves the type open is for values, too. What objects
+        // do not take is for the fields in them.
+        let is_open = mapping["type"] == "object" && self.mapping.get("type") != Some(&mapping["type"]);
+        if let Some(options) = mapping.as_object_mut().filter(|_| is_open) {
+            options.retain(|option, _| option == "type" || Kind::Object.takes(option));
+        }
+        FieldMapping::defined(path, mapping)
     }
 }
 
@@ -407,10 +414,12 @@ impl Inference {
         self.templates.iter().find(|template| template.matches(path, name, detected))
     }
 
-    /// What a template makes of objects, if there is one for them.
-    fn kind_of_objects(&self, path: &str, name: &str) -> Result<Option<Kind>> {
+    /// Whether a new list at `path` is to have points. What else the template
+    /// says may not be for lists or objects, and is not asked here.
+    fn makes_points(&self, path: &str, name: &str) -> bool {
         let template = self.template(path, name, "object").filter(|template| !template.is_runtime);
-        template.map(|template| Ok(template.field(path, name, "object")?.kind)).transpose()
+        let kind = template.and_then(|template| template.mapping.get("type"));
+        kind.is_some_and(|kind| fill_in(kind, name, "object") == Kind::GeoPoint.name())
     }
 
     /// The field of vectors that a list is a value of, if it is one: because a
@@ -434,7 +443,8 @@ impl Inference {
         if as_runtime {
             return Ok(None);
         }
-        let looks_like_one = VECTOR_LENGTHS.contains(&items.len()) && items.iter().all(|item| item.is_f64());
+        let looks_like_one =
+            VECTOR_LENGTHS.contains(&items.len()) && first.is_f64() && items.iter().all(Value::is_number);
         looks_like_one.then(|| FieldMapping::new(Kind::DenseVector).with_dims(items.len(), path)).transpose()
     }
 
@@ -528,12 +538,11 @@ impl Finder<'_, '_> {
             let as_runtime = dynamic == Dynamic::Runtime;
             vector = self.rules.vector(&path, key, items, as_runtime).map_err(no_field)?;
             // Otherwise only for points it matters what a list is as a whole.
-            let kind = match fields.get(key) {
-                Some(known) => Some(known.kind),
-                None => self.rules.kind_of_objects(&path, key).map_err(no_field)?,
+            let has_points = match fields.get(key) {
+                Some(known) => known.kind == Kind::GeoPoint,
+                None => self.rules.makes_points(&path, key),
             };
-            let is_point = kind == Some(Kind::GeoPoint) && !items.is_empty();
-            if vector.is_none() && !is_point {
+            if vector.is_none() && (!has_points || items.is_empty()) {
                 return items.iter().try_for_each(|item| self.add(fields, dynamic, parent, key, item));
             }
         }
@@ -627,9 +636,13 @@ impl Finder<'_, '_> {
         }
         if field.kind == Kind::GeoPoint {
             let reading = reading(&self.rules.index, path, field)?;
-            return points_in(value).into_iter().filter(|point| !point.is_null()).try_for_each(|point| {
-                let read = reading.read(point).map(|_| ());
-                read.map_err(|why| unreadable(path, field.kind, self.id, point, why))
+            return points_in(value).try_for_each(|point| {
+                let (value, read) = match point {
+                    Ok(Value::Null) => return Ok(()),
+                    Ok(point) => (point, reading.read(point).map(|_| ())),
+                    Err(list) => (list, Err(NOT_NUMBERS.into())),
+                };
+                read.map_err(|why| unreadable(path, field.kind, self.id, value, why))
             });
         }
         if let Some(flat) = Flat::of(field) {
@@ -719,6 +732,67 @@ mod tests {
             "runtime": { "a": long, "o.a": long },
         });
         assert_eq!(inferred(mapping, json!({ "a": 1, "b": true, "o": { "a": 1, "b": true } })), expected);
+    }
+
+    #[test]
+    fn templates_may_have_options_that_lists_do_not() {
+        let document = json!({ "t": ["x"], "n": [1, 2], "b": [true], "none": [], "d": ["2020-01-01"] });
+        for (key, option, rule) in [
+            (
+                "doc_values",
+                json!(false),
+                json!({ "match_mapping_type": "*", "mapping": { "type": "{dynamic_type}" } }),
+            ),
+            (
+                "index",
+                json!(false),
+                json!({ "match_mapping_type": "*", "mapping": { "type": "{dynamic_type}" } }),
+            ),
+            (
+                "store",
+                json!(true),
+                json!({ "match_mapping_type": "*", "mapping": { "type": "{dynamicType}" } }),
+            ),
+            ("index", json!(false), json!({ "match": "*", "mapping": {} })),
+        ] {
+            let mut rule = rule;
+            rule["mapping"][key] = option.clone();
+            let found = inferred(json!({ "dynamic_templates": [{ "all": rule }] }), document.clone());
+            let kinds = json!({ "t": "text", "n": "long", "b": "boolean", "d": "date" });
+            for (name, kind) in kinds.as_object().unwrap() {
+                assert_eq!(found[name]["type"], *kind, "{rule}");
+                // Text has no such option to begin with.
+                assert!(name == "t" || found[name][key] == option, "{rule} {found}");
+            }
+            assert!(found.get("none").is_none(), "{found}");
+        }
+        // Objects have some of the options, and leave the others to the fields in them.
+        for (rule, object, inner) in [
+            (json!({ "doc_values": false }), json!({}), json!({ "doc_values": false })),
+            (json!({ "type": "{dynamic_type}", "store": true }), json!({}), json!({ "store": true })),
+            (
+                json!({ "synthetic_source_keep": "all", "index": false }),
+                json!({ "synthetic_source_keep": "all" }),
+                json!({ "synthetic_source_keep": "all", "index": false }),
+            ),
+        ] {
+            let rules = json!({ "dynamic_templates": [{ "all": { "match": "*", "mapping": rule } }] });
+            for document in [json!({ "o": { "z": 1 } }), json!({ "o": [{ "z": 1 }] })] {
+                let found = inferred(rules.clone(), document);
+                let (mut object, mut inner) = (object.clone(), inner.clone());
+                inner["type"] = json!("long");
+                object["properties"] = json!({ "z": inner });
+                assert_eq!(found, json!({ "o": object }));
+            }
+        }
+        let off =
+            json!({ "dynamic_templates": [{ "all": { "match": "*", "mapping": { "enabled": false } } }] });
+        let found = inferred(off, json!({ "o": { "z": 1 } }));
+        assert_eq!(found, json!({ "o": { "type": "object", "enabled": false } }));
+        // And points still are.
+        let rule = json!({ "match": "p*", "mapping": { "type": "geo_{name}int", "index": false } });
+        let found = inferred(json!({ "dynamic_templates": [{ "p": rule }] }), json!({ "po": [1.5, 2.5] }));
+        assert_eq!(found, json!({ "po": { "type": "geo_point", "index": false } }));
     }
 
     #[test]

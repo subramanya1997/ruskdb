@@ -1,10 +1,11 @@
 //! Every type of aggregation there is, by name.
 
-use ruskdb_common::Result;
+use ruskdb_common::{Error, Problem, Result};
 
 use super::bucket::auto::AutoHistogram;
 use super::bucket::composite::Composite;
 use super::bucket::filters::{Filters, Matrix};
+use super::bucket::grid::Grid;
 use super::bucket::histogram::Histogram;
 use super::bucket::multi::MultiTerms;
 use super::bucket::nested::Nested;
@@ -18,6 +19,7 @@ use super::bucket::single::Single;
 use super::bucket::terms::Terms;
 use super::bucket::variable::VariableHistogram;
 use super::metric::cardinality::Cardinality;
+use super::metric::geo::Points;
 use super::metric::matrix::MatrixStats;
 use super::metric::percentiles::Percentiles;
 use super::metric::scripted::ScriptedMetric;
@@ -29,51 +31,67 @@ use super::options::{Options, not_yet};
 use super::pipeline;
 use super::tree::{Aggregation, What};
 
-/// What can be asked for.
-pub(crate) const KINDS: &[&str] = &[
-    "adjacency_matrix",
-    "auto_date_histogram",
-    "avg",
-    "boxplot",
-    "cardinality",
-    "composite",
-    "date_histogram",
-    "date_range",
-    "diversified_sampler",
-    "extended_stats",
-    "filter",
-    "filters",
-    "global",
-    "histogram",
-    "ip_prefix",
-    "ip_range",
-    "matrix_stats",
-    "max",
-    "median_absolute_deviation",
-    "min",
-    "missing",
-    "multi_terms",
-    "nested",
-    "percentile_ranks",
-    "percentiles",
-    "random_sampler",
-    "range",
-    "rare_terms",
-    "reverse_nested",
-    "sampler",
-    "scripted_metric",
-    "significant_terms",
-    "significant_text",
-    "stats",
-    "string_stats",
-    "sum",
-    "terms",
-    "time_series",
-    "top_hits",
-    "top_metrics",
-    "value_count",
-    "variable_width_histogram",
-    "weighted_avg",
+/// Kinds of fields, as Elasticsearch names them.
+type Types = &'static [&'static str];
+
+const MOMENTS: Types = &["boolean", "date", "numeric"];
+const WITH_RANGES: Types = &["boolean", "date", "numeric", "range"];
+const VALUES: Types = &["boolean", "date", "ip", "keyword", "numeric"];
+const WITH_POINTS: Types = &["boolean", "date", "geopoint", "ip", "keyword", "numeric"];
+const EVERYTHING: Types = &["boolean", "date", "geopoint", "ip", "keyword", "numeric", "range"];
+/// Of those that are not over the values of one field.
+const OTHER: Types = &["other"];
+
+/// What can be asked for, and of which fields.
+pub(crate) const KINDS: &[(&str, Types)] = &[
+    ("adjacency_matrix", OTHER),
+    ("auto_date_histogram", MOMENTS),
+    ("avg", MOMENTS),
+    ("boxplot", &["numeric"]),
+    ("cardinality", WITH_POINTS),
+    ("composite", OTHER),
+    ("date_histogram", WITH_RANGES),
+    ("date_range", MOMENTS),
+    ("diversified_sampler", &["boolean", "date", "keyword", "numeric"]),
+    ("extended_stats", MOMENTS),
+    ("filter", OTHER),
+    ("filters", OTHER),
+    ("geo_bounds", &["geopoint"]),
+    ("geo_centroid", &["geopoint"]),
+    ("geo_distance", &["geopoint"]),
+    ("geohash_grid", &["geopoint"]),
+    ("geotile_grid", &["geopoint"]),
+    ("global", OTHER),
+    ("histogram", WITH_RANGES),
+    ("ip_prefix", &["ip"]),
+    ("ip_range", &["ip"]),
+    ("matrix_stats", OTHER),
+    ("max", MOMENTS),
+    ("median_absolute_deviation", &["numeric"]),
+    ("min", MOMENTS),
+    ("missing", EVERYTHING),
+    ("multi_terms", OTHER),
+    ("nested", OTHER),
+    ("percentile_ranks", MOMENTS),
+    ("percentiles", MOMENTS),
+    ("random_sampler", OTHER),
+    ("range", MOMENTS),
+    ("rare_terms", VALUES),
+    ("reverse_nested", OTHER),
+    ("sampler", OTHER),
+    ("scripted_metric", OTHER),
+    ("significant_terms", VALUES),
+    ("significant_text", OTHER),
+    ("stats", MOMENTS),
+    ("string_stats", &["keyword"]),
+    ("sum", MOMENTS),
+    ("terms", VALUES),
+    ("time_series", OTHER),
+    ("top_hits", OTHER),
+    ("top_metrics", OTHER),
+    ("value_count", WITH_POINTS),
+    ("variable_width_histogram", &["numeric"]),
+    ("weighted_avg", &["numeric"]),
 ];
 
 /// What Elasticsearch has besides those.
@@ -84,13 +102,6 @@ const MISSING: &[&str] = &[
     "change_point",
     "children",
     "frequent_item_sets",
-    "geo_bounds",
-    "geo_centroid",
-    "geo_distance",
-    "geo_line",
-    "geohash_grid",
-    "geohex_grid",
-    "geotile_grid",
     "inference",
     "moving_percentiles",
     "parent",
@@ -98,6 +109,12 @@ const MISSING: &[&str] = &[
     "roaring_bitmap",
     "t_test",
 ];
+
+/// What Elasticsearch says to those it only has for a fee.
+fn unlicensed(feature: &'static str) -> Error {
+    let reason = format!("current license is non-compliant for [{feature}]");
+    Problem::new(403, "security_exception", reason).with("license.expired.feature", feature).into()
+}
 
 /// Reads the options of an aggregation called `name`. `None` if there is no
 /// such `kind`.
@@ -121,7 +138,7 @@ pub(crate) fn parse(kind: &str, name: &str, options: &Options<'_>) -> Result<Opt
             leaf(Percentiles::parse(kind, name, options)?)
         }
         "weighted_avg" => leaf(WeightedAvg::parse(options)?),
-        "matrix_stats" => leaf(MatrixStats::parse(options)?),
+        "matrix_stats" => leaf(MatrixStats::parse(name, options)?),
         "string_stats" => leaf(StringStats::parse(options)?),
         // What is below it is taken, but there is no answer of it.
         "scripted_metric" => agg(ScriptedMetric::parse(options)?),
@@ -137,6 +154,12 @@ pub(crate) fn parse(kind: &str, name: &str, options: &Options<'_>) -> Result<Opt
         "range" => agg(Ranges::numbers(name, options)?),
         "date_range" => agg(Ranges::dates(name, options)?),
         "ip_range" => agg(Ranges::addresses(name, options)?),
+        "geo_distance" => agg(Ranges::distances(name, options)?),
+        "geohash_grid" | "geotile_grid" => agg(Grid::parse(kind, name, options)?),
+        "geo_bounds" => leaf(Points::bounds(options)?),
+        "geo_centroid" => leaf(Points::centroid(options)?),
+        "geohex_grid" => Err(unlicensed("geo-hex-agg")),
+        "geo_line" => Err(unlicensed("geo-line-agg")),
         "histogram" => agg(Histogram::numbers(name, options)?),
         "date_histogram" => agg(Histogram::dates(name, options)?),
         "auto_date_histogram" => agg(AutoHistogram::parse(name, options)?),

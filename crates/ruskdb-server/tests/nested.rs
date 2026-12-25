@@ -770,11 +770,14 @@ async fn features_and_distances_count_as_in_documents() {
         } })
     };
     let feature = |field: &str| json!({ "rank_feature": { "field": field } });
-    for (own, of_object) in [(sparse("s"), sparse("o.s")), (feature("f"), feature("o.f"))] {
+    let near =
+        |field: &str| json!({ "distance_feature": { "field": field, "origin": [10, 10], "pivot": "900km" } });
+    let queries = [(sparse("s"), sparse("o.s")), (feature("f"), feature("o.f")), (near("g"), near("o.g"))];
+    for (own, of_object) in queries {
         let ranked = |query: &Value| json!({ "size": 24, "query": query, "sort": ["_score", "n"] });
         let expected = found(ranked(&own)).await;
         assert!(!expected.is_empty());
-        let nested = json!({ "nested": { "path": "o", "query": of_object } });
+        let nested = json!({ "nested": { "path": "o", "query": of_object, "score_mode": "max" } });
         assert_eq!(found(ranked(&nested)).await, expected, "{own}");
     }
     for (order, mode) in [("asc", "min"), ("desc", "max"), ("asc", "avg")] {
@@ -788,6 +791,58 @@ async fn features_and_distances_count_as_in_documents() {
         let (expected, answer) = (by("g", Value::Null), by("o.g", json!({ "path": "o" })));
         assert_eq!(found(answer).await, found(expected).await, "{order} {mode}");
     }
+
+    let all = |field: &str| {
+        let up = json!({ "up": { "reverse_nested": {} } });
+        json!({
+            "box": { "geo_bounds": { "field": field } }, "centre": { "geo_centroid": { "field": field } },
+            "cells": { "geohash_grid": { "field": field, "precision": 1 }, "aggs": up },
+        })
+    };
+    let mut own = all("g");
+    own["cells"].as_object_mut().unwrap().remove("aggs");
+    let aggs = json!({ "own": { "filter": { "match_all": {} }, "aggs": own },
+        "o": { "nested": { "path": "o" }, "aggs": all("o.g") } });
+    let aggs = api.ok("POST", "/f/_search", json!({ "size": 0, "aggs": aggs })).await["aggregations"].take();
+    assert_eq!(aggs["o"]["box"], aggs["own"]["box"]);
+    assert_eq!(aggs["o"]["centre"], aggs["own"]["centre"]);
+    let cells = |aggs: &Value, count: &str| {
+        let buckets = aggs["cells"]["buckets"].as_array().unwrap().iter();
+        buckets
+            .map(|cell| (cell["key"].to_string(), cell.pointer(count).unwrap().as_u64()))
+            .collect::<BTreeMap<_, _>>()
+    };
+    assert_eq!(cells(&aggs["o"], "/up/doc_count"), cells(&aggs["own"], "/doc_count"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_told_of_indexes_and_searches_covers_objects() {
+    let api = shop().await;
+    let fields = async |more: &str| {
+        let answer =
+            api.ok("GET", &format!("/s/_field_caps?fields=*&filters=-metadata{more}"), Value::Null).await;
+        answer["fields"].as_object().unwrap().keys().cloned().collect::<Vec<_>>().join(" ")
+    };
+    let new = json!({ "properties": { "items": { "type": "nested", "properties": { "none": { "type": "date" } } } } });
+    api.ok("PUT", "/s/_mapping", new).await;
+    let all = "items items.kw items.none items.o items.o.z items.o.z.y items.parts items.parts.p items.parts.w \
+               items.q items.t n";
+    assert_eq!(fields("").await, all);
+    assert_eq!(fields("&include_empty_fields=false").await, all.replace("items.none ", ""));
+    assert_eq!(fields(",-nested").await, "n");
+
+    let usage = api.ok("POST", "/s/_disk_usage?run_expensive_tasks=true", Value::Null).await["s"].take();
+    let takes = |field: &str, kind: &str| usage["fields"][field][kind].as_u64().unwrap() > 0;
+    assert!(takes("items.q", "points_in_bytes") && takes("items.q", "doc_values_in_bytes"));
+    assert!(takes("items.t", "norms_in_bytes") && takes("items.parts.p", "total_in_bytes"));
+
+    let inner = json!({ "k": { "terms": { "field": "items.kw" } } });
+    let aggs = json!({ "i": { "nested": { "path": "items" }, "aggs": inner } });
+    let answer = api.ok("POST", "/s/_search", json!({ "size": 0, "profile": true, "aggs": aggs })).await;
+    let shown = &answer["profile"]["shards"][0]["aggregations"][0];
+    let seen = |agg: &Value| (agg["type"].clone(), agg["breakdown"]["collect_count"].clone());
+    assert_eq!(seen(shown), (json!("NestedAggregator"), json!(3)));
+    assert_eq!(seen(&shown["children"][0]), (json!("GlobalOrdinalsStringTermsAggregator"), json!(4)));
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -65,7 +65,7 @@ fn install_vector(b: &mut Builder) {
             $members$(.method(concat!("double ", $name, "(Object)"), |_, a| {
                 let own = present(&a[0])?;
                 let query = of_method(Measure::$measure, &a[1], own.numbers.len(), own.elements)?;
-                Measure::$measure.of(&query, &own.numbers, own.elements).map(Value::Double)
+                Measure::$measure.of(&query, own.as_own()).map(Value::Double)
             }))*
         };
     }
@@ -74,16 +74,13 @@ fn install_vector(b: &mut Builder) {
         "cosineSimilarity" Cosine "dotProduct" Dot "l1Norm" L1 "l2Norm" L2
     }
     .constant("DenseVector EMPTY", || {
-        Value::obj(Vector { numbers: Box::default(), elements: Elements::Floats })
+        Value::obj(Vector { numbers: Box::default(), elements: Elements::Floats, length: None })
     })
     .method("int getDims()", |_, a| {
         let own = present(&a[0])?;
         Ok(Value::Int(own.elements.dims(own.numbers.len()) as i32))
     })
-    .method("float getMagnitude()", |_, a| {
-        let own = present(&a[0])?;
-        Ok(Value::Float(own.elements.magnitude(&own.numbers)))
-    })
+    .method("float getMagnitude()", |_, a| Ok(Value::Float(present(&a[0])?.as_own().magnitude())))
     .method("float[] getVector()", |_, a| {
         let numbers = present(&a[0])?.numbers.iter().map(|number| Value::Float(*number)).collect();
         Ok(Value::array(ty::FLOAT, numbers))

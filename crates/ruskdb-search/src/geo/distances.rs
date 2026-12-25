@@ -44,6 +44,17 @@ impl PartialEq for Measure {
     }
 }
 
+/// The metres between a place and a point as a column holds it.
+#[inline]
+pub(crate) fn distance(origin: &Origin, held: i64, is_plane: bool) -> f64 {
+    let point = Point::of_held(held);
+    if is_plane {
+        let origin = origin.point();
+        return plane_distance(origin.lat, origin.lon, point.lat, point.lon);
+    }
+    origin.metres_to(point)
+}
+
 /// The distances of the documents of a segment.
 pub(crate) struct Distances {
     points: Points,
@@ -103,15 +114,7 @@ impl Distances {
     }
 
     fn between(&self, origin: &Origin, held: i64) -> f64 {
-        let point = Point::of_held(held);
-        let metres = match self.is_plane {
-            false => origin.metres_to(point),
-            true => {
-                let origin = origin.point();
-                plane_distance(origin.lat, origin.lon, point.lat, point.lon)
-            }
-        };
-        metres / self.unit
+        distance(origin, held, self.is_plane) / self.unit
     }
 
     /// The distances between any two of the points of a document and the
@@ -151,22 +154,17 @@ impl Distances {
 
 /// The same for those who only want the nearest documents: how far away the
 /// others are is not worked out.
-pub(crate) struct Nearest<'a> {
-    distances: &'a Distances,
+#[derive(Default)]
+pub(crate) struct Nearest {
     /// Everything that is nearer than a distance is in the area, and maybe
     /// some more.
     within: Option<(f64, Area)>,
 }
 
-impl<'a> Nearest<'a> {
-    pub fn new(distances: &'a Distances) -> Self {
-        Self { distances, within: None }
-    }
-
+impl Nearest {
     /// Infinite for documents that are farther away than `worst`.
     #[inline]
-    pub fn of(&mut self, doc: DocId, worst: Option<f64>) -> Option<f64> {
-        let distances = self.distances;
+    pub fn of(&mut self, distances: &Distances, doc: DocId, worst: Option<f64>) -> Option<f64> {
         let (Some(worst), Some((origin, column)), false) = (worst, distances.single(), distances.is_plane)
         else {
             return distances.of(doc);

@@ -10,12 +10,8 @@ use futures::{StreamExt, TryStreamExt};
 use ruskdb_common::{Error, Result};
 use ruskdb_metastore::{Manifest, SplitMeta, split_key};
 use ruskdb_split::SplitCache;
-use serde_json::Value;
-use tantivy::Searcher;
 
-use super::{SearchService, join_err};
-use crate::leaf::err;
-use crate::nested::levels::levels_of;
+use super::SearchService;
 
 /// Size of the ranges a split is downloaded in when preloading.
 const PRELOAD_CHUNK: u64 = 8 << 20;
@@ -72,70 +68,6 @@ impl SearchService {
             downloaded += 1;
         }
         Ok(downloaded)
-    }
-
-    /// Bytes each field takes in the index, by kind of data, summed over
-    /// splits: the dictionary of terms, the lists of documents per term,
-    /// word positions, columns (for sorting and aggregations) and length
-    /// norms. `store` is the compressed documents. Fields of nested objects
-    /// are among them.
-    pub async fn disk_usage(&self, index: &str) -> Result<Value> {
-        let manifest = self.inner.metastore.refresh(index).await?;
-        let ctx = self.context(&manifest)?;
-        let mapper = ctx.builder.mapper();
-        let opened = AtomicUsize::new(0);
-        let mut fields: std::collections::BTreeMap<String, [u64; 5]> = Default::default();
-        let (mut store, mut total) = (0u64, 0u64);
-        for split in &manifest.splits {
-            let open = self.reader(index, split, mapper, &opened).await?;
-            let num_levels = mapper.levels().len();
-            let look = move || {
-                let of =
-                    |searcher: &Searcher| searcher.space_usage().map_err(|e| Error::Index(e.to_string()));
-                let mut usages = vec![of(&open.searcher)?];
-                if let Some(levels) = levels_of(&open.searcher).map_err(err)? {
-                    for level in 0..num_levels {
-                        let Some(level) = levels.level(level)? else { continue };
-                        usages.push(of(level.stats.searcher())?);
-                    }
-                }
-                Ok::<_, Error>(usages)
-            };
-            let usages = tokio::task::spawn_blocking(look).await.map_err(join_err)??;
-            total += usages.iter().map(|usage| usage.total().get_bytes()).sum::<u64>();
-            for segment in usages.iter().flat_map(|usage| usage.segments()) {
-                store += segment.store().total().get_bytes();
-                let kinds = [
-                    segment.termdict(),
-                    segment.postings(),
-                    segment.positions(),
-                    segment.fast_fields(),
-                    segment.fieldnorms(),
-                ];
-                for (kind, per_field) in kinds.into_iter().enumerate() {
-                    for field in per_field.fields() {
-                        let name = field.field_name().to_string();
-                        fields.entry(name).or_default()[kind] += field.total().get_bytes();
-                    }
-                }
-            }
-        }
-        let mut rows: Vec<(String, [u64; 5])> = fields.into_iter().collect();
-        rows.sort_by_key(|(_, sizes)| std::cmp::Reverse(sizes.iter().sum::<u64>()));
-        let mut sums = [0u64; 5];
-        let fields: Vec<Value> = rows
-            .iter()
-            .map(|(name, sizes)| {
-                sums.iter_mut().zip(sizes).for_each(|(sum, size)| *sum += size);
-                serde_json::json!({ "field": name, "total": sizes.iter().sum::<u64>(), "terms": sizes[0],
-                    "postings": sizes[1], "positions": sizes[2], "columns": sizes[3], "norms": sizes[4] })
-            })
-            .collect();
-        Ok(serde_json::json!({
-            "splits": manifest.splits.len(), "docs": manifest.num_docs(), "total": total, "store": store,
-            "terms": sums[0], "postings": sums[1], "positions": sums[2], "columns": sums[3], "norms": sums[4],
-            "fields": fields,
-        }))
     }
 
     /// Opens every live split of `index` and makes its data local: on disk

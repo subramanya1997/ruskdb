@@ -34,6 +34,7 @@ struct Spooled {
     /// In the order in which the vectors came.
     owners: Vec<Owner>,
     magnitudes: Vec<f32>,
+    keeps_lengths: bool,
 }
 
 impl VectorSpool {
@@ -45,14 +46,21 @@ impl VectorSpool {
 
     /// Adds the vectors of the document at `place`.
     pub fn add(&mut self, place: u64, vectors: Vec<DocVector>) -> Result<()> {
-        for DocVector { field, space, vector, object } in vectors {
+        for DocVector { field, space, vector, object, keeps_length } in vectors {
             let number = self.fields.len();
             let spooled = match self.fields.entry(field.clone()) {
                 Entry::Occupied(known) => known.into_mut(),
                 Entry::Vacant(new) => {
                     let file = PathBuf::from(format!("{number}.spool"));
                     let out = self.files.open_write(&file).map_err(index_err)?;
-                    new.insert(Spooled { space, file, out, owners: Vec::new(), magnitudes: Vec::new() })
+                    new.insert(Spooled {
+                        space,
+                        file,
+                        out,
+                        owners: Vec::new(),
+                        magnitudes: Vec::new(),
+                        keeps_lengths: true,
+                    })
                 }
             };
             if spooled.space != space {
@@ -61,6 +69,7 @@ impl VectorSpool {
             spooled.out.write_all(&vector.bytes).map_err(index_err)?;
             spooled.owners.push((place, object));
             spooled.magnitudes.push(vector.magnitude);
+            spooled.keeps_lengths &= keeps_length;
         }
         Ok(())
     }
@@ -68,12 +77,13 @@ impl VectorSpool {
     /// Once all have come.
     pub fn close(self) -> Result<SpooledVectors> {
         let Self { files, fields } = self;
-        let closed = fields.into_iter().map(|(name, Spooled { space, file, out, owners, magnitudes })| {
+        let closed = fields.into_iter().map(|(name, spooled)| {
+            let Spooled { space, file, out, owners, magnitudes, keeps_lengths } = spooled;
             out.terminate().map_err(index_err)?;
             let mut by_owner: Vec<(Owner, usize)> = owners.into_iter().zip(0..).collect();
             by_owner.sort_unstable();
             let stored = files.get_file_handle(&file).map_err(read_error)?;
-            Ok((name, Closed { space, file, stored, by_owner, magnitudes }))
+            Ok((name, Closed { space, file, stored, by_owner, magnitudes, keeps_lengths }))
         });
         let fields = closed.collect::<Result<_>>()?;
         Ok(SpooledVectors { files, fields })
@@ -92,6 +102,7 @@ struct Closed {
     stored: Arc<dyn FileHandle>,
     by_owner: Vec<(Owner, usize)>,
     magnitudes: Vec<f32>,
+    keeps_lengths: bool,
 }
 
 impl SpooledVectors {
@@ -130,9 +141,9 @@ impl SpooledVectors {
             if !fields.iter().any(|field| field.name == *name) {
                 continue;
             }
-            let Closed { space, stored, by_owner, magnitudes, .. } = closed;
+            let Closed { space, stored, by_owner, magnitudes, keeps_lengths, .. } = closed;
             let size = space.bytes();
-            let mut out = writer.field(name, *space);
+            let mut out = writer.field(name, *space, *keeps_lengths);
             for doc in 0..max_doc {
                 let Some(owner) = owner(doc) else { continue };
                 let Ok(found) = by_owner.binary_search_by_key(&owner, |(owner, _)| *owner) else {

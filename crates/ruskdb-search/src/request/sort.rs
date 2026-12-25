@@ -1,7 +1,7 @@
 //! The `sort` section and `search_after`.
 
 use ruskdb_common::{Error, Problem, Result, java_text};
-use ruskdb_geo::{is_point_list, points_in};
+use ruskdb_geo::{NOT_NUMBERS, is_point_list, points_in};
 use ruskdb_script::Asked;
 use serde_json::{Map, Value};
 
@@ -407,14 +407,18 @@ fn origins(value: &Value) -> Result<Vec<ruskdb_geo::Point>> {
         let reason = "geo point parsing: expected second number but got [END_ARRAY] instead";
         return Err(no_point(reason.into()).into());
     }
-    let points = points_in(value);
+    let points: Vec<_> = points_in(value).collect();
     if points.len() > MAX_ORIGINS {
         return Err(Error::invalid(format!(
             "[_geo_distance] takes at most {MAX_ORIGINS} points, got {}",
             points.len()
         )));
     }
-    Ok(points.into_iter().map(asked_point).collect::<Result<_, _>>()?)
+    let read = |point| match point {
+        Ok(point) => asked_point(point),
+        Err(_) => Err(no_point(NOT_NUMBERS.into())),
+    };
+    Ok(points.into_iter().map(read).collect::<Result<_, _>>()?)
 }
 
 fn mode(text: &str) -> Result<Mode, Problem> {

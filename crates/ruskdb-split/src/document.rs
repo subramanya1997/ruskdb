@@ -8,7 +8,7 @@ use ruskdb_common::{
     DOC_COUNT, Dynamic, Error, FieldMapping, FieldType, IndexConfig, KeptSource, Kind, METADATA, Mapping,
     NewFields, Problem, Result, TIMESTAMP, java_text, token,
 };
-use ruskdb_geo::{Point, geohash, is_point_list};
+use ruskdb_geo::{NOT_NUMBERS, Point, geohash, points_in};
 use serde_json::{Map, Value};
 use tantivy::schema::{Field, Value as _};
 use tantivy::tokenizer::{PreTokenizedString, Token};
@@ -83,6 +83,8 @@ pub(crate) struct Node {
     pub(crate) flat: bool,
     /// Whether that field has points, one of which can be a list.
     pub(crate) point: bool,
+    /// Whether that field takes no lists of several, as positions of a series.
+    single: bool,
     /// What becomes of keys that are not among `children`.
     dynamic: Dynamic,
     pub(crate) disabled: bool,
@@ -101,6 +103,11 @@ impl Node {
                 ..Node::default()
             })
         })
+    }
+
+    /// The numbers of the field that has the values, and of its sub-fields.
+    pub(crate) fn fields(&self) -> impl Iterator<Item = usize> {
+        self.fields.iter().copied()
     }
 
     pub(crate) fn find(&self, path: &str) -> Option<&Node> {
@@ -138,6 +145,7 @@ impl Node {
         node.leaf = !mapping.kind.is_object();
         node.flat = mapping.kind == Kind::Flattened;
         node.point = mapping.kind == Kind::GeoPoint;
+        node.single = node.point && mapping.text("time_series_metric").is_some();
         node.disabled = !mapping.flag("enabled", true);
         if let Some(dynamic) = mapping.dynamic() {
             node.dynamic = dynamic;
@@ -709,7 +717,20 @@ impl DocMapper {
             return self.found_features(node, value, draft);
         }
         match value {
-            Value::Array(items) if !(node.point && is_point_list(items)) => {
+            Value::Array(_) if node.point => points_in(value).enumerate().try_for_each(|(at, point)| {
+                if node.single && at > 0 {
+                    let why = format!("field type for [{path}] does not accept more than single value");
+                    return Err(refused(format!("failed to parse: {why}"), why));
+                }
+                match point {
+                    Ok(point) => {
+                        self.count_listed(point.is_object().into(), draft)?;
+                        self.give_and_copy(node, path, point, draft)
+                    }
+                    Err(list) => self.refuse_list(node, list, draft),
+                }
+            }),
+            Value::Array(items) => {
                 for item in items {
                     self.count_listed(item.is_object().into(), draft)?;
                     self.found(node, path, item, draft)?;
@@ -723,18 +744,7 @@ impl DocMapper {
             Value::Object(object) if !node.leaf || !node.children.is_empty() => {
                 self.object(node, path, object, draft)
             }
-            _ if node.leaf => {
-                self.give(node, value, draft)?;
-                if !value.is_null() {
-                    for target in &node.copy_to {
-                        if node.point && !value.is_string() {
-                            return Err(not_copied(path, &node.copy_to));
-                        }
-                        self.copy(target, value, draft)?;
-                    }
-                }
-                Ok(())
-            }
+            _ if node.leaf => self.give_and_copy(node, path, value, draft),
             Value::Null => Ok(()),
             _ if self.tree.exact => Err(not_an_object(path)),
             _ => Ok(()),
@@ -784,26 +794,56 @@ impl DocMapper {
         Ok(())
     }
 
-    /// Adds one value to the field that has it and to its sub-fields. Of a
-    /// point, those that are no points themselves get the geohash.
+    /// Adds one value to the field at `path`, and where that is copied to.
+    fn give_and_copy<'a>(
+        &'a self,
+        node: &'a Node,
+        path: &str,
+        value: &Value,
+        draft: &mut Draft<'a>,
+    ) -> Result<()> {
+        self.give(node, value, draft)?;
+        if value.is_null() {
+            return Ok(());
+        }
+        for target in &node.copy_to {
+            if node.point && !value.is_string() {
+                return Err(not_copied(path, &node.copy_to));
+            }
+            self.copy(target, value, draft)?;
+        }
+        Ok(())
+    }
+
+    /// A list among the values for points that is none.
+    fn refuse_list<'a>(&'a self, node: &'a Node, list: &Value, draft: &mut Draft<'a>) -> Result<()> {
+        let fields = &draft.here.mapper.fields;
+        let own = node.fields.iter().map(|number| &fields[*number]).find(|field| !field.sub_field);
+        let Some(field) = own else { return Ok(()) };
+        if !field.ignore_malformed {
+            return Err(unreadable(&field.name, field.kind, draft.id, list, NOT_NUMBERS.into()));
+        }
+        draft.ignored.insert(Cow::Borrowed(&field.name));
+        Ok(())
+    }
+
+    /// Adds one value to the field that has it and to its sub-fields. Those of
+    /// a point get the geohash of what it was read as, if it was.
     fn give<'a>(&'a self, node: &'a Node, value: &Value, draft: &mut Draft<'a>) -> Result<()> {
         if !node.point || node.fields.len() < 2 {
             return node.fields.iter().try_for_each(|number| self.add(*number, value, draft));
         }
         let fields = &draft.here.mapper.fields;
-        let own = node.fields.iter().map(|number| &fields[*number]).find(|field| !field.sub_field);
-        let hash = match own.map(|field| field.taken(value)) {
-            Some(Ok(Some(Scalar::Point(point)))) => Some(Value::String(geohash(point, usize::MAX))),
-            _ => None,
-        };
-        for number in &node.fields {
-            match (fields[*number].kind, &hash) {
-                (Kind::GeoPoint, _) => self.add(*number, value, draft)?,
-                (_, Some(hash)) => self.add(*number, hash, draft)?,
-                _ => {}
+        let mut hash = None;
+        for number in node.fields.iter().filter(|number| !fields[**number].sub_field) {
+            self.add(*number, value, draft)?;
+            if let Ok(Some(Scalar::Point(point))) = fields[*number].taken(value) {
+                hash = Some(Value::String(geohash(point, usize::MAX)));
             }
         }
-        Ok(())
+        let Some(hash) = hash else { return Ok(()) };
+        let mut others = node.fields.iter().filter(|number| fields[**number].sub_field);
+        others.try_for_each(|number| self.add(*number, &hash, draft))
     }
 
     /// Adds to the number of objects in lists, of which a document may only
@@ -906,6 +946,7 @@ impl DocMapper {
             return Ok(());
         }
         let object = Value::Object(Map::from_iter([(rest.to_string(), value.clone())]));
+        node.vector.map_or(Ok(()), |number| self.add_vector(number, &object, draft))?;
         node.fields.iter().try_for_each(|number| self.add(*number, &object, draft))
     }
 
@@ -1082,29 +1123,29 @@ impl DocMapper {
     }
 
     fn add_vector(&self, number: usize, value: &Value, draft: &mut Draft<'_>) -> Result<()> {
+        let field = &draft.here.mapper.vectors[number];
+        if draft.here.vectors.iter().any(|vector| vector.field == field.name) {
+            let why = format!(
+                "Field [{}] of type [dense_vector] doesn't support indexing multiple values for the same field in \
+                 the same document",
+                field.name
+            );
+            return Err(refused(format!("failed to parse: {why}"), why));
+        }
         if value.is_null() {
             return Ok(());
         }
-        let Frame { vectors, mapper, .. } = &mut draft.here;
-        match vectors::take(&mapper.vectors[number], draft.id, value)? {
-            Taken::Vector(vector) if vectors.iter().any(|other| other.field == vector.field) => {
-                let why = format!(
-                    "Field [{}] of type [dense_vector] doesn't support indexing multiple values for the same \
-                     field in the same document",
-                    vector.field
-                );
-                Err(refused(format!("failed to parse: {why}"), why))
-            }
+        match vectors::take(field, draft.id, value)? {
             Taken::Vector(vector) => {
-                vectors.push(vector);
+                draft.here.vectors.push(vector);
                 Ok(())
             }
             // The first vector there is says how long they are.
-            Taken::Completed(field) => {
-                let name = &mapper.vectors[number].name;
+            Taken::Completed(completed) => {
+                let name = &field.name;
                 let (parent, key) = name.rsplit_once('.').unwrap_or(("", name));
                 within(&mut draft.missing.properties, parent, |fields| {
-                    fields.insert(key.to_string(), field);
+                    fields.insert(key.to_string(), completed);
                     Ok(())
                 })
             }

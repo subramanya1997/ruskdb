@@ -51,6 +51,8 @@ pub struct DocVector {
     /// Which of the nested objects at the path of the field has it, counted
     /// within the document. Zero for a field of the document itself.
     pub object: u32,
+    /// Whether its length is kept though comparing does not take it.
+    pub keeps_length: bool,
 }
 
 /// Why a value is no vector.
@@ -105,8 +107,8 @@ pub(crate) fn take(field: &VectorField, id: &str, value: &Value) -> Result<Taken
             ),
         }));
     }
-    let vector = space.encode(&numbers).map_err(unfit)?;
-    Ok(Taken::Vector(DocVector { field: name.clone(), space, vector, object: 0 }))
+    let (keeps_length, vector) = (vector.keeps_lengths(), space.encode(&numbers).map_err(unfit)?);
+    Ok(Taken::Vector(DocVector { field: name.clone(), space, vector, object: 0, keeps_length }))
 }
 
 /// Reads the numbers of a vector in a document. How many there are to be is

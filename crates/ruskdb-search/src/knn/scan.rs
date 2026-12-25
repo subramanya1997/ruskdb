@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use ruskdb_common::{Error, Result};
 use ruskdb_split::{DocIds, FieldVectors, Magnitudes, SegmentVectors};
-use ruskdb_vector::Numbers;
+use ruskdb_vector::{Element, Numbers};
 use tantivy::directory::{ManagedDirectory, OwnedBytes};
 use tantivy::query::{EnableScoring, Query};
 use tantivy::{BitSet, DocId, Score, Searcher, SegmentReader};
@@ -167,7 +167,13 @@ impl Unit {
         self.numbers.len() * self.field.space().bytes()
     }
 
-    pub fn compare(&self, sought: &Sought, best: &mut Best) -> Result<()> {
+    /// The vectors in it.
+    pub fn len(&self) -> usize {
+        self.numbers.len()
+    }
+
+    /// Returns how many vectors it has compared.
+    pub fn compare(&self, sought: &Sought, best: &mut Best) -> Result<usize> {
         let documents = self.within.as_ref().map_or(&self.reader, Within::documents);
         let alive = documents.alive_bitset();
         let counts = |number: &usize| {
@@ -184,17 +190,18 @@ impl Unit {
         // Runs of wanted vectors, with what is between them if it is little.
         let gap = GAP / sought.space.bytes() + 1;
         let mut wanted = self.numbers.clone().filter(counts);
-        let Some(first) = wanted.next() else { return Ok(()) };
+        let Some(first) = wanted.next() else { return Ok(0) };
         let mut run = first..first + 1;
+        let mut compared = 0;
         for number in wanted {
             if number - run.end < gap {
                 run.end = number + 1;
             } else {
-                self.compare_run(run, counts, sought, best)?;
+                compared += self.compare_run(run, counts, sought, best)?;
                 run = number..number + 1;
             }
         }
-        self.compare_run(run, counts, sought, best)
+        Ok(compared + self.compare_run(run, counts, sought, best)?)
     }
 
     fn compare_run(
@@ -203,13 +210,15 @@ impl Unit {
         counts: impl Fn(&usize) -> bool,
         sought: &Sought,
         best: &mut Best,
-    ) -> Result<()> {
+    ) -> Result<usize> {
         let (vectors, magnitudes) = (self.field.vectors(run.clone())?, self.field.magnitudes(run.clone())?);
         let each = sought.space.bytes();
+        let mut compared = 0;
         for (at, number) in run.enumerate() {
             if !counts(&number) {
                 continue;
             }
+            compared += 1;
             let score = sought.scorer.score(&vectors[at * each..(at + 1) * each], magnitudes.get(at));
             if sought.least.is_none_or(|least| score >= least) {
                 let doc = self.docs.get(number);
@@ -217,7 +226,7 @@ impl Unit {
                 best.push(Found { score, split: self.split, segment: self.segment, doc, group });
             }
         }
-        Ok(())
+        Ok(compared)
     }
 }
 
@@ -230,6 +239,13 @@ struct Window {
     numbers: Range<usize>,
     vectors: OwnedBytes,
     magnitudes: Magnitudes,
+}
+
+/// The vector of a document.
+pub(crate) struct Read {
+    pub numbers: Numbers,
+    /// How long it was before it was rounded, if that is known.
+    pub length: Option<f32>,
 }
 
 /// Reads the vectors of a segment as they are asked for, more and more at
@@ -276,11 +292,14 @@ impl VectorReader {
     }
 
     /// The vector of a document, if it has one.
-    pub fn of(&mut self, doc: DocId) -> Result<Option<Numbers>> {
+    pub fn of(&mut self, doc: DocId) -> Result<Option<Read>> {
         let Some(number) = self.docs.number_of(doc) else { return Ok(None) };
         let space = self.field.space();
         let (vector, magnitude) = self.get(number)?;
-        Ok(Some(space.decode(vector, magnitude)))
+        let numbers = space.decode(vector, magnitude);
+        let is_kept = self.window.as_ref().is_some_and(|window| window.magnitudes.are_kept());
+        let length = (is_kept && space.element == Element::Bfloat16).then_some(magnitude);
+        Ok(Some(Read { numbers, length }))
     }
 }
 

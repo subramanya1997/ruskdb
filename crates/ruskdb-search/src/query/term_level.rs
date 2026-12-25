@@ -496,16 +496,18 @@ impl Building<'_> {
             return Err(illegal("field name is null or empty"));
         }
         let query = if name.contains('*') {
-            let mut each = Vec::new();
-            for (field, _) in self.index.expand_fields(Some(&Value::from(&*name)))? {
-                each.push(self.exists(&field)?);
-            }
-            // Nothing else can be looked up in these.
             let mapper = &self.index.mapper;
+            // Without a list of the fields that documents have, those that
+            // are only in the source are not known to be there.
+            let is_known =
+                |field: &&MappedField| field.indexed || field.fast || mapper.system_fields().is_some();
+            let mut each = Vec::new();
+            for field in mapper.matching(&name).filter(is_known) {
+                each.push(self.exists(&field.name)?);
+            }
             let vectors = mapper.vectors().map(|field| &field.name[..]);
-            let single = mapper.feature_fields().filter(|field| field.options.kind == Kind::RankFeature);
-            for field in vectors.chain(single.map(|field| &field.name[..])).filter(|field| glob(&name, field))
-            {
+            let features = mapper.feature_fields().map(|field| &field.name[..]);
+            for field in vectors.chain(features).filter(|field| glob(&name, field)) {
                 each.push(self.exists(field)?);
             }
             self.index.unweighed(union(each))
