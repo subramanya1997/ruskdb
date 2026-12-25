@@ -24,7 +24,7 @@ use ruskdb_metastore::{Alias, Backing, Expired, Failures, Manifest, Own, Row, St
 use serde_json::json;
 
 pub(crate) use self::aging::{
-    Aging, Limits, check, describe, lifecycle_of, named_policy, policy_of, prefers_policy, thins_out,
+    Aging, Limits, check, describe, lifecycle_of, named_policy, origin, policy_of, prefers_policy, thins_out,
 };
 pub(crate) use self::failures::{Kept, Refused, is_blocked, with_suppressed};
 pub use self::lifecycle::keep_to_lifecycles;

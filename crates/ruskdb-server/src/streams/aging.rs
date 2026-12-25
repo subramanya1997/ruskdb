@@ -1,7 +1,7 @@
 //! What the lifecycle of a data stream comes to: how long its indexes are
 //! kept, and when each of them is followed by the next.
 
-use ruskdb_common::{IndexConfig, IndexMode, Result, java_text};
+use ruskdb_common::{Error, IndexConfig, IndexMode, Result, java_text};
 use ruskdb_metastore::{Lifecycle, Row, Stream};
 use ruskdb_split::Period;
 use serde_json::{Value, json};
@@ -124,13 +124,16 @@ pub(crate) fn lifecycle_of(stream: &Stream, row: Row) -> Option<&Lifecycle> {
     }
 }
 
-/// From when the documents of an index are at least, by what the index itself
-/// says about that: zero if it says nothing, and `None` if that cannot be
-/// read.
-pub(crate) fn origin(config: &IndexConfig) -> Option<u64> {
-    let Some(said) = config.settings.get("lifecycle.origination_date") else { return Some(0) };
+/// From when on the age of an index counts, if the index itself says so. That
+/// is instead of when it was followed by the next, be it earlier or later.
+pub(crate) fn origin(config: &IndexConfig) -> Result<Option<u64>> {
+    let Some(said) = config.settings.get("lifecycle.origination_date") else { return Ok(None) };
+    let said = java_text(said);
+    let read = said.parse::<i64>();
+    let at =
+        read.map_err(|_| Error::invalid(format!("[{said}] is no [index.lifecycle.origination_date]")))?;
     // Less than nothing is what it is if nobody has set it.
-    java_text(said).parse::<i64>().ok().map(|at| at.try_into().unwrap_or(0))
+    Ok(at.try_into().ok())
 }
 
 /// Whether an index of time series still takes documents, although it was
@@ -308,17 +311,18 @@ mod tests {
     }
 
     #[test]
-    fn some_indexes_are_kept_for_longer() {
+    fn what_indexes_say_themselves() {
         let config = |settings: Value| IndexConfig {
             settings: serde_json::from_value(settings).unwrap(),
             ..IndexConfig::default()
         };
         for (said, at) in
-            [(json!(5), Some(5)), (json!("5"), Some(5)), (json!("-1"), Some(0)), (json!("soon"), None)]
+            [(json!(5), Some(5)), (json!("5"), Some(5)), (json!("0"), Some(0)), (json!("-1"), None)]
         {
-            assert_eq!(origin(&config(json!({ "lifecycle.origination_date": said }))), at);
+            assert_eq!(origin(&config(json!({ "lifecycle.origination_date": said }))).unwrap(), at);
         }
-        assert_eq!(origin(&config(json!({}))), Some(0));
+        assert_eq!(origin(&config(json!({}))).unwrap(), None);
+        assert!(origin(&config(json!({ "lifecycle.origination_date": "soon" }))).is_err());
         let until = |end: &str| config(json!({ "mode": "time_series", "time_series.end_time": end }));
         let takes = |config| takes_late_ones(&config, 86_400_000).unwrap();
         assert!(takes(until("1970-01-02T00:00:01Z")) && !takes(until("1970-01-02T00:00:00Z")));

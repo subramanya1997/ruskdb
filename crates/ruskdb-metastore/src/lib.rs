@@ -685,11 +685,16 @@ impl Metastore {
         self.delete_exactly(index, None).await
     }
 
-    /// The same, but not for another index that has taken the name since.
+    /// The same, but not for another index that has taken the name since, nor
+    /// if somebody has blocked it, in whatever way.
     pub async fn delete_exactly(&self, index: &str, uuid: Option<&str>) -> Result<()> {
         // Listed first, so nothing of an index created under the name later
         // can be among them.
         known_name(index)?;
+        if uuid.is_some() {
+            // Somebody may have lifted a block meanwhile.
+            self.refresh(index).await?;
+        }
         let mut objects: std::collections::BTreeSet<String> =
             self.data_objects(index).await?.into_iter().collect();
         // What was live when the deletion took effect.
@@ -697,6 +702,9 @@ impl Metastore {
         let recorded = self.commit(index, |m| {
             if uuid.is_some_and(|uuid| uuid != m.uuid) {
                 return Err(Error::NotFound(format!("index [{index}]")));
+            }
+            if uuid.is_some() {
+                m.check_unblocked()?;
             }
             last = Some(m.clone());
             m.splits.clear();

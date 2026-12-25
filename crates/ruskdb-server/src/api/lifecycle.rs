@@ -19,8 +19,8 @@ use super::stream_options::{not_built, read_flag, unreadable, within, wrong_kind
 use super::{ApiResult, json_body};
 use crate::Node;
 use crate::streams::{
-    Aging, Limits, check, describe, lifecycle_of, named_policy, next_config, policy_of, prefers_policy,
-    thins_out,
+    Aging, Limits, check, describe, lifecycle_of, named_policy, next_config, origin, policy_of,
+    prefers_policy, thins_out,
 };
 use crate::templates::problem;
 use crate::units::{parse_time, time_text};
@@ -278,7 +278,8 @@ pub(super) async fn explain(
         let ended_at = backing.and_then(|backing| backing.ended_at_ms);
         if let Some(ended_at) = ended_at {
             say_when("rollover_date", "time_since_rollover", ended_at)?;
-            out["generation_time"] = since_then(ended_at, now).into();
+            let since = origin(&manifest.config)?.unwrap_or(ended_at);
+            out["generation_time"] = since_then(since, now).into();
         }
         let after = lifecycle_of(stream, row).and_then(|lifecycle| lifecycle.frozen_after.as_ref());
         if let Some(after) = after {

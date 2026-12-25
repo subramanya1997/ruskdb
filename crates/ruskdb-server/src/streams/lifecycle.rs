@@ -6,14 +6,17 @@
 //! that it has been done. As this deletes data without being asked, it
 //! does so only by what the registry says: which indexes belong to a stream,
 //! when each took its last document, and for how long the stream wants to
-//! keep it. The time is that of the bucket, not of a node. A data stream that
-//! has not been given a lifecycle is left alone.
+//! keep it. The time is that of the bucket, not of a node. What is to be
+//! deleted is said one pass before, so that a mistake can be taken back. A
+//! data stream that has not been given a lifecycle is left alone.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
+use futures::{StreamExt, TryStreamExt};
 use ruskdb_common::{Error, Result};
-use ruskdb_metastore::{Access, Backing, Expired, Expiry, Manifest, Row, Stream, Streams};
+use ruskdb_metastore::{Backing, Expired, Expiry, Pin, Row, Stream, Streams, end_of_pin, now_ms};
+use ruskdb_search::Snapshot;
 
 use super::aging::{Aging, Limits, lifecycle_of, origin, policy_of, takes_late_ones, thins_out};
 use crate::Node;
@@ -30,6 +33,15 @@ const TOLERANCE: Duration = Duration::from_secs(60);
 /// Indexes to look at in one pass for when they took their last documents.
 const NOTED_AT_ONCE: usize = 100;
 
+/// How old what is known of an index may be when it is looked up whether it
+/// says itself that it is older than it looks.
+const ORIGIN_KNOWN_FOR: Duration = Duration::from_secs(3600);
+
+/// For how long a copy that begins holds on to old data. By then what it reads
+/// is held anyway.
+const COPY_BEGINS: Duration = Duration::from_secs(600);
+const PINNED_AT_ONCE: usize = 16;
+
 const ROWS: [Row; 2] = [Row::Data, Row::Failures];
 
 /// What a stream asks for one of its rows. None if nothing in it is to be
@@ -41,19 +53,33 @@ fn aging(name: &str, stream: &Stream, row: Row, limits: &Limits) -> Result<Optio
     }
 }
 
-/// The indexes of a row that have been kept for long enough at the time `now`.
-/// The one that takes new documents never is among them, nor one of which it
-/// is not known when it took its last, or which took it in the future: then
-/// some clock is or was wrong.
-fn due<'a>(
+/// The indexes of a row but for the last one, which takes new documents.
+fn before_last(stream: &Stream, row: Row) -> &[Backing] {
+    stream.row(row).split_last().map_or(&[], |(_, before)| before)
+}
+
+/// The indexes of a row that have been kept for long enough at the time `now`,
+/// and from when on that counts: when they took their last document, or what
+/// they say themselves, which is in `origins` by their uuids. The one that
+/// takes new documents never is among them, nor one of which it is not known
+/// when it took its last, or which took it in the future: then some clock is
+/// or was wrong.
+fn due<'a, 'b>(
     stream: &'a Stream,
     row: Row,
-    aging: &'a Aging,
+    aging: &'b Aging,
+    origins: &'b HashMap<String, u64>,
     now: u64,
 ) -> impl Iterator<Item = (&'a Backing, u64)> {
-    let before = stream.row(row).split_last().map_or(&[][..], |(_, before)| before);
-    let ended = before.iter().filter_map(|backing| Some((backing, backing.ended_at_ms?)));
-    ended.filter(move |(_, ended_at)| aging.is_over(*ended_at, now))
+    before_last(stream, row).iter().filter_map(move |backing| {
+        let ended_at = backing.ended_at_ms.filter(|at| *at <= now)?;
+        let since = origins.get(&backing.uuid).copied().unwrap_or(ended_at);
+        aging.is_over(since, now).then_some((backing, since))
+    })
+}
+
+fn age(since: u64, now: u64) -> String {
+    time_text(u128::from(now.saturating_sub(since)) * 1_000_000)
 }
 
 /// Whether the clock of the bucket went on like that of this process since it
@@ -66,26 +92,18 @@ fn runs_steadily(was: u64, now: u64, elapsed: Duration) -> bool {
 
 /// Has data streams keep to their lifecycles for as long as the node runs.
 pub async fn keep_to_lifecycles(node: Node) {
-    let mut read: Option<(Instant, u64)> = None;
+    let mut read = None;
     loop {
         tokio::time::sleep(CHECKED_EVERY).await;
-        let last = read.take();
-        let now = match node.time_if_needed().await {
-            Ok(Some(now)) => now,
-            Ok(None) => continue,
-            Err(error) => {
-                tracing::warn!(%error, "could not look at the lifecycles of data streams");
-                continue;
+        let done = match node.time_to_act(&mut read).await {
+            Ok(Some(now)) => node.age_streams(now).await,
+            // Announced means announced in the pass before, not at some time.
+            passed_over => {
+                node.announced.lock().clear();
+                passed_over.map(|_| ())
             }
         };
-        let at = Instant::now();
-        read = Some((at, now));
-        let Some((before, was)) = last else { continue };
-        if !runs_steadily(was, now, at - before) {
-            tracing::warn!("the clock has been set or the machine slept; old data is not deleted yet");
-            continue;
-        }
-        if let Err(error) = node.age_streams(now).await {
+        if let Err(error) = done {
             tracing::warn!(%error, "could not see to the age of data streams");
         }
     }
@@ -100,9 +118,10 @@ struct Seen<'a> {
     /// When those took their last documents of which that was not known, by
     /// their uuids.
     ended: HashMap<String, u64>,
-    /// Those that may be deleted if they are old enough, and from when their
-    /// documents are at least.
-    can_go: HashMap<String, u64>,
+    /// From when on the age of some counts, as they say it themselves.
+    origins: HashMap<String, u64>,
+    /// Those that may be deleted if they are old enough.
+    can_go: HashSet<String>,
 }
 
 impl Seen<'_> {
@@ -123,10 +142,9 @@ impl Seen<'_> {
         let Some(aging) = aging(name, &stream, row, limits)? else { return Ok(false) };
         let Some((retention, _)) = &aging.retention else { return Ok(false) };
         let mut some = false;
-        for (Backing { index, uuid, .. }, ended_at_ms) in due(&stream, row, &aging, now) {
-            if !self.can_go.get(uuid).is_some_and(|origin| aging.is_over(ended_at_ms.max(*origin), now)) {
-                continue;
-            }
+        let due = due(&stream, row, &aging, &self.origins, now);
+        for (Backing { index, uuid, .. }, ended_at_ms) in due.filter(|(it, _)| self.can_go.contains(&it.uuid))
+        {
             streams.remove_index(name, row, index)?;
             let (uuid, stream, retention) = (uuid.clone(), name.to_string(), retention.clone());
             expired.0.insert(index.clone(), Expiry { uuid, stream, ended_at_ms, retention });
@@ -136,6 +154,12 @@ impl Seen<'_> {
     }
 }
 
+/// What an index says about itself.
+struct Said {
+    /// From when on its age counts.
+    origin: Option<u64>,
+}
+
 /// What has been done for a row.
 #[derive(Debug, Default)]
 struct Aged {
@@ -143,9 +167,26 @@ struct Aged {
     expired: bool,
     /// Those that should be, but cannot.
     stuck: Vec<String>,
+    /// Those that are to be deleted now or in the next pass, by their uuids.
+    announced: Vec<String>,
 }
 
 impl Node {
+    /// The time by the clock of the bucket if there is something to do and
+    /// the clock can be trusted, by what was `read` of it the last time.
+    async fn time_to_act(&self, read: &mut Option<(Instant, u64)>) -> Result<Option<u64>> {
+        let last = read.take();
+        let Some(now) = self.time_if_needed().await? else { return Ok(None) };
+        let at = Instant::now();
+        *read = Some((at, now));
+        let Some((before, was)) = last else { return Ok(None) };
+        if !runs_steadily(was, now, at - before) {
+            tracing::warn!("the clock has been set or the machine slept; old data is not deleted yet");
+            return Ok(None);
+        }
+        Ok(Some(now))
+    }
+
     /// The time by the clock of the bucket, unless there is nothing that
     /// could be too old.
     async fn time_if_needed(&self) -> Result<Option<u64>> {
@@ -182,20 +223,24 @@ impl Node {
 
     /// Does for all data streams what is due at the time `now`, in
     /// milliseconds by the clock of the bucket: has them go on with new
-    /// indexes, and deletes those they need not keep any longer.
+    /// indexes, and deletes those they need not keep any longer if they were
+    /// found to be too old the last time already.
     pub async fn age_streams(&self, now: u64) -> Result<()> {
         // What was left behind when somebody was interrupted.
         self.delete_expired(now).await?;
         let streams = self.metastore.streams(Duration::ZERO).await?;
         let limits = self.limits(Duration::ZERO).await?;
-        let (mut expired, mut stuck) = (false, BTreeSet::new());
+        // Should this end early, they are announced once more.
+        let before = std::mem::take(&mut *self.announced.lock());
+        let (mut expired, mut stuck, mut announced) = (false, BTreeSet::new(), HashSet::new());
         for (name, stream) in streams.iter() {
             for row in ROWS {
                 // The next pass tries again; the others need not wait.
-                match self.age_row(name, stream, row, &limits, now).await {
+                match self.age_row(name, stream, row, &limits, &before, now).await {
                     Ok(aged) => {
                         expired |= aged.expired;
                         stuck.extend(aged.stuck);
+                        announced.extend(aged.announced);
                     }
                     Err(error) => {
                         tracing::warn!(stream = name, %error, "could not see to the age of a data stream");
@@ -205,6 +250,7 @@ impl Node {
             }
         }
         *self.stuck.lock() = stuck;
+        *self.announced.lock() = announced;
         if expired { self.delete_expired(now).await } else { Ok(()) }
     }
 
@@ -214,10 +260,11 @@ impl Node {
         stream: &Stream,
         row: Row,
         limits: &Limits,
+        announced: &HashSet<String>,
         now: u64,
     ) -> Result<Aged> {
         let Some(aging) = aging(name, stream, row, limits)? else { return Ok(Aged::default()) };
-        let aged = self.expire(name, stream, row, &aging, now).await?;
+        let aged = self.expire(name, stream, row, &aging, announced, now).await?;
         if let Some(last) = stream.row(row).last() {
             let manifest = self.metastore.refresh(&last.index).await?;
             if thins_out(lifecycle_of(stream, row), manifest.config.mode()) {
@@ -235,12 +282,21 @@ impl Node {
         Ok(aged)
     }
 
-    /// Takes the indexes out of a stream that it need not keep any longer.
+    /// Takes the indexes out of a stream that it need not keep any longer and
+    /// that were `announced` in the pass before, and announces the others.
     /// Which they are is decided in the change of the registry itself, by what
     /// the stream says at that moment.
-    async fn expire(&self, name: &str, stream: &Stream, row: Row, aging: &Aging, now: u64) -> Result<Aged> {
+    async fn expire(
+        &self,
+        name: &str,
+        stream: &Stream,
+        row: Row,
+        aging: &Aging,
+        announced: &HashSet<String>,
+        now: u64,
+    ) -> Result<Aged> {
         let mut ended = HashMap::new();
-        let before = stream.row(row).split_last().map_or(&[][..], |(_, before)| before);
+        let before = before_last(stream, row);
         for backing in before.iter().filter(|backing| backing.ended_at_ms.is_none()).take(NOTED_AT_ONCE) {
             match self.metastore.last_change(&backing.index).await {
                 Ok(at) => drop(ended.insert(backing.uuid.clone(), at)),
@@ -248,36 +304,91 @@ impl Node {
                 Err(error) => return Err(error),
             }
         }
-        // Those that nothing speaks against, and from when they are at least.
-        let origin_of = |manifest: &Manifest| -> Result<Option<u64>> {
-            let config = &manifest.config;
-            if policy_of(config).is_some() || takes_late_ones(config, now)? {
-                return Ok(None);
+        let mut origins = HashMap::new();
+        if aging.retention.is_some() {
+            for Backing { index, uuid, .. } in before {
+                // What is due by that or without it is looked at again below.
+                let known = self.metastore.manifest(index, ORIGIN_KNOWN_FOR).await;
+                let said = known.and_then(|manifest| origin(&manifest.config)).unwrap_or_default();
+                origins.extend(said.map(|at| (uuid.clone(), at)));
             }
-            manifest.check(Access::Delete)?;
-            Ok(origin(config))
-        };
-        let (mut can_go, mut stuck) = (HashMap::new(), Vec::new());
-        for (Backing { index, uuid, .. }, _) in due(stream, row, aging, now) {
-            let found = self.metastore.refresh(index).await;
-            match found.and_then(|manifest| Ok(origin_of(&manifest)?.filter(|_| manifest.uuid == *uuid))) {
-                Ok(origin) => can_go.extend(origin.map(|origin| (uuid.clone(), origin))),
-                Err(Error::NotFound(_)) => {}
+        }
+        let (mut can_go, mut aged) = (HashSet::new(), Aged::default());
+        let silent = HashMap::new();
+        let candidates = [&origins, &silent].into_iter().flat_map(|by| due(stream, row, aging, by, now));
+        let candidates: HashSet<&str> = candidates.map(|(backing, _)| &*backing.uuid).collect();
+        for Backing { index, uuid, .. } in before.iter().filter(|it| candidates.contains(&*it.uuid)) {
+            match self.if_it_can_go(index, uuid, now).await {
+                Ok(None) | Err(Error::NotFound(_)) => {}
+                Ok(Some(said)) => {
+                    origins.remove(uuid);
+                    origins.extend(said.origin.map(|at| (uuid.clone(), at)));
+                    can_go.insert(uuid.clone());
+                }
                 Err(error) => {
                     tracing::warn!(stream = name, index, %error, "cannot delete an old index");
-                    stuck.push(index.clone());
+                    aged.stuck.push(index.clone());
                 }
             }
         }
-        if ended.is_empty() && can_go.is_empty() {
-            return Ok(Aged { expired: false, stuck });
+        for (Backing { index, uuid, .. }, since) in due(stream, row, aging, &origins, now) {
+            if !can_go.contains(uuid) {
+                continue;
+            }
+            aged.announced.push(uuid.clone());
+            if !announced.contains(uuid) {
+                let (age, (retention, by)) = (age(since, now), aging.retention.clone().unwrap_or_default());
+                tracing::info!(
+                    index,
+                    stream = name,
+                    age,
+                    retention,
+                    by,
+                    "old index of a data stream will be deleted in the next pass"
+                );
+            }
         }
-        let seen = Seen { name, id: &stream.id, row, ended, can_go };
+        can_go.retain(|uuid| announced.contains(uuid));
+        if ended.is_empty() && can_go.is_empty() {
+            return Ok(aged);
+        }
+        let seen = Seen { name, id: &stream.id, row, ended, origins, can_go };
         let edit = |streams: &mut Streams, expired: &mut Expired, cluster: &Persistent| {
             seen.give_up(streams, expired, &Limits::of(&cluster.settings), now)
         };
-        let expired = self.metastore.registry().update_both_by(edit).await?;
-        Ok(Aged { expired, stuck })
+        aged.expired = self.metastore.registry().update_both_by(edit).await?;
+        Ok(aged)
+    }
+
+    /// What an old index says now, unless it is to stay: because it is to be
+    /// managed by something else, still takes documents, or is being read by
+    /// something that takes a while. It is an error if somebody has blocked it.
+    async fn if_it_can_go(&self, index: &str, uuid: &str, now: u64) -> Result<Option<Said>> {
+        let manifest = self.metastore.refresh(index).await?;
+        let config = &manifest.config;
+        if manifest.uuid != uuid || policy_of(config).is_some() || takes_late_ones(config, now)? {
+            return Ok(None);
+        }
+        manifest.check_unblocked()?;
+        if self.metastore.is_held(index).await? {
+            tracing::info!(index, "old index of a data stream is not deleted yet, as it is being read");
+            return Ok(None);
+        }
+        Ok(Some(Said { origin: origin(config)? }))
+    }
+
+    /// Lets everybody see from the beginning that indexes of data streams are
+    /// being copied, so that they are not deleted meanwhile for their age.
+    pub(crate) async fn hold_old_data(&self, snapshot: &Snapshot) -> Result<()> {
+        let streams = self.metastore.streams(self.config.search.manifest_staleness).await?;
+        let (now, holder) = (now_ms(), format!("{:032x}", rand::random::<u128>()));
+        let until = end_of_pin(now, now + u64::try_from(COPY_BEGINS.as_millis()).unwrap_or(0));
+        let old = snapshot.versions().filter(|(index, _)| streams.of(index).is_some());
+        let pins = old.map(|(index, version)| {
+            let (metastore, holder) = (&self.metastore, &holder);
+            async move { metastore.pin(index, &Pin { version, until, holder }).await }
+        });
+        futures::stream::iter(pins.collect::<Vec<_>>()).buffer_unordered(PINNED_AT_ONCE).try_collect().await
     }
 
     /// Deletes the indexes that streams have given up.
@@ -288,7 +399,7 @@ impl Node {
             let Expiry { uuid, stream, ended_at_ms, retention } = expiry;
             match self.delete_exactly(index, Some(uuid)).await {
                 Ok(()) => {
-                    let age = time_text(u128::from(now.saturating_sub(*ended_at_ms)) * 1_000_000);
+                    let age = age(*ended_at_ms, now);
                     tracing::info!(index, stream, age, retention, "old index of a data stream deleted");
                 }
                 Err(Error::NotFound(_)) => {}
@@ -344,13 +455,48 @@ mod tests {
         let streams = streams();
         let stream = streams.get("a").unwrap();
         let aging = aging("a", stream, Row::Data, &Limits::default()).unwrap().unwrap();
-        let due_at = |now: u64| {
-            let due = due(stream, Row::Data, &aging, now);
+        let due_at = |now: u64, origins: &[(&str, u64)]| {
+            let origins = origins.iter().map(|(uuid, at)| (uuid.to_string(), *at)).collect();
+            let due = due(stream, Row::Data, &aging, &origins, now);
             due.map(|(backing, _)| backing.index.clone()).collect::<Vec<_>>().join(" ")
         };
-        assert_eq!(due_at(NOW), "0 2");
-        assert_eq!(due_at(NOW + HOUR), "0 2 3");
-        assert_eq!((due_at(0), due_at(u64::MAX)), (String::new(), "0 2 3 4".into()));
+        assert_eq!(due_at(NOW, &[]), "0 2");
+        assert_eq!(due_at(NOW + HOUR, &[]), "0 2 3");
+        assert_eq!((due_at(0, &[]), due_at(u64::MAX, &[])), (String::new(), "0 2 3 4".into()));
+        // What an index says counts instead, but not for one of which nothing
+        // else is known, nor for the last one.
+        let said = [("0", NOW), ("1", 0), ("2", NOW + HOUR), ("3", 0), ("4", 0), ("5", 0)];
+        assert_eq!(due_at(NOW, &said), "3");
+    }
+
+    /// Whatever the cluster says. What it says about streams with a lifecycle
+    /// is tested where that is read.
+    #[test]
+    fn a_stream_without_a_lifecycle_is_left_alone() {
+        // As they were kept before there were lifecycles.
+        let earlier = json!({ "logs": {
+            "id": "s",
+            "generation": 2,
+            "indexes": [{ "index": "a", "uuid": "a" }, { "index": "b", "uuid": "b" }],
+        } });
+        let mut streams: Streams = serde_json::from_value(earlier).unwrap();
+        let given = ["default", "max", "failures_default"];
+        let given = given.map(|name| (format!("data_streams.lifecycle.retention.{name}"), "10s".to_string()));
+        let limits = Limits::of(&given.into_iter().collect());
+        let stream = streams.get("logs").unwrap().clone();
+        for row in ROWS {
+            assert_eq!(aging("logs", &stream, row, &limits).unwrap(), None);
+        }
+        // Not even if somebody has found otherwise a moment before.
+        let ended = HashMap::from([("a".to_string(), 1)]);
+        let can_go = HashSet::from(["a".to_string(), "b".to_string()]);
+        for _ in 0..2 {
+            let (ended, can_go) = (ended.clone(), can_go.clone());
+            let seen = Seen { name: "logs", id: "s", row: Row::Data, ended, origins: HashMap::new(), can_go };
+            let mut expired = Expired::default();
+            assert!(!seen.give_up(&mut streams, &mut expired, &limits, u64::MAX).unwrap());
+            assert_eq!((expired.0.len(), streams.get("logs").unwrap().indexes.len()), (0, 2));
+        }
     }
 
     /// Whatever a node has seen before.
@@ -371,9 +517,10 @@ mod tests {
             let mut streams = streams();
             change(&mut streams);
             // All of them could go, but one says that it is younger.
-            let can_go = (0..6).map(|n| (n.to_string(), if n == 3 { NOW } else { 0 })).collect();
+            let can_go = (0..6).map(|n| n.to_string()).collect();
+            let origins = HashMap::from([("3".to_string(), NOW)]);
             let ended = HashMap::from([("1".to_string(), 7)]);
-            let seen = Seen { name: "a", id: "s", row: Row::Data, ended, can_go };
+            let seen = Seen { name: "a", id: "s", row: Row::Data, ended, origins, can_go };
             let mut expired = Expired::default();
             let some = seen.give_up(&mut streams, &mut expired, &Limits::default(), NOW).unwrap();
             let found: Vec<&str> = expired.0.keys().map(String::as_str).collect();

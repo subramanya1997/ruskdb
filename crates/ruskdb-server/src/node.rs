@@ -1,6 +1,6 @@
 //! One process-worth of RuskDB: storage, manifest, ingest and search.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ops::Deref;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -119,6 +119,8 @@ pub struct Parts {
     /// Old indexes of data streams that could not be deleted when this node
     /// last tried, or whose streams could not go on.
     pub(crate) stuck: Mutex<BTreeSet<String>>,
+    /// Those that are to be deleted when it looks again, by their uuids.
+    pub(crate) announced: Mutex<HashSet<String>>,
     /// Finished search responses by (indexes, their versions, request).
     pub results: Option<ResultCache>,
 }
@@ -187,6 +189,7 @@ impl Node {
             workshop: Arc::default(),
             pages: Arc::new(Semaphore::new(by_query::PAGES)),
             stuck: Mutex::default(),
+            announced: Mutex::default(),
             results,
         })))
     }

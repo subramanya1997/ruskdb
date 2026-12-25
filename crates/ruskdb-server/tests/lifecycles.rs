@@ -2,7 +2,11 @@
 
 mod common;
 
+use std::time::Duration;
+
 use common::{Api, node_on};
+use ruskdb_metastore::{Expired, Expiry, Row, Streams};
+use ruskdb_server::NodeConfig;
 use serde_json::{Value, json};
 
 const TIME: &str = "2020-12-12T00:00:00Z";
@@ -46,9 +50,14 @@ async fn documents_are_kept_for_as_long_as_their_stream_says() {
         fill(&a, stream).await;
     }
     let (logs, old) = (indexes(&a, "logs").await, indexes(&a, "old").await);
+    // Those that are there already do not get what their template says now.
+    template(&a, "old", json!({ "lifecycle": { "data_retention": "1d" } })).await;
     let now = a.node.storage.now().await.unwrap();
     let at = async |api: &Api, days: u64| {
-        api.node.age_streams(now + days * DAY).await.unwrap();
+        // What is too old is announced at first.
+        for _ in 0..2 {
+            api.node.age_streams(now + days * DAY).await.unwrap();
+        }
         // Whatever happens, a stream without a lifecycle keeps everything.
         assert_eq!(indexes(api, "old").await, old);
         assert_eq!(api.call("HEAD", "/plain", Value::Null).await.0, 200);
@@ -67,10 +76,13 @@ async fn documents_are_kept_for_as_long_as_their_stream_says() {
         assert_eq!(at(&b, 5000).await, logs);
     }
     a.ok("DELETE", "/_data_stream/logs/_lifecycle", Value::Null).await;
-    let limit = |time: Value| json!({ "persistent": { "data_streams.lifecycle.retention.max": time } });
-    a.ok("PUT", "/_cluster/settings", limit("5d".into())).await;
+    let limits = |time: Value| {
+        let limits = json!({ "max": time, "default": time });
+        json!({ "persistent": { "data_streams.lifecycle.retention": limits } })
+    };
+    a.ok("PUT", "/_cluster/settings", limits("5d".into())).await;
     assert_eq!(at(&b, 5000).await, logs, "a limit is no lifecycle");
-    a.ok("PUT", "/_cluster/settings", limit(Value::Null)).await;
+    a.ok("PUT", "/_cluster/settings", limits(Value::Null)).await;
     keep(&a, "logs", json!({ "data_retention": "10d" })).await;
 
     // An index can be excepted: by a policy, by a later date, by a block.
@@ -79,21 +91,25 @@ async fn documents_are_kept_for_as_long_as_their_stream_says() {
         ("index.lifecycle.name", json!("mine")),
         ("index.lifecycle.origination_date", json!(now + 5 * DAY)),
         ("index.blocks.read_only", json!(true)),
+        ("index.blocks.write", json!(true)),
+        ("index.blocks.read_only_allow_delete", json!(true)),
     ] {
         a.ok("PUT", &first, json!({ setting: value })).await;
-        a.ok("PUT", &second, json!({ setting: value })).await;
+        let is_block = setting.contains("blocks");
+        if !is_block {
+            a.ok("PUT", &second, json!({ setting: value })).await;
+        }
         assert_eq!(at(&b, 11).await, logs, "{setting}");
         let health = b.get("/_health_report/data_stream_lifecycle").await;
         let stuck =
             &health["indicators"]["data_stream_lifecycle"]["details"]["total_backing_indices_in_error"];
-        // The second one still has a policy.
-        assert_eq!(*stuck, if setting == "index.blocks.read_only" { 1 } else { 0 }, "{health}");
+        // The second one has a policy.
+        assert_eq!(*stuck, i32::from(is_block), "{health}");
         a.ok("PUT", &first, json!({ setting: if value == true { json!(false) } else { Value::Null } })).await;
     }
     // The first one has nothing against it any more.
     assert_eq!(at(&b, 11).await, logs[1..]);
     // The other one is still to be managed by its stream, but is younger.
-    a.ok("PUT", &second, json!({ "index.blocks.read_only": false })).await;
     a.ok("PUT", &second, json!({ "index.lifecycle.prefer_ilm": false })).await;
     assert_eq!(at(&b, 14).await, logs[1..]);
     // Two nodes at once do it once. The last one stays, however old, and is
@@ -105,6 +121,107 @@ async fn documents_are_kept_for_as_long_as_their_stream_says() {
     assert_eq!((followed.len(), &followed[0]), (2, &logs[2]));
     for gone in &logs[..2] {
         assert_eq!(a.call("HEAD", &format!("/{gone}"), Value::Null).await.0, 404);
+    }
+}
+
+/// What is to be deleted is announced one pass before. Whoever has made a
+/// mistake can take it back until then, as often as it happens.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mistake_can_be_taken_back() {
+    let api = Api::new();
+    template(&api, "logs", json!({ "lifecycle": { "data_retention": "30d" } })).await;
+    fill(&api, "logs").await;
+    fill(&api, "logs").await;
+    let all = indexes(&api, "logs").await;
+    let now = api.node.storage.now().await.unwrap();
+    let pass = async || {
+        api.node.age_streams(now + 2 * DAY).await.unwrap();
+        indexes(&api, "logs").await
+    };
+    let limit = |time: Value| json!({ "persistent": { "data_streams.lifecycle.retention.max": time } });
+    let first = format!("/{}/_settings", all[0]);
+    let since = |at: Value| json!({ "index.lifecycle.origination_date": at });
+    let mistakes = [
+        ("/_cluster/settings", limit("1d".into()), limit(Value::Null), &all[2..]),
+        (&first, since(json!(now - 40 * DAY)), since(Value::Null), &all[1..]),
+        (
+            "/_data_stream/logs/_lifecycle",
+            json!({ "data_retention": "1d" }),
+            json!({ "data_retention": "30d" }),
+            &all[2..],
+        ),
+    ];
+    for (path, mistake, correction, _) in &mistakes {
+        for _ in 0..2 {
+            api.ok("PUT", path, mistake.clone()).await;
+            assert_eq!(pass().await, all, "{path}");
+            api.ok("PUT", path, correction.clone()).await;
+            assert_eq!(pass().await, all, "{path}");
+        }
+    }
+    // It was none.
+    for (path, meant, back, left) in &mistakes[1..] {
+        api.ok("PUT", path, meant.clone()).await;
+        pass().await;
+        assert_eq!(pass().await, *left, "{path}");
+        if path.contains("_lifecycle") {
+            api.ok("PUT", path, back.clone()).await;
+        }
+    }
+}
+
+/// Old indexes stay while somebody copies or reads them, or has blocked them.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_in_use_stays() {
+    let bucket = tempfile::tempdir().unwrap();
+    let bucket = format!("file://{}", bucket.path().display());
+    // With this one, what is read for a short time only is not held.
+    let long = |config: &mut NodeConfig| config.ingest.retired_grace = Duration::from_secs(300);
+    let (a, b) = (node_on(&bucket, long), node_on(&bucket, long));
+    let streams = ["free", "read", "copied", "cloned"];
+    for stream in streams {
+        template(&a, stream, json!({ "lifecycle": { "data_retention": "1d" } })).await;
+        fill(&a, stream).await;
+    }
+    let mut first = Vec::new();
+    for stream in streams {
+        first.push(indexes(&a, stream).await[0].clone());
+    }
+    let pit = a.ok("POST", "/read/_pit?keep_alive=10m", Value::Null).await["id"].clone();
+    let copy = json!({ "source": { "index": "copied" }, "dest": { "index": "copy" } });
+    a.ok("POST", "/_reindex", copy).await;
+    let block = |on: bool| json!({ "index.blocks.write": on });
+    a.ok("PUT", &format!("/{}/_settings", first[3]), block(true)).await;
+    a.ok("PUT", &format!("/{}/_clone/clone", first[3]), Value::Null).await;
+    let now = a.node.storage.now().await.unwrap();
+    let left = async || {
+        for _ in 0..3 {
+            b.node.age_streams(now + 2 * DAY).await.unwrap();
+        }
+        let mut left = Vec::new();
+        for (stream, first) in streams.iter().zip(&first) {
+            if indexes(&a, stream).await.contains(first) {
+                left.push(*stream);
+            }
+        }
+        left
+    };
+    assert_eq!(left().await, ["read", "copied", "cloned"]);
+    a.ok("DELETE", "/_pit", json!({ "id": pit })).await;
+    assert_eq!(left().await, ["copied", "cloned"]);
+
+    // Blocked at the last moment, when its stream has given it up already.
+    let uuid = b.node.metastore.refresh(&first[3]).await.unwrap().uuid.clone();
+    let expiry = Expiry { uuid, stream: "cloned".into(), ended_at_ms: 1, retention: "1d".into() };
+    let give_up = |streams: &mut Streams, expired: &mut Expired| {
+        expired.0.insert(first[3].clone(), expiry.clone());
+        streams.remove_index("cloned", Row::Data, &first[3])
+    };
+    a.node.metastore.registry().update_both(give_up).await.unwrap();
+    for (on, status) in [(true, 200), (false, 404)] {
+        a.ok("PUT", &format!("/{}/_settings", first[3]), block(on)).await;
+        b.node.age_streams(now).await.unwrap();
+        assert_eq!(a.call("HEAD", &format!("/{}", first[3]), Value::Null).await.0, status);
     }
 }
 

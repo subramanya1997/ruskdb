@@ -225,6 +225,7 @@ pub struct Expired(pub BTreeMap<String, Expiry>);
 pub struct Expiry {
     pub uuid: String,
     pub stream: String,
+    /// From when on its age counted.
     pub ended_at_ms: u64,
     /// For how long the stream wanted to keep it.
     pub retention: String,
