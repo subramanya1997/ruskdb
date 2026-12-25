@@ -147,6 +147,9 @@ pub struct SearchRequest {
     pub typed_keys: bool,
     /// Fail if any index does, rather than answer from the others.
     pub all_or_nothing: bool,
+    /// Where to look, if documents were routed. All of them are looked at
+    /// anyway, but some indexes refuse it.
+    pub routing: Option<String>,
     /// End the page once its sources have this many bytes, whatever `size`
     /// says, though not before its first hit. What a page may hold is then
     /// not limited by the index.
@@ -200,6 +203,7 @@ impl Default for SearchRequest {
             named_scores: false,
             typed_keys: false,
             all_or_nothing: false,
+            routing: None,
             page_bytes: None,
         }
     }

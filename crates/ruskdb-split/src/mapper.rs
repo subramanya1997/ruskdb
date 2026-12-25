@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use ruskdb_analysis::{Analyzer, Expansion, Registry, TantivyAnalyzer};
 use ruskdb_common::{
-    Error, FieldMapping, FieldType, IndexConfig, KeptSource, Kind, Leaf, Part, Problem, Result, Routing,
-    TIMESTAMP, java_text, mapping_error, settle_runtime,
+    Error, FieldMapping, FieldType, IndexConfig, IndexMode, KeptSource, Kind, Leaf, Part, Problem, Result,
+    Routing, TIMESTAMP, java_text, mapping_error, settle_runtime,
 };
 use ruskdb_dates::{DateError, DateFormat};
 use ruskdb_geo::Rules;
@@ -27,6 +27,7 @@ use crate::infer::{as_problem, check_templates};
 use crate::numbers::{IGNORED_FIELD, PLACE_FIELD, ROUTING_FIELD};
 use crate::runtime::{Definition, FieldScript, RuntimeField, calculation, define};
 use crate::scripted::Calculated;
+use crate::series::{self, Series, dimension_keys};
 use crate::values::{DATE_FORMAT, DATE_NANOS_FORMAT, Reading, Scalar};
 use crate::vectors::VectorField;
 
@@ -98,6 +99,12 @@ pub struct MappedField {
     pub runtime: Option<Arc<RuntimeField>>,
     /// Makes the values when a document is indexed.
     pub script: Option<Arc<FieldScript>>,
+    /// Whether its values say which series a document belongs to.
+    pub dimension: bool,
+    /// For flattened fields: the keys of which that is so.
+    pub(crate) dimension_keys: Vec<String>,
+    /// What kind of measurement it is, in an index of time series.
+    pub metric: Option<String>,
 }
 
 impl MappedField {
@@ -131,9 +138,51 @@ impl MappedField {
             normalizer: None,
             keeps_original: false,
             copy_to: Vec::new(),
+            dimension: false,
+            dimension_keys: Vec::new(),
+            metric: None,
             runtime: Some(Arc::new(runtime)),
             script: None,
         }
+    }
+
+    /// A column of words that no mapping mentions.
+    pub(crate) fn of_words(config: &IndexConfig, name: &str, field: Field) -> Result<Self> {
+        Ok(Self {
+            name: name.to_owned(),
+            source: name.to_owned(),
+            sub_field: false,
+            kind: Kind::Keyword,
+            field_type: FieldType::Keyword,
+            field,
+            stored_as: name.to_owned(),
+            upper: None,
+            cells: None,
+            indexed: false,
+            fast: true,
+            kept: false,
+            stored: false,
+            held_apart: false,
+            part: None,
+            splits_queries: false,
+            counts_gaps: false,
+            flat: None,
+            reading: reading(config, name, &FieldMapping::new(Kind::Keyword))?,
+            null_value: None,
+            ignore_above: None,
+            ignore_malformed: false,
+            index_analyzer: None,
+            search_analyzer: None,
+            search_quote_analyzer: None,
+            normalizer: None,
+            keeps_original: false,
+            copy_to: Vec::new(),
+            dimension: false,
+            dimension_keys: Vec::new(),
+            metric: None,
+            runtime: None,
+            script: None,
+        })
     }
 
     /// `value` as something to look for in this field. `None` if no document
@@ -234,7 +283,9 @@ pub struct DocMapper {
     routing: Routing,
     kept_source: KeptSource,
     format: u32,
+    mode: IndexMode,
     pub(crate) tree: Arc<Tree>,
+    pub(crate) series: Option<Arc<Series>>,
 }
 
 /// The name an analyzer is registered under with tantivy.
@@ -251,18 +302,12 @@ fn whole() -> TextOptions {
     TextOptions::default().set_indexing_options(indexing)
 }
 
-/// Options that change what is found or returned in ways not built yet.
-/// Better no index than one that quietly behaves differently.
-const NOT_YET: &[&str] = &["time_series_dimension", "time_series_dimensions", "time_series_metric"];
-
 /// A setting of the index that fields may override.
-fn setting(config: &IndexConfig, name: &str) -> Option<Value> {
-    let value = config.settings.get(&format!("mapping.{name}"))?;
+pub(crate) fn setting(config: &IndexConfig, name: &str) -> Option<Value> {
+    let value = config.setting(&format!("mapping.{name}"))?;
     // Settings are often given as text.
-    Some(match value.as_str() {
-        Some(text) => serde_json::from_str(text).unwrap_or_else(|_| value.clone()),
-        None => value.clone(),
-    })
+    let read = value.as_str().and_then(|text| serde_json::from_str(text).ok());
+    Some(read.unwrap_or_else(|| value.into_owned()))
 }
 
 /// What a field says about itself, or else its index.
@@ -377,9 +422,6 @@ impl Fields<'_> {
         let Some(field_type) = mapping.kind.field_type() else {
             return Err(not_yet(format!("type [{}]", mapping.kind.name())));
         };
-        if let Some(option) = NOT_YET.iter().find(|option| mapping.options.contains_key(**option)) {
-            return Err(not_yet(format!("[{option}]")));
-        }
         match mapping.text("similarity") {
             None | Some("BM25") => {}
             Some(other) => {
@@ -453,6 +495,7 @@ impl Fields<'_> {
         if let Some(key) = key {
             self.shared.entry(key).or_insert(self.fields.len());
         }
+        let is_series = self.config.mode() == IndexMode::TimeSeries;
         let upper = (field_type == FieldType::Range).then(|| self.column_of_ends(&upper_ends(name), mapping));
         let cells = (field_type == FieldType::Point && indexed)
             .then(|| self.builder.add_u64_field(&cells(name), NumericOptions::default().set_indexed()));
@@ -497,6 +540,12 @@ impl Fields<'_> {
             normalizer,
             runtime: None,
             script: calculation(mapping)?.map(Arc::new),
+            dimension: is_series && mapping.flag("time_series_dimension", false),
+            dimension_keys: match is_series {
+                true => dimension_keys(mapping).map(str::to_owned).collect(),
+                false => Vec::new(),
+            },
+            metric: mapping.text("time_series_metric").filter(|_| is_series).map(str::to_owned),
         };
         if field.flat.is_some() {
             let hidden = with_keys(name);
@@ -683,6 +732,11 @@ impl DocMapper {
         let runtime = define(config.mapping.runtime())?.into_iter();
         let runtime =
             runtime.map(|(name, field)| (name.clone(), MappedField::computed(&name, field, source)));
+        let series = match grows {
+            true => Series::new(config, |name| builder.add_text_field(name, TextOptions::default() | FAST))?,
+            false => None,
+        };
+        let series = series.map(Arc::new);
         let mut leaves = config.mapping.leaves();
         if grows {
             let order: HashMap<&str, usize> =
@@ -738,8 +792,10 @@ impl DocMapper {
             tokenizers,
             registry: Arc::new(registry),
             format: config.format,
+            mode: config.mode(),
             routing: Routing::of(config),
             kept_source,
+            series,
         })
     }
 
@@ -747,6 +803,7 @@ impl DocMapper {
     /// further than [`new`](Self::new), which has to take what there is.
     pub fn check(config: &IndexConfig) -> Result<()> {
         config.validate()?;
+        series::check(config)?;
         let source = config.mapping.options.get("_source");
         let filters = |name: &str| source.is_some_and(|options| options.get(name).is_some());
         if KeptSource::of(config) == KeptSource::Synthetic && (filters("includes") || filters("excludes")) {
@@ -770,6 +827,12 @@ impl DocMapper {
             runtime.insert(name.clone(), MappedField::computed(&name, field, self.source));
         }
         Ok(Self { runtime: Arc::new(runtime), ..self.clone() })
+    }
+
+    /// Refuses a mapping that documents have made grow if it cannot work.
+    pub fn check_grown(config: &IndexConfig) -> Result<()> {
+        series::check(config)?;
+        Self::new(config).map(|_| ())
     }
 
     /// How new splits of this index are written. Documents are most of an
@@ -905,6 +968,10 @@ impl DocMapper {
         if let Some(system) = &self.system {
             doc.add_u64(system.place, place);
         }
+    }
+
+    pub fn mode(&self) -> IndexMode {
+        self.mode
     }
 
     /// What the index makes of the routing values of documents.

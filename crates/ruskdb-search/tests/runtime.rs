@@ -120,8 +120,10 @@ async fn query_strings_know_runtime_fields() {
         ("pace:{5 TO 13]", "c"),
         ("season:spring AND coast", "ad"),
         ("season:autumn AND NOT to:Oslo", "c"),
-        ("night autumn", "bc"),
-        ("season: IN [spring any]", "abcd"),
+        ("night (autumn)", "bc"),
+        // Words side by side are one value of a keyword field.
+        ("night autumn", "b"),
+        ("season:(spring OR any)", "abcd"),
     ] {
         let query = json!({ "query_string": { "query": text } });
         assert_eq!(found(&trips, query).await.concat(), expected, "{text}");
@@ -140,6 +142,29 @@ async fn every_match_of_a_runtime_field_scores_the_same() {
     let query = json!({ "term": { "season": { "value": "autumn", "boost": 2.5 } } });
     let result = trips.search("trips", json!({ "query": query })).await.unwrap();
     assert_eq!(result.hits.iter().map(|hit| hit.score).collect::<Vec<_>>(), [Some(2.5), Some(2.5)]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn functions_calculate_with_runtime_fields_and_numbers_kept_apart() {
+    let trips = trips().await;
+    let scores = async |function: Value| {
+        let body = json!({ "sort": "at", "track_scores": true, "query": { "function_score": function } });
+        let result = trips.search("trips", body).await;
+        result.map(|result| result.hits.iter().map(|hit| hit.score.unwrap()).collect::<Vec<_>>())
+    };
+    // From the oldest trip on: c, a, d and b.
+    let factor = json!({ "field_value_factor": { "field": "pace", "missing": 1, "factor": 2 } });
+    assert_eq!(scores(factor).await.unwrap(), [25.0, 10.0, 2.0, 40.0]);
+    let decay = json!({ "linear": { "pace": { "origin": 5, "scale": 15 } } });
+    assert_eq!(scores(decay).await.unwrap(), [0.75, 1.0, 1.0, 0.5]);
+    let versions = json!({ "field_value_factor": { "field": "_version" } });
+    assert_eq!(scores(versions).await.unwrap(), [1.0; 4]);
+    let numbers = json!({ "field_value_factor": { "field": "_seq_no" } });
+    assert_eq!(scores(numbers).await.unwrap(), [2.0, 0.0, 3.0, 1.0]);
+    let by_word = scores(json!({ "random_score": { "seed": 1, "field": "season" } })).await.unwrap();
+    assert!(by_word[0] == by_word[3] || by_word[1] == by_word[2], "{by_word:?}");
+    let words = scores(json!({ "field_value_factor": { "field": "season" } })).await.unwrap_err();
+    assert!(format!("{words:?}").contains("[season] is not a field of numbers"), "{words:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

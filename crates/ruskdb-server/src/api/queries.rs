@@ -5,7 +5,7 @@ use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use ruskdb_common::{Error, Problem, Result};
+use ruskdb_common::{Error, Problem, Result, Routing};
 use ruskdb_search::request::failed;
 use ruskdb_search::{Params, SearchRequest, TrackTotal};
 use serde_json::{Map, Value, json};
@@ -133,7 +133,9 @@ pub(super) async fn explain(
     let given = asked.params.get("routing").filter(|routing| !routing.is_empty());
     routed(&name, own.as_ref(), given.map(str::to_owned))?;
     // Neither a list nor a pattern.
-    node.metastore.manifest(&index, staleness).await?;
+    let routing = Routing::of(&node.metastore.manifest(&index, staleness).await?.config);
+    let given = asked.params.get("routing");
+    routing.check(&id, given).and_then(|()| routing.check_known(&id)).map_err(Error::from)?;
     // An alias says which documents it is about, so it is searched by name.
     let scope = asked.scope(&name)?;
     let only = json!({ "ids": { "values": [id] } });

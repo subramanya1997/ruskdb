@@ -4,7 +4,7 @@
 use std::cmp::Ordering;
 use std::net::Ipv6Addr;
 
-use ruskdb_common::{Error, FieldType, Kind, Problem, Result, java_text};
+use ruskdb_common::{Error, FieldType, IndexMode, Kind, MODE_FIELD, Problem, Result, java_text};
 use ruskdb_dates::DateFormat;
 use ruskdb_script::Context;
 use ruskdb_split::{DocMapper, MappedField, Scalar, ip_text, parse_ip};
@@ -221,7 +221,7 @@ pub(crate) enum By {
     /// The texts under a key of a flattened field, with the
     /// [name](ruskdb_split::column_and_key) to open them by.
     Key(String),
-    /// The name of the index.
+    /// The name of the index, or what else is the same for all of it.
     Index(String),
     /// What a script says.
     Script(Ready),
@@ -309,9 +309,8 @@ impl Key {
             "_doc" => return Ok(plain(By::Place(0), Held::Long)),
             "_shard_doc" => return Ok(plain(By::Place(number << PLACE_BITS), Held::Long)),
             "_index" => return Ok(plain(By::Index(index.to_string()), Held::Text)),
-            "_id" => {
-                return Err(illegal("Fielddata access on the _id field is disallowed: it has no column"));
-            }
+            MODE_FIELD => return Ok(plain(By::Index(mapper.mode().name().to_string()), Held::Text)),
+            "_id" => return Err(illegal(no_id_column(mapper))),
             _ => {}
         }
         let (by, native, kind) = match mapper.holder(&key.field) {
@@ -687,6 +686,16 @@ pub(crate) fn is_fraction(kind: Kind) -> Option<bool> {
         Held::Double | Held::Float => Some(true),
         Held::Int | Held::Long => Some(false),
         _ => None,
+    }
+}
+
+/// Why ids cannot be read document by document.
+pub(crate) fn no_id_column(mapper: &DocMapper) -> &'static str {
+    match mapper.mode() {
+        IndexMode::Standard | IndexMode::LogsDb => {
+            "Fielddata access on the _id field is disallowed: it has no column"
+        }
+        IndexMode::TimeSeries => "Fielddata is not supported on [_id] field in [time_series] indices",
     }
 }
 

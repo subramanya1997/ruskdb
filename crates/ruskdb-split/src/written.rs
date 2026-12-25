@@ -13,19 +13,39 @@ use serde_json::Value;
 /// The numbers of one document, looked for once somebody asks.
 pub(crate) struct Written<'a> {
     raw: &'a str,
-    /// By the bits of what they are parsed to.
-    numbers: OnceCell<HashMap<u64, &'a str>>,
+    /// What `raw` was parsed to.
+    document: &'a Value,
+    numbers: OnceCell<Numbers<'a>>,
+}
+
+enum Numbers<'a> {
+    /// By the bits of what they are parsed to, as long as equal ones are
+    /// written the same.
+    ByBits(HashMap<u64, &'a str>),
+    /// By where in memory the parsed value is.
+    ByPlace(HashMap<usize, &'a str>),
+}
+
+fn place_of(value: &Value) -> usize {
+    std::ptr::from_ref(value) as usize
 }
 
 impl<'a> Written<'a> {
-    pub fn new(raw: &'a str) -> Self {
-        Self { raw, numbers: OnceCell::new() }
+    pub fn new(raw: &'a str, document: &'a Value) -> Self {
+        Self { raw, document, numbers: OnceCell::new() }
     }
 
-    /// How the document writes this number. If it does so in several ways,
-    /// the first.
-    pub fn number(&self, number: f64) -> Option<&'a str> {
-        self.numbers.get_or_init(|| numbers(self.raw)).get(&number.to_bits()).copied()
+    /// How the document writes a number that is not a plain whole one. The
+    /// value has to be that in the document and not a copy.
+    pub fn number(&self, value: &Value) -> Option<&'a str> {
+        let find = || match numbers(self.raw) {
+            Some(numbers) => Numbers::ByBits(numbers),
+            None => Numbers::ByPlace(places(self.raw, self.document)),
+        };
+        match self.numbers.get_or_init(find) {
+            Numbers::ByBits(numbers) => numbers.get(&value.as_f64()?.to_bits()).copied(),
+            Numbers::ByPlace(numbers) => numbers.get(&place_of(value)).copied(),
+        }
     }
 
     /// A value as a word, numbers as they are written if `exact`. `None` for
@@ -37,8 +57,7 @@ impl<'a> Written<'a> {
         match value {
             Value::String(text) => Some(text.as_str().into()),
             Value::Number(_) | Value::Bool(_) => {
-                let number = value.as_f64().filter(|_| value.is_f64() && exact);
-                let written = number.and_then(|number| self.number(number));
+                let written = if value.is_f64() && exact { self.number(value) } else { None };
                 Some(written.map_or_else(|| value.to_string().into(), Cow::Borrowed))
             }
             _ => None,
@@ -46,36 +65,117 @@ impl<'a> Written<'a> {
     }
 }
 
-/// The numbers in a JSON text that are not plain whole ones.
-fn numbers(raw: &str) -> HashMap<u64, &str> {
+/// Whether a number in JSON is one that is parsed to a float. That is done
+/// the way documents are parsed, which may be off by a bit.
+fn float(text: &str) -> Option<f64> {
+    let is_float = text.parse::<i64>().is_err() || text == "-0";
+    is_float.then(|| serde_json::from_str::<f64>(text).ok()).flatten()
+}
+
+fn is_of_number(byte: &u8) -> bool {
+    matches!(byte, b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E')
+}
+
+/// Where the string that begins at `at` ends.
+fn end_of_string(bytes: &[u8], at: usize) -> usize {
+    let mut at = at + 1;
+    while at < bytes.len() && bytes[at] != b'"' {
+        at += if bytes[at] == b'\\' { 2 } else { 1 };
+    }
+    (at + 1).min(bytes.len())
+}
+
+/// The numbers in a JSON text that are not plain whole ones. `None` if one is
+/// written in several ways.
+fn numbers(raw: &str) -> Option<HashMap<u64, &str>> {
     let bytes = raw.as_bytes();
     let mut found = HashMap::new();
     let mut at = 0;
     while at < bytes.len() {
         match bytes[at] {
-            b'"' => {
-                at += 1;
-                while at < bytes.len() && bytes[at] != b'"' {
-                    at += if bytes[at] == b'\\' { 2 } else { 1 };
-                }
-                at += 1;
-            }
+            b'"' => at = end_of_string(bytes, at),
             b'-' | b'0'..=b'9' => {
-                let digit = |byte: &u8| matches!(byte, b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E');
-                let end = at + bytes[at..].iter().take_while(|byte| digit(byte)).count();
+                let end = at + bytes[at..].iter().take_while(|byte| is_of_number(byte)).count();
                 let text = &raw[at..end];
-                // Parsed the way documents are, which may be off by a bit.
-                if (text.parse::<i64>().is_err() || text == "-0")
-                    && let Ok(number) = serde_json::from_str::<f64>(text)
+                if let Some(number) = float(text)
+                    && *found.entry(number.to_bits()).or_insert(text) != text
                 {
-                    found.entry(number.to_bits()).or_insert(text);
+                    return None;
                 }
                 at = end;
             }
             _ => at += 1,
         }
     }
-    found
+    Some(found)
+}
+
+/// The same by the places of the values that the text was parsed to.
+fn places<'a>(raw: &'a str, document: &Value) -> HashMap<usize, &'a str> {
+    let mut walk = Walk { raw, at: 0, found: HashMap::new() };
+    walk.value(Some(document));
+    walk.found
+}
+
+/// Goes through a text and what it was parsed to side by side.
+struct Walk<'a> {
+    raw: &'a str,
+    at: usize,
+    found: HashMap<usize, &'a str>,
+}
+
+impl<'a> Walk<'a> {
+    /// The next byte that is no space.
+    fn next(&mut self) -> Option<u8> {
+        let rest = &self.raw.as_bytes()[self.at.min(self.raw.len())..];
+        self.at += rest.iter().take_while(|byte| byte.is_ascii_whitespace()).count();
+        self.raw.as_bytes().get(self.at).copied()
+    }
+
+    /// Takes the value that comes next. There is no `value` to one that was
+    /// given up for a later one with the same key.
+    fn value(&mut self, value: Option<&Value>) {
+        match self.next() {
+            Some(b'{') => {
+                self.at += 1;
+                while let Some(byte) = self.next().filter(|byte| matches!(byte, b'"' | b',')) {
+                    if byte == b',' {
+                        self.at += 1;
+                        continue;
+                    }
+                    let end = end_of_string(self.raw.as_bytes(), self.at);
+                    let key = serde_json::from_str::<Cow<'_, str>>(&self.raw[self.at..end]);
+                    self.at = end;
+                    // The colon.
+                    self.next();
+                    self.at += 1;
+                    self.value(key.ok().and_then(|key| value?.as_object()?.get(&*key)));
+                }
+                self.at += 1;
+            }
+            Some(b'[') => {
+                self.at += 1;
+                let mut items = value.and_then(Value::as_array).into_iter().flatten();
+                while let Some(byte) = self.next().filter(|byte| *byte != b']') {
+                    match byte {
+                        b',' => self.at += 1,
+                        _ => self.value(items.next()),
+                    }
+                }
+                self.at += 1;
+            }
+            Some(b'"') => self.at = end_of_string(self.raw.as_bytes(), self.at),
+            Some(_) => {
+                let rest = &self.raw[self.at..];
+                let end = rest.bytes().take_while(|byte| !b",]} \n\r\t".contains(byte)).count().max(1);
+                if let Some(value) = value.filter(|value| value.is_f64()) {
+                    self.found.insert(place_of(value), &rest[..end]);
+                }
+                self.at += end;
+            }
+            None => {}
+        }
+    }
 }
 
 #[cfg(test)]
@@ -85,8 +185,9 @@ mod tests {
     #[test]
     fn numbers_are_found_outside_of_strings() {
         let raw =
-            r#"{"a 7.70":"\" 8.80 \\","b":[1.10,1.1,-0,1E5,12,{"c":100000000000000000000000}],"d":2.50}"#;
-        let written = Written::new(raw);
+            r#"{"a 7.70":"\" 8.80 \\","b":[1.10,1.10,-0,1E5,12,{"c":100000000000000000000000}],"d":2.50}"#;
+        let document = serde_json::from_str(raw).unwrap();
+        let written = Written::new(raw, &document);
         for (number, text) in [
             (1.1, Some("1.10")),
             (-0.0, Some("-0")),
@@ -97,7 +198,31 @@ mod tests {
             (7.7, None),
             (8.8, None),
         ] {
-            assert_eq!(written.number(number), text, "{number}");
+            assert_eq!(written.number(&number.into()), text, "{number}");
+        }
+    }
+
+    #[test]
+    fn equal_numbers_may_be_written_in_several_ways() {
+        let raw = r#" { "a" : 1.50, "b\u0022\\":[ 1.5,[{"c]":1.500 } ], "1.5", true, 2, -0.0,-0 ], "d":{"e": 1.5e0},
+            "d":{"e":15E-1,"é":[ ] } , "n":null, "z":100.0,"y":1e2}"#;
+        let document: Value = serde_json::from_str(raw).unwrap();
+        let written = Written::new(raw, &document);
+        for (path, text) in [
+            ("/a", "1.50"),
+            ("/b\"\\/0", "1.5"),
+            ("/b\"\\/1/0/c]", "1.500"),
+            ("/b\"\\/2", "1.5"),
+            ("/b\"\\/3", "true"),
+            ("/b\"\\/4", "2"),
+            ("/b\"\\/5", "-0.0"),
+            ("/b\"\\/6", "-0"),
+            ("/d/e", "15E-1"),
+            ("/z", "100.0"),
+            ("/y", "1e2"),
+        ] {
+            let word = written.word(document.pointer(path).unwrap(), true);
+            assert_eq!(word.as_deref(), Some(text), "{path}");
         }
     }
 }

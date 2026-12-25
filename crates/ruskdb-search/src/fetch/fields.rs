@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use ruskdb_common::{Kind, Problem, Result, glob};
+use ruskdb_common::{Kind, MODE_FIELD, Problem, Result, glob};
 use ruskdb_geo::Point;
 use ruskdb_split::{MappedField, Scalar, base64_text, ip_text};
 use serde_json::{Map, Value, json};
@@ -24,12 +24,14 @@ pub(crate) struct FieldPlan {
     pub computed: Vec<ColumnAsked>,
     /// Metadata, by name.
     pub system: Vec<String>,
+    /// What says which series a document belongs to.
+    pub series: Vec<ColumnAsked>,
     /// Patterns for what is not mapped.
     unmapped: Vec<String>,
 }
 
 /// Metadata that can be asked for like a field.
-const READABLE: &[&str] = &["_id", "_ignored", "_index", "_routing", "_version"];
+const READABLE: &[&str] = &["_id", "_ignored", "_index", MODE_FIELD, "_routing", "_version"];
 const INTERNAL: &[&str] = &["_field_names", "_primary_term", "_seq_no", "_source"];
 
 impl FieldPlan {
@@ -48,6 +50,11 @@ impl FieldPlan {
             }
             if READABLE.contains(&name) {
                 plan.system.push(name.to_string());
+                continue;
+            }
+            // Not in the source, but in a column.
+            if ctx.builder.mapper().series_column(name).is_some() {
+                plan.series.push(ColumnAsked::of_series(name));
                 continue;
             }
             for (field, name, _) in ctx.builder.mapper().holders(name) {
@@ -108,8 +115,10 @@ impl FieldPlan {
             let Some((field, _)) = mapper.holder(name) else { continue };
             let (mut values, mut left_out) = (Vec::new(), Vec::new());
             let is_key = field.name != *name;
-            let sources = std::iter::once(field.source.as_str()).chain(ctx.copied_to(name));
-            let sources = sources.map(|source| if is_key { name.as_str() } else { source });
+            // Copies to a key are found there, but not shown.
+            let own = if is_key { name.as_str() } else { field.source.as_str() };
+            let copied = ctx.copied_to(name).filter(|_| !is_key);
+            let sources = std::iter::once(own).chain(copied);
             for value in sources.flat_map(|source| held.source.given(field, source)) {
                 if field.kind == Kind::Flattened {
                     match value {

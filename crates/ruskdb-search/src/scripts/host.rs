@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
+use std::fmt;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -45,6 +46,12 @@ pub(crate) struct Fields {
     pub numbers: DocsNumbers,
 }
 
+impl fmt::Debug for Fields {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Fields({})", self.index)
+    }
+}
+
 impl Fields {
     pub fn new(mapper: Arc<DocMapper>, index: Arc<str>) -> Self {
         Self { mapper, index, numbers: DocsNumbers::default() }
@@ -74,7 +81,10 @@ impl Fields {
     /// The column of a field and how it is held, unless it is a vector, and
     /// what scripts take it for, or why its values cannot be read document by
     /// document.
-    fn find<'a>(&'a self, name: &'a str) -> Result<Option<(Option<InColumn<'a>>, FieldKind)>, String> {
+    pub(crate) fn find<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> Result<Option<(Option<InColumn<'a>>, FieldKind)>, String> {
         if matches!(name, VERSION | SEQ_NO) {
             return Ok(Some((Some((name.into(), Held::Long)), FieldKind::Long)));
         }

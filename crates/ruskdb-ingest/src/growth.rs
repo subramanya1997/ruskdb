@@ -64,11 +64,11 @@ pub(crate) async fn grow(
         }
         // A mapping that cannot be used must not get there. Dynamic templates
         // can make one.
-        if !added.is_empty() && DocMapper::new(config).is_err() {
+        if !added.is_empty() && DocMapper::check_grown(config).is_err() {
             *config = before;
             for (number, fields) in std::mem::take(&mut added) {
                 let mut with = config.clone();
-                match with.discover(fields).and_then(|_| DocMapper::new(&with).map(|_| ())) {
+                match with.discover(fields).and_then(|_| DocMapper::check_grown(&with)) {
                     Ok(()) => {
                         *config = with;
                         added.push((number, fields));

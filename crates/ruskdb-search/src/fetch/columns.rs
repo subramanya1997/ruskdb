@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 
-use ruskdb_common::{Kind, Problem, Result};
+use ruskdb_common::{Kind, MODE_FIELD, Problem, Result};
 use ruskdb_dates::DateFormat;
 use ruskdb_geo::Point;
 use ruskdb_split::{
@@ -84,9 +84,17 @@ pub(crate) struct ColumnAsked {
     format: Format,
     /// The runtime field that has the values, instead of a column.
     computed: Option<Computed>,
+    /// What it is for every document, if that is known.
+    same: Option<String>,
 }
 
 impl ColumnAsked {
+    /// A column that is there for the series of an index.
+    pub fn of_series(name: &str) -> Self {
+        let (name, column) = (name.to_owned(), name.to_owned());
+        Self { name, column, held: Held::Text, format: Format::Plain, computed: None, same: None }
+    }
+
     /// Whether the values are among the numbers that are kept beside a
     /// split.
     pub fn is_number(&self) -> bool {
@@ -113,17 +121,21 @@ impl ColumnAsked {
         let illegal = |reason: String| Problem::bad("illegal_argument_exception", reason);
         let system = |held| {
             let (name, column) = (asked.name.clone(), asked.name.clone());
-            vec![Self { name, column, held, format: Format::Plain, computed: None }]
+            vec![Self { name, column, held, format: Format::Plain, computed: None, same: None }]
         };
         match (asked.name.as_str(), mapper.system_fields()) {
             ("_seq_no" | "_version", Some(_)) => return Ok(system(Held::Long)),
             ("_ignored", Some(_)) => return Ok(system(Held::Text)),
             ("_id", _) => {
-                return Err(illegal("Fielddata access on the _id field is disallowed".into()).into());
+                return Err(illegal(crate::ranking::no_id_column(mapper).into()).into());
             }
             (name @ ("_routing" | "_source" | "_field_names"), _) => {
                 let reason = format!("Fielddata is not supported on field [{name}] of type [{name}]");
                 return Err(illegal(reason).into());
+            }
+            (name @ ("_index" | MODE_FIELD), _) => {
+                let same = if name == MODE_FIELD { mapper.mode().name() } else { index };
+                return Ok(vec![Self { same: Some(same.to_owned()), ..Self::of_series(name) }]);
             }
             _ => {}
         }
@@ -133,7 +145,8 @@ impl ColumnAsked {
             let held = held.ok_or_else(|| no_column(mapper, index, name))?;
             let format = Self::format(field, name, held, format, ctx)?;
             let computed = Computed::of(name, ctx.builder.fields(), occasion);
-            Ok(Self { name: name.to_owned(), column: column.into_owned(), held, format, computed })
+            let (name, column) = (name.to_owned(), column.into_owned());
+            Ok(Self { name, column, held, format, computed, same: None })
         };
         mapper.holders(&asked.name).map(one).collect()
     }
@@ -149,7 +162,7 @@ impl ColumnAsked {
         let held = Held::of(field).unwrap_or(Held::Text);
         let format = Self::format(field, &name, held, format, ctx)?;
         let computed = Computed::made(&name, ctx.builder.fields(), occasion);
-        Ok(Self { name, column, held, format, computed })
+        Ok(Self { name, column, held, format, computed, same: None })
     }
 
     fn format(
@@ -393,6 +406,9 @@ impl Opened {
         doc: DocId,
         numbers: Option<DocNumbers>,
     ) -> Result<Vec<Value>> {
+        if let Some(same) = &asked.same {
+            return Ok(vec![same.as_str().into()]);
+        }
         match (asked.name.as_str(), numbers) {
             ("_seq_no", Some(numbers)) => return Ok(vec![numbers.seq_no.into()]),
             ("_version", Some(numbers)) => return Ok(vec![numbers.version.into()]),

@@ -323,7 +323,7 @@ impl MappedField {
     pub fn seen_by_scripts(&self, index: &str) -> Result<FieldKind, String> {
         let (name, kind) = (&self.name, self.kind.name());
         if self.field_type == FieldType::Range && self.fast {
-            return Err(format!("the range field [{name}] cannot be read by scripts yet"));
+            return Err(format!("the range field [{name}] cannot be read document by document yet"));
         }
         if self.fast {
             return Ok(self.kind_for_scripts());

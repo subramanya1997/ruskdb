@@ -9,8 +9,8 @@ use tantivy::SegmentReader;
 use tantivy::index::SegmentId;
 
 /// The fields that are kept apart from the others of a document.
-pub(super) const VERSION: &str = "_version";
-pub(super) const SEQ_NO: &str = "_seq_no";
+pub(crate) const VERSION: &str = "_version";
+pub(crate) const SEQ_NO: &str = "_seq_no";
 
 /// What has been read of the splits that scripts are run on. The splits
 /// themselves keep it.

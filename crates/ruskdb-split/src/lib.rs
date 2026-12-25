@@ -18,6 +18,7 @@ mod ranges;
 mod runtime;
 mod scratch;
 mod scripted;
+mod series;
 mod synthetic;
 mod tokens;
 mod values;
@@ -42,6 +43,10 @@ pub use ranges::{End, Span, ip_at, place_of_ip};
 pub use runtime::{FieldScript, RuntimeField};
 pub use scratch::ScratchDirectory;
 pub use scripted::{ScriptClock, Tally, as_precise, metadata};
+pub use series::{
+    Identity, NO_ROUTING, Period, ROUTING_HASH_FIELD, SERIES_FIELD, Series, check_times, complete, instant,
+    route_by_dimensions,
+};
 pub use tokens::TokenCounts;
 pub use values::{Reading, Scalar, base64_text, ip_text, parse_ip, to_half};
 pub use vectors::{

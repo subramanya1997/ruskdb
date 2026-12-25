@@ -24,6 +24,7 @@ use self::computed::Chain;
 pub(crate) use self::computed::{Computed, Reader};
 use self::host::Documents;
 pub(crate) use self::host::Fields;
+pub(crate) use self::numbers::{SEQ_NO, VERSION};
 use crate::query::Occasion;
 use crate::query::mishap::Mishap;
 use crate::turn::Pace;
