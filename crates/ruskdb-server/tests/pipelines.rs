@@ -562,6 +562,34 @@ async fn updates_go_where_pipelines_send_them() {
     );
 }
 
+/// What pipelines leave alone stays as it was sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn pipelines_keep_what_is_unusual() {
+    let api = Api::new();
+    put(&api, "short", json!([{ "script": "ctx.z = 1" }])).await;
+    put(&api, "id", json!([{ "rename": { "field": "_id", "target_field": "was" } }])).await;
+    let mapping = json!({ "mappings": { "properties": { "x": { "type": "object", "enabled": false } } } });
+    api.ok("PUT", "/i", mapping).await;
+    // Digits beyond 64 bits, and names that only look like metadata.
+    let odd = r#"{"x":{"a":[123456789012345678901234567890,1.5e25],"b":-9223372036854775809},"_type":"t","_if_seq_no":3"#;
+    let (status, answer) = api.text("PUT", "/i/_doc/1?pipeline=short", format!("{odd}}}")).await;
+    assert_eq!(status, 201, "{answer}");
+    let (_, source) = api.text("GET", "/i/_source/1", "").await;
+    for part in [
+        "[123456789012345678901234567890,1.5",
+        "-9223372036854775809",
+        r#""_type":"t""#,
+        r#""_if_seq_no":3"#,
+        r#""z":1"#,
+    ] {
+        assert!(source.contains(part), "{part} {source}");
+    }
+    let nameless = api.ok("POST", "/i/_doc?pipeline=id", json!({ "n": 1 })).await;
+    let id = nameless["_id"].as_str().unwrap();
+    let source = api.ok("GET", &format!("/i/_source/{id}"), Value::Null).await;
+    assert_eq!(source, json!({ "n": 1, "was": null }));
+}
+
 /// Copies and changes of many documents at once.
 #[tokio::test(flavor = "multi_thread")]
 async fn queries_send_what_they_find_through_pipelines() {
