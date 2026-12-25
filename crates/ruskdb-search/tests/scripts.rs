@@ -3,7 +3,7 @@
 use std::time::{Duration, Instant};
 
 use ruskdb_common::{Error, IndexConfig};
-use ruskdb_search::SearchResponse;
+use ruskdb_search::{Hit, SearchResponse};
 use ruskdb_testkit::TestCluster;
 use serde_json::{Value, json};
 
@@ -81,6 +81,12 @@ async fn scripts_find_documents() {
     let long = json!({ "source": "doc['length'].size() > 0 && doc['length'].value > params.m",
                        "params": { "m": 9 } });
     assert_eq!(find(json!({ "script": { "script": long } })).await, "abd");
+    let words = |script: &str| {
+        let filter = json!({ "script": { "source": script } });
+        json!({ "intervals": { "about": { "match": { "query": "green boat", "filter": filter } } } })
+    };
+    assert_eq!(find(words("interval.gaps == 0 && interval.start > 0")).await, "ab");
+    assert_eq!(find(words("interval.end - interval.start == 1 && interval.start == 3")).await, "b");
 
     // A script is not run on what other clauses leave out: one of the boats
     // has no length, which would make it fail.
@@ -226,7 +232,81 @@ async fn scripts_sort_documents() {
     assert_eq!(ids(&found), ["e", "c", "a"]);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn scripts_sort_the_top_hits_of_buckets() {
+    let boats = boats().await;
+    let top = async |sort: Value| {
+        let top = json!({ "top_hits": { "size": 2, "_source": false, "sort": sort } });
+        let filters = json!({ "all": { "match_all": {} }, "small": { "range": { "length": { "lt": 10 } } } });
+        let aggs = json!({ "f": { "filters": { "filters": filters }, "aggs": { "top": top } } });
+        let found = boats.search("boats", json!({ "size": 0, "aggs": aggs })).await.unwrap();
+        let of = |bucket: &str| {
+            let hits = &found.aggregations.as_ref().unwrap()["f"]["buckets"][bucket]["top"]["hits"]["hits"];
+            hits.as_array().unwrap().iter().map(|hit| hit["sort"].to_string()).collect::<Vec<_>>().join(" ")
+        };
+        [of("all"), of("small")]
+    };
+    let sort =
+        |kind: &str, script: &str| json!({ "_script": { "type": kind, "script": script, "order": "desc" } });
+    let name = "doc['name'].value.toLowerCase()";
+    assert_eq!(top(sort("string", name)).await, [r#"["edda"] ["dora"]"#, r#"["edda"] ["alma"]"#]);
+    let some = "def l = doc['length']; l.size() == 0 || l.value > 20 ? null : doc['name'].value.substring(1)";
+    let both = json!([sort("string", some), { "name": "asc" }]);
+    let wanted = [r#"["lma","Alma"] ["erta","Berta"]"#, r#"["lma","Alma"] ["dda","Edda"]"#];
+    assert_eq!(top(both).await, wanted);
+    let versions = sort("version", "doc['version'].value");
+    assert_eq!(top(versions).await, [r#"["none"] ["1.10.0"]"#, r#"["1.10.0"] ["1.9.10"]"#]);
+    let numbers = sort("number", "_score + doc['crew'].value");
+    assert_eq!(top(numbers).await, ["[13.0] [4.0]", "[3.0] [2.0]"]);
+}
+
 /// Scripts are at work on several threads, each on segments of its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn scripts_read_what_is_kept_about_documents() {
+    let boats = boats().await;
+    boats.ingest_docs("boats", &[json!({ "_id": "c", "crew": 9 })]).await.unwrap();
+    let body = json!({
+        "sort": "_doc",
+        "query": { "script": { "script": "doc['_seq_no'].value > 1" } },
+        "script_fields": {
+            "number": { "script": "doc['_seq_no'].value" },
+            "version": { "script": "def name = '_version'; field('_version').get(0L) + doc[name].value" },
+        },
+    });
+    let found = boats.search("boats", body).await.unwrap();
+    let told = |hit: &Hit| format!("{} {} {}", hit.id, hit.fields["number"], hit.fields["version"]);
+    let told: Vec<String> = found.hits.iter().map(told).collect();
+    assert_eq!(told, ["d [3] [2]", "e [4] [2]", "c [5] [4]"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn versions_are_only_there_for_scripts_that_name_them() {
+    let boats = boats().await;
+    let late = json!({ "source": "doc[params.name]", "params": { "name": "_version" } });
+    let late = json!({ "script_fields": { "x": { "script": late } } });
+    let (_, reason) = failure(&boats, late).await;
+    assert!(reason.starts_with("the field [_version] can only be read by scripts"), "{reason}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scripts_that_sort_are_told_what_every_match_scores() {
+    let boats = boats().await;
+    let sort = json!({ "_script": { "type": "number", "script": "_score * 10" } });
+    let by_score = async |query: Value| {
+        let found = boats.search("boats", json!({ "query": query, "sort": sort })).await.unwrap();
+        sorted_by(&found)[0].clone()
+    };
+    assert_eq!(by_score(json!({ "match_all": {} })).await, 10.0);
+    assert_eq!(by_score(json!({ "bool": { "filter": { "term": { "crew": 1 } } } })).await, 10.0);
+    assert_eq!(by_score(json!({ "match": { "about": "boat" } })).await, 0.0);
+    let either = json!([{ "match_all": {} }, { "match": { "about": "boat" } }]);
+    let mut body = json!({ "query": { "bool": { "should": either } }, "sort": sort });
+    let (_, reason) = failure(&boats, body.clone()).await;
+    assert!(reason.contains("needs [track_scores]"), "{reason}");
+    body["track_scores"] = json!(true);
+    assert_eq!(sorted_by(&boats.search("boats", body).await.unwrap())[0], 10.0);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn many_documents_are_sorted_by_words() {
     let cluster = TestCluster::new();
@@ -254,17 +334,23 @@ async fn many_documents_are_sorted_by_words() {
 async fn endless_scripts_come_to_an_end() {
     let boats = boats().await;
     let endless = "int i = 1; while (i > 0) { i = 2 } i";
+    let nothing = json!({ "match_all": {} });
     let started = Instant::now();
-    for body in [
+    for mut body in [
         json!({ "query": { "script": { "script": "int i = 1; while (i > 0) { i = 2 } true" } } }),
-        json!({ "query": { "script_score": { "query": { "match_all": {} }, "script": { "source": endless } } } }),
+        json!({ "query": { "script_score": { "query": nothing, "script": { "source": endless } } } }),
         json!({ "sort": { "_script": { "type": "number", "script": endless } } }),
-        json!({ "script_fields": { "x": { "script": endless } } }),
+        json!({ "query": { "intervals": { "about": { "match": {
+            "query": "boat", "filter": { "script": { "source": "while (true) { int i = interval.start }" } } } } } } }),
     ] {
-        let (kind, reason) = failure(&boats, body).await;
-        assert_eq!(kind, "painless_error");
-        assert!(reason.contains("maximum number of statements"), "{reason}");
+        body["timeout"] = json!("20ms");
+        let found = boats.search("boats", body.clone()).await.unwrap();
+        assert!(found.timed_out && found.hits.is_empty(), "{body}");
     }
+    // The time does not count once there are hits, but nobody waits for them
+    // any longer. A script that ran on would keep the test from ending.
+    let body = json!({ "script_fields": { "x": { "script": endless } } });
+    assert!(tokio::time::timeout(Duration::from_millis(100), boats.search("boats", body)).await.is_err());
     assert!(started.elapsed() < Duration::from_secs(60), "{:?}", started.elapsed());
 }
 

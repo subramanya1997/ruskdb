@@ -82,7 +82,7 @@ impl VectorPlan {
         let mapper = ctx.builder.mapper();
         for (list, whole) in [(&request.fields, false), (&request.docvalue_fields, true)] {
             for asked in list {
-                let named = mapper.vectors().iter().filter(|field| glob(&asked.name, &field.name));
+                let named = mapper.vectors().filter(|field| glob(&asked.name, &field.name));
                 for field in named {
                     plan.asked.push(Asked {
                         name: field.name.clone(),
@@ -102,9 +102,9 @@ impl VectorPlan {
         if !named && filter.exclude_vectors.unwrap_or(!as_written) {
             filter.excludes.extend(ctx.long_fields.iter().cloned());
         } else if !as_written {
-            let sparse = mapper.feature_fields().iter().filter(|field| is_long(field.options.kind));
+            let sparse = mapper.given_features().iter().filter(|field| is_long(field.options.kind));
             let sparse = sparse.map(|field| Spelled::Sparse(field.name.clone()));
-            let dense = mapper.vectors().iter().cloned().map(Spelled::Dense);
+            let dense = mapper.given_vectors().iter().cloned().map(Spelled::Dense);
             plan.spelled_out = dense.chain(sparse).collect();
         }
         Ok((plan, Some(filter).filter(SourceFilter::chooses)))

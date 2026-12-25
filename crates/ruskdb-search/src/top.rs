@@ -16,15 +16,17 @@ use std::net::Ipv6Addr;
 use parking_lot::Mutex;
 use rayon::prelude::*;
 use ruskdb_common::{Error, Problem, Result};
+use ruskdb_split::Scalar;
 use tantivy::columnar::{Cardinality, Column, DynamicColumn, HasAssociatedColumnType};
 use tantivy::query::{EnableScoring, Query, Weight};
 use tantivy::{DateTime, DocAddress, DocId, DocSet, SegmentReader, TERMINATED};
 
 use crate::geo::{Distances, Nearest};
 use crate::leaf::{SplitStats, err, for_all};
+use crate::query::flat_score;
 use crate::ranking::{Absent, By, Held, Key, Ranking, SortValue};
 use crate::request::Mode;
-use crate::scripts::Run;
+use crate::scripts::{Reader, Run};
 use crate::software_version::SoftwareVersion;
 use crate::texts::Texts;
 use crate::turn;
@@ -549,6 +551,7 @@ enum Source {
     SomeText(Texts),
     /// Used by one thread at a time, though not always by the same.
     Script(Box<Mutex<Run>>),
+    Computed(Box<Mutex<Reader>>),
     Distance(Distances),
 }
 
@@ -566,6 +569,7 @@ impl Lane {
             By::Index(name) => Source::Same(SortValue::Text(name.clone())),
             By::Nothing => Source::Same(key.absent_value()),
             By::Script(script) => Source::Script(Box::new(Mutex::new(script.on(segment)))),
+            By::Computed(field, _) => Source::Computed(Box::new(Mutex::new(field.on(segment)))),
             By::Distance(asked) => {
                 let mode = one_of(key.mode, key.descending);
                 match Distances::open(segment, name, asked, mode).map_err(err)? {
@@ -597,7 +601,9 @@ impl Lane {
             },
         };
         let mut lane = Self { key: key.clone(), source, absent: 0 };
-        lane.absent = lane.rank_of(&key.absent_value())?;
+        if !key.is_worded() {
+            lane.absent = lane.rank_of(&key.absent_value())?;
+        }
         Ok(lane)
     }
 
@@ -684,10 +690,10 @@ impl Lane {
             (Source::Text(_) | Source::SomeText(_), _) if matches!(rank, i128::MIN | i128::MAX) => {
                 SortValue::Missing
             }
-            (Source::Ip(_), _) if rank == self.absent && self.key.absent_value() == SortValue::Missing => {
+            (_, Held::Ip) if rank == self.absent && self.key.absent_value() == SortValue::Missing => {
                 SortValue::Missing
             }
-            (Source::Ip(_), _) => SortValue::Ip(key_ip(ascending, self.missing_is_lowest())),
+            (_, Held::Ip) => SortValue::Ip(key_ip(ascending, self.missing_is_lowest())),
             // What stands in for a missing value need not be in the segment.
             (Source::Text(_) | Source::SomeText(_), _) if ascending % ORD_STEP != 0 => {
                 self.key.absent_value()
@@ -748,13 +754,28 @@ impl Lane {
                 });
                 number.map(|number| f64_key(number).into())
             }
+            Source::Computed(reader) => {
+                let values = reader.lock().values(doc)?;
+                self.chosen(values.iter().filter_map(|value| self.held_as(value)))
+            }
             Source::Distance(distances) => distances.of(doc).map(|distance| f64_key(distance).into()),
         }
     }
 
     /// The word a script makes of a document.
     fn word(&self, doc: DocId, score: f32) -> SortValue {
-        let Source::Script(run) = &self.source else { return SortValue::Missing };
+        let run = match &self.source {
+            Source::Script(run) => run,
+            Source::Computed(reader) => {
+                let mut values = reader.lock().values(doc).unwrap_or_default().into_iter();
+                let is_last = self.key.mode.map_or(self.key.descending, |mode| mode == Mode::Max);
+                return match if is_last { values.next_back() } else { values.next() } {
+                    Some(Scalar::Text(text)) => SortValue::Text(text),
+                    _ => self.key.absent_value(),
+                };
+            }
+            _ => return SortValue::Missing,
+        };
         let word = run.lock().on(doc, |env| {
             env.set_score(score.into());
             env.run_text()
@@ -768,8 +789,10 @@ impl Lane {
 
     /// To be called by the thread that has read ranks, once it is done.
     pub(crate) fn rest(&self) {
-        if let Source::Script(run) = &self.source {
-            run.lock().rest();
+        match &self.source {
+            Source::Script(run) => run.lock().rest(),
+            Source::Computed(reader) => reader.lock().rest(),
+            _ => {}
         }
     }
 
@@ -795,10 +818,32 @@ impl Lane {
     where
         T: PartialOrd + Copy + std::fmt::Debug + Send + Sync + 'static,
     {
-        if !is_multi(column) {
-            return column.first(doc).map(to);
+        match is_multi(column) {
+            true => self.chosen(column.values_for_doc(doc).map(to)),
+            false => column.first(doc).map(to),
         }
-        let values = column.values_for_doc(doc).map(to);
+    }
+
+    /// A value of a runtime field, to be compared as the key has it.
+    fn held_as(&self, value: &Scalar) -> Option<i128> {
+        Some(match value {
+            Scalar::Long(n) => self.whole(*n),
+            Scalar::Boolean(flag) => self.whole((*flag).into()),
+            Scalar::Date(nanos) => {
+                let unit = if self.key.held == Held::Nanos { 1 } else { 1_000_000 };
+                let count = nanos.div_euclid(unit).clamp(i64::MIN.into(), i64::MAX.into());
+                self.whole(count as i64)
+            }
+            Scalar::Double(n) => match self.key.held {
+                Held::Double | Held::Float => f64_key(*n).into(),
+                _ => (*n as i64).into(),
+            },
+            Scalar::Ip(ip) => ip_key(*ip, self.missing_is_lowest()),
+            _ => return None,
+        })
+    }
+
+    fn chosen(&self, values: impl Iterator<Item = i128>) -> Option<i128> {
         match (self.key.mode, self.key.descending) {
             (Some(Mode::Min), _) | (None, false) => values.min(),
             (Some(Mode::Max), _) | (None, true) => values.max(),
@@ -871,10 +916,17 @@ fn combined(mode: Mode, mut values: Vec<i128>, held: Held) -> Option<i128> {
 }
 
 /// What documents are compared by: the greatest is the best.
-trait Rank: Ord + Clone + Send + Sync {
+pub(crate) trait Rank: Ord + Clone + Send + Sync {
     fn read(lane: &Lane, doc: DocId, score: f32) -> Self;
     fn of(lane: &Lane, value: &SortValue) -> Result<Self>;
     fn value(&self, lane: &Lane) -> Result<SortValue>;
+    fn values(lane: &Lane, ranks: &[Self]) -> Result<Vec<SortValue>> {
+        ranks.iter().map(|rank| rank.value(lane)).collect()
+    }
+    /// The memory it takes besides its own size.
+    fn weight(&self) -> usize {
+        0
+    }
     /// If it is one that means the same in every segment.
     fn number(&self) -> Option<i128>;
 }
@@ -893,6 +945,10 @@ impl Rank for i128 {
         lane.value_of(*self)
     }
 
+    fn values(lane: &Lane, ranks: &[Self]) -> Result<Vec<SortValue>> {
+        lane.values_of(ranks)
+    }
+
     fn number(&self) -> Option<i128> {
         Some(*self)
     }
@@ -901,15 +957,32 @@ impl Rank for i128 {
 /// For orders in which the words of a script have a part. For one key all
 /// ranks are of the same kind.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-enum AnyRank {
+pub(crate) enum AnyRank {
     Number(i128),
-    // Without a word it is the last, whatever the order.
-    Up(Option<Word>),
-    Down(Option<Reverse<Word>>),
+    Up(Spot<Word>),
+    Down(Spot<Reverse<Word>>),
+}
+
+/// Where a document without a word goes does not depend on the order.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Spot<T> {
+    Last,
+    With(T),
+    First,
+}
+
+impl<T> Spot<T> {
+    fn map<U>(self, to: impl FnOnce(T) -> U) -> Spot<U> {
+        match self {
+            Spot::Last => Spot::Last,
+            Spot::With(word) => Spot::With(to(word)),
+            Spot::First => Spot::First,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-enum Word {
+pub(crate) enum Word {
     Text(String),
     Version(SoftwareVersion),
 }
@@ -917,9 +990,10 @@ enum Word {
 impl AnyRank {
     fn of_word(lane: &Lane, value: SortValue) -> Self {
         let word = match value {
-            SortValue::Text(text) => Some(Word::Text(text)),
-            SortValue::Version(version) => Some(Word::Version(version)),
-            _ => None,
+            SortValue::Text(text) => Spot::With(Word::Text(text)),
+            SortValue::Version(version) => Spot::With(Word::Version(version)),
+            _ if lane.key.absent == Absent::First => Spot::First,
+            _ => Spot::Last,
         };
         match lane.key.descending {
             true => AnyRank::Up(word),
@@ -946,14 +1020,23 @@ impl Rank for AnyRank {
     fn value(&self, lane: &Lane) -> Result<SortValue> {
         let word = match self {
             AnyRank::Number(rank) => return lane.value_of(*rank),
-            AnyRank::Up(word) => word.as_ref(),
-            AnyRank::Down(word) => word.as_ref().map(|Reverse(word)| word),
+            AnyRank::Up(Spot::With(word)) | AnyRank::Down(Spot::With(Reverse(word))) => word,
+            _ => return Ok(SortValue::Missing),
         };
         Ok(match word {
-            Some(Word::Text(text)) => SortValue::Text(text.clone()),
-            Some(Word::Version(version)) => SortValue::Version(version.clone()),
-            None => SortValue::Missing,
+            Word::Text(text) => SortValue::Text(text.clone()),
+            Word::Version(version) => SortValue::Version(version.clone()),
         })
+    }
+
+    fn weight(&self) -> usize {
+        match self {
+            AnyRank::Up(Spot::With(word)) | AnyRank::Down(Spot::With(Reverse(word))) => match word {
+                Word::Text(text) => text.len(),
+                Word::Version(version) => version.text.len() * 2,
+            },
+            _ => 0,
+        }
     }
 
     fn number(&self) -> Option<i128> {
@@ -1056,6 +1139,8 @@ struct Segment<'a, R> {
     group: Option<Lane>,
     after: Option<Vec<R>>,
     best: i128,
+    /// What scripts are told if documents are not scored.
+    unscored: f32,
 }
 
 /// What a segment had to offer.
@@ -1111,7 +1196,9 @@ impl<R: Rank> Segment<'_, R> {
             weight.for_each(self.reader, &mut visit).map_err(err)?;
         } else {
             weight
-                .for_each_no_score(self.reader, &mut |docs| docs.iter().for_each(|doc| visit(*doc, 0.0)))
+                .for_each_no_score(self.reader, &mut |docs| {
+                    docs.iter().for_each(|doc| visit(*doc, self.unscored))
+                })
                 .map_err(err)?;
         }
         self.lanes.iter().for_each(Lane::rest);
@@ -1172,6 +1259,13 @@ fn by_any<R: Rank>(
     let ranking = wanted.ranking;
     let scored = ranking.scores();
     let weight = weight(split, query, scored)?;
+    let unscored = match !scored && ranking.asks_score() {
+        true => flat_score(query).ok_or_else(|| {
+            let why = "a script that sorts by the [_score] of this query needs [track_scores]";
+            Problem::bad("illegal_argument_exception", why)
+        })?,
+        false => 0.0,
+    };
     let by_score = [Key::score()];
     let keys: &[Key] = if ranking.keys.is_empty() { &by_score } else { &ranking.keys };
 
@@ -1197,7 +1291,7 @@ fn by_any<R: Rank>(
             continue;
         }
         let group = wanted.collapse.map(|key| Lane::open(reader, key, place)).transpose()?;
-        segments.push(Segment { ord: ord as u32, reader, lanes, group, after, best });
+        segments.push(Segment { ord: ord as u32, reader, lanes, group, after, best, unscored });
     }
     segments.sort_by_key(|segment| (Reverse(segment.best), segment.ord));
 

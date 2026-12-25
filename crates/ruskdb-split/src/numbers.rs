@@ -232,7 +232,7 @@ pub struct DocNumbers {
 pub struct SplitNumbers {
     /// As the manifest has them, for a split that is not merged.
     first_seq_no: u64,
-    versions: Versions,
+    versions: Arc<Versions>,
     /// Of a merged split, by segment.
     tables: HashMap<String, Arc<SegmentTable>>,
 }
@@ -255,7 +255,7 @@ impl SplitNumbers {
                 tables.insert(id, Arc::new(SegmentTable::from_bytes(&bytes)?));
             }
         }
-        Ok(Self { first_seq_no, versions, tables })
+        Ok(Self { first_seq_no, versions: Arc::new(versions), tables })
     }
 
     /// Whether every document has version 1.
@@ -263,57 +263,37 @@ impl SplitNumbers {
         self.versions.is_empty() && self.tables.values().all(|table| table.versions.is_empty())
     }
 
-    pub fn of(&self, segment: &SegmentReader) -> Result<SegmentNumbers<'_>> {
+    pub fn of(&self, segment: &SegmentReader) -> Result<SegmentNumbers> {
         Ok(SegmentNumbers {
-            split: self,
-            table: self.tables.get(&segment.segment_id().uuid_string()).map(|table| &**table),
-            places: places(segment)?,
-        })
-    }
-
-    /// For who holds on to them longer than to these.
-    pub fn seq_nos(&self, segment: &SegmentReader) -> Result<SeqNos> {
-        Ok(SeqNos {
-            first: self.first_seq_no,
+            first_seq_no: self.first_seq_no,
+            versions: self.versions.clone(),
             table: self.tables.get(&segment.segment_id().uuid_string()).cloned(),
             places: places(segment)?,
         })
     }
 }
 
-/// The sequence numbers of the documents of one segment.
-pub struct SeqNos {
-    first: u64,
+/// The numbers of the documents of one segment.
+pub struct SegmentNumbers {
+    /// Those of the split, which count if there is no table.
+    first_seq_no: u64,
+    versions: Arc<Versions>,
     table: Option<Arc<SegmentTable>>,
     places: Option<Column<u64>>,
 }
 
-impl SeqNos {
-    pub fn get(&self, doc: DocId) -> u64 {
-        let first = self.table.as_ref().map_or(self.first, |table| table.first(doc));
-        first.saturating_add(self.places.as_ref().map_or(0, |places| place(places, doc)))
-    }
-}
-
-/// The numbers of the documents of one segment.
-pub struct SegmentNumbers<'a> {
-    split: &'a SplitNumbers,
-    table: Option<&'a SegmentTable>,
-    places: Option<Column<u64>>,
-}
-
-impl SegmentNumbers<'_> {
+impl SegmentNumbers {
     pub fn get(&self, doc: DocId) -> DocNumbers {
         let place = self.places.as_ref().map(|places| place(places, doc));
         let at = place.unwrap_or(0);
-        match self.table {
+        match &self.table {
             Some(table) => DocNumbers {
                 version: table.versions.get(u64::from(doc)),
                 seq_no: table.first(doc).saturating_add(at),
             },
             None => DocNumbers {
-                version: place.map_or(1, |place| self.split.versions.get(place)),
-                seq_no: self.split.first_seq_no.saturating_add(at),
+                version: place.map_or(1, |place| self.versions.get(place)),
+                seq_no: self.first_seq_no.saturating_add(at),
             },
         }
     }

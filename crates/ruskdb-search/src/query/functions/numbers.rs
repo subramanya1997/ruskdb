@@ -1,28 +1,54 @@
 //! The values of a field that functions calculate with.
 
-use ruskdb_common::Result;
+use std::sync::Arc;
+
+use ruskdb_common::{Error, Result};
 use ruskdb_script::FieldKind;
-use ruskdb_split::to_half;
+use ruskdb_split::{Scalar, SegmentNumbers, as_precise};
 use tantivy::{DateTime, DocId, SegmentReader, TantivyError};
 
 use crate::fetch::Values;
 use crate::query::Building;
 use crate::query::options::failed_to_create;
 use crate::ranking::Held;
+use crate::scripts::{Computed, Fields, Reader, SEQ_NO, VERSION};
 
-/// A field and the column its values are in.
+/// A field and where its values are.
 #[derive(Debug, Clone)]
 pub(super) struct FieldColumn {
     pub name: String,
-    column: String,
+    place: Place,
     held: Held,
     kind: FieldKind,
 }
 
+#[derive(Debug, Clone)]
+enum Place {
+    Column(String),
+    Runtime(Computed),
+    /// Versions and sequence numbers are kept apart.
+    Apart(Arc<Fields>),
+}
+
+/// The values of the documents of a segment.
+pub(super) enum From {
+    Column(Values),
+    Made(Box<Reader>),
+    Kept(SegmentNumbers, bool),
+}
+
 impl FieldColumn {
-    pub fn on(&self, segment: &SegmentReader) -> tantivy::Result<Values> {
-        Values::open(segment, &self.column, self.held)
-            .map_err(|error| TantivyError::InternalError(error.to_string()))
+    pub fn on(&self, segment: &SegmentReader) -> tantivy::Result<From> {
+        let unread = |error: Error| TantivyError::InternalError(error.to_string());
+        Ok(match &self.place {
+            Place::Column(name) => From::Column(Values::open(segment, name, self.held).map_err(unread)?),
+            Place::Runtime(field) => From::Made(field.on(segment).into()),
+            Place::Apart(fields) => {
+                let numbers = fields.numbers.of(segment);
+                let numbers = numbers.ok_or_else(|| unread(Error::internal("numbers that nobody read")))?;
+                From::Kept(numbers.of(segment).map_err(unread)?, self.name == VERSION)
+            }
+        })
     }
 
     pub fn is_date(&self) -> bool {
@@ -41,19 +67,26 @@ impl FieldColumn {
 impl Building<'_> {
     /// None if the field is not mapped.
     pub(super) fn field_column(&self, name: &str) -> Result<Option<FieldColumn>> {
-        let Some((found, kind)) = self.index.fields.find(name).map_err(failed_to_create)? else {
-            return Ok(None);
-        };
+        let fields = &self.index.fields;
+        let Some((found, kind)) = fields.find(name).map_err(failed_to_create)? else { return Ok(None) };
         let no_column = || failed_to_create(format!("the field [{name}] holds vectors and not numbers"));
         let (column, held) = found.ok_or_else(no_column)?;
-        Ok(Some(FieldColumn { name: name.into(), column: column.into_owned(), held, kind }))
+        let place = match self.computed(name) {
+            Some(field) => Place::Runtime(field),
+            None if [VERSION, SEQ_NO].contains(&name) => {
+                self.occasion.mishap.expect_numbers();
+                Place::Apart(fields.clone())
+            }
+            None => Place::Column(column.into_owned()),
+        };
+        Ok(Some(FieldColumn { name: name.into(), place, held, kind }))
     }
 }
 
 /// The numbers of a segment's documents. Those of dates are milliseconds,
 /// and those of what is true are one.
 pub(super) struct Numbers {
-    values: Values,
+    values: From,
     kind: FieldKind,
 }
 
@@ -63,24 +96,46 @@ impl Numbers {
     }
 
     /// Those of a document, in no order.
-    pub fn read(&self, doc: DocId, out: &mut Vec<f64>) {
+    pub fn read(&mut self, doc: DocId, out: &mut Vec<f64>) {
         out.clear();
-        match &self.values {
+        let values = match &mut self.values {
+            From::Column(values) => values,
+            From::Made(reader) => {
+                return out.extend(reader.values(doc).unwrap_or_default().iter().filter_map(number));
+            }
+            From::Kept(numbers, is_version) => {
+                let numbers = numbers.get(doc);
+                return out.push(if *is_version { numbers.version } else { numbers.seq_no } as f64);
+            }
+        };
+        match values {
             Values::Long(column) => out.extend(column.values_for_doc(doc).map(|n| n as f64)),
             Values::Unsigned(column) => out.extend(column.values_for_doc(doc).map(|n| n as f64)),
             Values::Boolean(column) => out.extend(column.values_for_doc(doc).map(f64::from)),
             Values::Date(column, unit) => {
                 let nanos = |date: DateTime| i128::from(date.into_timestamp_nanos()) * i128::from(*unit);
-                let millis = |date| nanos(date).div_euclid(1_000_000) as f64;
-                out.extend(column.values_for_doc(doc).map(millis));
+                out.extend(column.values_for_doc(doc).map(|date| millis(nanos(date))));
             }
             // As precise as the field is, whatever the column holds.
-            Values::Double(column) => out.extend(column.values_for_doc(doc).map(|n| match self.kind {
-                FieldKind::Float => f64::from(n as f32),
-                FieldKind::HalfFloat => to_half(n as f32),
-                _ => n,
-            })),
+            Values::Double(column) => {
+                out.extend(column.values_for_doc(doc).map(|n| as_precise(n, self.kind)));
+            }
             _ => {}
         }
     }
+}
+
+fn millis(nanos: i128) -> f64 {
+    nanos.div_euclid(1_000_000) as f64
+}
+
+fn number(value: &Scalar) -> Option<f64> {
+    Some(match value {
+        Scalar::Long(n) => *n as f64,
+        Scalar::UnsignedLong(n) => *n as f64,
+        Scalar::Double(n) => *n,
+        Scalar::Boolean(is_true) => f64::from(*is_true),
+        Scalar::Date(nanos) => millis(*nanos),
+        _ => return None,
+    })
 }

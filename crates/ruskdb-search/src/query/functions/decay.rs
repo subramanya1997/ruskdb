@@ -9,7 +9,7 @@ use serde_json::{Map, Value};
 use tantivy::columnar::Column;
 use tantivy::{DocId, SegmentReader};
 
-use super::numbers::{FieldColumn, Numbers};
+use super::numbers::{self, FieldColumn, Numbers};
 use crate::aggs::java_double;
 use crate::fetch::Values;
 use crate::geo::{around, asked_point};
@@ -206,7 +206,7 @@ impl Decay {
         let held = match self.origin {
             From::Number(origin) => Here::Numbers(Numbers::on(&self.field, segment)?, origin),
             From::Place(origin) => match self.field.on(segment)? {
-                Values::Points(column) => Here::Points(column, origin),
+                numbers::From::Column(Values::Points(column)) => Here::Points(column, origin),
                 _ => Here::Nothing,
             },
         };
@@ -231,10 +231,10 @@ pub(super) struct DecayHere {
 impl DecayHere {
     /// A document without a value is as good as at the origin.
     pub fn value(&mut self, doc: DocId) -> f64 {
-        match &self.held {
+        match &mut self.held {
             Here::Numbers(numbers, origin) => {
                 numbers.read(doc, &mut self.read);
-                self.read.iter_mut().for_each(|n| *n = (*n - origin).abs());
+                self.read.iter_mut().for_each(|n| *n = (*n - *origin).abs());
             }
             Here::Points(column, origin) => {
                 self.read.clear();
@@ -252,7 +252,7 @@ impl DecayHere {
     pub fn formula(&mut self, doc: DocId) -> String {
         let Decay { curve, offset, scale, mode, .. } = self.decay;
         let less = java_double(offset);
-        let each: Vec<String> = match &self.held {
+        let each: Vec<String> = match &mut self.held {
             Here::Numbers(numbers, origin) => {
                 numbers.read(doc, &mut self.read);
                 let origin = java_double(*origin);

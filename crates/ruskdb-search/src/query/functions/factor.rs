@@ -129,7 +129,7 @@ pub(super) struct FactorHere {
 impl FactorHere {
     pub fn value(&mut self, doc: DocId) -> Result<f64, Problem> {
         let Factor { name, factor, modifier, missing, .. } = &self.factor;
-        if let Some(numbers) = &self.numbers {
+        if let Some(numbers) = &mut self.numbers {
             numbers.read(doc, &mut self.read);
         }
         let smallest = self.read.iter().copied().reduce(f64::min);

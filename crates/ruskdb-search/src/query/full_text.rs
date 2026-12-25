@@ -294,10 +294,14 @@ impl Building<'_> {
             let text = scalar_text(value)?;
             let edits = matching.fuzziness.edits(&text);
             match field_type {
-                FieldType::Keyword if begins && is_last => {
+                FieldType::Keyword if begins && is_last && self.computed(name).is_none() => {
                     self.starting(name, text, false, Rewrite::Constant)
                 }
                 FieldType::Keyword if edits > 0 => {
+                    if let Some(field) = self.computed(name) {
+                        let reach = Reach { edits, ..matching.reach };
+                        return Ok(self.computed_near(field, text, reach));
+                    }
                     self.whole_words(name, "fuzzy", &text)?;
                     let text = self.index.keyword(name, text);
                     Ok(matching.near(Term::from_field_text(field, &text), edits, self.splits()))
@@ -305,9 +309,8 @@ impl Building<'_> {
                 FieldType::Keyword => self.exact(name, value),
                 _ if matching.fuzziness != Fuzziness::Exact && !self.index.is_old() => {
                     Err(failed_to_create(format!(
-                        "Can only use fuzzy queries on keyword and text fields - not on [{name}] which is of \
-                         type [{}]",
-                        self.type_name(name)
+                        "Can only use fuzzy queries on keyword and text fields - not on [{name}] which is {}",
+                        self.told_type(name)
                     )))
                 }
                 _ => self.exact(name, value),
@@ -790,8 +793,8 @@ impl Building<'_> {
         if field_type != FieldType::Text {
             let holder = self.index.mapped(name).map_or(name, |field| &field.name);
             return Err(failed_to_create(format!(
-                "Can only use phrase prefix queries on text fields - not on [{holder}] which is of type [{}]",
-                self.type_name(name)
+                "Can only use phrase prefix queries on text fields - not on [{holder}] which is {}",
+                self.told_type(name)
             )));
         }
         if !self.index.is_old() {
@@ -927,6 +930,9 @@ impl Building<'_> {
         fields_named(&parsed, true, &mut named);
         if let Some(name) = named.iter().find(|name| mapper.keyed(name).is_some()) {
             return Err(not_yet(format!("[query_string] on [{name}], a key of a flattened field")));
+        }
+        if let Some(name) = named.iter().find(|name| self.computed(name).is_some()) {
+            return Err(not_yet(format!("[query_string] on the runtime field [{name}]")));
         }
         let mut parser = QueryParser::new(mapper.schema().clone(), defaults, mapper.tokenizers().clone());
         if conjunction(options, "default_operator")? {

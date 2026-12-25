@@ -11,15 +11,15 @@
 //! number of updates of one document in one batch cost one new document.
 
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use futures::StreamExt;
 use parking_lot::Mutex;
-use ruskdb_common::{Error, Mapping, Problem, Result};
-use ruskdb_split::{Built, DocMapper, DocNumbers, Names, NewFields, ROUTING_FIELD, read_error};
+use ruskdb_common::{Error, NewFields, Problem, Result};
+use ruskdb_split::{Built, DocMapper, DocNumbers, Names, ROUTING_FIELD, ScriptClock, Tally, read_error};
 use tantivy::{DocAddress, TantivyDocument};
 use tokio::sync::{Semaphore, oneshot};
 
@@ -318,6 +318,7 @@ async fn run_round(
             splits,
             limits,
             unmapped,
+            clock: Arc::default(),
             draft,
         });
         let chunks =
@@ -404,6 +405,8 @@ struct Worker {
     limits: Allowances,
     /// Ids of documents with fields that cannot be added to the mapping.
     unmapped: Arc<HashMap<String, Error>>,
+    /// For scripts that make fields.
+    clock: Arc<ScriptClock>,
     /// The new documents. `None` as long as there are none.
     draft: Mutex<Option<Draft>>,
 }
@@ -413,7 +416,7 @@ impl Worker {
     fn run(&self, start: usize) -> Result<Vec<Worked>> {
         let end = (start + CHUNK).min(self.chains.len());
         let mut out = Vec::with_capacity(end - start);
-        let (mut multi_valued, mut time_range, mut source_bytes) = (BTreeSet::new(), None, 0);
+        let (mut tally, mut time_range, mut source_bytes) = (Tally::part_of(&self.clock), None, 0);
         for number in start..end {
             let chain = &self.chains[number];
             // Only updates look at what a document says.
@@ -431,9 +434,8 @@ impl Worker {
                 unmapped: self.unmapped.get(&chain.id),
                 first_place: self.first_places[number],
             };
-            let mut missing = Mapping::default();
-            let (done, end) = work_out(&context, chain, there, &mut multi_valued, &mut missing);
-            let missing = missing.properties;
+            let mut missing = NewFields::default();
+            let (done, end) = work_out(&context, chain, there, &mut tally, &mut missing);
             let change = match &end {
                 End::Kept => None,
                 End::Removed(change) | End::Written { change, .. } => Some(*change),
@@ -468,7 +470,7 @@ impl Worker {
         if let Some(draft) = &mut *self.draft.lock() {
             draft.source_bytes += source_bytes;
             draft.time_range = merge_time_range(draft.time_range, time_range);
-            draft.multi_valued.extend(multi_valued);
+            draft.multi_valued.extend(tally.multi_valued);
         }
         Ok(out)
     }
@@ -695,14 +697,14 @@ fn work_out(
     context: &Context<'_>,
     chain: &Chain,
     there: There,
-    multi_valued: &mut BTreeSet<String>,
-    missing_fields: &mut Mapping,
+    tally: &mut Tally,
+    missing_fields: &mut NewFields,
 ) -> (Vec<Done>, End) {
     let Context { index, uuid, mapper, limits, unmapped, first_place } = *context;
     // An index from before versions were kept has only first ones.
     let versioned = mapper.system_fields().is_some();
     let mut build = |raw: &str| {
-        let built = build(mapper, &chain.id, raw, multi_valued)?;
+        let built = build(mapper, &chain.id, raw, tally)?;
         match unmapped {
             Some(why) if !built.missing.is_empty() => Err(why.clone()),
             _ => {

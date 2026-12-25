@@ -790,7 +790,8 @@ document by document.
   Elasticsearch has for them (`score`, `filter`, `update`, `ingest`, ...).
 - **Safety.** Whoever may call the API may send a script, and it runs inside
   the server. Loops end after 1,000,000 iterations, as in Elasticsearch, though
-  counted over the whole run rather than per function. Memory held by strings,
+  counted over the whole run rather than per function; a query, which can be
+  stopped, has a generous limit of steps instead. Memory held by strings,
   lists and maps, steps of work, and nesting of the source, of calls and of
   values are bounded as well. A script reaches no file, no network and no
   environment, only the clock and what the host hands it.
@@ -809,6 +810,18 @@ document by document.
   Scripted searches give their core back now and then, and end with the
   request's timeout, its cancellation or the client's leaving. The first error
   of a script ends the search and is what the request answers.
+- **Runtime fields** (`ruskdb-split/src/runtime.rs`) are part of a mapping or a
+  request and take no space in the index. Their values come from a script, or
+  from the document's source if they have none, and are made for one document
+  after the other: queries judge them last, sorting and `fields` read them as
+  if they were columns, and for aggregations a column is made in memory of the
+  documents that matched. Queries, sorting and aggregations see no difference
+  but the time it takes: there is no index to skip documents by.
+- **Fields with a script** (`ruskdb-split/src/scripted.rs`) are calculated when
+  a document is indexed, right after its other fields are known, and stored
+  like any other. A script may read a field that another one makes; then that
+  one runs first. The scripts of one batch may take 30 seconds and a little for
+  each document.
 - **Regular expressions** run on the `regex` crate, in linear time. Lookaround,
   back references, possessive quantifiers and atomic groups are refused when
   the script is compiled.

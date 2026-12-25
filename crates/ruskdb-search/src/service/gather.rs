@@ -140,7 +140,9 @@ fn share(slice: &Slice, mapper: &DocMapper, hashes: &IdHashes) -> Result<Option<
     };
     match mapper.holder(field).map(|(field, _)| field) {
         None => Err(illegal(format!("field {field} not found"))),
-        Some(mapped) if mapped.fast && Held::of(mapped).is_some_and(Held::is_number) => {
+        Some(mapped)
+            if mapped.fast && mapped.runtime.is_none() && Held::of(mapped).is_some_and(Held::is_number) =>
+        {
             Ok(Some(share(ShareBy::Column(field.to_string()))))
         }
         Some(_) => Err(illegal(format!("cannot load numeric doc values on {field}"))),
@@ -436,7 +438,7 @@ impl SearchService {
         let filtered = part.filter.as_ref().map(|filter| filtered(asked, filter));
         let request = filtered.as_ref().unwrap_or(asked);
         let index = manifest.config.name.as_str();
-        let ctx = self.context(manifest)?;
+        let ctx = self.context_with(manifest, request.runtime_mappings.as_ref()).await?;
         let mut stats = SearchStats { splits_total: manifest.splits.len(), ..Default::default() };
         let planning = Instant::now();
         let deadline = request.timeout.map(|timeout| started + timeout);
@@ -605,7 +607,7 @@ impl SearchService {
                 if everything
                     && top_k == 0
                     && limits.is_none()
-                    && !aggs.request.is_fleeting
+                    && !aggs.is_fleeting()
                     && !request.profile
                     // Which words count may change with the other splits.
                     && !beside.together.is_needed() =>
@@ -904,10 +906,6 @@ impl SplitSearch {
         if self.occasion.mishap.has_scripts() {
             self.occasion.splits.add(&open.searcher);
         }
-        if self.occasion.numbering.is_wanted() {
-            let numbers = self.service.numbers(&self.index, &open).await?;
-            self.occasion.numbering.add(open.searcher.segment_readers(), &numbers);
-        }
         let mut times = Times { opening: started.elapsed(), ..Times::default() };
         let single_valued = match &self.request.count {
             CountPlan::TermSum { field, .. } => split.is_single_valued(field),
@@ -925,6 +923,7 @@ impl SplitSearch {
             };
             return Ok(Leaf { number, found: Some((open, found)), times });
         }
+        self.service.number_scripts(&self.ctx, &self.occasion.mishap, &open).await?;
         let (blocking, search) = (open.clone(), self.clone());
         let found = self.service.compute(move || {
             if search.is_late() {
@@ -939,9 +938,17 @@ impl SplitSearch {
             let found = leaf::search(&blocking.stats, &search.request, &search.service.inner.pool, known)?;
             Ok::<_, Error>(Some((found, reading, started.elapsed() - reading)))
         });
-        let Some((found, reading, searching)) = found.await?? else {
+        let Some((mut found, reading, searching)) = found.await?? else {
             return Ok(Leaf { number, found: None, times });
         };
+        let mishap = &self.occasion.mishap;
+        if mishap.is_set() {
+            let segments = open.searcher.segment_readers();
+            let id = |hit: &Candidate| segments[hit.doc.segment_ord as usize].segment_id();
+            let before = found.hits.len();
+            found.hits.retain(|hit| !mishap.is_missed(id(hit), hit.doc.doc_id));
+            found.total -= (before - found.hits.len()).min(found.total as usize) as u64;
+        }
         times.opening += reading;
         times.aggregating = found.aggregating;
         times.matching = searching.saturating_sub(found.aggregating);
