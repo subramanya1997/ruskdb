@@ -40,6 +40,7 @@ use serde::{Deserialize, Serialize};
 pub use aliases::{Alias, Aliases};
 pub use blocks::Access;
 pub use names::{Expand, Target};
+pub use pins::{Pin, end_of_pin};
 pub use registry::{Registry, Section};
 pub use streams::{Backing, Own, Stream, Streams};
 
@@ -163,7 +164,7 @@ pub struct RetiredSplit {
     pub retired_at_ms: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Manifest {
     pub version: u64,
     pub config: IndexConfig,

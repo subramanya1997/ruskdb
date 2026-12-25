@@ -5,12 +5,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::{StreamExt, TryStreamExt};
-use ruskdb_common::{Error, Problem, Result};
-use ruskdb_metastore::{Access, Expand, Manifest, SplitMeta, now_ms};
+use ruskdb_common::{Error, IndexConfig, Problem, Result};
+use ruskdb_metastore::{Access, Expand, Manifest, Pin, SplitMeta, end_of_pin, now_ms};
 use serde_json::Value;
 
+use super::failures::Stop;
 use super::{Moment, Part, Scope, SearchService};
-use crate::context::{Context, HeldIndex, Pages, Scroll, Secret};
+use crate::context::{Context, HeldIndex, MISSING, Pages, Scroll, Secret};
 use crate::ranking::SortValue;
 use crate::request::{Params, PointInTime, SearchRequest, SortKey, TrackTotal};
 use crate::response::SearchResponse;
@@ -39,6 +40,8 @@ const CONCURRENCY: usize = 32;
 #[derive(Clone)]
 pub(super) enum Remembered {
     Closed,
+    /// How long a point in time stays.
+    Kept(Kept),
     /// How far a scroll has come.
     At(Arc<Position>),
 }
@@ -46,26 +49,45 @@ pub(super) enum Remembered {
 pub(super) struct Position {
     pages: u64,
     after: Option<Vec<SortValue>>,
+    kept: Kept,
+    /// What has to be let go of at the end, if there is anything.
+    pinned: Option<Context>,
+}
+
+/// How long a context stays, and how long what it is about does.
+#[derive(Clone, Copy)]
+pub(super) struct Kept {
     until: u64,
     pinned: u64,
+}
+
+impl Kept {
+    fn of(context: &Context) -> Self {
+        Self { until: context.until, pinned: context.pinned }
+    }
+}
+
+/// Who holds on to what a context is about.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Holder {
+    /// A client, who may forget to let go. There can be only so many.
+    Client,
+    /// An operation of this node, which is to come to its end.
+    Operation,
 }
 
 impl Remembered {
     /// Roughly how much memory it takes.
     fn weight(&self) -> u32 {
-        let after = match self {
-            Self::Closed => 0,
-            Self::At(position) => position
-                .after
-                .iter()
-                .flatten()
-                .map(|value| match value {
-                    SortValue::Text(text) => text.len() + 32,
-                    _ => 32,
-                })
-                .sum(),
+        let Self::At(position) = self else { return 160 };
+        let value = |value: &SortValue| match value {
+            SortValue::Text(text) => text.len() + 32,
+            _ => 32,
         };
-        u32::try_from(160 + after).unwrap_or(u32::MAX)
+        let after: usize = position.after.iter().flatten().map(value).sum();
+        let index = |index: &HeldIndex| index.name.len() + index.uuid.len() + 100;
+        let pinned: usize = position.pinned.iter().flat_map(|context| &context.indexes).map(index).sum();
+        u32::try_from(200 + after + pinned).unwrap_or(u32::MAX)
     }
 
     pub(super) fn cache() -> moka::sync::Cache<String, Self> {
@@ -126,7 +148,7 @@ impl SearchService {
         if let Some(filter) = filter {
             parts = self.possible(parts, filter).await?;
         }
-        let context = self.hold(&parts, begun, keep_alive).await?;
+        let context = self.hold(&parts, begun, keep_alive, Holder::Client).await?;
         Ok((context.to_id(&self.secret().await?)?, parts.len()))
     }
 
@@ -143,33 +165,83 @@ impl SearchService {
     /// Ends what an id stands for, as far as this node is concerned.
     /// Returns how many indexes that lets go of.
     pub async fn close_point_in_time(&self, id: &str) -> Result<usize> {
-        Ok(self.close(&Context::from_id(id, &self.secret().await?)?))
+        self.close(Context::from_id(id, &self.secret().await?)?).await
     }
 
-    /// The same for a scroll.
-    pub async fn close_scroll(&self, id: &str) -> Result<usize> {
-        Ok(self.close(&Scroll::from_id(id, &self.secret().await?)?.context))
+    /// The same for scrolls: for all of them, or for none if one of the ids
+    /// is none.
+    pub async fn close_scrolls(&self, ids: &[&str]) -> Result<usize> {
+        let secret = &self.secret().await?;
+        let scrolls: Vec<Scroll> = ids.iter().map(|id| Scroll::from_id(id, secret)).collect::<Result<_>>()?;
+        let mut freed = 0;
+        for scroll in scrolls {
+            freed += self.close(scroll.context).await?;
+        }
+        Ok(freed)
     }
 
     /// Ends every scroll that this node knows of.
-    pub fn close_scrolls(&self) -> usize {
+    pub async fn close_every_scroll(&self) -> usize {
         let contexts = &self.inner.contexts_seen;
-        let open: Vec<Arc<String>> = contexts
+        let mut open = Vec::new();
+        for (key, seen) in contexts {
+            if let Remembered::At(position) = seen {
+                open.push((key, position));
+            }
+        }
+        for (key, _) in &open {
+            contexts.insert(key.to_string(), Remembered::Closed);
+        }
+        let pinned: Vec<_> = open
             .iter()
-            .filter(|(_, seen)| matches!(seen, Remembered::At(_)))
-            .map(|(key, _)| key)
+            .filter_map(|(_, at)| at.pinned.as_ref())
+            .map(|context| self.let_go(context))
             .collect();
-        open.iter().for_each(|key| contexts.insert(key.to_string(), Remembered::Closed));
+        futures::stream::iter(pinned).buffer_unordered(CONCURRENCY).for_each(async |()| {}).await;
         open.len()
     }
 
-    fn close(&self, context: &Context) -> usize {
-        let closed = matches!(self.inner.contexts_seen.get(&context.key), Some(Remembered::Closed));
-        if closed || context.until < now_ms() {
-            return 0;
+    async fn close(&self, mut context: Context) -> Result<usize> {
+        let open = self.recall(&mut context);
+        if !open || context.until < now_ms() {
+            return Ok(0);
         }
         self.inner.contexts_seen.insert(context.key.clone(), Remembered::Closed);
-        context.indexes.len()
+        self.let_go(&context).await;
+        Ok(context.indexes.len())
+    }
+
+    /// Fills in how long this node knows a context to stay, if it has been
+    /// used since it was given out. Returns whether it is still open, as far
+    /// as this node knows.
+    fn recall(&self, context: &mut Context) -> bool {
+        let kept = match self.inner.contexts_seen.get(&context.key) {
+            None => return true,
+            Some(Remembered::Closed) => return false,
+            Some(Remembered::Kept(kept)) => kept,
+            Some(Remembered::At(position)) => position.kept,
+        };
+        context.until = context.until.max(kept.until);
+        context.pinned = context.pinned.max(kept.pinned);
+        true
+    }
+
+    /// Removes the pins of a context. Those that stay end by themselves.
+    async fn let_go(&self, context: &Context) {
+        if context.pinned == 0 {
+            return;
+        }
+        let removals: Vec<_> = context
+            .indexes
+            .iter()
+            .map(|index| async move {
+                let pin = Pin { version: index.version, until: context.pinned, holder: &context.key };
+                if let Err(error) = self.inner.metastore.unpin(&index.name, &pin).await {
+                    tracing::warn!(index = index.name, %error, "could not remove a pin");
+                }
+            })
+            .collect();
+        futures::stream::iter(removals).buffer_unordered(CONCURRENCY).for_each(async |()| {}).await;
     }
 
     /// `begun` is when finding the parts was begun.
@@ -178,6 +250,7 @@ impl SearchService {
         parts: &[Part],
         begun: u64,
         keep_alive: Option<Duration>,
+        holder: Holder,
     ) -> Result<Context> {
         let index = |part: &Part| HeldIndex {
             name: part.manifest.config.name.clone(),
@@ -194,12 +267,19 @@ impl SearchService {
             indexes: parts.iter().map(index).collect(),
         };
         context.check()?;
-        self.extend(&mut context, keep_alive).await?;
+        self.extend(&mut context, parts, keep_alive, holder).await?;
         Ok(context)
     }
 
     /// Makes a context last for this long from now, if it does not anyway.
-    pub(super) async fn extend(&self, context: &mut Context, keep_alive: Option<Duration>) -> Result<()> {
+    /// `parts` are its indexes.
+    pub(super) async fn extend(
+        &self,
+        context: &mut Context,
+        parts: &[Part],
+        keep_alive: Option<Duration>,
+        holder: Holder,
+    ) -> Result<()> {
         let keep_alive = allowed(keep_alive).map_err(|problem| match context.indexes.first() {
             Some(index) => problem.in_search(&index.name, &index.uuid),
             None => problem,
@@ -213,56 +293,105 @@ impl SearchService {
         if context.until <= kept {
             return Ok(());
         }
-        let until = context.until.max(now + millis(RESERVE)).min(latest);
-        let first = context.pinned == 0;
-        let pins: Vec<_> = context.indexes.iter().map(|index| self.pin(index, until, first)).collect();
-        let pinned: Vec<u64> =
-            futures::stream::iter(pins).buffer_unordered(CONCURRENCY).try_collect().await?;
-        context.pinned = pinned.into_iter().min().unwrap_or(until);
+        let before = context.clone();
+        context.pinned = end_of_pin(now, context.until.max(now + millis(RESERVE)).min(latest));
+        // Nothing can be kept of what has gone.
+        let there: Vec<&HeldIndex> = (context.indexes.iter().zip(parts))
+            .filter(|(_, part)| part.gone.is_none())
+            .map(|(index, _)| index)
+            .collect();
+        let limited = holder == Holder::Client && before.pinned == 0;
+        let pins: Vec<_> = there.iter().map(|index| self.pin(context, index, limited)).collect();
+        let pinned: Result<()> =
+            futures::stream::iter(pins).buffer_unordered(CONCURRENCY).try_collect().await;
+        if let Err(error) = pinned {
+            self.let_go(context).await;
+            return Err(error);
+        }
+        self.let_go(&before).await;
         if now_ms() > kept {
             // Too late to be sure that nobody removed anything before the
             // pins were there to see.
-            for index in &context.indexes {
-                self.inner.metastore.refresh(&index.name).await?;
+            for index in &there {
+                match self.inner.metastore.refresh(&index.name).await {
+                    Ok(_) | Err(Error::NotFound(_)) => {}
+                    Err(error) => return Err(error),
+                }
             }
-            self.held_parts(context).await?;
+            let now = self.held_parts(context).await?;
+            if now.iter().zip(parts).any(|(now, part)| now.gone.is_some() && part.gone.is_none()) {
+                return Err(context.missing());
+            }
         }
         Ok(())
     }
 
-    async fn pin(&self, index: &HeldIndex, until: u64, first: bool) -> Result<u64> {
-        match first {
-            true => self.inner.metastore.pin_first(&index.name, index.version, until).await,
-            false => self.inner.metastore.pin(&index.name, index.version, until).await,
+    async fn pin(&self, context: &Context, index: &HeldIndex, limited: bool) -> Result<()> {
+        let pin = Pin { version: index.version, until: context.pinned, holder: &context.key };
+        match limited {
+            true => self.inner.metastore.pin_first(&index.name, &pin).await,
+            false => self.inner.metastore.pin(&index.name, &pin).await,
         }
     }
 
-    /// The indexes of a context as they were when it was opened.
+    /// The indexes of a context as they were when it was opened. Those that
+    /// cannot be searched any more say why. It is an error if none can.
     async fn held_parts(&self, context: &Context) -> Result<Vec<Part>> {
-        let closed = matches!(self.inner.contexts_seen.get(&context.key), Some(Remembered::Closed));
-        if closed || context.until < now_ms() {
+        if context.until < now_ms() {
             return Err(context.missing());
         }
         let parts: Vec<_> = context.indexes.iter().map(|index| self.held_part(context, index)).collect();
-        futures::stream::iter(parts).buffered(CONCURRENCY).try_collect().await
+        let parts: Vec<Part> = futures::stream::iter(parts).buffered(CONCURRENCY).try_collect().await?;
+        if parts.iter().any(|part| part.gone.is_none()) {
+            return Ok(parts);
+        }
+        match parts.first().and_then(|part| part.gone.clone()) {
+            None => Ok(parts),
+            Some(gone) if gone.kind == MISSING => Err(context.missing()),
+            Some(closed) => Err(closed.into()),
+        }
     }
 
     async fn held_part(&self, context: &Context, index: &HeldIndex) -> Result<Part> {
         let metastore = &self.inner.metastore;
-        let current = match metastore.manifest(&index.name, self.inner.config.manifest_staleness).await {
+        let known = metastore.manifest(&index.name, self.inner.config.manifest_staleness).await;
+        if let Some(part) = self.as_held(known, index).await? {
+            return Ok(part);
+        }
+        // What this node knows may be older than the context, which another
+        // node has opened.
+        let current = metastore.refresh(&index.name).await;
+        if let Some(part) = self.as_held(current, index).await? {
+            return Ok(part);
+        }
+        let config = IndexConfig { name: index.name.clone(), ..IndexConfig::default() };
+        let nothing =
+            Manifest { config, uuid: index.uuid.clone(), version: index.version, ..Manifest::default() };
+        Ok(Part { manifest: Arc::new(nothing), filter: None, gone: Some(context.gone()) })
+    }
+
+    /// An index the way a context holds it, if that can still be read, given
+    /// how it is now.
+    async fn as_held(&self, current: Result<Arc<Manifest>>, index: &HeldIndex) -> Result<Option<Part>> {
+        let current = match current {
             Ok(manifest) if manifest.uuid == index.uuid => manifest,
-            Ok(_) | Err(Error::NotFound(_)) => return Err(context.missing()),
-            Err(e) => return Err(e),
+            Ok(_) | Err(Error::NotFound(_)) => return Ok(None),
+            Err(error) => return Err(error),
         };
-        current.check(Access::Read)?;
+        let gone = match current.check(Access::Read).map_err(Stop::from) {
+            Ok(()) => None,
+            Err(Stop::Index(closed)) => Some(closed),
+            Err(Stop::Request(error)) => return Err(error),
+        };
         let manifest = match current.version == index.version {
             true => current,
             false => {
-                let held = metastore.manifest_at(&index.name, &index.uuid, index.version).await?;
-                held.filter(|held| is_complete(held, &current)).ok_or_else(|| context.missing())?
+                let held = self.inner.metastore.manifest_at(&index.name, &index.uuid, index.version).await?;
+                let Some(held) = held.filter(|held| is_complete(held, &current)) else { return Ok(None) };
+                held
             }
         };
-        Ok(Part { manifest, filter: index.filter.clone().map(Arc::new) })
+        Ok(Some(Part { manifest, filter: index.filter.clone().map(Arc::new), gone }))
     }
 
     /// Searches the indexes of a point in time.
@@ -273,11 +402,19 @@ impl SearchService {
     ) -> Result<SearchResponse> {
         let secret = self.secret().await?;
         let mut context = Context::from_id(&pit.id, &secret)?;
+        if !self.recall(&mut context) {
+            return Err(context.missing());
+        }
         let parts = self.held_parts(&context).await?;
         if pit.keep_alive.is_some() {
-            self.extend(&mut context, pit.keep_alive).await?;
+            self.extend(&mut context, &parts, pit.keep_alive, Holder::Client).await?;
+            self.inner.contexts_seen.insert(context.key.clone(), Remembered::Kept(Kept::of(&context)));
         }
         let mut request = request.clone();
+        if request.sorts_by_score {
+            // Here the values matter, as the next page goes on from them.
+            request.sort = vec![SortKey::by("_score", true)];
+        }
         // Hits that rank the same go by where they are, unless the client
         // goes on from values that do not say where.
         let given = request.search_after.as_ref().map(Vec::len);
@@ -287,7 +424,6 @@ impl SearchService {
         {
             request.sort.push(SortKey::by("_shard_doc", false));
         }
-        self.make_comparable(&parts, &mut request.sort)?;
         if let Some(looked_up) = self.looked_up(&request, Expand::DOCUMENTS).await? {
             request = looked_up;
         }
@@ -307,6 +443,8 @@ impl SearchService {
     ) -> Result<SearchResponse> {
         request.validate()?;
         let scope = scope.into();
+        let boosted = self.boosted(scope.expand, request).await?;
+        let request = boosted.as_ref().unwrap_or(request);
         let secret = &self.secret().await?;
         // Later pages are to be near the same.
         let looked_up = self.body_looked_up(body, scope.expand).await?;
@@ -323,10 +461,11 @@ impl SearchService {
             let moment = Moment::begin();
             let parts = self.parts(scope).await?;
             let mut scroll = Scroll {
-                context: self.hold(&parts, begun, request.scroll.flatten()).await?,
+                context: self.hold(&parts, begun, request.scroll.flatten(), Holder::Client).await?,
                 now: i64::try_from(moment.now).map_err(Error::internal)?,
                 body: body.clone(),
                 params: params.clone(),
+                indices_boost: request.indices_boost.clone(),
                 total: 0,
                 max_score: None,
                 pages: 0,
@@ -334,14 +473,13 @@ impl SearchService {
             };
             let mut pages = Pages::of(request.clone());
             pages.request.track_total = TrackTotal::Exact;
-            self.make_comparable(&parts, &mut pages.request.sort)?;
             let mut response = self.search_in(&parts, &pages.request, moment).await?;
             pages.restore(&mut response.hits);
             if response.total > 0 {
                 response.max_score = pages.score().or(response.max_score);
             }
             (scroll.total, scroll.max_score) = (response.total, response.max_score);
-            self.turn_page(&mut scroll, &mut response, Some(secret))?;
+            self.turn_page(&mut scroll, &mut response, Some(secret)).await?;
             Ok(response)
         })
         .await
@@ -353,45 +491,48 @@ impl SearchService {
         let secret = self.secret().await?;
         let goes_on = keep_alive.map(|_| &secret);
         let mut scroll = Scroll::from_id(id, &secret)?;
+        if !self.recall(&mut scroll.context) {
+            return Err(scroll.context.missing());
+        }
         if let Some(Remembered::At(seen)) = self.inner.contexts_seen.get(&scroll.context.key)
             && seen.pages > scroll.pages
         {
             (scroll.pages, scroll.after) = (seen.pages, seen.after.clone());
-            let context = &mut scroll.context;
-            context.until = context.until.max(seen.until);
-            context.pinned = context.pinned.max(seen.pinned);
         }
         let parts = self.held_parts(&scroll.context).await?;
         if let Some(keep_alive) = keep_alive {
-            self.extend(&mut scroll.context, keep_alive).await?;
+            self.extend(&mut scroll.context, &parts, keep_alive, Holder::Client).await?;
         }
         let Some(after) = scroll.after.clone() else {
             let mut response = SearchResponse {
                 indexes: parts.len(),
                 total: scroll.total,
                 max_score: scroll.max_score,
+                failures: parts.iter().filter_map(Part::failure).collect(),
                 ..SearchResponse::default()
             };
-            self.turn_page(&mut scroll, &mut response, goes_on)?;
+            self.turn_page(&mut scroll, &mut response, goes_on).await?;
             return Ok(response);
         };
         let mut request = SearchRequest::from_json(&scroll.body)?;
         request.apply(&scroll.params)?;
+        request.scroll = Some(keep_alive.flatten());
         request.validate()?;
-        let mut pages = Pages::of(request).later();
-        self.make_comparable(&parts, &mut pages.request.sort)?;
+        // What the names stood for when it began.
+        request.indices_boost = scroll.indices_boost.clone();
+        let pages = Pages::of(request).later();
         let moment = Moment { now: scroll.now.into(), after: Some(&after), ..Moment::begin() };
         let mut response = self.search_in(&parts, &pages.request, moment).await?;
         pages.restore(&mut response.hits);
         (response.total, response.max_score) = (scroll.total, scroll.max_score);
         (response.total_untracked, response.total_is_lower_bound) = (false, false);
-        self.turn_page(&mut scroll, &mut response, goes_on)?;
+        self.turn_page(&mut scroll, &mut response, goes_on).await?;
         Ok(response)
     }
 
     /// Notes how far a scroll has come, or that it is over: then there is
     /// nothing to sign an id with.
-    fn turn_page(
+    async fn turn_page(
         &self,
         scroll: &mut Scroll,
         response: &mut SearchResponse,
@@ -400,33 +541,19 @@ impl SearchService {
         let key = scroll.context.key.clone();
         let Some(secret) = goes_on else {
             self.inner.contexts_seen.insert(key, Remembered::Closed);
+            self.let_go(&scroll.context).await;
             return Ok(());
         };
         scroll.pages += 1;
         scroll.after = response.last.take();
         response.scroll = Some(scroll.to_id(secret)?);
-        let Context { until, pinned, .. } = scroll.context;
-        let position = Position { pages: scroll.pages, after: scroll.after.clone(), until, pinned };
+        let position = Position {
+            pages: scroll.pages,
+            after: scroll.after.clone(),
+            kept: Kept::of(&scroll.context),
+            pinned: (scroll.context.pinned > 0).then(|| scroll.context.clone()),
+        };
         self.inner.contexts_seen.insert(key, Remembered::At(Arc::new(position)));
-        Ok(())
-    }
-
-    /// Sorts whole numbers of one index and fractions of another both as
-    /// fractions, so that the last value of a page means the same to each.
-    fn make_comparable(&self, parts: &[Part], sort: &mut [SortKey]) -> Result<()> {
-        if parts.len() < 2 {
-            return Ok(());
-        }
-        for key in sort.iter_mut().filter(|key| key.numeric_type.is_none()) {
-            let mut kinds = HashSet::new();
-            for part in parts {
-                let ctx = self.context(&part.manifest)?;
-                kinds.extend(ctx.builder.mapper().mapped(&key.field).and_then(crate::ranking::is_fraction));
-            }
-            if kinds.len() > 1 {
-                key.numeric_type = Some(crate::request::NumericType::Double);
-            }
-        }
         Ok(())
     }
 }

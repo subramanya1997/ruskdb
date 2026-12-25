@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
-use ruskdb_common::{Error, IndexConfig, KeptSource, Result};
+use ruskdb_common::{Error, FailedShard, IndexConfig, KeptSource, Problem, Result};
 use ruskdb_metastore::{Access, Expand, Manifest, Metastore, SplitMeta, Target, VersionsMeta, split_key};
 use ruskdb_split::{DeletedDocs, DocMapper, SplitCache, SplitDirectory, SplitNumbers, Versions, read_error};
 use ruskdb_storage::Storage;
@@ -239,6 +239,19 @@ struct Part {
     manifest: Arc<Manifest>,
     /// Only documents that match are to be seen.
     filter: Option<Arc<Value>>,
+    /// Why it cannot be searched, if it is part of something that goes on
+    /// and is not there any more. It keeps its number among the others.
+    gone: Option<Problem>,
+}
+
+impl Part {
+    fn failed(&self, problem: Problem) -> FailedShard {
+        FailedShard::new(problem, &self.manifest.config.name, &self.manifest.uuid)
+    }
+
+    fn failure(&self) -> Option<FailedShard> {
+        self.gone.clone().map(|gone| self.failed(gone))
+    }
 }
 
 /// When a search takes place, and where it goes on.
@@ -618,17 +631,14 @@ impl SearchService {
         request: &SearchRequest,
     ) -> Result<SearchResponse> {
         request.validate()?;
+        let scope = scope.into();
+        let boosted = self.boosted(scope.expand, request).await?;
+        let request = boosted.as_ref().unwrap_or(request);
         if let Some(pit) = &request.point_in_time {
             return self.search_at(pit, request).await;
         }
         let aggs = request.aggs.as_ref().map(aggs::Request::parse).transpose()?.map(Arc::new);
         let aggs = aggs.as_ref();
-        let scope = scope.into();
-        let boosted = match request.indices_boost.is_empty() {
-            true => None,
-            false => Some(self.boosted(scope.expand, request).await?),
-        };
-        let request = boosted.as_ref().unwrap_or(request);
         let looked_up = self.looked_up(request, scope.expand).await?;
         let request = looked_up.as_ref().unwrap_or(request);
         self.settled(scope, || async {
@@ -640,8 +650,12 @@ impl SearchService {
     }
 
     /// The request with the boosts given to aliases and patterns given to
-    /// the indexes they stand for. The first one for an index counts.
-    async fn boosted(&self, expand: Expand, request: &SearchRequest) -> Result<SearchRequest> {
+    /// the indexes they stand for, if there are any. The first one for an
+    /// index counts.
+    async fn boosted(&self, expand: Expand, request: &SearchRequest) -> Result<Option<SearchRequest>> {
+        if request.indices_boost.is_empty() {
+            return Ok(None);
+        }
         let mut boosts: Vec<(String, f32)> = Vec::new();
         for (name, boost) in &request.indices_boost {
             for target in self.resolve(Scope { expression: name, expand }).await? {
@@ -653,7 +667,7 @@ impl SearchService {
                 }
             }
         }
-        Ok(SearchRequest { indices_boost: boosts, ..request.clone() })
+        Ok(Some(SearchRequest { indices_boost: boosts, ..request.clone() }))
     }
 
     /// The indexes a search is about, as they are now.
@@ -665,7 +679,7 @@ impl SearchService {
             let Some(manifest) = found else { return Ok::<_, Error>(None) };
             manifest.check(Access::Read)?;
             self.observe(&manifest).await;
-            Ok(Some(Part { manifest, filter: target.filter.clone() }))
+            Ok(Some(Part { manifest, filter: target.filter.clone(), gone: None }))
         }))
         .await?;
         Ok(parts.into_iter().flatten().collect())

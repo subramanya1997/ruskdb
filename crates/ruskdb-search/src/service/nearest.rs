@@ -284,11 +284,18 @@ impl SearchService {
         request: &SearchRequest,
         Moment { started, now, .. }: Moment<'_>,
     ) -> Vec<Result<Sections, Stop>> {
-        let mut out: Vec<Result<Sections, Stop>> = parts.iter().map(|_| Ok(Sections::default())).collect();
+        let empty = |part: &Part| match &part.gone {
+            Some(gone) => Err(Stop::Index(gone.clone())),
+            None => Ok(Sections::default()),
+        };
+        let mut out: Vec<Result<Sections, Stop>> = parts.iter().map(empty).collect();
         let deadline = request.timeout.map(|timeout| started + timeout);
         for knn in &request.knn {
             let k = knn.k.unwrap_or(request.size);
             let searches = parts.iter().map(|part| async move {
+                if part.gone.is_some() {
+                    return Ok(Hits::default());
+                }
                 let ctx = &self.context(&part.manifest)?;
                 Hunt { service: self, part, ctx, now, size: request.nearest_size(), deadline }
                     .nearest(knn, k)

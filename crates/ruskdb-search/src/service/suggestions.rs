@@ -20,7 +20,7 @@ impl SearchService {
         ctx: &Arc<QueryContext>,
         request: &SuggestRequest,
     ) -> Result<Suggested, Stop> {
-        let Part { manifest, filter } = part;
+        let Part { manifest, filter, .. } = part;
         let index = manifest.config.name.as_str();
         if filter.is_some() {
             // They come from all documents, also those it hides.

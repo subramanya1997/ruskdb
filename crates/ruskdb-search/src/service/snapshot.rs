@@ -7,6 +7,7 @@ use parking_lot::Mutex;
 use ruskdb_common::{Error, Result};
 use ruskdb_metastore::now_ms;
 
+use super::contexts::Holder;
 use super::{Moment, Part, Scope, SearchService};
 use crate::context::Context;
 use crate::request::SearchRequest;
@@ -44,7 +45,7 @@ impl SearchService {
     pub async fn snapshot(&self, scope: impl Into<Scope<'_>>, keep_alive: Duration) -> Result<Snapshot> {
         let begun = now_ms();
         let parts = self.parts(scope.into()).await?;
-        let context = self.hold(&parts, begun, Some(keep_alive)).await?;
+        let context = self.hold(&parts, begun, Some(keep_alive), Holder::Operation).await?;
         Ok(Snapshot { context: Mutex::new(context), parts, now: crate::query::now(), keep_alive })
     }
 
@@ -88,7 +89,7 @@ impl SearchService {
         if left == 0 {
             return Err(context.missing());
         }
-        self.extend(&mut context, Some(snapshot.keep_alive)).await?;
+        self.extend(&mut context, &snapshot.parts, Some(snapshot.keep_alive), Holder::Operation).await?;
         let mut held = snapshot.context.lock();
         if held.until < context.until {
             *held = context;

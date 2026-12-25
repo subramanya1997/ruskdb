@@ -268,7 +268,7 @@ impl Node {
         self.counters.retain(|name| self.is_known(name));
         for name in self.metastore.list_names().await? {
             let removed = match self.metastore.manifest(&name, Duration::MAX).await {
-                Ok(_) => Ok(0),
+                Ok(_) => self.metastore.remove_ended_pins(&name).await.map(|()| 0),
                 Err(Error::NotFound(_)) => self.metastore.purge(&name, SWEEP_GRACE).await,
                 Err(e) => Err(e),
             };

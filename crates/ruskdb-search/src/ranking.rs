@@ -6,7 +6,7 @@ use std::net::Ipv6Addr;
 
 use ruskdb_common::{Error, FieldType, Kind, Problem, Result, java_text};
 use ruskdb_dates::DateFormat;
-use ruskdb_split::{DocMapper, MappedField, Scalar, ip_text, parse_ip};
+use ruskdb_split::{DocMapper, Scalar, ip_text, parse_ip};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -448,7 +448,7 @@ impl Key {
             }
             _ => SortValue::Long(match (text.parse::<i64>(), text.parse::<f64>()) {
                 (Ok(n), _) => n,
-                (_, Ok(n)) if n.is_finite() => n as i64,
+                (_, Ok(n)) if !n.is_nan() => n as i64,
                 _ => return Err(failed()),
             }),
         })
@@ -579,24 +579,11 @@ impl Ranking {
         }
         Ok(())
     }
-
-    /// Which keys show whole numbers with a fraction, because some of the
-    /// indexes hold others.
-    pub(crate) fn widen(rankings: &[&Ranking]) -> Vec<bool> {
-        let keys = rankings.first().map_or(0, |ranking| ranking.keys.len());
-        let is_double = |held: Held| matches!(held, Held::Double | Held::Float);
-        (0..keys)
-            .map(|at| {
-                let doubles = rankings.iter().filter(|ranking| is_double(ranking.keys[at].held)).count();
-                doubles > 0 && doubles < rankings.len()
-            })
-            .collect()
-    }
 }
 
-/// Whether the numbers of a field have fractions, if it is one of numbers.
-pub(crate) fn is_fraction(field: &MappedField) -> Option<bool> {
-    match Held::of(field.kind)? {
+/// Whether numbers of a kind have fractions, if it is one of numbers.
+pub(crate) fn is_fraction(kind: Kind) -> Option<bool> {
+    match Held::of(kind)? {
         Held::Double | Held::Float => Some(true),
         Held::Int | Held::Long => Some(false),
         _ => None,

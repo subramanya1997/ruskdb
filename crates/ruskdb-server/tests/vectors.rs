@@ -248,6 +248,14 @@ async fn sections_and_clauses_find_so_many() {
         api.ok("POST", "/b/_delete_by_query?scroll_size=2", json!({ "query": { "knn": knn } })).await;
     assert_eq!(deleted["deleted"], 3);
     assert_eq!(api.ok("GET", "/b/_count", Value::Null).await["count"], 7);
+
+    // An index that goes while its nearest are paged through fails alone.
+    let first = api.ok("POST", "/b,a/_search?scroll=1m", json!({ "size": 1, "knn": knn })).await;
+    assert_eq!(ids(hits(&first)), ["a8"]);
+    api.ok("DELETE", "/b", Value::Null).await;
+    let next = json!({ "scroll": "1m", "scroll_id": first["_scroll_id"] });
+    let page = api.ok("POST", "/_search/scroll", next).await;
+    assert_eq!((ids(hits(&page)), &page["_shards"]["failed"]), (vec!["a7".to_string()], &json!(1)));
 }
 
 /// Vectors are left out of sources unless somebody asks for them, and never
