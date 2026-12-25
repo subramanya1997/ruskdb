@@ -44,6 +44,14 @@ impl Default for WordFilter {
     }
 }
 
+/// A document whose words are wanted.
+pub struct Given<'a> {
+    pub source: Option<&'a str>,
+    /// The values of fields that are stored by themselves, if the index has
+    /// the document.
+    pub stored: Option<&'a Map<String, Value>>,
+}
+
 /// What is wanted of the words of a document.
 #[derive(Debug, Clone)]
 pub struct VectorsAsked {
@@ -179,13 +187,11 @@ fn places(
 }
 
 impl SearchService {
-    /// The words of a document, by field. `source` is the document, which
-    /// may be one that the index does not have.
+    /// The words of a document, by field.
     pub async fn vectors(
         &self,
         index: &str,
-        source: &str,
-        is_held: bool,
+        given: Given<'_>,
         asked: &VectorsAsked,
         most_words: usize,
     ) -> Result<(Value, usize)> {
@@ -203,11 +209,16 @@ impl SearchService {
                 .map(|field| (field.name.as_str(), field))
                 .collect(),
             None => {
-                let all = mapper.matching("*").filter(|field| !is_held || kept(&field.name));
+                let all = mapper.matching("*").filter(|field| given.stored.is_none() || kept(&field.name));
                 all.map(|field| (field.name.as_str(), field)).collect()
             }
         };
-        let document = Document::new(source);
+        let document = Document::new(given.source.unwrap_or("{}"));
+        // Fields of the same values are stored one by one.
+        let stored = given.stored.into_iter().flatten();
+        let by_source: HashMap<&str, &Value> = stored
+            .filter_map(|(name, values)| Some((mapper.mapped(name)?.source.as_str(), values)))
+            .collect();
         let mut vectors: Vec<Vector> = Vec::new();
         let mut found = 0;
         for (name, mapped) in chosen {
@@ -218,15 +229,22 @@ impl SearchService {
                 Some(analyzer) => Some(mapper.analyzer(analyzer)?),
                 None => None,
             };
-            if is_held && !is_kept(mapper.kept_source(), &mapped.source) {
-                if !kept(name) {
-                    continue;
+            let values: Vec<&Value> = match given.stored {
+                Some(stored) if !is_kept(mapper.kept_source(), &mapped.source) => {
+                    let alike = || by_source.get(mapped.source.as_str()).copied().filter(|_| kept(name));
+                    match stored.get(name).or_else(alike) {
+                        Some(values) => values.as_array().into_iter().flatten().collect(),
+                        None if kept(name) => {
+                            return Err(refused(format!(
+                                "term vectors of [{name}] are not supported yet, as the index keeps its values \
+                                 neither in the [_source] nor by themselves: leave it out of [fields]"
+                            )));
+                        }
+                        None => continue,
+                    }
                 }
-                return Err(refused(format!(
-                    "term vectors of [{name}] are not supported yet, as the [_source] that the index keeps is \
-                     without it: leave it out of [fields]"
-                )));
-            }
+                _ => document.values(&mapped.source),
+            };
             let expansion = analyzer.as_ref().map_or(mapper.index_expansion(name), Analyzer::expansion);
             if expansion.is_some() {
                 return Err(refused(format!(
@@ -234,11 +252,10 @@ impl SearchService {
                      not hold: leave it out of [fields]"
                 )));
             }
-            let taken =
-                document.values(&mapped.source).into_iter().filter_map(|value| match mapped.taken(value) {
-                    Ok(Some(Scalar::Text(text))) => Some(text),
-                    _ => None,
-                });
+            let taken = values.into_iter().filter_map(|value| match mapped.taken(value) {
+                Ok(Some(Scalar::Text(text))) => Some(text),
+                _ => None,
+            });
             let taken: Vec<String> = taken.collect();
             let words = places(&ctx, mapped, analyzer.as_ref(), &taken);
             found += words.values().map(Vec::len).sum::<usize>();

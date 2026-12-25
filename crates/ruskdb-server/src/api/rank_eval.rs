@@ -119,7 +119,9 @@ impl Rated {
         }
         request.size = k;
         request.include_source = !summary.is_empty();
-        request.source_filter = Some(SourceFilter { includes: summary, excludes: Vec::new() });
+        // Without them, an index that keeps no sources will do.
+        request.source_filter =
+            request.include_source.then(|| SourceFilter { includes: summary, excludes: Vec::new() });
         request.source_asked = true;
         Ok(Self { id, request, ratings })
     }

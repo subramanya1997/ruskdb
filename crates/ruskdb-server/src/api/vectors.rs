@@ -7,13 +7,13 @@ use axum::Json;
 use axum::extract::{Path, State};
 use ruskdb_common::{Error, Problem, Result, java_text};
 use ruskdb_search::request::failed;
-use ruskdb_search::{VectorsAsked, WordFilter};
+use ruskdb_search::{Given, VectorsAsked, WordFilter};
 use serde_json::{Map, Value, json};
 
 use super::ApiResult;
 use super::asked::Asked;
 use super::conditions::Versioning;
-use super::documents::look_up;
+use super::documents::{Found, look_up};
 use super::error::error_body;
 use crate::Node;
 
@@ -189,25 +189,21 @@ impl Wanted {
             (None, document) => {
                 let staleness = node.config.search.manifest_staleness;
                 let index = node.metastore.index_to_read(name, staleness).await?.into_owned();
-                (index, document.as_ref().map(|document| (0, Some(document.to_string()))))
+                let source = document.as_ref().map(ToString::to_string);
+                (index, source.map(|source| Found { version: 0, source: Some(source), stored: Map::new() }))
             }
         };
         let mut out = json!({ "_index": index });
         if let Some(id) = &self.id {
             out["_id"] = json!(id);
         }
-        out["_version"] = json!(held.as_ref().map_or(0, |(version, _)| *version));
+        out["_version"] = json!(held.as_ref().map_or(0, |found| found.version));
         out["found"] = json!(held.is_some());
         let vectors = match &held {
-            Some((_, source)) => {
-                let source = source.as_deref().ok_or_else(|| {
-                    Error::invalid(format!(
-                        "term vectors are not supported yet for [{index}], which does not keep the [_source]"
-                    ))
-                })?;
-                let is_held = self.id.is_some();
-                let (vectors, words) =
-                    node.search.vectors(&index, source, is_held, &self.asked, *left).await?;
+            Some(found) => {
+                let stored = self.id.is_some().then_some(&found.stored);
+                let given = Given { source: found.source.as_deref(), stored };
+                let (vectors, words) = node.search.vectors(&index, given, &self.asked, *left).await?;
                 *left -= words;
                 Some(vectors)
             }

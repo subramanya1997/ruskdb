@@ -861,27 +861,29 @@ async fn the_words_of_a_document_are_told_with_where_they_are() {
         assert!(status == 400 && why.contains(reason), "{path} {body}: {status} {why}");
     }
 
-    // They are found in the source, and without it there is nothing to tell.
-    let fields = json!({ "a": { "type": "text", "term_vector": "yes" }, "b": { "type": "text" } });
-    for (index, source, path, reason) in [
-        ("none", json!({ "enabled": false }), "", Some("does not keep the [_source]")),
-        ("part", json!({ "excludes": ["a"] }), "", Some("term vectors of [a]")),
-        ("part", json!({ "excludes": ["a"] }), "?fields=b", None),
-        ("rest", json!({ "excludes": ["b"] }), "?fields=a,b", None),
-    ] {
-        let mapped = json!({ "mappings": { "_source": source, "properties": fields } });
-        if api.call(Method::HEAD, &format!("/{index}"), String::new()).await.0 == 404 {
-            api.create(index, mapped).await;
-            api.fill(index, &[vec![json!({ "a": "red", "b": "red" })]]).await;
+    // Without the source they are those of values that are stored by
+    // themselves.
+    let kept = |more: Value| {
+        let mut field = json!({ "type": "text" });
+        field.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        field
+    };
+    let vector = json!({ "term_vector": "yes" });
+    let sub = json!({ "store": true, "fields": { "k": kept(json!({})), "v": kept(vector.clone()) } });
+    let fields = json!({ "a": kept(vector), "b": kept(json!({})), "s": kept(sub) });
+    let document = json!({ "a": "red", "b": "red fox", "s": "blue fox" });
+    for (index, source) in [("none", json!({ "enabled": false })), ("part", json!({ "excludes": ["*"] }))] {
+        api.create(index, json!({ "mappings": { "_source": source, "properties": fields } })).await;
+        api.fill(index, &[vec![document.clone()]]).await;
+        let path = format!("/{index}/_termvectors/0?fields=");
+        for (named, wanted) in [("b,s", ["s"]), ("s.*", ["s.v"])] {
+            let answer = api.ok("GET", &format!("{path}{named}"), Value::Null).await;
+            let vectors = answer["term_vectors"].as_object().unwrap();
+            assert!(answer["found"] == true && vectors.keys().eq(&wanted), "{named}: {answer}");
+            assert!(vectors.values().all(|field| field["terms"]["blue"]["term_freq"] == 1), "{answer}");
         }
-        let path = format!("/{index}/_termvectors/0{path}");
-        match reason {
-            Some(reason) => assert!(api.refusal("GET", &path, Value::Null).await.1.contains(reason)),
-            None => {
-                let answer = api.ok("GET", &path, Value::Null).await;
-                assert_eq!(answer["term_vectors"].as_object().unwrap().len(), 1, "{path}: {answer}");
-            }
-        }
+        let (status, why) = api.refusal("GET", &format!("{path}a"), Value::Null).await;
+        assert!(status == 400 && why.contains("term vectors of [a]"), "{why}");
     }
 }
 
