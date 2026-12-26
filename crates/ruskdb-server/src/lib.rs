@@ -9,6 +9,7 @@ mod by_query;
 mod cluster;
 mod connections;
 mod counters;
+mod desired;
 mod identity;
 pub mod logging;
 mod machine;
@@ -26,5 +27,6 @@ mod units;
 mod warnings;
 
 pub use aliases::{AliasAction, AliasOutcome};
+pub use desired::tell_when_wanted;
 pub use node::{Node, NodeConfig};
 pub use streams::keep_to_lifecycles;

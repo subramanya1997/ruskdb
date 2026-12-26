@@ -6,6 +6,7 @@ mod allocation;
 mod analyze;
 mod asked;
 mod asked_of;
+mod balance;
 mod bulk;
 mod by_query;
 mod cat;
@@ -14,6 +15,7 @@ mod cluster_stats;
 mod conditions;
 mod contexts;
 mod data_streams;
+mod desired_nodes;
 mod disk_usage;
 mod documents;
 mod error;
@@ -315,6 +317,11 @@ fn about_the_cluster() -> Router<Node> {
             "/_cluster/voting_config_exclusions",
             post(allocation::exclude_from_voting).delete(allocation::forget_exclusions),
         )
+        .route("/_internal/desired_balance", get(balance::get).delete(balance::reset))
+        .route("/_internal/desired_nodes", axum::routing::delete(desired_nodes::delete))
+        .route("/_internal/desired_nodes/_latest", get(desired_nodes::latest))
+        .route("/_internal/desired_nodes/{history}/{version}", put(desired_nodes::put))
+        .route("/_internal/prevalidate_node_removal", post(desired_nodes::can_be_removed))
         .route("/_health_report", get(health::everything))
         .route("/_health_report/{indicator}", get(health::one))
         .route("/_nodes", get(nodes::all))

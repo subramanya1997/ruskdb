@@ -2,6 +2,8 @@
 //! all indexes and every node serves all of them, so there is nothing to
 //! move, and no node whose vote would count.
 
+use std::sync::Arc;
+
 use axum::Json;
 use axum::extract::{Query, State};
 use bytes::Bytes;
@@ -116,6 +118,20 @@ fn disk_of(node: &Node) -> Value {
     })
 }
 
+/// How much room there is on the node, and how much the indexes take.
+pub(super) fn cluster_info(node: &Node, found: &[Arc<Manifest>]) -> Value {
+    let sizes = found
+        .iter()
+        .map(|manifest| (format!("[{}][0][p]_bytes", manifest.config.name), manifest.size_bytes().into()));
+    let disk = disk_of(node);
+    json!({
+        "nodes": { &node.identity.id: {
+            "node_name": node.identity.name, "least_available": disk, "most_available": disk,
+        } },
+        "shard_sizes": sizes.collect::<Map<_, _>>(),
+    })
+}
+
 /// `_cluster/allocation/explain`: why a shard is where it is.
 pub(super) async fn explain(
     State(node): State<Node>,
@@ -179,16 +195,7 @@ pub(super) async fn explain(
         }
     };
     if with_disk {
-        let sizes = found.iter().map(|manifest| {
-            (format!("[{}][0][p]_bytes", manifest.config.name), manifest.size_bytes().into())
-        });
-        let disk = disk_of(&node);
-        out["cluster_info"] = json!({
-            "nodes": { &node.identity.id: {
-                "node_name": node.identity.name, "least_available": disk, "most_available": disk,
-            } },
-            "shard_sizes": sizes.collect::<Map<_, _>>(),
-        });
+        out["cluster_info"] = cluster_info(&node, &found);
     }
     Ok(Json(out))
 }

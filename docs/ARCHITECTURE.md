@@ -164,7 +164,22 @@ recovery, log levels and memory limits (`indices.breaker.*`,
 **and have no effect**. All others are refused. Voting exclusions are likewise
 only remembered, `_cluster/reroute` declines every command, and
 `_cluster/allocation/explain` says where the one shard of an index is: on any
-node that is asked.
+node that is asked. `_internal/desired_balance` says the same of all of them.
+Nothing there is ever computed, moved or forecast, so its counts and times are
+zero, the disk usage it forecasts is what is used now, and the weight that
+Elasticsearch's balancer gives to a node is left out.
+
+`_internal/desired_nodes` keeps, in the registry, which nodes an orchestrator
+wants the cluster to have. That changes nothing about what nodes do. Nodes do
+not know each other, so each that finds its `--node-name` in a new version
+notes there that it is running: once, at its next `--refresh-interval-ms`, and
+again when it has been restarted. One that cannot write there warns, and tries
+again after ten minutes. `_cluster/state` shows these notes as the `status` of
+a node, 1 or 0. A 1 means that the node has been seen since that version was
+put: one that has stopped keeps it until the next version. A plan takes at most
+1 MiB. `_internal/prevalidate_node_removal` finds the node that answers and
+those that have noted that they are there, and says of each that it can be
+taken away: what has been acknowledged is in the bucket.
 
 `_health_report` is about the bucket and the node that answers. An index whose
 manifest cannot be read makes it red, and so does a node with less than 512 MiB
