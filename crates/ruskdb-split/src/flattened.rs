@@ -42,7 +42,6 @@ impl Flat {
 }
 
 /// The field with the values of the flattened field `name` and their keys.
-/// No other can be called so, as none has an empty part in its name.
 pub(crate) fn with_keys(name: &str) -> String {
     format!("{name}..keyed")
 }

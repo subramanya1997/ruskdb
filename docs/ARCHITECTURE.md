@@ -825,16 +825,23 @@ is made, as fields that are there would change their names. A field in Tantivy
 is named by its whole path in either case, so such an index is searched,
 loaded and stored like any other.
 
-What is added to a mapping, by a request or by a template on top of others,
-need not say again that names have dots: it is read with the mapping in mind
-that it is added to (`Mapping::from_request_for`). So an index template can
-only be looked at together with its component templates.
+What a request adds to a mapping need not say again that names have dots: it
+is read with the mapping in mind that it is added to
+(`Mapping::from_request_for`). Templates are laid over each other as they are
+written, and only what they come to is read. So an index template can only be
+looked at together with its component templates. The last one to define an
+object says what it is and which options it has; the fields of all of them
+stay.
 
-A few things follow from that. A value for the name of a sub-field (`t.raw`) is
-passed over, and a field whose name a sub-field has already is refused. Names
-with an empty part (`a..b`) are refused here though Elasticsearch takes them
-in such an index, as the fields that a type brings along are named that way.
-Beside a `flattened` field `l` there may be a field `l.e`. Documents reach it
+Dots at the end of a name mean nothing (`a.` is `a`), and apart from these no
+part of a name may be blank. Only without objects a name is taken as it is,
+and may be `a.` or `a..b`. Some types need a second field in Tantivy, which is
+named that way: `x..to` belongs to a range `x`, `x..cells` to points and
+`x..keyed` to a `flattened` field. A field that has just this name is refused
+beside such an `x`.
+
+A few more things follow. A value for the name of a sub-field (`t.raw`) is
+passed over, and a field whose name a sub-field has already is refused. Beside a `flattened` field `l` there may be a field `l.e`. Documents reach it
 by its whole name only, and an object for `l` keeps its key `e`. A longer name
 that is no field, like `l.x`, is a key of `l`; Elasticsearch drops the value.
 

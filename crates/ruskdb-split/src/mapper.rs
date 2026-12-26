@@ -598,14 +598,30 @@ impl Fields<'_> {
         }
         let is_series = self.config.mode() == IndexMode::TimeSeries;
         let upper = match field_type {
-            FieldType::Range => Some(self.column_of_ends(&upper_ends(name), mapping)),
-            FieldType::Shape => Some(self.builder.add_i64_field(&upper_ends(name), places(indexed || fast))),
+            FieldType::Range => {
+                let column = upper_ends(name);
+                Some(self.column_of_ends(self.free(&column, leaf)?, mapping))
+            }
+            FieldType::Shape => {
+                let (column, options) = (upper_ends(name), places(indexed || fast));
+                Some(self.builder.add_i64_field(self.free(&column, leaf)?, options))
+            }
             _ => None,
         };
-        let shapes = (field_type == FieldType::Shape && (indexed || fast))
-            .then(|| self.builder.add_bytes_field(&shapes_of(name), BytesOptions::default().set_fast()));
-        let cells = (field_type.is_geometry() && indexed)
-            .then(|| self.builder.add_u64_field(&cells(name), NumericOptions::default().set_indexed()));
+        let shapes = match field_type {
+            FieldType::Shape if indexed || fast => {
+                let (column, options) = (shapes_of(name), BytesOptions::default().set_fast());
+                Some(self.builder.add_bytes_field(self.free(&column, leaf)?, options))
+            }
+            _ => None,
+        };
+        let cells = match field_type.is_geometry() && indexed {
+            true => {
+                let (column, options) = (cells(name), NumericOptions::default().set_indexed());
+                Some(self.builder.add_u64_field(self.free(&column, leaf)?, options))
+            }
+            false => None,
+        };
         let above = || setting(self.config, "ignore_above");
         let limit = mapping.options.get("ignore_above").cloned().or_else(above);
         // The normalizer that is built in only changes the case.
@@ -670,7 +686,7 @@ impl Fields<'_> {
         if field.flat.is_some() {
             let hidden = with_keys(name);
             let holder = MappedField {
-                field: self.declare(&hidden, mapping, field_type, None, indexed, fast)?,
+                field: self.declare(self.free(&hidden, leaf)?, mapping, field_type, None, indexed, fast)?,
                 name: format!("{name}._keyed"),
                 stored_as: hidden,
                 ..field.clone()
@@ -690,6 +706,18 @@ impl Fields<'_> {
         self.fields.extend(parts);
         self.count_shingles(own, shared.unwrap_or(own), mapping);
         Ok(())
+    }
+
+    /// Refuses a second column for a field if another has its name. That can
+    /// only be where names have dots, and with nothing between two of them.
+    fn free<'c>(&self, column: &'c str, leaf: &Leaf<'_>) -> Result<&'c str> {
+        match self.config.mapping.get(column) {
+            Some(other) if !other.is_alias() => Err(not_yet(
+                &leaf.path,
+                format!("type [{}] beside a field [{column}]", leaf.field.kind.name()),
+            )),
+            _ => Ok(column),
+        }
     }
 
     /// Has the field that adds the words count the shingles which fields from
@@ -844,8 +872,7 @@ impl Fields<'_> {
     }
 }
 
-/// The column of the upper ends of the ranges in the field `name`. No field
-/// can be called so, as none has an empty part in its name.
+/// The column of the upper ends of the ranges in the field `name`.
 pub fn upper_ends(name: &str) -> String {
     format!("{name}..to")
 }

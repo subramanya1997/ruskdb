@@ -7,7 +7,7 @@ use std::ops::Range;
 use ruskdb_analysis::MAX_WORD;
 use ruskdb_common::{
     DOC_COUNT, Dynamic, Error, FieldMapping, FieldType, IndexConfig, KeptSource, Kind, METADATA, Mapping,
-    NewFields, Problem, Result, TIMESTAMP, java_text, only_a_name, token,
+    NewFields, Problem, Result, TIMESTAMP, is_blank, java_text, only_a_name, path_of, token,
 };
 use ruskdb_geo::{Budget, Geometry, NOT_NUMBERS, Point, geohash, points_in};
 use serde_json::{Map, Value};
@@ -459,16 +459,29 @@ fn listed(items: &[Value], everywhere: bool) -> u64 {
     items.iter().map(count).sum()
 }
 
-/// Refuses a key that no field can have for its name.
-pub(crate) fn check_key(key: &str) -> Result<()> {
-    if !key.split('.').any(|part| part.trim().is_empty()) {
-        return Ok(());
-    }
-    let why = match key.is_empty() {
-        true => "field name cannot be an empty string".to_string(),
-        false => format!("field name cannot contain only whitespace: ['{key}']"),
+/// The path that a key in a document stands for, unless no field can have
+/// such a name.
+pub(crate) fn check_key(key: &str) -> Result<&str> {
+    let why = match path_of(key) {
+        Ok(path) => return Ok(path),
+        Err(blank) if blank == key => return Err(blank_key(key)),
+        Err(_) if key.bytes().all(|byte| byte == b'.') => "field name cannot contain only dots".to_string(),
+        Err("") => format!("field name cannot contain only whitespace: ['{key}']"),
+        Err(_) => {
+            format!("field name starting or ending with a [.] makes object resolution ambiguous: [{key}]")
+        }
     };
     Err(refused(format!("failed to parse: {why}"), why))
+}
+
+/// The error of a key with nothing in it that could be seen.
+pub(crate) fn blank_key(key: &str) -> Error {
+    if key.is_empty() {
+        let why = "field name cannot be an empty string";
+        return refused(format!("failed to parse: {why}"), why.into());
+    }
+    let why = format!("Field name cannot contain only whitespace: [{key}]");
+    Problem::bad("document_parsing_exception", why).into()
 }
 
 /// Does something to the fields of the object at `path`. Objects on the way
@@ -771,10 +784,7 @@ impl DocMapper {
             time: None,
         };
         if self.tree.exact
-            && let Some(name) = object.keys().find(|key| {
-                let key = String::as_str(key);
-                key != DOC_COUNT && METADATA.contains(&key)
-            })
+            && let Some(name) = object.keys().find_map(|key| self.metadata(key))
         {
             let reason = format!(
                 "Field [{name}] is a metadata field and cannot be added inside a document. Use the index API \
@@ -812,12 +822,24 @@ impl DocMapper {
     ) -> Result<()> {
         let (name, rest) = key.split_once('.').map_or((key, None), |(name, rest)| (name, Some(rest)));
         let child = node.children.get(name);
-        // The names of the mapping have been looked at.
-        if self.tree.exact && (rest.is_some() || child.is_none()) {
-            check_key(key)?;
+        match node.dotted {
+            _ if !self.tree.exact => {}
+            // The names of the mapping have been looked at.
+            None if rest.is_none() && child.is_some() => {}
+            None => {
+                let inner = check_key(key)?;
+                if inner.len() < key.len() {
+                    return self.entry(node, path, inner, value, draft);
+                }
+            }
+            // Only further inside may a part of a name have nothing in it.
+            Some(before) if before == path.len() && (before > 0 || self.is_root(node)) && is_blank(key) => {
+                return Err(blank_key(key));
+            }
+            Some(_) => {}
         }
         let Some(child) = child else {
-            return self.unknown(node, path, key, value, draft);
+            return self.unknown(node, path, Some(key), value, draft);
         };
         if child.disabled {
             return match value {
@@ -826,7 +848,7 @@ impl DocMapper {
             };
         }
         let outer = path.len();
-        if !path.is_empty() {
+        if outer > 0 || !self.is_root(node) {
             path.push('.');
         }
         path.push_str(name);
@@ -850,6 +872,26 @@ impl DocMapper {
         };
         path.truncate(outer);
         done
+    }
+
+    /// The field of the system that a key of a document is about, unless a
+    /// document can say something about it.
+    fn metadata<'k>(&self, key: &'k str) -> Option<&'k str> {
+        if !key.starts_with('_') {
+            return None;
+        }
+        let (name, rest) = match self.tree.root.dotted {
+            Some(_) => (key, ""),
+            None => key.split_once('.').unwrap_or((key, "")),
+        };
+        let is_free = name == DOC_COUNT && rest.bytes().all(|byte| byte == b'.');
+        (!is_free && METADATA.contains(&name)).then_some(name)
+    }
+
+    /// Only there nothing comes before a name. Further inside that may be the
+    /// empty part of one.
+    fn is_root(&self, node: &Node) -> bool {
+        std::ptr::eq(node, &self.tree.root)
     }
 
     /// A value for the field or object at `path`.
@@ -899,7 +941,7 @@ impl DocMapper {
             Value::Object(object) if node.holds_fields() => self.object(node, path, object, draft),
             _ if node.leaf => self.give_and_copy(node, path, value, draft),
             _ if node.dotted.is_some_and(|before| before < path.len()) => {
-                self.unknown(node, path, "", value, draft)
+                self.unknown(node, path, None, value, draft)
             }
             Value::Null => Ok(()),
             _ if self.tree.exact => Err(not_an_object(path)),
@@ -1168,22 +1210,29 @@ impl DocMapper {
         done
     }
 
-    /// What is at `key`, or at `path` itself if that is empty, where the
-    /// mapping has nothing.
+    /// What is at `key`, or at `path` itself without one, where the mapping
+    /// has nothing.
     fn unknown(
         &self,
         node: &Node,
         path: &str,
-        key: &str,
+        key: Option<&str>,
         value: &Value,
         draft: &mut Draft<'_>,
     ) -> Result<()> {
-        let Some(before) = node.dotted else { return self.unmapped(node.dynamic, path, key, value, draft) };
+        let Some(before) = node.dotted else {
+            return self.unmapped(node.dynamic, path, key.unwrap_or_default(), value, draft);
+        };
+        let full = match key {
+            Some(key) if self.is_root(node) => key.to_string(),
+            Some(key) => format!("{path}.{key}"),
+            None => path.to_string(),
+        };
+        if full == DOC_COUNT {
+            return self.stands_for(value, draft);
+        }
         // The object that it lies in, and the rest of its path.
-        let (parent, inside) = path.split_at(before);
-        let inside = [inside.trim_start_matches('.'), key];
-        let name = inside.into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(".");
-        let full = if parent.is_empty() { name.clone() } else { format!("{parent}.{name}") };
+        let (parent, name) = (&full[..before], &full[before + usize::from(before > 0)..]);
         let mapper = draft.here.mapper;
         let is_sub_field = mapper.number(&full).is_some_and(|number| mapper.fields[number].sub_field);
         if is_sub_field || self.is_other_name(&full) {
@@ -1191,7 +1240,7 @@ impl DocMapper {
         }
         match (node.dynamic, &self.tree.inference) {
             (Dynamic::Strict, Some(rules)) if !value.is_object() && rules.is_runtime(&full) => Ok(()),
-            (Dynamic::Strict, _) => Err(not_allowed(parent, &name).into()),
+            (Dynamic::Strict, _) => Err(not_allowed(parent, name).into()),
             (dynamic @ (Dynamic::True | Dynamic::Runtime), Some(inference)) => {
                 self.count_new(value, draft)?;
                 let NewFields { properties, runtime } = &mut draft.missing;
@@ -1204,9 +1253,9 @@ impl DocMapper {
                     brought,
                     &mut draft.ignored,
                 );
-                within(properties, parent, |fields| finder.add_dotted(fields, dynamic, parent, &name, value))
+                within(properties, parent, |fields| finder.add_dotted(fields, dynamic, parent, name, value))
             }
-            _ => self.unmapped(node.dynamic, parent, &name, value, draft),
+            _ => self.unmapped(node.dynamic, parent, name, value, draft),
         }
     }
 
