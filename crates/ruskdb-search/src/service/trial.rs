@@ -111,7 +111,7 @@ fn only(document: &Value, ctx: &QueryContext, files: ScratchDirectory) -> Result
         Ok(index)
     };
     let index = write().map_err(failed)?;
-    spool.finish(&index)?;
+    spool.close()?.give(&index, mapper.given_vectors())?;
     let reader = index.reader_builder().reload_policy(ReloadPolicy::Manual).try_into().map_err(failed)?;
     Ok(reader.searcher())
 }

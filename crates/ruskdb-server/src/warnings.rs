@@ -100,6 +100,20 @@ pub(crate) fn about_dots(name: &str) {
     }
 }
 
+/// Token filters with options that are to go.
+pub(crate) fn about_filters<'a>(filters: impl IntoIterator<Item = &'a Value>) {
+    let is_edge = |filter: &Value| {
+        matches!(filter["type"].as_str(), Some("edge_ngram" | "edgeNGram")) && filter.get("side").is_some()
+    };
+    if filters.into_iter().any(is_edge) {
+        warn(
+            "The [side] parameter is deprecated and will be removed. Use a [reverse] before and after the \
+             [edge_ngram] instead."
+                .to_string(),
+        );
+    }
+}
+
 pub(crate) const DYNAMIC_TEMPLATES: &str = "dynamic_templates";
 
 /// Dynamic templates of the same name. `place` says where they are.

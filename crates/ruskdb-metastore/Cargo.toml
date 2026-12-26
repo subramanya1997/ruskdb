@@ -11,6 +11,7 @@ ruskdb-dates.workspace = true
 ruskdb-storage.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+base64.workspace = true
 bytes.workspace = true
 futures.workspace = true
 moka.workspace = true

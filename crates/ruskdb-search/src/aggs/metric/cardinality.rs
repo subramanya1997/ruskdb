@@ -338,7 +338,7 @@ impl Collector for Numeric {
             let distinct = &mut self.distinct[block.owners.of(fetched.at(i)) as usize];
             // The same in every index, however it counts.
             let raw = match held {
-                Held::OldDate | Held::DateNanos => held.whole(raw).to_u64(),
+                Held::Boolean | Held::OldDate | Held::DateNanos => held.whole(raw).to_u64(),
                 _ => raw,
             };
             let before = distinct.bytes();

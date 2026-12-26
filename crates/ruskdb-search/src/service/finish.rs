@@ -71,7 +71,7 @@ impl SearchService {
         let request = &*self.comparable(parts, request, moment).await?;
         let everywhere = Everywhere::new(parts, request, moment);
         // A search within another goes by what that goes by.
-        let across = (request.scores_across && parts.len() > 1).then_some(&everywhere);
+        let across = (request.weighs_across() && parts.len() > 1).then_some(&everywhere);
         let others = match aggs {
             Some(aggs) if aggs.fills_in && parts.len() > 1 => self.contexts(parts, request).await,
             _ => Vec::new(),
@@ -103,24 +103,40 @@ impl SearchService {
         });
         let (mut found, mut failures) = (Vec::with_capacity(parts.len()), Vec::new());
         for (outcome, part) in futures::future::join_all(searches).await.into_iter().zip(parts) {
-            if let Some(response) = sort_out(outcome, part, request, &mut found, &mut failures)? {
+            let late = self.is_too_late(&outcome, request).await?;
+            if let Some(response) = sort_out(outcome, part, late, &mut found, &mut failures)? {
                 return Ok(All::Done(response));
             }
         }
-        failures::check(&failures, parts.len(), request.all_or_nothing)?;
+        self.check_failures(&failures, parts.len(), request).await?;
         Ok(All::Gathered(found, failures))
     }
 
+    /// Whether an index that has run out of time counts as one that failed.
+    async fn is_too_late(&self, outcome: &Result<Outcome, Stop>, request: &SearchRequest) -> Result<bool> {
+        match outcome {
+            Ok(Outcome::Gathered(gathered)) if gathered.timed_out => self.wants_all(request).await,
+            _ => Ok(false),
+        }
+    }
+
     /// Makes the searches that aggregations need before they can be
-    /// finished.
+    /// finished, in the indexes that `gathered` is from.
     async fn compare(
         &self,
         parts: &[Part],
+        gathered: &[Gathered],
         request: &SearchRequest,
         lookups: Vec<aggs::Lookup>,
         moment: Moment<'_>,
     ) -> Result<aggs::Comparison> {
         let mut comparison = aggs::Comparison::default();
+        if lookups.is_empty() {
+            return Ok(comparison);
+        }
+        let there: HashSet<&str> = gathered.iter().map(|found| found.fetcher.index()).collect();
+        let has_answered = |part: &&Part| there.contains(part.manifest.config.name.as_str());
+        let parts = &parts.iter().filter(has_answered).cloned().collect::<Vec<_>>()[..];
         for lookup in lookups {
             let search = SearchRequest {
                 size: 0,
@@ -215,11 +231,12 @@ impl SearchService {
             }
             let outcome =
                 self.gather((number, part), request, Sections::default(), None, false, moment).await;
-            if let Some(response) = sort_out(outcome, part, request, &mut found, &mut failures)? {
+            let late = self.is_too_late(&outcome, request).await?;
+            if let Some(response) = sort_out(outcome, part, late, &mut found, &mut failures)? {
                 return Ok(*response);
             }
         }
-        failures::check(&failures, parts.len(), request.all_or_nothing)?;
+        self.check_failures(&failures, parts.len(), request).await?;
         let mut response = self.finish(parts, found, request, None, moment).await?;
         response.failures = failures;
         response.took = moment.started.elapsed();
@@ -271,7 +288,7 @@ impl SearchService {
             stats.splits_opened += found.stats.splits_opened;
             if let Some(aggs) = aggs {
                 let mut own = std::mem::take(&mut found.parts);
-                aggs.stamp(&mut own, |found| found.address.index = at as u32);
+                aggs.stamp_index(&mut own, at as u32);
                 contributed.push(own);
             }
             candidates.extend(found.candidates.drain(..).map(|candidate| (at, candidate)));
@@ -291,7 +308,7 @@ impl SearchService {
         let failed = failed_since(&gathered, parts);
         if !failed.is_empty() {
             response.failures = failed.iter().map(|(_, failure)| failure.clone()).collect();
-            failures::check(&response.failures, gathered.len(), request.all_or_nothing)?;
+            self.check_failures(&response.failures, gathered.len(), request).await?;
             let is_whole = |(at, _): &Placed| !failed.iter().any(|(failed, _)| failed == at);
             let mut each = page.iter().map(is_whole);
             response.hits.retain(|_| each.next().unwrap_or(false));
@@ -330,7 +347,8 @@ impl SearchService {
             let bound: Vec<Arc<aggs::Bound>> =
                 gathered.iter().filter_map(|found| found.aggs.clone()).collect();
             let merged = aggs.merge(contributed).map_err(failures::in_reduction)?;
-            let mut comparison = self.compare(parts, request, aggs.lookups(&merged)?, moment).await?;
+            let mut comparison =
+                self.compare(parts, &gathered, request, aggs.lookups(&merged)?, moment).await?;
             self.load_found(aggs.read_first(&merged)?, &mut comparison.loaded, &gathered).await?;
             let loaded = comparison.loaded.clone();
             let most_buckets = moment.rules.most_buckets;
@@ -341,7 +359,7 @@ impl SearchService {
             .map_err(failures::in_reduction)?;
             self.fetch_for(&mut answers, loaded, &gathered).await?;
             if let Some((_, failure)) = failed_since(&gathered, parts).into_iter().next() {
-                failures::check(&[failure], 1, true)?;
+                return Err(failures::failed(vec![failure], true));
             }
             let style = aggs::Style { typed: request.typed_keys, total_as_int: request.total_as_int };
             response.aggregations = Some(answers.render(&style));
@@ -528,18 +546,19 @@ impl SearchService {
 }
 
 /// Puts what came out of searching an index with what was found, or with the
-/// failures. Returns the answer if that is it already.
+/// failures, also if it came too `late`. Returns the answer if that is it
+/// already.
 fn sort_out(
     outcome: Result<Outcome, Stop>,
     part: &Part,
-    request: &SearchRequest,
+    late: bool,
     found: &mut Vec<Gathered>,
     failures: &mut Vec<FailedShard>,
 ) -> Result<Option<Box<SearchResponse>>> {
     match outcome {
         Ok(Outcome::Done(response)) => return Ok(Some(response)),
         Ok(Outcome::Gathered(gathered)) => {
-            if gathered.timed_out && request.all_or_nothing {
+            if late {
                 let late = Problem::new(429, "search_timeout_exception", "Time exceeded");
                 failures.push(part.failed(late));
             }
@@ -580,7 +599,7 @@ fn failed_since(gathered: &[Gathered], parts: &[Part]) -> Vec<(usize, FailedShar
 /// Whether hits come one index after the other, and nothing else is wanted,
 /// not even what is left if an index fails.
 fn in_order(request: &SearchRequest, moment: Moment<'_>) -> bool {
-    (moment.after.is_some() || request.all_or_nothing)
+    (moment.after.is_some() || request.all_or_nothing == Some(true))
         && request.track_total == TrackTotal::No
         && request.aggs.is_none()
         && request.suggest.is_none()

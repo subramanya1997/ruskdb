@@ -12,6 +12,7 @@ use serde_json::{Map, Value};
 use super::columns::{ColumnAsked, Format, date_format, not_fetched, parse_date_format, show_date};
 use super::document::{Held, Part};
 use super::features::FeaturePlan;
+use super::vectors::InObjects;
 use crate::nested::inner::{each_object, rest_of};
 use crate::query::Occasion;
 use crate::request::{FieldAsked, StoredFields};
@@ -29,8 +30,8 @@ pub(crate) struct FieldPlan {
     pub placed: Vec<ColumnAsked>,
     /// The names of those that are shown right in here.
     here: Vec<String>,
-    /// Metadata, by name.
-    pub system: Vec<String>,
+    /// Metadata by its name, after the name it was asked for by.
+    pub system: Vec<(String, String)>,
     /// What says which series a document belongs to.
     pub series: Vec<ColumnAsked>,
     /// What the mapping has the values of, with these.
@@ -38,6 +39,9 @@ pub(crate) struct FieldPlan {
     /// Patterns for what is not mapped.
     unmapped: Vec<String>,
     features: FeaturePlan,
+    /// Of vectors in nested objects. Those of documents are read from the
+    /// index.
+    vectors: InObjects,
     /// For the nested objects right in here.
     inside: Vec<Inside>,
 }
@@ -76,6 +80,9 @@ impl FieldPlan {
     ) -> Result<Self> {
         let mut plan = Self { features: FeaturePlan::resolve(asked, ctx)?, ..Self::default() };
         let (builder, mapper) = (&ctx.builder, ctx.builder.mapper());
+        if builder.level().is_some() {
+            plan.vectors = InObjects::resolve(asked, mapper)?;
+        }
         for asked in asked {
             let name = asked.name.as_str();
             if INTERNAL.contains(&name) {
@@ -83,8 +90,14 @@ impl FieldPlan {
                 return Err(not_fetched(name, name, why).into());
             }
             if READABLE.contains(&name) {
-                plan.system.push(name.to_string());
+                plan.system.push((name.to_string(), name.to_string()));
                 continue;
+            }
+            let aliases = mapper.other_names();
+            for (alias, whole) in
+                aliases.filter(|(alias, whole)| READABLE.contains(whole) && glob(name, alias))
+            {
+                plan.system.push((alias.to_string(), whole.to_string()));
             }
             // Not in the source, but in a column.
             if mapper.series_column(name).is_some() {
@@ -159,7 +172,8 @@ impl FieldPlan {
     /// Whether the source has to be read.
     pub fn reads_source(&self) -> bool {
         let has_fields = !self.mapped.is_empty() || !self.unmapped.is_empty();
-        has_fields || !self.features.is_empty() || !self.inside.is_empty()
+        let has_long = !self.features.is_empty() || !self.vectors.is_empty();
+        has_fields || has_long || !self.inside.is_empty()
     }
 
     /// The fields that have the same value whatever the source says.
@@ -250,6 +264,7 @@ impl FieldPlan {
             found.extend(self.constants());
         }
         self.features.read(part, ctx, &mut found);
+        self.vectors.read(part, &mut found);
         if !self.unmapped.is_empty() {
             match part {
                 Part::Whole(held) => {

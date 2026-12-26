@@ -194,6 +194,12 @@ impl IndexConfig {
         }
     }
 
+    /// Whether the index keeps the sequence numbers of its documents to
+    /// itself. It has them all the same.
+    pub fn hides_numbers(&self) -> bool {
+        self.is_set("disable_sequence_numbers")
+    }
+
     /// Whether patterns pass it over.
     pub fn is_hidden(&self) -> bool {
         self.is_set("hidden")
@@ -270,8 +276,11 @@ impl IndexConfig {
     /// Adds `new` to the mapping. Returns whether that changed anything.
     pub fn grow(&mut self, new: &Mapping) -> Result<bool> {
         self.check_shape(new)?;
+        routing::check_change(&self.mapping, new)?;
+        let mut new = new.clone();
+        new.settle_elements(self.mode().element());
         let mut mapping = self.mapping.clone();
-        mapping.merge(new)?;
+        mapping.merge(&new)?;
         if mapping == self.mapping {
             return Ok(false);
         }

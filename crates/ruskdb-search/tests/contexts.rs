@@ -438,7 +438,7 @@ async fn what_happens_to_one_index_does_not_stop_the_others() {
         assert_eq!((found.hits.len(), found.indexes, found.failures.len()), (36, 2, 1), "{sort}");
         assert_eq!(kind_of_failure(&found), "search_context_missing_exception");
         let mut request = SearchRequest::from_json(&body).unwrap();
-        request.all_or_nothing = true;
+        request.all_or_nothing = Some(true);
         assert!(nodes[0].search.search("", &request).await.is_err());
 
         // A scroll goes on to the end with what there is.
@@ -519,7 +519,7 @@ async fn too_little_time_is_told_of_every_index() {
         let mut request = SearchRequest::from_json(&body).unwrap();
         let late = node.search.search("whole,parts", &request).await.unwrap();
         assert!(late.timed_out && late.failures.is_empty(), "{sort}");
-        request.all_or_nothing = true;
+        request.all_or_nothing = Some(true);
         let Error::Problem(late) = node.search.search("whole,parts", &request).await.unwrap_err() else {
             panic!("another kind of error");
         };

@@ -397,3 +397,49 @@ async fn documents_of_a_stream_go_where_their_time_is() {
     assert_eq!(status, 400);
     assert!(reason.contains("is overlapping with backing index"), "{reason}");
 }
+
+/// A series knows the order of its points, and a line that is too long keeps
+/// its shape and not its beginning.
+#[tokio::test(flavor = "multi_thread")]
+async fn series_make_lines() {
+    let api = Api::new();
+    let properties = json!({
+        "host": { "type": "keyword", "time_series_dimension": true },
+        "at": { "type": "geo_point" }, "load": { "type": "double" },
+    });
+    api.ok("PUT", "/m", json!({ "settings": settings(), "mappings": { "properties": properties } })).await;
+    // Along the equator, and one of them to the north after a while.
+    for minute in 0..20 {
+        for host in ["a", "b"] {
+            let (north, east) = if host == "a" { ((minute - 5).max(0), minute.min(5)) } else { (0, minute) };
+            let time = format!("2024-01-01T10:{minute:02}:00Z");
+            let document = json!({ "@timestamp": time, "host": host, "at": [east, north], "load": 1 });
+            api.ok("POST", "/m/_doc?refresh", document).await;
+        }
+    }
+    let ask = |options: Value| {
+        let mut line = json!({ "point": { "field": "at" } });
+        line.as_object_mut().unwrap().extend(options.as_object().unwrap().clone());
+        json!({ "size": 0, "aggs": { "of": { "time_series": {}, "aggs": { "line": { "geo_line": line } } } } })
+    };
+    let lines = async |options: Value| {
+        let answer = api.ok("POST", "/m/_search", ask(options)).await;
+        let buckets = answer["aggregations"]["of"]["buckets"].as_object().unwrap().clone();
+        ["a", "b"].map(|host| buckets[&format!("{{host={host}}}")]["line"].clone())
+    };
+    let [a, b] = lines(json!({})).await;
+    assert_eq!(a["geometry"]["coordinates"].as_array().unwrap().len(), 20);
+    assert_eq!(
+        (&a["geometry"]["coordinates"][8], &b["geometry"]["coordinates"][8]),
+        (&json!([5.0, 3.0]), &json!([8.0, 0.0]))
+    );
+    assert_eq!(a["properties"], json!({ "complete": true }));
+
+    let [a, b] = lines(json!({ "size": 3, "sort_order": "desc", "sort": { "field": "@timestamp" } })).await;
+    assert_eq!(a["geometry"]["coordinates"], json!([[5.0, 14.0], [5.0, 0.0], [0.0, 0.0]]));
+    assert_eq!(b["geometry"]["coordinates"].as_array().unwrap().len(), 3);
+    assert_eq!(a["properties"], json!({ "complete": false }));
+
+    let (_, reason) = refused(&api, "POST", "/m/_search", ask(json!({ "sort": { "field": "load" } }))).await;
+    assert!(reason.contains("cannot be sorted by [load]"), "{reason}");
+}

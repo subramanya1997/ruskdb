@@ -1,6 +1,7 @@
 //! `terms`: a bucket for each value of a field.
 
 use std::cmp::Ordering;
+use std::collections::HashSet;
 
 use ruskdb_common::{Problem, Result};
 use tantivy::DocId;
@@ -9,13 +10,14 @@ use super::counter::Counter;
 use super::include::Filter;
 use super::tally::{Counted, Tally};
 use crate::aggs::answer::{Answer, Bucket, Finishing, object};
-use crate::aggs::block::{Block, Collector, NOWHERE, Subs, check_buckets_of};
+use crate::aggs::block::{Block, Collector, Lease, NOWHERE, Subs, check_buckets_of};
 use crate::aggs::options::{Options, refused};
 use crate::aggs::order::{self, Order, sort_by};
 use crate::aggs::partial::{Group, Keyed, Partial, UNKNOWN, join_keyed};
 use crate::aggs::source::{Accepts, Binding, Shape, Source, Values};
 use crate::aggs::tree::{Agg, Aggregation, Bound, Level, Segment};
-use crate::aggs::value::{Held, Key, Real};
+use crate::aggs::value::{Held, Key};
+use crate::aggs::zeros::{self, Told, Zeros};
 
 /// How many buckets, and which.
 #[derive(Debug, Clone, Copy)]
@@ -123,24 +125,31 @@ impl Terms {
     }
 }
 
-/// Whole numbers become fractions if some of the parts have those, so that
-/// equal ones meet.
-pub(crate) fn unify(parts: &mut [Partial]) {
-    let keys = |part: &Partial| match part {
-        Partial::Keyed(keyed) => keyed.buckets.first().map(|(key, _)| matches!(key, Key::Double(_))),
+/// Numbers become fractions if the parts have different kinds of them, so
+/// that equal ones meet.
+fn unify(parts: &mut [Partial]) {
+    bring_together(parts, |key| *key = key.as_fraction());
+}
+
+/// The same for whole numbers only, which stay exact.
+pub(crate) fn unify_whole(parts: &mut [Partial]) {
+    bring_together(parts, |key| *key = std::mem::replace(key, Key::Missing).same_in_all());
+}
+
+/// Changes the keys of all parts if not all have the same kind.
+fn bring_together(parts: &mut [Partial], change: impl Fn(&mut Key)) {
+    let first = |part: &Partial| match part {
+        Partial::Keyed(keyed) => keyed.buckets.first().map(|(key, _)| std::mem::discriminant(key)),
         _ => None,
     };
-    let kinds: Vec<bool> = parts.iter().filter_map(keys).collect();
-    if !kinds.contains(&true) || !kinds.contains(&false) {
+    let mut kinds = parts.iter().filter_map(first);
+    let one = kinds.next();
+    if kinds.all(|kind| Some(kind) == one) {
         return;
     }
     for part in parts {
         if let Partial::Keyed(keyed) = part {
-            for (key, _) in &mut keyed.buckets {
-                if let Some(number) = key.number() {
-                    *key = Key::Double(Real::new(number));
-                }
-            }
+            keyed.buckets.iter_mut().for_each(|(key, _)| change(key));
             keyed.buckets.sort_by(|a, b| a.0.cmp(&b.0));
         }
     }
@@ -174,10 +183,14 @@ pub(crate) fn pick(
         noted: usize,
     }
     let floor = sizes.floor();
+    let there = match keyed.zeros_of.is_empty() {
+        true => keyed.buckets.len(),
+        false => zeros::add(&mut keyed, &finishing.zeros, agg, sizes.size, order.is_backwards())?,
+    };
     // A part that was joined with nothing knows what it left out.
     let mut error = if keyed.errors.is_empty() { 0 } else { keyed.error };
     keyed.errors.resize(keyed.buckets.len(), 0);
-    let cut = keyed.error == UNKNOWN || keyed.buckets.len() >= sizes.shard_size;
+    let cut = keyed.error == UNKNOWN || there >= sizes.shard_size;
     if cut && !order.is_most_first() && !order.is_by_key() {
         // A shard would have left out some, and nobody knows of these.
         error = UNKNOWN;
@@ -265,7 +278,7 @@ impl Aggregation for Terms {
             order,
             sizes: self.sizes,
             filter: self.filter.clone(),
-            zeros: self.sizes.floor() == 0,
+            zeros: (self.sizes.floor() == 0).then_some(agg.number),
         }))
     }
 
@@ -295,8 +308,9 @@ struct BoundTerms {
     order: Order,
     sizes: Sizes,
     filter: Filter,
-    /// Whether values no document of the query has get a bucket as well.
-    zeros: bool,
+    /// The number of the aggregation, if values no document of the query has
+    /// get a bucket as well.
+    zeros: Option<usize>,
 }
 
 impl Bound for BoundTerms {
@@ -304,13 +318,18 @@ impl Bound for BoundTerms {
         self.values.shape()
     }
 
+    fn lists_zeros(&self) -> bool {
+        self.zeros.is_some()
+    }
+
     fn collector(&self, segment: &Segment<'_>, subs: Subs) -> Result<Box<dyn Collector>> {
         // A runtime field has values for all documents then.
-        let sight = (self.zeros && self.values.maker.is_some()).then(|| segment.sight.of_all());
+        let sight = (self.zeros.is_some() && self.values.maker.is_some()).then(|| segment.sight.of_all());
         let segment = &Segment { sight: sight.as_ref().unwrap_or(segment.sight), ..*segment };
         let column = self.values.open(segment)?;
         let allowed = self.filter.allowed(&column, &self.values.format, segment)?;
-        let zeros = self.zeros.then(|| segment.reader.max_doc());
+        let (docs, told) = (segment.reader.max_doc(), segment.told);
+        let zeros = self.zeros.map(|number| Listing { number, docs, told: told.clone() });
         TermsCollector::boxed(column.possible(), &self.order, &self.sizes, segment, subs, zeros, |subs| {
             Counter::new(column, allowed, subs, segment.budget)
         })
@@ -323,7 +342,16 @@ pub(crate) struct TermsCollector {
     order: Order,
     cut: usize,
     shard_size: usize,
-    zeros: Option<DocId>,
+    zeros: Option<Listing>,
+    lease: Lease,
+}
+
+/// For telling of values that no document of the query has.
+pub(crate) struct Listing {
+    number: usize,
+    /// How many documents there are.
+    docs: DocId,
+    told: Told,
 }
 
 /// Keeps the first `cut` buckets, and tells how many documents the others
@@ -474,23 +502,13 @@ impl Collector for TermsCollector {
             return self.parts(wanted, cuts);
         }
         let mut wanted = self.counter.tally.counted(owners);
-        if let Some(docs) = self.zeros {
-            let all = self.counter.everything(docs)?;
-            let backwards = matches!(self.order.0.first(), Some((order::By::Key, true)));
-            for buckets in &mut wanted {
-                buckets.sort_unstable_by_key(|bucket| bucket.code);
-                let has = |code: &u64| buckets.binary_search_by_key(code, |bucket| bucket.code).is_ok();
-                let none = |code: u64| Counted { code, number: NOWHERE, count: 0 };
-                // No more than could be kept.
-                let more: Vec<Counted> = match backwards {
-                    true => all.iter().rev().copied().filter(|r| !has(r)).take(self.cut).map(none).collect(),
-                    false => all.iter().copied().filter(|r| !has(r)).take(self.cut).map(none).collect(),
-                };
-                buckets.extend(more);
-            }
-        }
-        let mut cuts = Vec::with_capacity(owners.len());
+        let most = wanted.iter().map(Vec::len).max().unwrap_or(0);
+        let has_favourites = self.zeros.is_some() && self.order.favours_empty();
+        let mut gone = Vec::new();
+        let mut cuts = Vec::with_capacity(owners.len() + 1);
         for buckets in &mut wanted {
+            let before = (has_favourites && buckets.len() > self.cut)
+                .then(|| buckets.iter().map(|bucket| bucket.code).collect::<HashSet<u64>>());
             cuts.push(cut_down(
                 buckets,
                 self.cut,
@@ -498,22 +516,53 @@ impl Collector for TermsCollector {
                 &self.order,
                 &mut self.counter.tally.subs,
             )?);
+            // Nobody shall take these for values without documents.
+            let mut hashes = Vec::new();
+            if let Some(mut out) = before {
+                buckets.iter().for_each(|bucket| _ = out.remove(&bucket.code));
+                hashes = self.counter.hashes(out.into_iter().collect())?;
+                hashes.sort_unstable();
+            }
+            gone.push(hashes);
         }
-        self.parts(wanted, cuts)
+        let Some(Listing { number, docs, told }) = &self.zeros else { return self.parts(wanted, cuts) };
+        // As many as could be shown beside those with documents.
+        let mut all = self.counter.everything(*docs)?;
+        let kept = all.len().min(self.cut.saturating_add(most));
+        self.lease.hold(kept * size_of::<(Key, Group)>())?;
+        if self.order.is_backwards() {
+            all.drain(..all.len() - kept);
+        }
+        all.truncate(kept);
+        let (number, told) = (*number, told.clone());
+        wanted.push(all.into_iter().map(|code| Counted { code, number: NOWHERE, count: 0 }).collect());
+        cuts.push((0, 0));
+        let mut parts = self.parts(wanted, cuts)?;
+        if let Some(Partial::Keyed(list)) = parts.pop() {
+            told.borrow_mut().push(Zeros { number, index: 0, list });
+        }
+        for (part, gone) in parts.iter_mut().zip(gone) {
+            let mut keyed = match std::mem::replace(part, Partial::Nothing) {
+                Partial::Keyed(keyed) => keyed,
+                _ => Box::default(),
+            };
+            (keyed.gone, keyed.zeros_of) = (gone, vec![0]);
+            *part = Partial::Keyed(keyed);
+        }
+        Ok(parts)
     }
 }
 
 impl TermsCollector {
-    /// `possible` is how many different values there can be. `zeros` is how
-    /// many documents there are, if values that none of the query has are
-    /// wanted.
+    /// `possible` is how many different values there can be. `zeros` if
+    /// values that no document of the query has are wanted.
     pub fn boxed(
         possible: u64,
         order: &Order,
         sizes: &Sizes,
         segment: &Segment<'_>,
         mut subs: Subs,
-        zeros: Option<DocId>,
+        zeros: Option<Listing>,
         counter: impl FnOnce(Subs) -> Counter,
     ) -> Result<Box<dyn Collector>> {
         let cut = sizes.cut(order, segment.alone);
@@ -521,7 +570,7 @@ impl TermsCollector {
             subs.defer(segment.budget);
         }
         let (counter, order, shard_size) = (counter(subs), order.clone(), sizes.shard_size);
-        Ok(Box::new(Self { counter, order, cut, shard_size, zeros }))
+        Ok(Box::new(Self { counter, order, cut, shard_size, zeros, lease: Lease::new(segment.budget) }))
     }
 
     fn parts(&mut self, wanted: Vec<Vec<Counted>>, cuts: Vec<(u64, u64)>) -> Result<Vec<Partial>> {

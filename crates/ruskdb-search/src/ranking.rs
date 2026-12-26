@@ -19,7 +19,7 @@ use crate::nested::sort::Within;
 use crate::query::{Occasion, QueryBuilder, on_shard};
 use crate::request::{Missing, Mode, NestedSort, NumericType, ScriptKind, SortDistance, SortKey, SortScript};
 use crate::response::single;
-use crate::scripts::{Computed, Ready};
+use crate::scripts::{Computed, Numbered, Ready};
 use crate::software_version::SoftwareVersion;
 
 /// What a hit is ranked by, for one key. Numbers of documents without a
@@ -235,6 +235,8 @@ pub(crate) enum By {
     Computed(Computed, Held),
     /// How far away the points of a column are.
     Distance(Measure),
+    /// The versions or sequence numbers of documents.
+    Numbered(Numbered),
     /// A field this index does not have.
     Nothing,
 }
@@ -314,7 +316,8 @@ impl Key {
         let is_mapped =
             |builder: &QueryBuilder| constant.is_some() || builder.mapper().holder(&key.field).is_some();
         let Some(nested) = &key.nested else {
-            if holding.level() != builder.level() && is_mapped(holding) {
+            let is_known = is_mapped(holding) || holding.mapper().vector(&key.field).is_some();
+            if holding.level() != builder.level() && is_known {
                 return Err(query_shard(format!(
                     "it is mandatory to set the [nested] context on the nested sort field: [{}].",
                     key.field
@@ -397,8 +400,13 @@ impl Key {
             _ => {}
         }
         let constant = mapper.constant(&key.field);
-        let (by, native, kind) = match mapper.holder(&key.field) {
-            Some((mapped, column)) => {
+        let numbered = Numbered::of(&key.field, builder.fields(), occasion).map_err(on_shard)?;
+        if numbered.is_some() && builder.level().is_some() {
+            return Err(illegal(format!("sorting nested objects by [{field}] is not supported yet")));
+        }
+        let (by, native, kind) = match (numbered, mapper.holder(&key.field)) {
+            (Some(numbered), _) => (By::Numbered(numbered), Held::Long, Kind::Long),
+            (None, Some((mapped, column))) => {
                 if let Some(reason) = unsorted(mapped).filter(|_| mapped.fast) {
                     return Err(illegal(reason));
                 }
@@ -421,17 +429,16 @@ impl Key {
                 };
                 (by, held, mapped.kind)
             }
-            None if constant.is_some() => {
+            _ if constant.is_some() => {
                 let value = constant.and_then(ConstantField::value);
                 let by = value.map_or(By::Nothing, |value| By::Index(value.to_owned()));
                 (by, Held::Text, Kind::ConstantKeyword)
             }
-            None => match (key.field.as_str(), mapper.system_fields(), &key.unmapped_type) {
-                // Kept beside the splits, not in a column.
-                (name @ ("_seq_no" | "_version" | "_primary_term"), Some(_), _) => {
-                    return Err(illegal(format!("sorting by [{name}] is not supported yet")));
-                }
+            _ => match (key.field.as_str(), mapper.system_fields(), &key.unmapped_type) {
                 ("_ignored", Some(_), _) => (By::Column(Held::Text), Held::Text, Kind::Keyword),
+                ("_routing", Some(_), _) if mapper.routing().has_column() => {
+                    (By::Column(Held::Text), Held::Text, Kind::Keyword)
+                }
                 (name, _, _) if mapper.lookup(name).is_some() => {
                     return Err(illegal(crate::fetch::no_column(name, Kind::Lookup)));
                 }
@@ -751,7 +758,8 @@ impl Within {
             let Some(level) = inner.level() else { return Err(no_objects(&one.path)) };
             // What is in objects that do not count does not count.
             let outer = filter.take().map(|around| InsideQuery { around, from, level });
-            let own = one.filter.as_ref().map(|filter| inner.build_on(filter, occasion)).transpose()?;
+            let own = one.filter.as_ref().map(|filter| builder.build_among(Some(level), filter, occasion));
+            let own = own.transpose()?;
             filter = match (outer, own.map(|own| own.query)) {
                 (None, own) => own.map(Arc::from),
                 (Some(outer), None) => Some(Arc::new(outer)),
@@ -861,7 +869,7 @@ pub(crate) fn is_fraction(kind: Kind) -> Option<bool> {
 /// Why ids cannot be read document by document.
 pub(crate) fn no_id_column(mapper: &DocMapper) -> &'static str {
     match mapper.mode() {
-        IndexMode::Standard | IndexMode::LogsDb => {
+        IndexMode::Standard | IndexMode::LogsDb | IndexMode::VectorDb | IndexMode::Lookup => {
             "Fielddata access on the _id field is disallowed: it has no column"
         }
         IndexMode::TimeSeries => "Fielddata is not supported on [_id] field in [time_series] indices",

@@ -23,7 +23,7 @@ pub(crate) fn not_yet(what: impl std::fmt::Display) -> Error {
 }
 
 /// Whether an error is one of those.
-pub(super) fn is_not_yet(problem: &Problem) -> bool {
+pub(crate) fn is_not_yet(problem: &Problem) -> bool {
     problem.reason.ends_with("is not supported yet")
 }
 
@@ -42,15 +42,36 @@ pub(crate) fn failed_to_create(why: impl std::fmt::Display) -> Error {
     uncreated(Problem::bad("illegal_argument_exception", why.to_string()))
 }
 
+/// What is said of a query within an aggregation or for highlighting that
+/// cannot be made: only why.
+pub(crate) fn only_why(error: Error) -> Error {
+    match error {
+        Error::Problem(shards) if shards.kind == ON_SHARDS => {
+            let is_wrapped = |problem: &Problem| {
+                problem.kind == "query_shard_exception" && problem.reason.starts_with(NOT_CREATED)
+            };
+            match shards.cause {
+                Some(problem) if is_wrapped(&problem) && problem.cause.is_some() => {
+                    on_shard(*problem.cause.expect("just checked"))
+                }
+                cause => Problem { cause, ..*shards }.into(),
+            }
+        }
+        other => other,
+    }
+}
+
+const NOT_CREATED: &str = "failed to create query: ";
+
 /// The same because of an error that has a kind of its own.
 pub(crate) fn uncreated(why: Problem) -> Error {
-    let reason = format!("failed to create query: {}", why.reason);
+    let reason = format!("{NOT_CREATED}{}", why.reason);
     on_shard(Problem::bad("query_shard_exception", reason).because(why))
 }
 
 /// The same with what is wrong as the cause.
 pub(crate) fn not_created(cause: Problem) -> Error {
-    let reason = format!("failed to create query: {}", cause.reason);
+    let reason = format!("{NOT_CREATED}{}", cause.reason);
     on_shard(Problem::bad("query_shard_exception", reason).because(cause))
 }
 

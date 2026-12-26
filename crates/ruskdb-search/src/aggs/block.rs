@@ -203,6 +203,8 @@ impl Drop for Lease {
 pub(crate) struct Subs {
     list: Vec<Box<dyn Collector>>,
     heavy: bool,
+    /// Whether any here, or inside of them, tells of terms without documents.
+    pub lists_zeros: bool,
     docs: Vec<DocId>,
     owners: Vec<u32>,
     scores: Vec<f32>,
@@ -225,6 +227,7 @@ impl Subs {
         Self {
             list,
             heavy,
+            lists_zeros: false,
             docs: Vec::new(),
             owners: Vec::new(),
             scores: Vec::new(),
@@ -324,6 +327,12 @@ impl Subs {
 
     /// What was gathered for each of these buckets, by collector.
     pub fn finish(&mut self, buckets: &[u32]) -> Result<Vec<Vec<Partial>>> {
+        if std::mem::take(&mut self.lists_zeros) {
+            // Has them tell even if there is no bucket.
+            let mut parts = self.finish(&[buckets, &[NOWHERE]].concat())?;
+            parts.pop();
+            return Ok(parts);
+        }
         let mut out: Vec<Vec<Partial>> =
             buckets.iter().map(|_| Vec::with_capacity(self.list.len())).collect();
         if self.list.is_empty() || buckets.is_empty() {

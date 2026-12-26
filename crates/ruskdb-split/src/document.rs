@@ -206,6 +206,7 @@ pub(crate) struct Frame<'a> {
     values: BTreeMap<usize, Vec<u64>>,
     /// By the number of the field.
     features: Vec<(usize, features::Found)>,
+    vectors: Vec<DocVector>,
     /// Values to be held apart from the source, by field, and their bytes.
     pub(crate) apart: Map<String, Value>,
     pub(crate) apart_bytes: usize,
@@ -225,6 +226,7 @@ impl<'a> Frame<'a> {
             worded: HashSet::new(),
             values: BTreeMap::new(),
             features: Vec::new(),
+            vectors: Vec::new(),
             apart: Map::new(),
             apart_bytes: 0,
             shapes: Vec::new(),
@@ -357,6 +359,9 @@ impl<'a> Frame<'a> {
             for (number, _) in features.iter().filter(|(_, found)| found.is_there()) {
                 self.doc.add_text(system.field_names, &self.mapper.features[*number].name);
             }
+            for vector in &self.vectors {
+                self.doc.add_text(system.field_names, &vector.field);
+            }
         }
         for (number, found) in features {
             if let Some(text) = found.into_text() {
@@ -388,6 +393,7 @@ struct Draft<'a> {
     objects: Vec<Vec<(u32, TantivyDocument)>>,
     num_objects: u64,
     times: Option<(i64, i64)>,
+    /// Those of the nested objects that are done.
     vectors: Vec<DocVector>,
     /// What may still be spent on cutting shapes, and on looking for edges that
     /// cross each other.
@@ -530,12 +536,12 @@ impl Tree {
                     node.features.push(number);
                 }
             }
+            for (number, field) in mapper.vectors.iter().enumerate() {
+                root.at(&field.name).vector = Some(number);
+            }
         }
         for (number, field) in documents.constants.iter().enumerate() {
             root.at(&field.source).constants.push(number);
-        }
-        for (number, field) in documents.vectors.iter().enumerate() {
-            root.at(&field.name).vector = Some(number);
         }
         let exact = config.can_grow();
         let inference = exact.then(|| Inference::new(config)).transpose()?;
@@ -593,6 +599,9 @@ pub(crate) fn not_an_object(path: &str) -> Error {
     );
     Problem::bad("document_parsing_exception", reason).into()
 }
+
+/// Why a field takes no objects, if there is no more to say.
+pub(crate) const NO_OBJECT: &str = "Expected a value but found an object";
 
 /// Why there cannot be a value for a field.
 pub(crate) const NOT_GIVEN: &str = "Cannot index data directly into a field with a [script] parameter";
@@ -656,8 +665,9 @@ impl DocMapper {
         self.build_tracking(id, raw, value, &ChosenTemplates::new(), &mut Tally::default())
     }
 
-    /// Like [`build`](Self::build), and also records in the `tally` of a
-    /// batch the name of every field this document gives more than one value.
+    /// Like [`build`](Self::build), with the dynamic templates `chosen` for new
+    /// fields. Also records in the `tally` of a batch the name of every field
+    /// this document gives more than one value.
     /// A split that knows which fields are single-valued can count term
     /// matches from the term dictionary alone. New fields come from the
     /// dynamic templates that were `chosen` for them, if any were.
@@ -721,14 +731,13 @@ impl DocMapper {
             for name in &draft.ignored {
                 frame.doc.add_text(system.ignored, name.as_ref());
             }
-            for vector in &draft.vectors {
-                frame.doc.add_text(system.field_names, &vector.field);
-            }
         }
         let objects = self.levels.iter().zip(draft.objects).filter(|(_, docs)| !docs.is_empty());
         let objects = objects.map(|(level, docs)| Objects { path: level.path.clone(), docs }).collect();
         let (times, missing) = (draft.times, draft.missing);
-        Ok(Built { doc: frame.doc, vectors: draft.vectors, times, missing, objects, identity })
+        let mut vectors = frame.vectors;
+        vectors.append(&mut draft.vectors);
+        Ok(Built { doc: frame.doc, vectors, times, missing, objects, identity })
     }
 
     fn read<'a>(
@@ -938,6 +947,8 @@ impl DocMapper {
         object.finish(draft.id)?;
         // The one it is in comes after all that are done at its level.
         let parent = level.above.map_or(0, |above| draft.objects[above].len());
+        let own = draft.objects[number].len() as u32;
+        draft.vectors.extend(object.vectors.drain(..).map(|vector| DocVector { object: own, ..vector }));
         draft.objects[number].push((parent as u32, object.doc));
         Ok(())
     }
@@ -955,7 +966,7 @@ impl DocMapper {
             return Ok(());
         }
         for target in &node.copy_to {
-            if (node.point || node.shape) && !value.is_string() {
+            if value.is_object() || ((node.point || node.shape) && !value.is_string()) {
                 return Err(not_copied(path, &node.copy_to));
             }
             self.copy(target, value, draft)?;
@@ -1323,7 +1334,7 @@ impl DocMapper {
     ) -> Result<()> {
         self.add_vector(number, value, draft)?;
         if value.is_array() && !node.copy_to.is_empty() {
-            return Err(not_copied(&self.vectors[number].name, &node.copy_to));
+            return Err(not_copied(&draft.here.mapper.vectors[number].name, &node.copy_to));
         }
         match value {
             Value::Null => Ok(()),
@@ -1364,8 +1375,8 @@ impl DocMapper {
     }
 
     fn add_vector(&self, number: usize, value: &Value, draft: &mut Draft<'_>) -> Result<()> {
-        let field = &self.vectors[number];
-        if draft.vectors.iter().any(|vector| vector.field == field.name) {
+        let field = &draft.here.mapper.vectors[number];
+        if draft.here.vectors.iter().any(|vector| vector.field == field.name) {
             let why = format!(
                 "Field [{}] of type [dense_vector] doesn't support indexing multiple values for the same field in \
                  the same document",
@@ -1378,7 +1389,7 @@ impl DocMapper {
         }
         match vectors::take(field, draft.id, value)? {
             Taken::Vector(vector) => {
-                draft.vectors.push(vector);
+                draft.here.vectors.push(vector);
                 Ok(())
             }
             // The first vector there is says how long they are.
@@ -1523,7 +1534,7 @@ impl DocMapper {
         let scalar = match read {
             Ok(Some(scalar)) => scalar,
             Ok(None) => return Ok(()),
-            Err(_) if mapped.ignore_malformed => {
+            Err(_) if mapped.ignore_malformed && !(self.tree.exact && mapped.refuses(value)) => {
                 draft.ignored.insert(Cow::Borrowed(&mapped.name));
                 return Ok(());
             }

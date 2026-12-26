@@ -14,7 +14,7 @@ mod sieve;
 mod units;
 
 pub use area::{Area, Block, Lies};
-pub use distance::{EARTH_RADIUS, Origin, haversine, plane_distance};
+pub use distance::{EARTH_RADIUS, Origin, corner_area, haversine, plane_distance};
 pub use geohash::{geohash, geohash_corners, geohash_number, letters_for, name_of_geohash, point_of_geohash};
 pub use grid::{GridError, geohash_block, tile_block, tile_of, tiles_in};
 pub use point::{Point, wrapped};

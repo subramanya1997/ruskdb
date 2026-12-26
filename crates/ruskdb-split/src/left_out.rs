@@ -8,6 +8,9 @@
 //! the index as well, but by token and not by document: they are held apart
 //! from the source instead.
 //!
+//! Those of nested objects stay in the source, whatever the mapping says.
+//! Which object of a list lacks one could not be told from what is left.
+//!
 //! An index that is set up to return its source as it was written leaves out
 //! what it is told to, for good.
 
@@ -19,11 +22,11 @@ use ruskdb_common::{Error, IndexConfig, KeptSource, Kind, Result, SourceFilter};
 use ruskdb_vector::Numbers;
 use serde_json::value::RawValue;
 
-use crate::{DocMapper, FeatureField, VectorField};
+use crate::{DocMapper, FeatureField, Level, VectorField};
 
 /// Says whether what is returned as the source lacks vectors, unless they are
 /// asked for.
-const LEAVES_OUT: &str = "mapping.exclude_source_vectors";
+pub(crate) const LEAVES_OUT: &str = "mapping.exclude_source_vectors";
 
 /// Whether an index returns the source of its documents with all vectors in
 /// it, as it was written.
@@ -57,6 +60,15 @@ pub(crate) fn left_out(
     let sparse = sparse.map(|field| LeftOut { name: field.name.clone(), is_sparse: true });
     let dense = vectors.iter().map(|field| LeftOut { name: field.name.clone(), is_sparse: false });
     dense.chain(sparse).filter(|field| !filter.keeps_whole(&field.name)).collect()
+}
+
+/// The fields of vectors that nested objects have.
+pub(crate) fn vectors_in_objects(levels: &[Level]) -> impl Iterator<Item = String> {
+    levels.iter().flat_map(|level| {
+        let sparse = level.mapper.features.iter().filter(|field| field.options.kind == Kind::SparseVector);
+        let dense = level.mapper.vectors.iter().map(|field| &field.name);
+        dense.chain(sparse.map(|field| &field.name)).map(|name| name.to_string())
+    })
 }
 
 /// What is kept of a document with the `left_out` fields in it all the same.

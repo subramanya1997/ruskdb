@@ -1,14 +1,21 @@
 //! `nested`: clauses about each of the objects in a document.
 
-use ruskdb_common::{Problem, Result};
+use ruskdb_common::{Error, Problem, Result};
 use serde_json::Value;
 use tantivy::query::{EmptyQuery, Query};
 
 use super::Building;
 use super::options::{Options, illegal, unfit};
+use crate::knn::{Place, asks_nearest};
 use crate::nested::inner::Shown;
 use crate::nested::query::{Mode, NestedQuery};
 use crate::request::InnerHits;
+
+/// The error for two that want to show objects under the same name.
+pub(crate) fn shown_twice(name: &str) -> Error {
+    let why = format!("[inner_hits] already contains an entry for key [{name}]");
+    super::options::on_shard(Problem::bad("illegal_argument_exception", why))
+}
 
 impl Building<'_> {
     pub(super) fn nested(&self, body: &Value) -> Result<Box<dyn Query>> {
@@ -32,16 +39,26 @@ impl Building<'_> {
             return Err(unfit(format!("[nested] failed to find nested object under path [{path}]")));
         };
         self.spent.by_words.set(self.spent.by_words.get() || self.spent.is_to_mark);
-        let inside = Building::new(level, self.occasion, self.spent);
-        let together = inside.splits().clone();
-        let objects = inside.clause(clause)?;
-        let inside = inside.done(objects);
+        let mut scopes = self.place.scopes.clone();
+        scopes.extend(level.level());
+        let place = Place { level: level.level(), around: self.index.level(), scopes };
+        let within = self.at(level, place.clone());
+        let together = within.splits().clone();
+        let objects = within.clause(clause)?;
+        let mut inside = within.done(objects);
+        let objects = inside.query.box_clone();
+        if asked.is_some() && !self.is_exact && asks_nearest(clause) {
+            // All objects are shown that are near enough, and not only the
+            // nearest one of each hit.
+            let exact = Building { is_exact: true, ..self.at(level, place) };
+            let all = exact.clause(clause)?;
+            inside = exact.done(all);
+        }
         if let Some((name, mut request)) = asked {
             let name = name.unwrap_or(path);
             let mut shown = self.shown.borrow_mut();
             if shown.iter().any(|known| known.name == name) {
-                let why = format!("[inner_hits] already contains an entry for key [{name}]");
-                return Err(super::options::on_shard(Problem::bad("illegal_argument_exception", why)));
+                return Err(shown_twice(&name));
             }
             request.query = Some(clause.clone());
             let query = inside.query.box_clone();
@@ -50,7 +67,7 @@ impl Building<'_> {
             shown.push(Shown { name, around, level: level.clone(), query, request, named, within });
         }
         let query = NestedQuery {
-            objects: inside.query.into(),
+            objects: objects.into(),
             mode,
             around: self.index.level(),
             level: level.level().unwrap_or_default(),
