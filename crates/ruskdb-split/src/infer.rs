@@ -493,15 +493,16 @@ impl Inference {
         template.map(|template| Ok(template.field(place.path, place.name, "object")?.kind)).transpose()
     }
 
-    /// Whether a new list at a `place` is to have points. What else the
-    /// template says may not be for lists or objects, and is not asked here.
-    fn makes_points(&self, place: Place<'_>) -> bool {
+    /// Whether a new list at a `place` is to have points or shapes. What else
+    /// the template says may not be for lists or objects, and is not asked
+    /// here.
+    fn makes_places(&self, place: Place<'_>) -> bool {
         let Place { name, .. } = place;
         let template = self.template(place, "object").filter(|template| !template.is_runtime);
         let kind = template.and_then(|template| template.mapping.get("type"));
-        let points = [Kind::GeoPoint, Kind::Point].map(Kind::name);
+        let places = [Kind::GeoPoint, Kind::Point, Kind::GeoShape, Kind::Shape].map(Kind::name);
         kind.is_some_and(|kind| {
-            fill_in(kind, name, "object").as_str().is_some_and(|kind| points.contains(&kind))
+            fill_in(kind, name, "object").as_str().is_some_and(|kind| places.contains(&kind))
         })
     }
 
@@ -718,12 +719,13 @@ impl<'a> Finder<'a, '_> {
         if let Value::Array(items) = value {
             let as_runtime = dynamic == Dynamic::Runtime;
             vector = self.rules.vector(place, items, as_runtime).map_err(no_field)?;
-            // Otherwise only for points it matters what a list is as a whole.
-            let has_points = match fields.get(key) {
+            // Otherwise it only matters for points what a list is as a whole,
+            // and for the first shapes of a field, as objects bring them.
+            let is_whole = match fields.get(key) {
                 Some(known) => matches!(known.kind, Kind::GeoPoint | Kind::Point),
-                None => self.rules.makes_points(place),
+                None => self.rules.makes_places(place),
             };
-            if vector.is_none() && (!has_points || items.is_empty()) {
+            if vector.is_none() && !is_whole {
                 return items.iter().try_for_each(|item| match dotted {
                     true => self.add_dotted(fields, dynamic, parent, key, item),
                     false => self.add_named(fields, dynamic, parent, key, item, false),
@@ -853,6 +855,10 @@ impl<'a> Finder<'a, '_> {
                 Some(why) => Err(unreadable(path, field.kind, self.id, value, why)),
                 None => Ok(()),
             });
+        }
+        if let (Kind::GeoShape | Kind::Shape, Value::Array(items)) = (field.kind, value) {
+            let mut shapes = items.iter().filter(|item| !item.is_null());
+            return shapes.try_for_each(|item| self.check(field, path, item));
         }
         match reading(&self.rules.index, path, field)?.read(value) {
             Ok(_) => Ok(()),
@@ -1062,5 +1068,28 @@ mod tests {
             "far": { "properties": { "lat": { "type": "long" } } },
         });
         assert_eq!(inferred(mapping, document), expected);
+    }
+
+    #[test]
+    fn templates_for_objects_take_lists_of_shapes() {
+        for kind in ["geo_shape", "shape", "geo_point", "point"] {
+            let mapping = json!({ "dynamic_templates": [
+                { "s": { "match_mapping_type": "object", "match": "at*", "mapping": { "type": kind } } },
+            ]});
+            let mut document = json!({
+                "at_texts": ["POINT (3 4)"], "at_both": ["POINT (3 4)", { "type": "Point", "coordinates": [1, 2] }],
+                "at_none": [], "at_null": [null], "in": { "at": [null, "POINT (3 4)"] }, "at_text": "a",
+            });
+            if kind.ends_with("shape") {
+                document["at_lists"] = json!([["POINT (3 4)"], [], "POINT (5 6)"]);
+            }
+            let mut found = inferred(mapping, document.clone());
+            assert_eq!(found["at_text"].take()["type"], "text");
+            assert_eq!(found["in"].take(), json!({ "properties": { "at": { "type": kind } } }));
+            let lists = document.as_object().unwrap().iter().filter(|(_, value)| value.is_array());
+            for (name, _) in lists {
+                assert_eq!(found[name], json!({ "type": kind }), "{name}");
+            }
+        }
     }
 }

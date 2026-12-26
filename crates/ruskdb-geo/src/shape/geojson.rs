@@ -83,7 +83,11 @@ impl Reading {
         };
         if *kind == Kind::Collection {
             let Some(shapes) = given.get("geometries") else { return Err("geometries not included".into()) };
-            let shapes = shapes.as_array().ok_or("[geometries] must be a list of shapes")?;
+            // A shape on its own is as good as a list of one.
+            let shapes = match shapes {
+                Value::Array(shapes) => shapes.as_slice(),
+                one => std::slice::from_ref(one),
+            };
             if depth == 0 {
                 return Err("shapes are too deep in each other".into());
             }
@@ -211,6 +215,11 @@ mod tests {
         ] {
             assert_eq!(read(value.clone()).unwrap().to_json(), value);
         }
+        let alone = json!({ "type": "GeometryCollection", "geometries": {
+            "type": "GeometryCollection", "geometries": { "type": "Point", "coordinates": [1, 2] }
+        } });
+        let one = "GEOMETRYCOLLECTION (GEOMETRYCOLLECTION (POINT (1.0 2.0)))";
+        assert_eq!(read(alone).unwrap().to_text(), one);
         let circle = json!({ "type": "circle", "coordinates": [1, 2], "radius": "2km" });
         assert_eq!(read(circle).unwrap().to_text(), "CIRCLE (1.0 2.0 2000.0)");
         // Rings that are said to go the other way are turned.
@@ -237,6 +246,14 @@ mod tests {
             (json!({ "type": "Polygon", "coordinates": [] }), "at least 4 polygon points required"),
             (json!({ "type": "Circle", "coordinates": [1, 2] }), "radius is not specified"),
             (json!({ "type": "GeometryCollection" }), "geometries not included"),
+            (
+                json!({ "type": "GeometryCollection", "geometries": "POINT (1 2)" }),
+                "[geometries] must be a list of shapes",
+            ),
+            (
+                json!({ "type": "GeometryCollection", "geometries": null }),
+                "[geometries] must be a list of shapes",
+            ),
             (
                 json!({ "type": "Polygon", "orientation": "up", "coordinates": [] }),
                 "Unknown orientation [up]",

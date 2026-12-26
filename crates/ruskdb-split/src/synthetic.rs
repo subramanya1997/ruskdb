@@ -314,7 +314,7 @@ impl<'v> Source<'v> {
             _ if node.point && !node.disabled => out.give_points(node, name, value, kept),
             _ if node.disabled || kept => out.give(name, value),
             _ if node.leaf && node.form == Form::Given => {
-                if !value.is_null() {
+                if !value.is_null() || self.reads_nulls(node) {
                     out.give(name, value);
                 }
             }
@@ -417,12 +417,18 @@ impl<'v> Source<'v> {
         (!out.is_empty()).then_some(Value::Object(out))
     }
 
+    /// Whether nulls have a value there. It would be gone if such a document
+    /// was written once more without them.
+    fn reads_nulls(&self, node: &Node) -> bool {
+        node.fields().any(|number| self.fields(node)[number].null_value.is_some())
+    }
+
     /// What was given for points, so that it is read as the same points again,
     /// and as nothing where it was none.
     fn points(&self, node: &Node, given: &[&Value], kept: bool) -> Option<Value> {
         let is_given = kept || node.form == Form::Given;
         if let (true, [value]) = (is_given, given) {
-            return (kept || !value.is_null()).then(|| (*value).clone());
+            return (kept || !value.is_null() || self.reads_nulls(node)).then(|| (*value).clone());
         }
         let mut fields = node.fields().map(|number| &self.fields(node)[number]);
         let field = fields.find(|field| !field.sub_field)?;
@@ -787,6 +793,35 @@ mod tests {
                 let document = json!({ "o": { "g": given } });
                 assert_eq!(rewrite(&mapping, None, &document.to_string()), document, "{mapping}");
             }
+        }
+    }
+
+    #[test]
+    fn nulls_stay_where_they_have_a_value() {
+        let point = "POINT (7 8)";
+        for field in [
+            json!({ "type": "point", "null_value": point }),
+            json!({ "type": "geo_point", "null_value": point, "doc_values": false }),
+            json!({ "type": "integer", "null_value": 7, "doc_values": false }),
+            json!({ "type": "keyword", "null_value": "N", "copy_to": "all" }),
+        ] {
+            let inner = json!({ "f": field });
+            let mapping = json!({ "properties": {
+                "f": field, "all": { "type": "keyword" }, "o": { "properties": inner },
+                "n": { "type": "nested", "properties": inner }
+            } });
+            for given in [
+                json!({ "f": null }),
+                json!({ "o": { "f": null } }),
+                json!({ "n": [{ "f": null }, {}] }),
+                json!({ "f": [null, null] }),
+            ] {
+                assert_eq!(rewrite(&mapping, None, &given.to_string()), given, "{field}");
+            }
+        }
+        for field in [json!({ "type": "point" }), json!({ "type": "integer", "doc_values": false })] {
+            let mapping = json!({ "properties": { "f": field } });
+            assert_eq!(rewrite(&mapping, None, r#"{"f":null}"#), json!({}));
         }
     }
 
