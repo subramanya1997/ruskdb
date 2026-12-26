@@ -653,6 +653,15 @@ impl QueryBuilder {
             "match_bool_prefix" | "rank_feature" | "sparse_vector" | "weighted_tokens" => {
                 CountPlan::Query { separate: Separate::Always }
             }
+            // The best are found by looking at few, unless a script makes the
+            // values.
+            "distance_feature" => {
+                let field = body.get("field").and_then(Value::as_str).and_then(|name| self.mapped(name));
+                match field.is_some_and(|field| field.runtime.is_none()) {
+                    true => CountPlan::Query { separate: Separate::Always },
+                    false => single_pass,
+                }
+            }
             "match_phrase" => {
                 let slop = field_and_body(body, "match_phrase", "query")
                     .ok()

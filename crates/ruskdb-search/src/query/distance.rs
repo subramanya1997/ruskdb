@@ -15,7 +15,9 @@ use ruskdb_geo::{Area, NOT_NUMBERS, Point, Toll, metres_of};
 use ruskdb_split::{MappedField, Scalar};
 use serde_json::Value;
 use tantivy::columnar::Column;
-use tantivy::query::{EmptyQuery, EmptyScorer, EnableScoring, Explanation, Query, Scorer, Weight};
+use tantivy::query::{
+    EmptyQuery, EmptyScorer, EnableScoring, ExistsQuery, Explanation, Query, Scorer, Weight,
+};
 use tantivy::schema::Field;
 use tantivy::{DateTime, DocId, DocSet, Score, SegmentReader, TERMINATED};
 
@@ -37,8 +39,8 @@ use crate::turn::Pace;
 pub(crate) trait Origin: Debug + Clone + Send + Sync + 'static {
     type Distances: Distances;
 
-    /// Whether a column has the values. Those of scripts are made one by one.
-    fn is_held(&self) -> bool;
+    /// The column that has the values. Those of scripts are made one by one.
+    fn column(&self) -> Option<&str>;
 
     /// `None` if no document of the segment has a value.
     fn distances(&self, segment: &SegmentReader) -> tantivy::Result<Option<Self::Distances>>;
@@ -110,7 +112,7 @@ impl<O: Origin> DistanceQuery<O> {
     /// too few documents for that to be of use, or it is not known.
     fn reached(&self, segment: &SegmentReader, k: usize) -> tantivy::Result<Option<Score>> {
         let sample = SAMPLE.max(4 * k);
-        if (segment.max_doc() as usize) < 8 * sample || !self.origin.is_held() {
+        if (segment.max_doc() as usize) < 8 * sample || self.origin.column().is_none() {
             return Ok(None);
         }
         let Some(mut distances) = self.origin.distances(segment)? else { return Ok(None) };
@@ -176,8 +178,14 @@ pub(crate) fn text(query: &dyn Query) -> Option<String> {
 }
 
 impl<O: Origin> Query for DistanceQuery<O> {
-    fn weight(&self, _: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
-        Ok(Box::new(self.clone()))
+    fn weight(&self, scoring: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
+        match self.origin.column() {
+            // Any distance will do.
+            Some(column) if !scoring.is_scoring_enabled() => {
+                ExistsQuery::new(column.to_owned(), false).weight(scoring)
+            }
+            _ => Ok(Box::new(self.clone())),
+        }
     }
 }
 
@@ -362,12 +370,12 @@ impl Origin for Moment {
         Ok(dates.map(|dates| Times { dates, at: self.at, unit: self.unit }))
     }
 
-    fn is_held(&self) -> bool {
-        self.computed.is_none()
+    fn column(&self) -> Option<&str> {
+        self.computed.is_none().then_some(&self.field)
     }
 
     fn near(&self, segment: &SegmentReader, most: f64) -> tantivy::Result<Option<Box<dyn DocSet>>> {
-        if !self.is_held() {
+        if self.column().is_none() {
             return Ok(None);
         }
         let Some(column) = segment.fast_fields().column_opt::<DateTime>(&self.field)? else {
@@ -480,8 +488,8 @@ impl Origin for Place {
         Ok(all.map(|all| Metres { all, nearest: Nearest::default() }))
     }
 
-    fn is_held(&self) -> bool {
-        self.at.computed.is_none()
+    fn column(&self) -> Option<&str> {
+        self.at.computed.is_none().then_some(&self.field)
     }
 
     fn nearby(&self, segment: &SegmentReader, metres: &Metres, k: usize) -> tantivy::Result<Option<f64>> {
@@ -491,7 +499,7 @@ impl Origin for Place {
 
     fn near(&self, segment: &SegmentReader, most: f64) -> tantivy::Result<Option<Box<dyn DocSet>>> {
         let [place] = self.at.distance.origins[..] else { return Ok(None) };
-        if !self.is_held() {
+        if self.column().is_none() {
             return Ok(None);
         }
         let area = Area::around(place, most);
@@ -646,7 +654,7 @@ impl Building<'_> {
 #[cfg(test)]
 mod tests {
     use tantivy::schema::{DateOptions, FAST, INDEXED, NumericOptions, Schema};
-    use tantivy::{Index, IndexWriter, TantivyDocument, Term};
+    use tantivy::{Index, IndexWriter, Searcher, TantivyDocument, Term};
 
     use super::*;
     use crate::best::best_of;
@@ -702,13 +710,16 @@ mod tests {
         writer.delete_term(Term::from_field_u64(gone, 1));
         writer.commit().unwrap();
         let searcher = index.reader().unwrap().searcher();
-        let [segment] = searcher.segment_readers() else { panic!("more than one segment") };
+        assert_eq!(searcher.segment_readers().len(), 1);
 
         /// Tells how often the index led to the nearest.
-        fn check<O: Origin>(query: &DistanceQuery<O>, segment: &SegmentReader) -> usize {
+        fn check<O: Origin>(query: &DistanceQuery<O>, searcher: &Searcher) -> usize {
+            let segment = searcher.segment_reader(0);
             let mut all = Vec::new();
             query.for_each(segment, &mut |doc, score| all.push((score, doc))).unwrap();
             all.retain(|(_, doc)| !segment.is_deleted(*doc));
+            let counting = query.weight(EnableScoring::disabled_from_searcher(searcher)).unwrap();
+            assert_eq!(counting.count(segment).unwrap() as usize, all.len());
             all.sort_by(|one, two| two.0.total_cmp(&one.0).then(one.1.cmp(&two.1)));
             let mut led = 0;
             for k in [1, 10, 700] {
@@ -733,14 +744,14 @@ mod tests {
                 let distance = Distance::from(Point::new(lat, lon));
                 let at = Measure { distance, computed: None, mishap: mishap.clone() };
                 let origin = Place { field: "p".into(), cells, at };
-                led += check(&DistanceQuery { origin, pivot, boost: 2.5, mishap: mishap.clone() }, segment);
+                led += check(&DistanceQuery { origin, pivot, boost: 2.5, mishap: mishap.clone() }, &searcher);
             }
         }
         for at in [0, 200, 398, 5000, -100_000] {
             for (pivot, unit) in [(1.0, DAY), (1e6, DAY / 1000)] {
                 let at = at * (DAY / unit);
                 let origin = Moment { field: "d".into(), computed: None, at, unit, mishap: mishap.clone() };
-                check(&DistanceQuery { origin, pivot, boost: 1.0, mishap: mishap.clone() }, segment);
+                check(&DistanceQuery { origin, pivot, boost: 1.0, mishap: mishap.clone() }, &searcher);
             }
         }
         assert!(led >= 12, "{led}");
