@@ -529,6 +529,35 @@ async fn shapes_are_shown_as_asked() {
     assert!(stored.starts_with("ARIAAAA"), "{answer}");
 }
 
+/// Large shapes are often left out of the source.
+#[tokio::test(flavor = "multi_thread")]
+async fn stored_shapes_are_shown_without_the_source() {
+    let api = Api::new();
+    let stored = json!({ "type": "geo_shape", "store": true });
+    let properties = json!({
+        "g": stored, "o": { "properties": { "g": stored } }, "from": { "type": "geo_shape", "copy_to": "g" },
+        "bare": { "type": "geo_shape" }, "p": { "type": "geo_point", "store": true }
+    });
+    let document = json!({
+        "g": ["LINESTRING (170 0, 190 10)", "POINT (1 2)"], "o": { "g": "BBOX (1, 2, 2, 1)" },
+        "from": "POINT (5 6)", "bare": "POINT (1 2)", "p": [1, 2]
+    });
+    for (index, source) in [("/less", json!({ "excludes": ["*"] })), ("/off", json!({ "enabled": false }))] {
+        let mappings = json!({ "_source": source, "properties": properties });
+        api.ok("PUT", index, json!({ "mappings": mappings })).await;
+        api.ok("PUT", &format!("{index}/_doc/1?refresh"), document.clone()).await;
+        let fields = json!([{ "field": "*g", "format": "wkt" }, "p", "bare", "from"]);
+        let answer = api.ok("POST", &format!("{index}/_search"), json!({ "fields": fields })).await;
+        let mut found = answer["hits"]["hits"][0]["fields"].clone();
+        found["g"].as_array_mut().unwrap().sort_by_key(Value::to_string);
+        let halves = "MULTILINESTRING ((170.0 0.0, 180.0 5.0),(-180.0 5.0, -170.0 10.0))";
+        let wanted = json!({
+            "g": [halves, "POINT (1.0 2.0)", "POINT (5.0 6.0)"], "o.g": ["BBOX (1.0, 2.0, 2.0, 1.0)"]
+        });
+        assert_eq!(found, wanted, "{index}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn costly_shapes_are_stopped() {
     let api = Api::new();
