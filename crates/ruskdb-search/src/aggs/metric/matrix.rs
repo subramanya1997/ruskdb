@@ -4,7 +4,6 @@ use ruskdb_common::{Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use super::or_null;
 use crate::aggs::answer::{Answer, Finishing, object};
 use crate::aggs::block::{Block, Collector, Lease, Subs};
 use crate::aggs::column::{Column, Fetched};
@@ -12,6 +11,7 @@ use crate::aggs::options::{Options, refused, token, unparsable};
 use crate::aggs::partial::{Partial, parts, scaled};
 use crate::aggs::source::{Accepts, Binding, Source, Values};
 use crate::aggs::tree::{Agg, Aggregation, Bound, Level, Numbers, Segment};
+use crate::aggs::value::number_json;
 
 /// What a document with several values in a field counts with.
 #[derive(Debug, Clone, Copy)]
@@ -180,7 +180,7 @@ impl Matrix {
         let field = |&i: &usize| {
             let [mean, m2, m3, m4] = self.fields[i];
             let with = |of: &dyn Fn(usize) -> f64| {
-                Value::Object((0..size).map(|j| (self.names[j].clone(), or_null(of(j)))).collect())
+                Value::Object((0..size).map(|j| (self.names[j].clone(), number_json(of(j)))).collect())
             };
             let correlation = |j: usize| match i == j {
                 true => 1.0,
@@ -189,10 +189,10 @@ impl Matrix {
             Value::Object(object([
                 ("name", self.names[i].clone().into()),
                 ("count", self.shown_count().into()),
-                ("mean", or_null(mean)),
-                ("variance", or_null(variance(i))),
-                ("skewness", or_null(n.sqrt() * m3 / m2.powf(1.5))),
-                ("kurtosis", or_null(n * m4 / (m2 * m2))),
+                ("mean", number_json(mean)),
+                ("variance", number_json(variance(i))),
+                ("skewness", number_json(n.sqrt() * m3 / m2.powf(1.5))),
+                ("kurtosis", number_json(n * m4 / (m2 * m2))),
                 ("covariance", with(&|j| covariance(i, j))),
                 ("correlation", with(&correlation)),
             ]))

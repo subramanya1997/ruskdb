@@ -1599,3 +1599,59 @@ async fn pages_go_on_where_no_point_is_in_bounds() {
         assert_eq!(seen, wanted, "{order} {missing}");
     }
 }
+
+/// Unsigned numbers have a format of their own, whatever is asked for. The
+/// answers are those of Elasticsearch 9.6.
+#[tokio::test(flavor = "multi_thread")]
+async fn unsigned_numbers_take_no_format() {
+    let cluster = TestCluster::new();
+    let fields = json!({ "u": { "type": "unsigned_long" }, "k": { "type": "keyword" } });
+    let config = json!({ "name": "u", "format": 3, "mapping": { "properties": fields } });
+    cluster.create_index(serde_json::from_value(config).unwrap()).await;
+    let docs = [json!({ "u": 5, "k": "a" }), json!({ "u": u64::MAX, "k": "b" })];
+    cluster.ingest_docs("u", &docs).await.unwrap();
+    let ask = async |options: Value| {
+        let given = |more: Value| {
+            let mut all = options.as_object().unwrap().clone();
+            all.extend(more.as_object().unwrap().clone());
+            Value::Object(all)
+        };
+        let aggs = json!({
+            "terms": { "terms": given(json!({})) },
+            "computed": { "terms": given(json!({ "script": "_value" })) },
+            "max": { "max": given(json!({})) },
+            "stats": { "stats": given(json!({})) },
+            "range": { "range": given(json!({ "ranges": [{ "to": 6 }] })) },
+            "steps": { "histogram": given(json!({ "interval": 1e19 })) },
+            "both": { "multi_terms": { "terms": [options, { "field": "k" }] } },
+        });
+        aggregate(&cluster, "u", json!({ "match_all": {} }), aggs).await
+    };
+    let plain = ask(json!({ "field": "u" })).await;
+    assert_eq!(plain, ask(json!({ "field": "u", "format": "0.0" })).await);
+    let most = 1.844_674_407_370_955_2e19;
+    let bucket = |of: &str, at: usize| plain[of]["buckets"][at].clone();
+    assert_eq!(bucket("terms", 1), json!({ "key": u64::MAX, "doc_count": 1 }));
+    let computed = json!({ "key": most, "key_as_string": "1.8446744073709552E19", "doc_count": 1 });
+    assert_eq!(bucket("computed", 1), computed);
+    assert_eq!(plain["max"], json!({ "value": most, "value_as_string": "1.8446744073709552E19" }));
+    assert_eq!(plain["stats"]["max_as_string"], json!(most));
+    assert_eq!(bucket("range", 0), json!({ "key": "*-6.0", "to": 6.0, "to_as_string": 6.0, "doc_count": 1 }));
+    assert_eq!(bucket("steps", 1)["key_as_string"], "1.0E19");
+    assert_eq!(bucket("both", 1)["key"], json!([u64::MAX.to_string(), "b"]));
+}
+
+/// What cannot be computed is said to be no number.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_document_varies_in_nothing() {
+    let cluster = TestCluster::new();
+    cluster.create_index(config("one")).await;
+    cluster.ingest_docs("one", &[json!({ "count": 3 })]).await.unwrap();
+    let aggs = json!({ "m": { "matrix_stats": { "fields": ["count"] } } });
+    let answer = aggregate(&cluster, "one", json!({ "match_all": {} }), aggs).await;
+    let wanted = json!({
+        "name": "count", "count": 1, "mean": 3.0, "variance": "NaN", "skewness": "NaN", "kurtosis": "NaN",
+        "covariance": { "count": "NaN" }, "correlation": { "count": 1.0 },
+    });
+    assert_eq!(answer["m"]["fields"][0], wanted);
+}

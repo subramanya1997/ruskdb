@@ -6,7 +6,7 @@ use std::sync::Arc;
 use base64::Engine;
 use base64::alphabet::STANDARD;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
-use ruskdb_common::{Kind, Result, java_text};
+use ruskdb_common::{Kind, Result};
 use serde_json::Value;
 use tantivy::columnar::{Cardinality, Column, MonotonicallyMappableToU64};
 use tantivy::postings::Postings;
@@ -42,20 +42,16 @@ impl Building<'_> {
     pub(super) fn bitmap_terms(&self, body: &Value) -> Result<Box<dyn Query>> {
         let options = Options::body("bitmap_terms", body)?;
         options.only(&["field", "value"])?;
-        let text = |key: &str| match options.get(key) {
-            None => Err(unreadable(format!("[bitmap_terms] requires a [{key}]"))),
-            Some(value @ (Value::Null | Value::Array(_) | Value::Object(_))) => {
-                let token = match value {
-                    Value::Null => "VALUE_NULL",
-                    Value::Array(_) => "START_ARRAY",
-                    _ => "START_OBJECT",
-                };
-                Err(unreadable(format!("[bitmap_terms] unknown token [{token}] after [{key}]")))
-            }
-            Some(value) => Ok(java_text(value)),
+        let text = |key: &str| match body.get(key) {
+            Some(nothing @ Value::Null) => Err(options.unknown_token(key, nothing)),
+            _ => options.text(key)?.ok_or_else(|| unreadable(format!("[bitmap_terms] requires a [{key}]"))),
         };
         let (name, value) = (text("field")?, text("value")?);
-        let field = self.index.mapper.mapped(&name).filter(|field| field.indexed && field.runtime.is_none());
+        // Fields of nested objects are known, but have nothing to find here.
+        let mapper = &self.index.mapper;
+        let inside = || mapper.level_around(&name)?.mapper.mapped(&name);
+        let field = mapper.mapped(&name).or_else(inside);
+        let field = field.filter(|field| field.indexed && field.runtime.is_none());
         let held = field.map(|field| (field.kind, field.fast));
         let Some((kind @ (Kind::Integer | Kind::Long), has_column)) = held else {
             return Err(failed_to_create(format!(

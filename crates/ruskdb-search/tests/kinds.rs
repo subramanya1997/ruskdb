@@ -684,8 +684,10 @@ async fn a_bitmap_has_to_fit_its_field() {
     let properties = json!({
         "i": { "type": "integer" }, "l": { "type": "long" }, "s": { "type": "short" },
         "bare": { "type": "integer", "index": false },
+        "n": { "type": "nested", "properties": { "i": { "type": "integer" }, "s": { "type": "short" } } },
     });
-    let cluster = index(properties, &[json!({ "i": 1, "l": 5, "s": 1, "bare": 1 })]).await;
+    let doc = json!({ "i": 1, "l": 5, "s": 1, "bare": 1, "n": { "i": 1, "s": 1 } });
+    let cluster = index(properties, &[doc]).await;
     // One and three, in the format of each width, and the empty ones.
     let (half, whole) = ("OjAAAAEAAAAAAAEAEAAAAAEAAwA=", "AQAAAAAAAAAAAAAAOjAAAAEAAAAAAAEAEAAAAAEAAwA=");
     let clause = |field: &str, value: Value| json!({ "bitmap_terms": { "field": field, "value": value } });
@@ -696,18 +698,24 @@ async fn a_bitmap_has_to_fit_its_field() {
     assert!(found(&cluster, clause("l", json!("AAAAAAAAAAA="))).await.is_empty());
     let boosted = json!({ "bitmap_terms": { "field": "i", "value": half, "boost": 2.5 } });
     assert_eq!(found(&cluster, boosted).await, [(0, 2.5)]);
+    // Objects are only looked into from within.
+    assert!(found(&cluster, clause("n.i", json!(half))).await.is_empty());
+    let within = json!({ "nested": { "path": "n", "query": clause("n.i", json!(half)) } });
+    assert_eq!(found(&cluster, within).await, [(0, 1.0)]);
     let unfit = "only supported on [integer] and [long] fields indexed";
     let negative = "OjAAAAEAAAD//wAAEAAAAP//";
     for (clause, why) in [
         (clause("s", json!(half)), unfit),
         (clause("bare", json!(half)), unfit),
         (clause("nowhere", json!(half)), unfit),
+        (clause("n.s", json!(half)), unfit),
         (clause("i", json!(whole)), "is not a valid serialized RoaringBitmap"),
         (clause("l", json!(half)), "64-bit RoaringBitmap in the portable format"),
         (clause("i", json!("")), "is not a valid serialized RoaringBitmap"),
         (clause("i", json!("no bitmap!")), "expects a base64-encoded"),
         (clause("i", json!(negative)), "only supports non-negative values (0 to 2147483647)"),
         (clause("i", json!([half])), "unknown token [START_ARRAY] after [value]"),
+        (clause("i", json!(null)), "unknown token [VALUE_NULL] after [value]"),
         (json!({ "bitmap_terms": { "field": "i" } }), "requires a [value]"),
         (json!({ "bitmap_terms": { "field": "i", "value": half, "x": 1 } }), "does not support [x]"),
     ] {
