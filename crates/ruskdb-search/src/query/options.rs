@@ -141,7 +141,7 @@ impl<'a> Options<'a> {
         self.get(key).is_some()
     }
 
-    fn unknown_token(&self, key: &str, value: &Value) -> Error {
+    pub fn unknown_token(&self, key: &str, value: &Value) -> Error {
         unreadable(format!("[{}] unknown token [{}] after [{key}]", self.clause, token(value)))
     }
 

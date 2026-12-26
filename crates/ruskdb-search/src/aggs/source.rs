@@ -337,9 +337,7 @@ impl Source {
             return refuse(asked_for);
         }
         let format = match &given.format {
-            // The results are no whole numbers any more.
             _ if held == Held::Word => Format::Plain,
-            Format::Unsigned => Format::Plain,
             format => format.clone(),
         };
         let (filler, read) = self.filler(held, &format)?;
@@ -498,8 +496,9 @@ impl Source {
             (Held::Boolean | Held::Word | Held::Address, Some(_)) => return Err(no_custom("formats")),
             (_, Some(_)) if field_type == FieldType::Point => return Err(no_custom("formats")),
             (Held::Boolean, None) => Format::Boolean,
-            (Held::Unsigned, None) => Format::Unsigned,
-            (Held::Long | Held::Unsigned | Held::Double, Some(pattern)) => decimal(pattern)?,
+            // They have one of their own, whatever is asked for.
+            (Held::Unsigned, _) => Format::Unsigned,
+            (Held::Long | Held::Double, Some(pattern)) => decimal(pattern)?,
             _ => Format::Plain,
         };
         let (filler, read) = match &self.missing {
