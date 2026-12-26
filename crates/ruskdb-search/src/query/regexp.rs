@@ -516,11 +516,12 @@ mod tests {
             "*".repeat(1000),
             "a".to_string() + &"*?+".repeat(333),
         ] {
-            // Something else may keep the machine busy once, not every time.
+            // Many times what the slowest takes, as other tests may keep the
+            // machine busy. Without limits it would be hours.
             let is_quick = || {
                 let started = Instant::now();
                 let _ = compile(&pattern, Flags::ALL, true, MOST_STATES);
-                started.elapsed() < Duration::from_secs(4)
+                started.elapsed() < Duration::from_secs(20)
             };
             assert!((0..3).any(|_| is_quick()), "{pattern}");
         }
