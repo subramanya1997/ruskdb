@@ -61,6 +61,9 @@ impl<'a, T: Toll> Cutter<'a, T> {
     }
 }
 
+/// Why a document cannot have a polygon or a box that is no more than a line.
+const NO_AREA: &str = "at least three non-collinear points required";
+
 fn too_much(_: Stopped) -> String {
     "a polygon has too many edges close to each other".into()
 }
@@ -207,6 +210,11 @@ impl Geometry {
                 regions.iter().try_for_each(|rings| check_region(rings, plane, budget))
             }
             Self::Collection(shapes) => shapes.iter().try_for_each(|shape| shape.check(plane, budget)),
+            Self::Box { west, east, north, south } if plane == Plane::Flat => {
+                let [low, high] =
+                    [(west, south), (east, north)].map(|(x, y)| plane.place(plane.held(*x, *y)));
+                if low.x == high.x || low.y == high.y { Err(NO_AREA.into()) } else { Ok(()) }
+            }
             _ => Ok(()),
         }
     }
@@ -240,7 +248,7 @@ fn check_region(rings: &Rings, plane: Plane, budget: &mut Budget) -> Result<(), 
         }
     }
     if is_flat(outer) {
-        return Err("at least three non-collinear points required".into());
+        return Err(NO_AREA.into());
     }
     let crossing = |one: &Path, other: &Path, budget: &mut Budget| {
         let mut edges = None;
@@ -769,6 +777,11 @@ mod tests {
             ),
             ("POLYGON ((0 16777216, 0 16777217, 1 16777217, 0 16777216))", true, false),
             ("POLYGON ((0 0, 1e-9 0, 1e-9 1e-9, 0 0))", true, true),
+            // On the earth boxes may be lines and places.
+            ("BBOX (5, 9, 5, 5)", true, false),
+            ("BBOX (16777216, 16777217, 9, 5)", true, false),
+            ("GEOMETRYCOLLECTION (POINT (1 1), BBOX (5, 5, 9, 5))", true, false),
+            ("BBOX (16777216, 16777219, 9, 5)", true, true),
         ] {
             let is_fine = |plane| read(text).check(plane, &mut Budget(1000)).is_ok();
             assert_eq!([Plane::Earth, Plane::Flat].map(is_fine), [on_earth, on_flat], "{text}");

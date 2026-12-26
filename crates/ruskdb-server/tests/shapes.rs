@@ -341,6 +341,7 @@ async fn polygons_on_a_flat_map_are_judged_as_they_are_held() {
     for (document, reason) in [
         (json!({ "g": small }), "Polygon self-intersection"),
         (json!({ "s": flat }), "at least three non-collinear points required"),
+        (json!({ "s": "BBOX (5, 9, 5, 5)" }), "at least three non-collinear points required"),
     ] {
         let (status, answer) = api.call("PUT", "/s/_doc/b", document).await;
         assert!(status == 400 && answer.to_string().contains(reason), "{answer}");
