@@ -374,7 +374,8 @@ impl Fetcher {
             let values = opened.show(segment, column, doc, None)?;
             hit.fields.insert(column.name.clone(), values.into());
         }
-        self.vectors.read(split.searcher(), segment, doc, opened, &mut hit.fields)?;
+        let Hit { fields, ignored_values, .. } = &mut hit;
+        self.vectors.read(split.searcher(), segment, doc, opened, fields, ignored_values)?;
         if let Some(source) = hit.source.take() {
             hit.source = Some(self.vectors.spell_out(source)?);
         }
@@ -533,7 +534,8 @@ impl Fetcher {
         // only shown as the value of a field.
         hit.version = source.numbers.filter(|_| self.version).map(|numbers| numbers.version);
         self.show_computed(segment, doc, opened, hit)?;
-        self.vectors.read(split.searcher(), segment, doc, opened, &mut hit.fields)?;
+        let Hit { fields, ignored_values, .. } = &mut *hit;
+        self.vectors.read(split.searcher(), segment, doc, opened, fields, ignored_values)?;
         self.show_system(source.numbers, hit);
         let from_source: Vec<String> =
             hit.fields.keys().filter(|name| !self.only_stored(name)).cloned().collect();

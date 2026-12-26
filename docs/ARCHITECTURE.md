@@ -1372,6 +1372,10 @@ An index without vectors has no such file, and nothing looks for one.
   by document, so that one is held apart from the source, with the weights as
   the index has them. With `exclude_source_vectors: false` a mapping means
   what it says, and what it leaves out is gone with the next update.
+- **`index.mode: vectordb_document`** is an ordinary index with other
+  defaults: vectors are `bfloat16` where a mapping does not name an
+  `element_type`, which takes half the room, and it does not return them
+  unasked, whatever the settings say.
 - **Nested objects** with vectors have a file of their own at each level. A
   `knn` section finds each document once, by its nearest object, so `k` counts
   documents; the same goes for a clause in `nested`, for whatever that turns
