@@ -291,6 +291,42 @@ async fn polygons_reach_the_poles() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_first_shapes_of_a_field_may_be_a_list() {
+    let api = Api::new();
+    let point = json!({ "type": "Point", "coordinates": [1, 2] });
+    for kind in ["geo_shape", "shape"] {
+        let index = format!("/{kind}");
+        let template = json!({
+            "match_mapping_type": "object", "match": "at*", "mapping": { "type": kind }
+        });
+        api.ok("PUT", &index, json!({ "mappings": { "dynamic_templates": [{ "s": template }] } })).await;
+        for (list, reason) in [
+            (json!([1, 2]), "shape must be an object consisting of type and coordinates"),
+            (json!(["nonsense"]), "Unknown geometry type: nonsense"),
+            (json!([{}]), "Required [type]"),
+        ] {
+            let (status, answer) = api.call("PUT", &format!("{index}/_doc/0"), json!({ "at": list })).await;
+            assert!(status == 400 && answer.to_string().contains(reason), "{answer}");
+        }
+        let mapping = api.ok("GET", &format!("{index}/_mapping"), json!(null)).await;
+        assert_eq!(mapping[kind]["mappings"]["properties"], Value::Null);
+        // One shape may stand for a list of them.
+        let alone = json!({ "type": "GeometryCollection", "geometries": point });
+        for (id, document) in [
+            ("a", json!({ "at": ["POINT (3 4)", point] })),
+            ("b", json!({ "at": point })),
+            ("c", json!({ "at": alone })),
+        ] {
+            api.ok("PUT", &format!("{index}/_doc/{id}?refresh"), document).await;
+        }
+        for (shape, found) in [(json!("POINT (3 4)"), "a"), (point.clone(), "a b c"), (alone, "a b c")] {
+            let query = json!({ "query": { kind: { "at": { "shape": shape } } } });
+            assert_eq!(ids(&api.ok("POST", &format!("{index}/_search"), query).await), found, "{shape}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn other_clauses_find_shapes_on_the_earth() {
     let api = shapes().await;
     let distance =
