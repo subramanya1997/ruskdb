@@ -2,7 +2,9 @@
 
 use ruskdb_common::{Error, FailedShard, Problem, Result};
 
+use super::SearchService;
 use crate::query::ON_SHARDS;
+use crate::request::SearchRequest;
 
 /// Why the search of an index ended early.
 pub(super) enum Stop {
@@ -46,15 +48,27 @@ impl Stop {
     }
 }
 
-/// The error of a search that failed in `failures`, out of so many indexes,
-/// if it is one: unless `all_or_nothing`, some may fail.
-pub(super) fn check(failures: &[FailedShard], indexes: usize, all_or_nothing: bool) -> Result<()> {
-    let all = failures.len() == indexes;
-    if failures.is_empty() || (!all && !all_or_nothing) {
-        return Ok(());
+impl SearchService {
+    /// Refuses a search that failed in `failures`, out of so many indexes:
+    /// in all of them, or in some if nothing may be missing.
+    pub(super) async fn check_failures(
+        &self,
+        failures: &[FailedShard],
+        indexes: usize,
+        request: &SearchRequest,
+    ) -> Result<()> {
+        let all = failures.len() == indexes;
+        if failures.is_empty() || (!all && !self.wants_all(request).await?) {
+            return Ok(());
+        }
+        Err(failed(failures.to_vec(), all))
     }
+}
+
+/// The error of a search that failed in `all` indexes or only in some.
+pub(super) fn failed(failures: Vec<FailedShard>, all: bool) -> Error {
     let reason = if all { "all shards failed" } else { "Partial shards failure" };
-    Err(Problem::of_shards(failures.to_vec(), "query", reason).into())
+    Problem::of_shards(failures, "query", reason).into()
 }
 
 /// The way Elasticsearch puts it when results do not fit together.

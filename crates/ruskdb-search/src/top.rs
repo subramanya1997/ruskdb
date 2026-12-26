@@ -27,7 +27,7 @@ use crate::nested::sort::Counted;
 use crate::query::flat_score;
 use crate::ranking::{Absent, By, Held, Key, Ranking, SortValue};
 use crate::request::Mode;
-use crate::scripts::{Reader, Run};
+use crate::scripts::{OneOfThem, Reader, Run};
 use crate::software_version::SoftwareVersion;
 use crate::texts::Texts;
 use crate::turn;
@@ -557,6 +557,7 @@ enum Source {
     Script(Box<Mutex<Run>>),
     Computed(Box<Mutex<Reader>>),
     Distance(Distances),
+    Numbered(OneOfThem),
 }
 
 /// How far apart the ranks of two words of a segment that follow each other
@@ -583,6 +584,7 @@ impl Lane {
             By::Nothing => Source::Same(key.absent_value()),
             By::Script(script) => Source::Script(Box::new(Mutex::new(script.on(segment)))),
             By::Computed(field, _) => Source::Computed(Box::new(Mutex::new(field.on(segment)))),
+            By::Numbered(numbers) => Source::Numbered(numbers.on(segment)?),
             By::Distance(asked) => {
                 let mode = one_of(key.mode, key.descending);
                 match Distances::open(segment, name, asked, mode).map_err(err)? {
@@ -810,6 +812,7 @@ impl Lane {
                 self.chosen(values.iter().filter_map(|value| self.held_as(value)))
             }
             Source::Distance(distances) => distances.of(doc).map(|distance| f64_key(distance).into()),
+            Source::Numbered(numbers) => Some(self.whole(numbers.get(doc) as i64)),
         }
     }
 

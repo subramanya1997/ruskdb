@@ -37,7 +37,8 @@ pub struct Hit {
     pub ignored_values: Map<String, Value>,
     pub routing: Option<String>,
     pub version: Option<u64>,
-    pub seq_no: Option<u64>,
+    /// [`UNTOLD`] if the index does not say.
+    pub seq_no: Option<i64>,
     /// If the request asked for it.
     pub about: Option<About>,
     /// Names of the queries that matched, or their scores by name.
@@ -210,6 +211,9 @@ impl Serialize for Inner<'_> {
     }
 }
 
+/// The sequence number of a document whose index keeps it to itself.
+pub(crate) const UNTOLD: i64 = -2;
+
 impl Serialize for Hit {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut out = serializer.serialize_map(None)?;
@@ -229,13 +233,12 @@ impl Serialize for Hit {
             };
             out.serialize_entry("_nested", &self.nested.iter().rev().fold(Value::Null, nest))?;
         }
-        let primary_term = self.seq_no.map(|_| PRIMARY_TERM);
-        for (key, value) in
-            [("_version", self.version), ("_seq_no", self.seq_no), ("_primary_term", primary_term)]
-        {
-            if let Some(value) = value {
-                out.serialize_entry(key, &value)?;
-            }
+        if let Some(version) = self.version {
+            out.serialize_entry("_version", &version)?;
+        }
+        if let Some(seq_no) = self.seq_no {
+            out.serialize_entry("_seq_no", &seq_no)?;
+            out.serialize_entry("_primary_term", &if seq_no < 0 { 0 } else { PRIMARY_TERM })?;
         }
         out.serialize_entry("_score", &self.score)?;
         if let Some(routing) = &self.routing {

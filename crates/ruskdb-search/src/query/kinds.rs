@@ -23,8 +23,10 @@ use super::same_word::SameWordQuery;
 use super::shingles::{Made, ShingledQuery};
 use super::typed_shingles::{FILLER, Shingles, Start, starts};
 use super::with_shingles::WithShingles;
-use super::{Building, QueryBuilder};
+use super::{Building, QueryBuilder, SOURCE};
+use crate::fuzzy::Near;
 use crate::knn::refused;
+use crate::scripts::{SEQ_NO, VERSION};
 use crate::texts::accepts;
 
 /// Words that may stand where one was only begun, among others whose places
@@ -102,6 +104,9 @@ impl QueryBuilder {
     pub(super) fn kind_name(&self, name: &str) -> &'static str {
         if let Some(kind) = self.kind_of_constant(name) {
             return kind;
+        }
+        if let Some(own) = [SEQ_NO, VERSION, SOURCE].into_iter().find(|own| *own == name) {
+            return own;
         }
         let special = || self.mapper.special(name).map(Kind::name);
         let kind = self.mapped(name).map(|mapped| mapped.reading().kind.name());
@@ -447,21 +452,32 @@ impl Building<'_> {
             };
             return Ok(PatternQuery::boxed(field, matcher, rewrite, self.splits()));
         }
+        Ok(self.in_column(name, InColumn::Like(matcher.into())))
+    }
+
+    /// The same for a field that has a column only.
+    pub(super) fn in_column(&self, name: &str, sought: InColumn) -> Box<dyn Query> {
         // That of a key is in the column with all of them.
         let mapper = &self.index.mapper;
         let holder = mapper.keyed(name).map(|keyed| &keyed.field.stored_as);
         let holder = holder.or_else(|| Some(&mapper.mapped(name)?.name));
         let name = holder.map_or(name, String::as_str).to_owned();
-        Ok(ConstantQuery::boxed(Box::new(ColumnPattern { name, matcher: matcher.into() }), 1.0))
+        ConstantQuery::boxed(Box::new(ColumnPattern { name, sought }), 1.0)
     }
 }
 
-/// Documents with a value in a column of texts that `matcher` accepts.
-/// Every document is looked at.
+/// Documents with a value in a column of texts that is one of those looked
+/// for. Every document is looked at.
 #[derive(Debug, Clone)]
 pub(super) struct ColumnPattern {
     name: String,
-    pub matcher: Arc<Matcher>,
+    pub sought: InColumn,
+}
+
+#[derive(Debug, Clone)]
+pub(super) enum InColumn {
+    Like(Arc<Matcher>),
+    Near(Near),
 }
 
 impl Query for ColumnPattern {
@@ -476,9 +492,21 @@ impl Weight for ColumnPattern {
         if let Some(column) = segment.fast_fields().str(&self.name)? {
             let dictionary = column.dictionary();
             let mut accepted = BitSet::with_max_value(dictionary.num_terms() as u32);
-            let mut stream = dictionary.search(&*self.matcher).into_stream()?;
-            while stream.advance() {
-                accepted.insert(stream.term_ord() as u32);
+            match &self.sought {
+                InColumn::Like(matcher) => {
+                    let mut stream = dictionary.search(&**matcher).into_stream()?;
+                    while stream.advance() {
+                        accepted.insert(stream.term_ord() as u32);
+                    }
+                }
+                InColumn::Near(near) => {
+                    let mut stream = dictionary.stream()?;
+                    while stream.advance() {
+                        if std::str::from_utf8(stream.key()).is_ok_and(|word| near.takes(word)) {
+                            accepted.insert(stream.term_ord() as u32);
+                        }
+                    }
+                }
             }
             if accepted.len() > 0 {
                 for doc in 0..segment.max_doc() {

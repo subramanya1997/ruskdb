@@ -210,8 +210,17 @@ pub(super) fn check_point_in_time(
     index: Option<&str>,
     params: &Params,
 ) -> Result<()> {
+    invalid(&wrong_with_point_in_time(request, index, params))
+}
+
+/// The same as a list of what is wrong.
+pub(super) fn wrong_with_point_in_time(
+    request: &SearchRequest,
+    index: Option<&str>,
+    params: &Params,
+) -> Vec<&'static str> {
     if request.point_in_time.is_none() {
-        return Ok(());
+        return Vec::new();
     }
     let mut wrong = Vec::new();
     if index.is_some() {
@@ -228,5 +237,5 @@ pub(super) fn check_point_in_time(
     if params.get("preference").is_some() {
         wrong.push("[preference] cannot be used with point in time");
     }
-    invalid(&wrong)
+    wrong
 }

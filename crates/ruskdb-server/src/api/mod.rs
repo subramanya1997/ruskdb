@@ -5,6 +5,7 @@ mod aliases;
 mod allocation;
 mod analyze;
 mod asked;
+mod asked_of;
 mod bulk;
 mod by_query;
 mod cat;
@@ -180,6 +181,8 @@ pub fn router(node: Node) -> Router {
         .route("/{index}/_rollover", post(rollover::roll_over))
         .route("/{index}/_rollover/{target}", post(rollover::roll_over_to))
         .route("/_remote/info", get(resolve::remote_clusters))
+        .route("/_capabilities", get(asked_of::capabilities))
+        .route("/_features", get(asked_of::features))
         .route("/_resolve/cluster", get(resolve::no_cluster))
         .route("/_resolve/cluster/{name}", get(resolve::resolve_cluster))
         .route("/_resolve/index/{name}", get(resolve::resolve_index).post(resolve::resolve_index))

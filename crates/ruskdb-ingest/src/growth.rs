@@ -74,6 +74,10 @@ pub(crate) async fn grow(
                         added.push((number, fields));
                     }
                     Err(Error::Conflict(_)) => {}
+                    // Said of the index as it would be, not of the document.
+                    Err(why) if DocMapper::check_series(&with).is_err() => {
+                        refused.insert(*number, why);
+                    }
                     Err(why) => {
                         refused.insert(*number, not_added(why)?);
                     }

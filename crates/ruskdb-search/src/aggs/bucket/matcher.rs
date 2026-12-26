@@ -10,6 +10,7 @@ use super::single::empty_query;
 use crate::aggs::source::Binding;
 use crate::aggs::tree::Segment;
 use crate::leaf::SplitStats;
+use crate::query::only_why;
 
 /// A query as part of an aggregation.
 pub(crate) struct Matcher {
@@ -32,7 +33,8 @@ impl Matcher {
                 let query = binding
                     .root
                     .builder
-                    .build_among(binding.ctx.builder.level(), dsl, binding.occasion)?
+                    .build_among(binding.ctx.builder.level(), dsl, binding.occasion)
+                    .map_err(only_why)?
                     .query;
                 Ok(Self { query, may_choose: binding.occasion.together.is_needed() })
             }

@@ -337,7 +337,11 @@ impl Building<'_> {
                     self.whole_words(name, "fuzzy", &text)?;
                     let field = self.index.field(name)?.0;
                     let text = self.index.keyword(name, text);
-                    Ok(matching.near(Term::from_field_text(field, &text), edits, self.splits()))
+                    let term = Term::from_field_text(field, &text);
+                    if self.is_only_in_column(name)? {
+                        return Ok(self.near_in_column(name, term, reach));
+                    }
+                    Ok(matching.near(term, edits, self.splits()))
                 }
                 FieldType::Keyword => self.exact(name, value),
                 _ if matching.fuzziness != Fuzziness::Exact && !self.index.is_old() => {

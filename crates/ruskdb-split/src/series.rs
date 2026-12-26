@@ -112,7 +112,7 @@ impl Settings {
                     config.mode().name().to_uppercase()
                 )));
             }
-            return Ok(None);
+            return check_shards(config).map(|()| None);
         };
         let sorts = |name: &&String| name.starts_with("sort.") || *name == "routing_partition_size";
         if let Some(name) = config.settings.keys().find(sorts) {
@@ -130,6 +130,17 @@ impl Settings {
         }
         Ok(Some(settings))
     }
+}
+
+/// Refuses more than one shard for an index that others are joined with.
+pub fn check_shards(config: &IndexConfig) -> Result<()> {
+    let shards = config.number("number_of_shards").unwrap_or(1);
+    if config.mode() == IndexMode::Lookup && shards != 1 {
+        return Err(Error::invalid(format!(
+            "index with [lookup] mode must have [index.number_of_shards] set to 1 or unset; provided {shards}"
+        )));
+    }
+    Ok(())
 }
 
 /// Refuses to change until when the documents of an index may be to an earlier

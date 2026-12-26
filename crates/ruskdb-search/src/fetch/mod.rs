@@ -29,7 +29,7 @@ use crate::query::mishap::Mishap;
 use crate::query::sought::Holds;
 use crate::request::{SearchRequest, SourceFilter, StoredFields};
 use crate::rescore::{self, Scoring};
-use crate::response::{About, Hit, single};
+use crate::response::{About, Hit, UNTOLD, single};
 use crate::scripts::{Ready, only_about};
 use crate::service::QueryContext;
 use crate::top::Candidate;
@@ -278,7 +278,7 @@ impl Fetcher {
             || self.seq_no
             || self.about
             || self.columns.iter().any(ColumnAsked::is_number)
-            || self.fields.system.iter().any(|name| name == "_version")
+            || self.fields.system.iter().any(|(_, name)| name == "_version")
             || self.inner.iter().any(Section::needs_numbers)
             || self.lookups.as_ref().is_some_and(LookupPlan::needs_numbers)
     }
@@ -347,17 +347,18 @@ impl Fetcher {
         let numbers = numbers_of(split, numbers, address)?;
         if let Some(DocNumbers { version, seq_no }) = numbers {
             hit.version = self.version.then_some(version);
-            hit.seq_no = self.seq_no.then_some(seq_no);
+            let told = if mapper.hides_numbers() { UNTOLD } else { seq_no as i64 };
+            hit.seq_no = self.seq_no.then_some(told);
             if self.about {
                 let (routing, ignored) = (hit.routing.clone(), hit.ignored.clone());
                 hit.about = Some(About { version, seq_no, routing, ignored });
             }
         }
         self.show_system(numbers, &mut hit);
-        if self.fields.system.iter().any(|name| name == DOC_COUNT) {
+        for (called, _) in self.fields.system.iter().filter(|(_, name)| name == DOC_COUNT) {
             let column = segment.fast_fields().column_opt::<u64>(DOC_COUNT).map_err(read_error)?;
             if let Some(count) = column.and_then(|column| column.first(doc)) {
-                hit.fields.insert(DOC_COUNT.to_string(), vec![count].into());
+                hit.fields.insert(called.clone(), vec![count].into());
             }
         }
         for column in &self.fields.series {
@@ -411,7 +412,7 @@ impl Fetcher {
     /// Fills in what `fields` asks for that every document has.
     fn show_system(&self, numbers: Option<DocNumbers>, hit: &mut Hit) {
         hit.fields.extend(self.fields.constants());
-        for name in &self.fields.system {
+        for (called, name) in &self.fields.system {
             let values: Vec<Value> = match name.as_str() {
                 "_id" => vec![hit.id.clone().into()],
                 // Only documents may have one.
@@ -423,7 +424,7 @@ impl Fetcher {
                 _ => numbers.iter().map(|numbers| numbers.version.into()).collect(),
             };
             if !values.is_empty() {
-                hit.fields.insert(name.clone(), values.into());
+                hit.fields.insert(called.clone(), values.into());
             }
         }
     }

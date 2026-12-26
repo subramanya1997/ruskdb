@@ -190,8 +190,7 @@ impl Design {
             settings::apply(&mut self.config, settings)?;
         }
         if let Some(mappings) = &content.mappings {
-            let known = &mut self.config.mapping;
-            merge::overlay(known, Mapping::from_request_for(mappings, known)?)?;
+            merge::overlay(&mut self.config.mapping, mappings)?;
             about_source_mode(mappings);
         }
         if let Some(options) = &content.data_stream_options {

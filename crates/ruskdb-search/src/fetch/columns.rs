@@ -187,8 +187,14 @@ impl ColumnAsked {
             vec![Self { name, column, held, format: Format::Plain, computed: None, same: None }]
         };
         match (asked.name.as_str(), mapper.system_fields()) {
-            ("_seq_no" | "_version", Some(_)) => return Ok(system(Held::Long)),
+            (name @ ("_seq_no" | "_version"), Some(_)) => {
+                if name == "_seq_no" {
+                    mapper.check_seq_no()?;
+                }
+                return Ok(system(Held::Long));
+            }
             ("_ignored", Some(_)) => return Ok(system(Held::Text)),
+            ("_routing", Some(_)) if mapper.routing().has_column() => return Ok(system(Held::Text)),
             ("_id", _) => {
                 return Err(illegal(crate::ranking::no_id_column(mapper).into()).into());
             }

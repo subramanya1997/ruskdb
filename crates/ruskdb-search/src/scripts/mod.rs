@@ -27,7 +27,7 @@ pub(crate) use self::computed::{Computed, Reader};
 use self::host::Documents;
 pub(crate) use self::host::{Copies, Fields};
 pub(crate) use self::metric::MetricReady;
-pub(crate) use self::numbers::{SEQ_NO, VERSION};
+pub(crate) use self::numbers::{Numbered, OneOfThem, SEQ_NO, VERSION};
 use crate::nested::given::Given;
 use crate::nested::levels::{Levels, levels_of};
 use crate::query::Occasion;
