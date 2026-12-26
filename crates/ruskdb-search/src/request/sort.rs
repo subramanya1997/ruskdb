@@ -232,11 +232,6 @@ impl SortKey {
             let reason = format!("script sort of type [{kind}] doesn't support mode [{mode}]");
             return Err(failed("mode", Problem::bad("illegal_argument_exception", reason)));
         }
-        if key.nested.is_some() && kind != ScriptKind::Number {
-            return Err(Error::invalid(
-                "sorting by texts of nested objects from a script is not supported yet",
-            ));
-        }
         // There is one value, whichever is to count.
         if key.nested.is_none() {
             key.mode = None;

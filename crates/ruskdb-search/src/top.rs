@@ -746,17 +746,32 @@ impl Lane {
             objects.each(doc, |object| self.all(object, score, &mut values));
             return combined(mode, values, self.key.held);
         }
-        let greatest = matches!((self.key.mode, self.key.descending), (Some(Mode::Max), _) | (None, true));
+        self.one_of_objects(objects, doc, |object| self.own(object, score))
+    }
+
+    /// The greatest or the least that any of the objects has.
+    fn one_of_objects<T: Ord>(
+        &self,
+        objects: &Counted,
+        doc: DocId,
+        own: impl Fn(DocId) -> Option<T>,
+    ) -> Option<T> {
+        let greatest = self.wants_greatest();
         let mut best = None;
         objects.each(doc, |object| {
-            let Some(value) = self.own(object, score) else { return };
-            best = Some(match best {
+            let Some(value) = own(object) else { return };
+            best = Some(match best.take() {
                 Some(best) if greatest => value.max(best),
                 Some(best) => value.min(best),
                 None => value,
             });
         });
         best
+    }
+
+    /// Which of several values counts, if one does.
+    fn wants_greatest(&self) -> bool {
+        self.key.mode.map_or(self.key.descending, |mode| mode == Mode::Max)
     }
 
     /// Adds each value on its own.
@@ -795,10 +810,7 @@ impl Lane {
             Source::Text(texts) => self.pick(texts.ords(), doc, |ord| ORD_STEP * i128::from(ord)),
             Source::SomeText(texts) => {
                 let codes = texts.codes(doc).map(|code| ORD_STEP * i128::from(code));
-                match (self.key.mode, self.key.descending) {
-                    (Some(Mode::Max), _) | (None, true) => codes.max(),
-                    _ => codes.min(),
-                }
+                if self.wants_greatest() { codes.max() } else { codes.min() }
             }
             Source::Script(run) => {
                 let number = run.lock().on(doc, |env| {
@@ -816,29 +828,35 @@ impl Lane {
         }
     }
 
-    /// The word a script makes of a document.
+    /// The word a script makes of a document, or of the nested objects in it.
     fn word(&self, doc: DocId, score: f32) -> SortValue {
+        let word = match &self.objects {
+            None => self.own_word(doc, score),
+            Some(objects) => self.one_of_objects(objects, doc, |object| self.own_word(object, score)),
+        };
+        word.map_or_else(|| self.key.absent_value(), SortValue::from)
+    }
+
+    fn own_word(&self, doc: DocId, score: f32) -> Option<Word> {
         let run = match &self.source {
             Source::Script(run) => run,
             Source::Computed(reader) => {
-                let mut values = reader.lock().values(doc).unwrap_or_default().into_iter();
-                let is_last = self.key.mode.map_or(self.key.descending, |mode| mode == Mode::Max);
-                return match if is_last { values.next_back() } else { values.next() } {
-                    Some(Scalar::Text(text)) => SortValue::Text(text),
-                    _ => self.key.absent_value(),
+                let mut values = reader.lock().values(doc)?.into_iter();
+                return match if self.wants_greatest() { values.next_back() } else { values.next() } {
+                    Some(Scalar::Text(text)) => Some(Word::Text(text)),
+                    _ => None,
                 };
             }
-            _ => return SortValue::Missing,
+            _ => return None,
         };
         let word = run.lock().on(doc, |env| {
             env.set_score(score.into());
             env.run_text()
         });
-        match word.flatten() {
-            Some(text) if self.key.held == Held::Version => SortValue::Version(SoftwareVersion::new(text)),
-            Some(text) => SortValue::Text(text),
-            None => SortValue::Missing,
-        }
+        word.flatten().map(|text| match self.key.held {
+            Held::Version => Word::Version(SoftwareVersion::new(text)),
+            _ => Word::Text(text),
+        })
     }
 
     /// To be called by the thread that has read ranks, once it is done.
@@ -1057,6 +1075,15 @@ pub(crate) enum Word {
     Version(SoftwareVersion),
 }
 
+impl From<Word> for SortValue {
+    fn from(word: Word) -> Self {
+        match word {
+            Word::Text(text) => SortValue::Text(text),
+            Word::Version(version) => SortValue::Version(version),
+        }
+    }
+}
+
 impl AnyRank {
     fn of_word(lane: &Lane, value: SortValue) -> Self {
         let word = match value {
@@ -1093,10 +1120,7 @@ impl Rank for AnyRank {
             AnyRank::Up(Spot::With(word)) | AnyRank::Down(Spot::With(Reverse(word))) => word,
             _ => return Ok(SortValue::Missing),
         };
-        Ok(match word {
-            Word::Text(text) => SortValue::Text(text.clone()),
-            Word::Version(version) => SortValue::Version(version.clone()),
-        })
+        Ok(word.clone().into())
     }
 
     fn weight(&self) -> usize {

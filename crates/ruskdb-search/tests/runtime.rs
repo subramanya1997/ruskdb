@@ -197,6 +197,75 @@ async fn documents_are_sorted_by_runtime_fields() {
     assert_eq!(ids(&trips.search("trips", body).await.unwrap()), ["c"]);
 }
 
+/// Words that scripts make of nested objects, in the orders that Elasticsearch
+/// 9.6 gives.
+#[tokio::test(flavor = "multi_thread")]
+async fn documents_are_sorted_by_words_made_of_nested_objects() {
+    let cluster = TestCluster::new();
+    let mapping = json!({
+        "runtime": {
+            "n.r": { "type": "keyword", "script": "if (doc['n.k'].size() > 0) emit(doc['n.k'].value + '!')" },
+            "n.m.x": { "type": "keyword", "script": "if (doc['n.m.w'].size() > 0) emit(doc['n.m.w'].value + '?')" },
+        },
+        "properties": { "id": { "type": "keyword" }, "n": { "type": "nested", "properties": {
+            "k": { "type": "keyword" }, "v": { "type": "long" },
+            "m": { "type": "nested", "properties": { "w": { "type": "keyword" } } },
+        } } },
+    });
+    let config = json!({ "name": "nests", "format": 3, "mapping": mapping });
+    cluster.create_index(serde_json::from_value::<IndexConfig>(config).unwrap()).await;
+    let deep = json!([{ "k": "c", "v": 1, "m": [{ "w": "q" }, { "w": "b" }] }, { "k": "a", "v": 2 }]);
+    let documents = [
+        json!({ "_id": "1", "id": "1", "n": deep }),
+        json!({ "_id": "2", "id": "2", "n": [{ "k": "b", "v": 1, "m": [{ "w": "z" }] }] }),
+        json!({ "_id": "3", "id": "3" }),
+        json!({ "_id": "4", "id": "4", "n": [{ "v": 5 }, { "k": "d", "v": 3 }] }),
+        json!({ "_id": "5", "id": "5" }),
+        json!({ "_id": "6", "id": "6", "n": [{ "k": "e", "v": 7 }, { "k": "aa", "v": 0 }, { "k": "zz", "v": 9 }] }),
+    ];
+    cluster.ingest_docs("nests", &documents).await.unwrap();
+    let all = json!({ "path": "n" });
+    let small = json!({ "path": "n", "filter": { "range": { "n.v": { "lt": 3 } } } });
+    let made = |kind: &str, more: Value| {
+        let script = "doc['n.k'].size() > 0 ? doc['n.k'].value : '~'";
+        let mut sort = json!({ "type": kind, "script": script, "nested": all });
+        sort.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        json!({ "_script": sort })
+    };
+    for (sort, order, words) in [
+        (json!({ "n.r": { "nested": all } }), "162435", "a! aa! b! d! - -"),
+        (json!({ "n.r": { "order": "desc", "nested": all } }), "641235", "zz! d! c! b! - -"),
+        (json!({ "n.r": { "order": "desc", "mode": "min", "nested": all } }), "426135", "d! b! aa! a! - -"),
+        (json!({ "n.r": { "mode": "max", "nested": all } }), "214635", "b! c! d! zz! - -"),
+        (json!({ "n.r": { "order": "desc", "nested": small } }), "126345", "c! b! aa! - - -"),
+        (json!({ "n.r": { "nested": { "path": "n", "max_children": 1 } } }), "214635", "b! c! d! e! - -"),
+        (
+            json!({ "n.r": { "nested": { "path": "n", "filter": { "match_none": {} } } } }),
+            "123456",
+            "- - - - - -",
+        ),
+        (json!({ "n.r": { "missing": "_first", "nested": all } }), "351624", "- - a! aa! b! d!"),
+        (json!({ "n.r": { "missing": "bb", "nested": all } }), "162354", "a! aa! b! bb bb d!"),
+        (
+            json!({ "n.m.x": { "nested": { "path": "n", "nested": { "path": "n.m" } } } }),
+            "123456",
+            "b? z? - - - -",
+        ),
+        (made("string", json!({})), "162435", "a aa b d - -"),
+        (made("string", json!({ "mode": "max", "order": "desc" })), "461235", "~ zz c b - -"),
+        (made("version", json!({ "order": "desc" })), "461235", "~ zz c b - -"),
+    ] {
+        let found = cluster.search("nests", json!({ "sort": [sort, "id"] })).await;
+        let found = found.unwrap_or_else(|why| panic!("{sort}: {why}"));
+        let keys: Vec<&str> = found.hits.iter().map(|hit| hit.sort[0].as_str().unwrap_or("-")).collect();
+        assert_eq!((ids(&found).concat().as_str(), keys.join(" ").as_str()), (order, words), "{sort}");
+    }
+    // Going on after what was seen last.
+    let body =
+        json!({ "sort": [{ "n.r": { "nested": all } }, "id"], "search_after": ["aa!", "6"], "size": 2 });
+    assert_eq!(ids(&cluster.search("nests", body).await.unwrap()), ["2", "4"]);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn runtime_fields_are_shown() {
     let trips = trips().await;
