@@ -77,6 +77,29 @@ pub fn geohash_corners(text: &str) -> Result<(Point, Point), String> {
     Ok((corner(0), corner(1)))
 }
 
+/// The cells of the same size around one, up to eight. Around the earth they
+/// go on, but not beyond the poles.
+pub fn geohash_neighbours(text: &str) -> Result<Vec<String>, String> {
+    let [(lon, lon_bits), (lat, lat_bits)] = halves(text)?;
+    let name = |lon: u64, lat: u64| {
+        let mut left = (lon_bits, lat_bits);
+        let bits = (0..lon_bits + lat_bits).fold(0, |bits, at| {
+            // They take turns, and the longitude is first.
+            let (half, left) = if at % 2 == 0 { (lon, &mut left.0) } else { (lat, &mut left.1) };
+            *left -= 1;
+            bits << 1 | (half >> *left & 1)
+        });
+        name_of_geohash(bits, (lon_bits + lat_bits) as usize / 5)
+    };
+    let mut around = Vec::with_capacity(8);
+    for (north, east) in [(-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1)] {
+        let lat = lat.checked_add_signed(north).filter(|lat| lat >> lat_bits == 0);
+        let lon = lon.wrapping_add_signed(east) & ((1 << lon_bits) - 1);
+        around.extend(lat.map(|lat| name(lon, lat)));
+    }
+    Ok(around)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -101,6 +124,18 @@ mod tests {
             ("1", -90.0, -135.0),
         ] {
             assert_eq!(point_of_geohash(name), Ok(Point::new(lat, lon)), "{name}");
+        }
+        for (name, around) in [
+            ("u33d", "u333 u336 u337 u339 u33c u33e u33f u33g"),
+            ("s", "7 e g k m t u v"),
+            // Beyond the date line, and at a pole.
+            ("80", "2p 2r 81 82 83 rz xb xc"),
+            ("00", "01 02 03 pb pc"),
+            ("bpbpb", "bpbp8 bpbp9 bpbpc zzzzx zzzzz"),
+        ] {
+            let mut found = geohash_neighbours(name).unwrap();
+            found.sort();
+            assert_eq!(found, around.split(' ').collect::<Vec<_>>(), "{name}");
         }
         for name in ["", "a", "DRM3", "é", " "] {
             assert!(point_of_geohash(name).is_err(), "{name}");

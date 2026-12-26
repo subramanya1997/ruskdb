@@ -161,6 +161,8 @@ mod tests {
             first_seq_no: 3,
             versions: Some(VersionsMeta::Listed(versions)),
             vectors: Default::default(),
+            crc32: Some(5),
+            suggested_bytes: Default::default(),
         };
         let add = |manifest: &mut Manifest| {
             manifest.splits.push(split.clone());
@@ -184,6 +186,7 @@ mod tests {
         assert_eq!((a.uuid.len(), b.uuid.len()), (22, 22));
         metastore.delete_index("a").await.unwrap();
         let split = &b.splits[0];
+        assert_eq!(split.crc32, Some(5));
         assert_eq!(metastore.storage.get(&split_key("b", &split.id)).await.unwrap().unwrap(), "split");
         let DeletesMeta { id, .. } = split.deletes.clone().unwrap();
         assert_eq!(metastore.storage.get(&deletes_key("b", &id)).await.unwrap().unwrap(), "deletes");

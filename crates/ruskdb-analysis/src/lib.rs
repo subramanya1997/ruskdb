@@ -25,6 +25,7 @@ mod minhash;
 mod normalize;
 mod options;
 mod patterns;
+mod readings;
 mod registry;
 mod script;
 mod stem;
@@ -41,6 +42,7 @@ use ruskdb_common::{Error, Problem};
 
 pub use crate::analyze::{Analysis, Limits, Shown, Stage};
 use crate::filters::Filter;
+pub use crate::readings::Row;
 use crate::registry::Parts;
 pub use crate::registry::{Custom, GramLimits, Registry};
 pub use crate::synonyms::{

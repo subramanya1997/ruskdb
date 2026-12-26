@@ -1,6 +1,7 @@
 //! The `suggest` section of a search: words and phrases of an index that a
-//! text may have been meant as.
+//! text may have been meant as, and texts that begin like it.
 
+mod completion;
 mod dictionary;
 mod likeness;
 mod phrase;
@@ -12,14 +13,16 @@ use rayon::ThreadPool;
 use ruskdb_analysis::{Analyzer, Expansion};
 use ruskdb_common::{Error, FieldType, Problem, Result, java_text};
 use serde_json::{Map, Value, json};
-use tantivy::Searcher;
 use tantivy::schema::Field;
+use tantivy::{DocAddress, Searcher};
 
+use self::completion::{Completion, Text, Typed};
 use self::dictionary::Dictionary;
 use self::phrase::{Filter, Origin, Phrase, Source};
 use self::spelling::{Order, Similar, Spelling};
 use crate::query::{QueryBuilder, Span};
 use crate::request::parse::{int, parsing};
+use crate::response::Hit;
 
 /// Words that all texts of a request may have together. Each is looked up in
 /// every segment.
@@ -36,6 +39,8 @@ pub struct SuggestRequest {
 struct Section {
     name: String,
     text: Option<String>,
+    /// What is typed, for a [completion](Kind::Completion).
+    typed: Option<Typed>,
     kind: Kind,
 }
 
@@ -43,6 +48,7 @@ struct Section {
 enum Kind {
     Term { spelling: Spelling, analyzer: Option<String> },
     Phrase(Box<Phrase>),
+    Completion(Box<Completion>),
 }
 
 impl SuggestRequest {
@@ -60,6 +66,7 @@ impl SuggestRequest {
         }
         for section in &mut request.sections {
             section.text = section.text.take().or_else(|| shared.clone());
+            section.typed = section.typed.take().or_else(|| shared.clone().map(Typed::Text));
         }
         Ok(request)
     }
@@ -71,20 +78,23 @@ impl SuggestRequest {
 
 impl Section {
     fn parse(name: &str, options: &Map<String, Value>) -> Result<Self> {
-        let mut text = None;
         let mut kind = None;
+        let given = |option: &str| {
+            let value = options.get(option)?;
+            let is_text = !(value.is_object() || value.is_array() || value.is_null());
+            is_text.then(|| java_text(value))
+        };
+        let (text, prefix, regex) = (given("text"), given("prefix"), given("regex"));
         for (option, value) in options {
             match (option.as_str(), value) {
-                ("text" | "prefix" | "regex", value) if !value.is_object() && !value.is_array() => {
-                    text = Some(java_text(value));
-                }
+                ("text" | "prefix" | "regex", value) if !value.is_object() && !value.is_array() => {}
                 (_, Value::Object(_)) if kind.is_some() => {
                     return Err(parsing(format!("suggestion [{name}] is of more than one type")));
                 }
                 ("term", Value::Object(options)) => kind = Some(Kind::term(options)?),
                 ("phrase", Value::Object(options)) => kind = Some(Kind::phrase(options)?),
-                ("completion", Value::Object(_)) => {
-                    return Err(Error::invalid("[completion] suggestions are not supported yet"));
+                ("completion", Value::Object(options)) => {
+                    kind = Some(Kind::Completion(Box::new(Completion::parse(options)?)));
                 }
                 (_, Value::Object(_)) => {
                     let reason = format!("unknown field [{option}]");
@@ -93,8 +103,11 @@ impl Section {
                 _ => return Err(parsing(format!("suggestion does not support [{option}]"))),
             }
         }
+        let typed = prefix.clone().or(text.clone()).map(Typed::Text);
+        let typed = typed.or(regex.clone().map(Typed::Regex));
+        let text = text.or(prefix).or(regex);
         match kind {
-            Some(kind) => Ok(Self { name: name.to_string(), text, kind }),
+            Some(kind) => Ok(Self { name: name.to_string(), text, typed, kind }),
             None => Err(Problem::bad("parse_exception", "missing suggestion object").into()),
         }
     }
@@ -153,6 +166,7 @@ impl Kind {
         match self {
             Self::Term { .. } => "term",
             Self::Phrase(_) => "phrase",
+            Self::Completion(_) => "completion",
         }
     }
 }
@@ -179,11 +193,45 @@ struct Suggestion {
 
 /// What an index suggests for each section of a request.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct Suggested(Vec<Vec<Entry>>);
+pub(crate) struct Suggested(Vec<Answer>);
+
+#[derive(Debug, Clone)]
+enum Answer {
+    Words(Vec<Entry>),
+    Texts(Vec<Text>),
+}
+
+impl Suggested {
+    /// The splits with documents that are to be read for it, by number.
+    pub fn splits(&self) -> impl Iterator<Item = usize> {
+        let texts = self.0.iter().flat_map(|answer| match answer {
+            Answer::Texts(texts) => &texts[..],
+            Answer::Words(_) => &[],
+        });
+        texts.map(|text| text.split)
+    }
+}
 
 /// A request to be run on one index: its texts are taken apart, and it is
 /// clear that everything it names is there.
-pub(crate) struct Planned(Vec<Task>);
+pub(crate) struct Planned(Vec<Work>);
+
+enum Work {
+    Words(Box<Task>),
+    Texts(Box<completion::Planned>),
+}
+
+/// What all indexes suggest together. The documents that come with some of it
+/// are still to be read.
+pub(crate) struct Merged<'a> {
+    sections: Vec<(&'a Section, Entries)>,
+}
+
+enum Entries {
+    Words(Vec<Value>),
+    /// Each with the number of its index.
+    Texts(Vec<(usize, Text)>),
+}
 
 struct Task {
     kind: Kind,
@@ -220,7 +268,11 @@ impl SuggestRequest {
     pub(crate) fn plan(&self, builder: &QueryBuilder) -> Result<Planned> {
         let mut words = 0;
         let mut tasks = Vec::with_capacity(self.sections.len());
-        for Section { text, kind, .. } in &self.sections {
+        for Section { text, kind, typed, .. } in &self.sections {
+            if let (Kind::Completion(completion), Some(typed)) = (kind, typed) {
+                tasks.push(Work::Texts(Box::new(completion.plan(typed, builder)?)));
+                continue;
+            }
             let text = text.clone().ok_or_else(|| refused("The required text option is missing"))?;
             let mapper = builder.mapper();
             let place = |name: &str| {
@@ -232,6 +284,7 @@ impl SuggestRequest {
             let (name, analyzer) = match kind {
                 Kind::Term { spelling, analyzer } => (&spelling.field, analyzer),
                 Kind::Phrase(phrase) => (&phrase.field, &phrase.analyzer),
+                Kind::Completion(_) => continue,
             };
             let field = place(name).ok_or_else(|| {
                 refused(match mapper.level_around(mapper.own_name(name)) {
@@ -294,41 +347,73 @@ impl SuggestRequest {
             if words > MAX_WORDS {
                 return Err(refused(format!("[suggest] takes texts of at most {MAX_WORDS} words")));
             }
-            tasks.push(task);
+            tasks.push(Work::Words(Box::new(task)));
         }
         Ok(Planned(tasks))
     }
 
     /// Puts together what the indexes suggest.
-    pub(crate) fn finish(&self, found: Vec<Suggested>, typed: bool) -> Result<Value> {
-        let mut answer = Map::new();
+    pub(crate) fn merge(&self, found: Vec<Suggested>) -> Result<Merged<'_>> {
         let mut each: Vec<_> = found.into_iter().map(|Suggested(sections)| sections.into_iter()).collect();
-        for Section { name, kind, .. } in &self.sections {
-            let mut entries: Vec<Entry> = Vec::new();
-            for (at, found) in each.iter_mut().filter_map(Iterator::next).enumerate() {
-                match at {
-                    0 => entries = found,
-                    _ => join(&mut entries, found)?,
+        let mut sections = Vec::with_capacity(self.sections.len());
+        for section in &self.sections {
+            let (mut entries, mut texts) = (Vec::new(), Vec::new());
+            for (at, found) in each.iter_mut().map(Iterator::next).enumerate() {
+                match found {
+                    Some(Answer::Words(found)) if at == 0 => entries = found,
+                    Some(Answer::Words(found)) => join(&mut entries, found)?,
+                    Some(Answer::Texts(found)) => texts.extend(found.into_iter().map(|text| (at, text))),
+                    None => {}
                 }
             }
-            let size = match kind {
-                Kind::Term { spelling, .. } => spelling.size,
-                Kind::Phrase(phrase) => phrase.size,
+            let merged = match &section.kind {
+                Kind::Term { spelling, .. } => section.kind.words(entries, spelling.size),
+                Kind::Phrase(phrase) => section.kind.words(entries, phrase.size),
+                Kind::Completion(completion) => Entries::Texts(completion.best(texts)),
             };
-            let entries = entries.into_iter().map(|mut entry| {
-                entry.options.retain(|option| option.score > entry.least);
-                kind.rank(&mut entry.options);
-                entry.options.truncate(size);
-                let options: Vec<Value> = entry.options.iter().map(|option| kind.show(option)).collect();
-                json!({
-                    "text": entry.text, "offset": entry.offset, "length": entry.length, "options": options,
-                })
-            });
-            let name = if typed { format!("{}#{name}", kind.name()) } else { name.clone() };
-            answer.insert(name, entries.collect());
+            sections.push((section, merged));
+        }
+        Ok(Merged { sections })
+    }
+}
+
+impl Merged<'_> {
+    /// The documents that are to come with it: the index, the split and the
+    /// document in it, with its score.
+    pub fn documents(&self) -> impl Iterator<Item = (usize, usize, DocAddress, f32)> {
+        let texts = self.sections.iter().flat_map(|(_, entries)| match entries {
+            Entries::Texts(texts) => &texts[..],
+            Entries::Words(_) => &[],
+        });
+        texts.map(|(index, text)| (*index, text.split, text.doc, text.score))
+    }
+
+    /// The answer, with these documents.
+    pub fn show(self, hits: Vec<Hit>, typed: bool) -> Result<Value> {
+        let mut answer = Map::new();
+        let mut hits = hits.into_iter();
+        for (section, entries) in self.sections {
+            let entries = match entries {
+                Entries::Words(entries) => entries,
+                Entries::Texts(texts) => {
+                    let options =
+                        texts.into_iter().zip(hits.by_ref()).map(|((_, text), hit)| text.show(&hit));
+                    let options = options.collect::<Result<Vec<Value>>>()?;
+                    let text = section.text.as_deref().unwrap_or_default();
+                    vec![json!({ "text": text, "offset": 0, "length": units(text), "options": options })]
+                }
+            };
+            let (kind, name) = (section.kind.name(), &section.name);
+            let name = if typed { format!("{kind}#{name}") } else { name.clone() };
+            answer.insert(name, Value::Array(entries));
         }
         Ok(Value::Object(answer))
     }
+}
+
+/// How long a text is for others: in UTF-16 units.
+fn units(text: &str) -> usize {
+    text.chars().map(char::len_utf16).sum()
 }
 
 /// Adds what another index suggests for the same words. The more it is
@@ -362,10 +447,23 @@ fn join(entries: &mut [Entry], others: Vec<Entry>) -> Result<()> {
 }
 
 impl Kind {
+    fn words(&self, entries: Vec<Entry>, size: usize) -> Entries {
+        let show = |mut entry: Entry| {
+            entry.options.retain(|option| option.score > entry.least);
+            self.rank(&mut entry.options);
+            entry.options.truncate(size);
+            let options: Vec<Value> = entry.options.iter().map(|option| self.show(option)).collect();
+            json!({
+                "text": entry.text, "offset": entry.offset, "length": entry.length, "options": options,
+            })
+        };
+        Entries::Words(entries.into_iter().map(show).collect())
+    }
+
     fn rank(&self, options: &mut [Suggestion]) {
         let order = match self {
             Self::Term { spelling, .. } => spelling.order,
-            Self::Phrase(_) => Order::Score,
+            _ => Order::Score,
         };
         options.sort_by(|a, b| order.compare((a.score, a.doc_freq, &a.text), (b.score, b.doc_freq, &b.text)));
     }
@@ -414,7 +512,11 @@ impl Planned {
     /// Reads the splits of the index. Call from a blocking thread.
     pub(crate) fn run(&self, searchers: &[Searcher], pool: &ThreadPool) -> Result<Suggested> {
         let mut places: Vec<Place> = Vec::new();
-        for task in &self.0 {
+        let words = self.0.iter().filter_map(|work| match work {
+            Work::Words(task) => Some(task),
+            Work::Texts(_) => None,
+        });
+        for task in words {
             for place in task.field.into_iter().chain(task.sources.iter().map(|source| source.place)) {
                 if !places.contains(&place) {
                     places.push(place);
@@ -427,7 +529,11 @@ impl Planned {
             let at = places.iter().position(|known| *known == place);
             at.map(|at| &dictionaries[at])
         };
-        self.0.iter().map(|task| task.run(&of)).collect::<Result<_>>().map(Suggested)
+        let answers = self.0.iter().map(|work| match work {
+            Work::Words(task) => task.run(&of).map(Answer::Words),
+            Work::Texts(planned) => planned.run(searchers, pool).map(Answer::Texts),
+        });
+        answers.collect::<Result<_>>().map(Suggested)
     }
 }
 
@@ -473,7 +579,7 @@ impl Task {
                     score: meant.score,
                     doc_freq: 0,
                 });
-                let length = self.text.chars().map(char::len_utf16).sum();
+                let length = units(&self.text);
                 Ok(vec![Entry {
                     text: self.text.clone(),
                     offset: 0,
@@ -482,6 +588,7 @@ impl Task {
                     least,
                 }])
             }
+            Kind::Completion(_) => Ok(Vec::new()),
         }
     }
 }

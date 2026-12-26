@@ -366,7 +366,7 @@ impl Planned {
         let given = match &self.constant {
             Some(value) => std::iter::once(value).collect(),
             None => held.stored(&self.field).unwrap_or_else(|| {
-                self.sources.iter().flat_map(|source| held.source.values(source)).collect()
+                self.sources.iter().flat_map(|source| held.source.given(&self.field, source)).collect()
             }),
         };
         let shown = |value: &'v Value| match value {

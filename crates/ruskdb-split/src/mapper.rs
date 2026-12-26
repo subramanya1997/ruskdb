@@ -22,9 +22,11 @@ use tantivy::store::{Compressor, ZstdCompressor};
 use tantivy::tokenizer::TokenizerManager;
 use tantivy::{IndexSettings, TantivyDocument};
 
+use crate::completion::CompletionField;
 use crate::constant::ConstantField;
 use crate::document::{Node, Tree};
 use crate::features::FeatureField;
+use crate::fielddata::Frequencies;
 use crate::flattened::{Flat, with_keys};
 use crate::infer::{as_problem, check_templates};
 use crate::left_out::{LeftOut, left_out, returns_as_written, vectors_in_objects, with_vectors};
@@ -56,6 +58,8 @@ pub struct MappedField {
     /// Whose values it holds: a sub-field (`title.raw`) has its parent's.
     pub source: String,
     pub sub_field: bool,
+    /// Whether that parent holds suggestions, of which it has the texts.
+    pub of_suggestions: bool,
     pub kind: Kind,
     pub field_type: FieldType,
     /// Where the values are indexed. Text fields that index the same values
@@ -88,9 +92,9 @@ pub struct MappedField {
     pub part: Option<Part>,
     /// For keywords: whether every word of a query's text is a value.
     pub splits_queries: bool,
-    /// For text: whether the mapping asks for its words to be read document
-    /// by document, which cannot be done yet.
-    pub fielddata: bool,
+    /// For text whose mapping asks for its words to be read document by
+    /// document: which of them. None if it has a column all the same.
+    pub fielddata: Option<Frequencies>,
     /// For counts of words: whether those taken out count as well.
     counts_gaps: bool,
     /// For text: whether all words of a value are in the same place, and
@@ -144,11 +148,25 @@ impl MappedField {
         self.flat.is_some()
     }
 
+    /// Whether its values can be read document by document.
+    pub fn has_column(&self) -> bool {
+        self.fast || self.fielddata.is_some()
+    }
+
+    /// The name to open its column by, see [`column_and_key`](crate::column_and_key).
+    pub fn column(&self) -> Cow<'_, str> {
+        match &self.fielddata {
+            Some(frequencies) => frequencies.column(&self.stored_as).into(),
+            None => self.name.as_str().into(),
+        }
+    }
+
     fn computed(name: &str, (reading, runtime): Definition, nowhere: Field) -> Self {
         Self {
             name: name.to_string(),
             source: name.to_string(),
             sub_field: false,
+            of_suggestions: false,
             kind: reading.kind,
             field_type: reading.field_type,
             field: nowhere,
@@ -159,7 +177,7 @@ impl MappedField {
             stored_as: name.to_string(),
             indexed: false,
             fast: true,
-            fielddata: false,
+            fielddata: None,
             kept: false,
             stored: false,
             held_apart: false,
@@ -194,6 +212,7 @@ impl MappedField {
             name: name.to_owned(),
             source: name.to_owned(),
             sub_field: false,
+            of_suggestions: false,
             kind: Kind::Keyword,
             field_type: FieldType::Keyword,
             field,
@@ -209,7 +228,7 @@ impl MappedField {
             held_apart: false,
             part: None,
             splits_queries: false,
-            fielddata: false,
+            fielddata: None,
             counts_gaps: false,
             placeless: false,
             flat: None,
@@ -360,6 +379,7 @@ pub struct DocMapper {
     names: Arc<HashMap<String, usize>>,
     pub(crate) vectors: Arc<Vec<VectorField>>,
     pub(crate) features: Arc<Vec<FeatureField>>,
+    pub(crate) completions: Arc<Vec<CompletionField>>,
     pub(crate) constants: Arc<Vec<ConstantField>>,
     /// For each flattened field what holds its values with their keys.
     pub(crate) with_keys: Arc<HashMap<String, MappedField>>,
@@ -507,6 +527,19 @@ fn not_yet(name: &str, what: String) -> Error {
     Error::invalid(format!("field [{name}]: {what} is not supported yet"))
 }
 
+fn in_field(name: &str, error: Error) -> Error {
+    Error::invalid(format!("field [{name}]: {error}"))
+}
+
+/// The analyzer that the field `name` asks for.
+fn known(registry: &Registry, name: &str, analyzer: &str) -> Result<Analyzer> {
+    let unknown = || {
+        let why = format!("analyzer [{analyzer}] has not been configured in mappings");
+        Error::from(Problem::bad("illegal_argument_exception", why))
+    };
+    registry.find_analyzer(analyzer).map_err(|error| in_field(name, error))?.ok_or_else(unknown)
+}
+
 /// Builds the fields of a schema.
 struct Fields<'a> {
     config: &'a IndexConfig,
@@ -536,7 +569,7 @@ impl Fields<'_> {
                 });
             }
         }
-        let in_field = |e: Error| Error::invalid(format!("field [{name}]: {e}"));
+        let in_field = |e: Error| in_field(name, e);
         let grows = self.config.can_grow();
         let (mut index_analyzer, mut search_analyzer, mut normalizer) = (None, None, None);
         let mut search_quote_analyzer = None;
@@ -546,13 +579,7 @@ impl Fields<'_> {
             // Indexes of the older formats use tantivy's own default.
             let default = || grows.then(|| custom("default").unwrap_or("standard"));
             let given = mapping.text("analyzer");
-            let analyzer = |a: &str| {
-                let unknown = || {
-                    let why = format!("analyzer [{a}] has not been configured in mappings");
-                    Error::from(Problem::bad("illegal_argument_exception", why))
-                };
-                self.registry.find_analyzer(a).map_err(in_field)?.ok_or_else(unknown)
-            };
+            let analyzer = |a: &str| known(&self.registry, name, a);
             index_analyzer = given.or_else(default).map(analyzer).transpose()?;
             let for_queries = mapping.text("search_analyzer");
             let for_queries =
@@ -601,17 +628,37 @@ impl Fields<'_> {
         }
         let is_series = self.config.mode() == IndexMode::TimeSeries;
         let upper = match field_type {
-            FieldType::Range => Some(self.column_of_ends(&upper_ends(name), mapping)),
-            FieldType::Shape => Some(self.builder.add_i64_field(&upper_ends(name), places(indexed || fast))),
+            FieldType::Range => {
+                let column = upper_ends(name);
+                Some(self.column_of_ends(self.free(&column, leaf)?, mapping))
+            }
+            FieldType::Shape => {
+                let (column, options) = (upper_ends(name), places(indexed || fast));
+                Some(self.builder.add_i64_field(self.free(&column, leaf)?, options))
+            }
             _ => None,
         };
-        let has_shapes = field_type == FieldType::Shape && (indexed || fast);
-        let shapes = has_shapes
-            .then(|| self.builder.add_bytes_field(&shapes_of(name), BytesOptions::default().set_fast()));
-        let maps = has_shapes
-            .then(|| self.builder.add_u64_field(&maps_of(name), NumericOptions::default().set_fast()));
-        let cells = (field_type.is_geometry() && indexed)
-            .then(|| self.builder.add_u64_field(&cells(name), NumericOptions::default().set_indexed()));
+        let shapes = match field_type {
+            FieldType::Shape if indexed || fast => {
+                let (column, options) = (shapes_of(name), BytesOptions::default().set_fast());
+                Some(self.builder.add_bytes_field(self.free(&column, leaf)?, options))
+            }
+            _ => None,
+        };
+        let maps = match shapes {
+            Some(_) => {
+                let (column, options) = (maps_of(name), NumericOptions::default().set_fast());
+                Some(self.builder.add_u64_field(self.free(&column, leaf)?, options))
+            }
+            None => None,
+        };
+        let cells = match field_type.is_geometry() && indexed {
+            true => {
+                let (column, options) = (cells(name), NumericOptions::default().set_indexed());
+                Some(self.builder.add_u64_field(self.free(&column, leaf)?, options))
+            }
+            false => None,
+        };
         let above = || setting(self.config, "ignore_above");
         let limit = mapping.options.get("ignore_above").cloned().or_else(above);
         // The normalizer that is built in only changes the case.
@@ -629,6 +676,7 @@ impl Fields<'_> {
             name: name.clone(),
             source: leaf.source.clone(),
             sub_field: leaf.sub_field,
+            of_suggestions: false,
             kind: mapping.kind,
             field_type,
             field,
@@ -644,7 +692,7 @@ impl Fields<'_> {
             held_apart: false,
             part: None,
             splits_queries: mapping.flag("split_queries_on_whitespace", false),
-            fielddata: mapping.flag("fielddata", false),
+            fielddata: Frequencies::of(mapping).filter(|_| indexed && !fast),
             counts_gaps: mapping.flag("enable_position_increments", true),
             placeless: index_analyzer.as_ref().is_some_and(Analyzer::single_position)
                 && self.config.can_grow()
@@ -677,7 +725,7 @@ impl Fields<'_> {
         if field.flat.is_some() {
             let hidden = with_keys(name);
             let holder = MappedField {
-                field: self.declare(&hidden, mapping, field_type, None, indexed, fast)?,
+                field: self.declare(self.free(&hidden, leaf)?, mapping, field_type, None, indexed, fast)?,
                 name: format!("{name}._keyed"),
                 stored_as: hidden,
                 ..field.clone()
@@ -697,6 +745,18 @@ impl Fields<'_> {
         self.fields.extend(parts);
         self.count_shingles(own, shared.unwrap_or(own), mapping);
         Ok(())
+    }
+
+    /// Refuses a second column for a field if another has its name. That can
+    /// only be where names have dots, and with nothing between two of them.
+    fn free<'c>(&self, column: &'c str, leaf: &Leaf<'_>) -> Result<&'c str> {
+        match self.config.mapping.get(column) {
+            Some(other) if !other.is_alias() => Err(not_yet(
+                &leaf.path,
+                format!("type [{}] beside a field [{column}]", leaf.field.kind.name()),
+            )),
+            _ => Ok(column),
+        }
     }
 
     /// Has the field that adds the words count the shingles which fields from
@@ -851,8 +911,7 @@ impl Fields<'_> {
     }
 }
 
-/// The column of the upper ends of the ranges in the field `name`. No field
-/// can be called so, as none has an empty part in its name.
+/// The column of the upper ends of the ranges in the field `name`.
 pub fn upper_ends(name: &str) -> String {
     format!("{name}..to")
 }
@@ -1011,6 +1070,7 @@ impl DocMapper {
             shared: HashMap::new(),
         };
         let (mut vectors, mut features, mut constants) = (Vec::new(), Vec::new(), Vec::new());
+        let mut completions = Vec::new();
         let mut add = |fields: &mut Fields<'_>, leaf: &Leaf<'_>| {
             if grows && let Some(field) = VectorField::new(&leaf.path, leaf.field) {
                 vectors.push(field);
@@ -1018,6 +1078,10 @@ impl DocMapper {
                 features.extend(FeatureField::new(leaf, &mut fields.builder));
             } else if grows && let Some(field) = ConstantField::new(leaf)? {
                 constants.push(field);
+            } else if grows && leaf.field.kind == Kind::Completion {
+                let Fields { registry, builder, .. } = fields;
+                completions
+                    .extend(CompletionField::new(leaf, builder, |name| known(registry, &leaf.path, name))?);
             } else {
                 fields.add(leaf)?;
             }
@@ -1030,6 +1094,9 @@ impl DocMapper {
         let Fields { tokenizers, registry, builder, mut fields, with_keys, .. } = fields;
         let names: HashMap<String, usize> =
             fields.iter().enumerate().map(|(n, field)| (field.name.clone(), n)).collect();
+        for field in fields.iter_mut().filter(|field| field.sub_field) {
+            field.of_suggestions = completions.iter().any(|other| *other.name == *field.source);
+        }
         let kept_source = KeptSource::of(config);
         hold_apart(&mut fields, &kept_source);
         let left_out = left_out(config, &kept_source, &vectors, &features);
@@ -1052,6 +1119,7 @@ impl DocMapper {
             names: Arc::new(names),
             vectors: Arc::new(vectors),
             features: Arc::new(features),
+            completions: Arc::new(completions),
             constants: Arc::new(constants),
             with_keys: Arc::new(with_keys),
             others: Arc::new(config.mapping.other_names().into_iter().collect()),
@@ -1086,11 +1154,13 @@ impl DocMapper {
         }
         config.mapping.check_timestamp()?;
         config.mapping.check_scopes()?;
-        Self::new(config).and_then(|_| check_templates(config)).map_err(|cause| {
+        let mapper = Self::new(config).and_then(|mapper| check_templates(config).map(|()| mapper));
+        let mapper = mapper.map_err(|cause| {
             let cause = as_problem(cause);
             let reason = format!("Failed to parse mapping: {}", cause.reason);
-            Problem::bad("mapper_parsing_exception", reason).because(cause).into()
-        })
+            Error::from(Problem::bad("mapper_parsing_exception", reason).because(cause))
+        })?;
+        mapper.check_contexts()
     }
 
     /// Refuses a mapping in which documents are indexed by an analyzer that is
@@ -1375,12 +1445,33 @@ impl DocMapper {
         &self.features
     }
 
+    /// A field of suggestions.
+    pub fn completion(&self, name: &str) -> Option<&CompletionField> {
+        let own = self.given_name(name);
+        self.completions.iter().find(|field| *field.name == *own).filter(|_| !self.is_hidden(name))
+    }
+
+    /// Those that a name with `*` in it stands for, by every name they have.
+    pub fn completions_called<'a>(
+        &'a self,
+        pattern: &'a str,
+    ) -> impl Iterator<Item = (&'a str, &'a CompletionField)> {
+        let own = self.completions().map(|field| (&*field.name, field));
+        self.by_every_name(pattern, own, |name| self.completion(name))
+    }
+
+    /// The fields of suggestions, without those that runtime fields hide.
+    pub fn completions(&self) -> impl Iterator<Item = &CompletionField> {
+        self.completions.iter().filter(|field| !self.runtime.contains_key(&*field.name))
+    }
+
     /// The type of a field that is held in a way of its own, and has neither
     /// a column nor values that can be looked up like those of others.
     pub fn special(&self, name: &str) -> Option<Kind> {
         let vector = || self.vector(name).map(|_| Kind::DenseVector);
         let feature = || Some(self.feature_field(name)?.options.kind);
-        self.lookup(name).map(|_| Kind::Lookup).or_else(vector).or_else(feature)
+        let completion = || self.completion(name).map(|_| Kind::Completion);
+        self.lookup(name).map(|_| Kind::Lookup).or_else(vector).or_else(feature).or_else(completion)
     }
 
     /// The analyzer for queries on a text field, if it does not use the

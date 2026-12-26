@@ -156,8 +156,15 @@ const PARTS: &[(&str, bool)] = &[
 
 /// Those of Elasticsearch's modules whose work is done here too. Clients look
 /// for some of them.
-const MODULES: &[&str] =
-    &["aggregations", "analysis-common", "lang-expression", "lang-mustache", "lang-painless", "reindex"];
+const MODULES: &[&str] = &[
+    "aggregations",
+    "analysis-common",
+    "lang-expression",
+    "lang-mustache",
+    "lang-painless",
+    "reindex",
+    "repository-s3",
+];
 
 fn describe(node: &Node, parts: &str, params: &Params) -> Value {
     let who = &node.identity;

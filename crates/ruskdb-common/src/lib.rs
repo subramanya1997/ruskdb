@@ -2,6 +2,7 @@
 //!
 //! Everything other crates need to agree on lives here, and nothing else.
 
+mod completion;
 mod constant;
 mod error;
 mod features;
@@ -27,6 +28,7 @@ use std::fmt::Write;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+pub use completion::{CompletionOptions, Context, ContextKind, letters_of};
 pub use constant::MOST_CONSTANT_BYTES;
 pub use error::{Cause, Detail, Error, FailedShard, Problem, Result};
 pub use features::{FeatureOptions, Pruning};
@@ -36,7 +38,7 @@ pub use mapping::{
     DOC_COUNT, Dynamic, FieldMapping, Leaf, METADATA, Mapping, NewFields, Part, TIMESTAMP, arrange, java_text,
 };
 pub use mode::{IndexMode, MODE_FIELD};
-pub use names::only_a_name;
+pub use names::{is_blank, is_whitespace, only_a_name, path_of};
 pub use nested::NestedPath;
 pub use routing::Routing;
 pub use runtime::{is_runtime_type, settle_runtime};

@@ -646,16 +646,16 @@ class Run:
         """An empty server for the next test. Only what the last test may
         have touched is looked at, besides indexes."""
         ask, used = self.server.request, " ".join(self.apis)
+        if "snapshot" in used or "searchable" in used:
+            for name in ask("GET", "/_snapshot/_all").parsed or {}:
+                for snapshot in (ask("GET", f"/_snapshot/{name}/_all").parsed or {}).get("snapshots", []):
+                    ask("DELETE", f"/_snapshot/{name}/{snapshot['snapshot']}")
+                ask("DELETE", f"/_snapshot/{name}")
         if self.options.plain_wipe:
             ask("DELETE", "/_data_stream/*?expand_wildcards=all")
             for row in ask("GET", "/_cat/indices?format=json&expand_wildcards=all").parsed or []:
                 ask("DELETE", "/" + urllib.parse.quote(row["index"], safe=""))
         else:
-            if "snapshot" in used or "searchable" in used:
-                for name in ask("GET", "/_snapshot/_all").parsed or {}:
-                    for snapshot in (ask("GET", f"/_snapshot/{name}/_all").parsed or {}).get("snapshots", []):
-                        ask("DELETE", f"/_snapshot/{name}/{snapshot['snapshot']}")
-                    ask("DELETE", f"/_snapshot/{name}")
             ask("DELETE", "/_data_stream/*?expand_wildcards=all")
             ask("DELETE", "/*,-.ds-ilm-history-*?expand_wildcards=open,closed,hidden")
         if "template" in used or "data_stream" in used or "indices.create" not in used:

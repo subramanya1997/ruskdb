@@ -62,7 +62,7 @@ async fn bucket_meets_the_engine_contract() {
     let data: Vec<u8> = (0..40usize << 20).map(|i| (i % 251) as u8).collect();
     let source = dir.path().join("source");
     std::fs::write(&source, &data).unwrap();
-    assert_eq!(s.put_file("big", &source).await.unwrap(), data.len() as u64);
+    assert_eq!(s.put_file("big", &source).await.unwrap().size, data.len() as u64);
     let key: Arc<str> = "big".into();
     for range in [0..10u64, (20 << 20) - 5..(20 << 20) + 5, data.len() as u64 - 7..data.len() as u64] {
         let got = s.read_cached(&key, data.len() as u64, range.clone()).await.unwrap();

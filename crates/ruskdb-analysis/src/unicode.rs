@@ -58,17 +58,6 @@ pub(crate) fn is_digit(c: char) -> bool {
     }
 }
 
-/// Spaces that a line may be broken at, and the control characters that
-/// separate things.
-pub(crate) fn is_whitespace(c: char) -> bool {
-    match c {
-        '\t'..='\r' | '\u{1c}'..='\u{1f}' | ' ' => true,
-        _ if c.is_ascii() => false,
-        '\u{85}' | '\u{a0}' | '\u{2007}' | '\u{202f}' => false,
-        _ => c.is_whitespace(),
-    }
-}
-
 pub(crate) fn is_punctuation(c: char) -> bool {
     GeneralCategoryGroup::Punctuation.contains(category(c))
 }

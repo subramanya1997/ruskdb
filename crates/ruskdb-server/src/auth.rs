@@ -177,6 +177,12 @@ pub fn required_role(method: &Method, path: &str) -> Option<Role> {
         (Some("_capabilities" | "_features"), None) => return Some(reading_or(Role::Admin)),
         // Asked with a body, but only asked.
         (Some("_cluster"), Some("allocation")) => return Some(Role::Read),
+        // Reading is for them only, too: a key for searching goes into shops
+        // and apps, which have no business with names of buckets, or with
+        // indexes that are gone.
+        (Some("_snapshot"), _) | (Some("_cat"), Some("repositories" | "snapshots")) => {
+            return Some(Role::Admin);
+        }
         // Trying a script out leaves nothing behind.
         (Some("_scripts"), Some("painless")) if path == "/_scripts/painless/_execute" => {
             return Some(Role::Read);
@@ -405,6 +411,7 @@ mod tests {
             (Method::POST, "/logs/_disk_usage"),
             (Method::GET, "/_cat/indices"),
             (Method::GET, "/_cat/aliases/a"),
+            (Method::GET, "/_cat/fielddata/t"),
             (Method::GET, "/_stats/docs"),
             (Method::GET, "/logs/_stats/docs"),
             (Method::GET, "/logs/_segments"),
@@ -557,6 +564,20 @@ mod tests {
             (Method::DELETE, "/_synonyms/_doc/1"),
             (Method::GET, "/logs/_reload_search_analyzers"),
             (Method::POST, "/logs/_reload_search_analyzers"),
+            (Method::GET, "/_snapshot"),
+            (Method::GET, "/_snapshot/a"),
+            (Method::HEAD, "/_snapshot/a/_all"),
+            (Method::GET, "/_snapshot/_doc/_search"),
+            (Method::POST, "/_snapshot/a/_search"),
+            (Method::POST, "/_snapshot/a/_bulk"),
+            (Method::GET, "/_snapshot/a/b/_status"),
+            (Method::PUT, "/_snapshot/a/b"),
+            (Method::DELETE, "/_snapshot/a/b"),
+            (Method::POST, "/_snapshot/a/b/_restore"),
+            (Method::POST, "/_snapshot/a/_cleanup"),
+            (Method::GET, "/_cat/repositories"),
+            (Method::GET, "/_cat/snapshots"),
+            (Method::GET, "/_cat/snapshots/a"),
         ] {
             assert_eq!(role(method.clone(), path), Some(Role::Admin), "{method} {path}");
         }

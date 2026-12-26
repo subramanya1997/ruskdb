@@ -229,6 +229,8 @@ impl<'v> Source<'v> {
         if node.dotted.is_some() {
             return self.dotted(node, "", key, value, listed, out);
         }
+        // Dots at the end mean nothing.
+        let key = key.trim_end_matches('.');
         let (name, rest) = key.split_once('.').map_or((key, None), |(name, rest)| (name, Some(rest)));
         match (node.children.get(name), rest) {
             (None, None) => out.give(name, value),
@@ -930,6 +932,10 @@ mod tests {
         }});
         for (given, expected) in [
             (json!({ "o.a": "x", "o": { "p.n": 1 } }), json!({ "o": { "a": "x", "p": { "n": 1 } } })),
+            (
+                json!({ "o.a..": "x", "o.": { "p.n.": 1 }, "u.": 2 }),
+                json!({ "o": { "a": "x", "p": { "n": 1 } }, "u": 2 }),
+            ),
             (
                 json!({ "o": [{ "a": ["y", "x"] }, { "a": "z", "p": { "n": 2 } }, { "p": [{ "n": 1 }] }] }),
                 json!({ "o": { "a": ["x", "y", "z"], "p": { "n": [1, 2] } } }),

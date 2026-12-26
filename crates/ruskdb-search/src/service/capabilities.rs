@@ -99,7 +99,9 @@ impl Capability {
         let field = mapping.get(path)?;
         let mapped = held_by(mapper, path).mapped(path);
         let (searchable, aggregatable) = match mapped {
-            Some(mapped) => (mapped.indexed || mapped.fast, mapped.fast && field.kind != Kind::Binary),
+            Some(mapped) => {
+                (mapped.indexed || mapped.fast, mapped.has_column() && field.kind != Kind::Binary)
+            }
             None => {
                 let unordered = matches!(
                     field.kind,
@@ -300,8 +302,11 @@ fn sign_of(path: &str, mapper: &DocMapper) -> Option<Sign> {
             listed(&field.stored_as).or(field.indexed.then_some(Sign::Of(field.field)))
         }
         Some(field) => Some(Sign::Of(field.field)),
-        None if mapper.lookup(path).is_some() => None,
-        None => mapper.special(path).and_then(|_| listed(path)),
+        None => match mapper.completion(path) {
+            Some(suggested) => Some(Sign::Of(suggested.field)),
+            None if mapper.lookup(path).is_some() => None,
+            None => mapper.special(path).and_then(|_| listed(path)),
+        },
     }
 }
 

@@ -12,7 +12,7 @@ use parking_lot::{Mutex, RwLock};
 use ruskdb_common::{DenseVector, Error, Result};
 use ruskdb_ingest::{Action, DocInput, ItemResult, Outcome, Terms};
 use ruskdb_metastore::{Expand, Manifest};
-use ruskdb_search::Scope;
+use ruskdb_search::{Fielddata, FielddataSizes, Scope};
 
 use crate::Node;
 use crate::node::CacheKey;
@@ -224,12 +224,23 @@ pub struct Tally {
     pub groups: BTreeMap<String, Group>,
     /// Bytes of the smallest and the largest split.
     pub split_sizes: Option<(u64, u64)>,
+    /// Bytes of each field of suggestions.
+    pub suggested_bytes: BTreeMap<String, u64>,
+    /// The words of texts that this node has in memory.
+    pub fielddata: FielddataSizes,
     pub loads: Loads,
 }
 
 impl Default for Tally {
     fn default() -> Self {
-        Self { counts: [0; COUNTS], groups: BTreeMap::new(), split_sizes: None, loads: Loads::default() }
+        Self {
+            counts: [0; COUNTS],
+            groups: BTreeMap::new(),
+            split_sizes: None,
+            suggested_bytes: BTreeMap::new(),
+            fielddata: FielddataSizes::default(),
+            loads: Loads::default(),
+        }
     }
 }
 
@@ -259,6 +270,10 @@ impl Tally {
             (Some((least, most)), Some((a, b))) => Some((least.min(a), most.max(b))),
             (one, other) => one.or(other),
         };
+        for (field, more) in &other.suggested_bytes {
+            *self.suggested_bytes.entry(field.clone()).or_default() += more;
+        }
+        self.fielddata.add(&other.fielddata);
         let (own, more) = (&mut self.loads, other.loads);
         *own = Loads {
             counted: own.counted + more.counted,
@@ -496,15 +511,22 @@ impl Node {
         results
     }
 
-    /// What there is to say about one index.
-    pub(crate) fn tally(&self, manifest: &Manifest) -> Tally {
+    /// What there is to say about one index. `held` is what the search service
+    /// has in memory for all.
+    pub(crate) fn tally(&self, manifest: &Manifest, held: &Fielddata) -> Tally {
         let counters = self.counters.of(manifest);
         let merges = self.ingest.merges(manifest);
         let sizes = || manifest.splits.iter().map(|split| split.size_bytes);
+        let mut suggested_bytes = BTreeMap::new();
+        for (field, bytes) in manifest.splits.iter().flat_map(|split| &split.suggested_bytes) {
+            *suggested_bytes.entry(field.clone()).or_default() += bytes;
+        }
         let mut tally = Tally {
             counts: std::array::from_fn(|i| counters.counts[i].load(Relaxed)),
             groups: counters.groups.lock().clone(),
             split_sizes: sizes().min().zip(sizes().max()),
+            suggested_bytes,
+            fielddata: held.of(manifest),
             loads: counters.loads(),
         };
         for (count, n) in [
@@ -616,8 +638,8 @@ impl Node {
 
     /// The same if they are at hand.
     pub(crate) fn tally_of(&self, all_indexes: &[Arc<Manifest>]) -> Tally {
-        let mut all = Tally::default();
-        all_indexes.iter().for_each(|manifest| all.add(&self.tally(manifest)));
+        let (mut all, held) = (Tally::default(), self.search.fielddata());
+        all_indexes.iter().for_each(|manifest| all.add(&self.tally(manifest, &held)));
         all[Count::CacheBytes] = self.cached().map(|(_, bytes)| bytes).sum();
         all
     }

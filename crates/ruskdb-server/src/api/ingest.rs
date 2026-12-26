@@ -58,7 +58,7 @@ pub(super) fn answer(text: String) -> Response {
 }
 
 /// `2026-12-25T13:59:47.334Z`
-fn date(millis: u64) -> String {
+pub(super) fn date(millis: u64) -> String {
     let format = DateFormat::parse_pattern("uuuu-MM-dd'T'HH:mm:ss.SSSX");
     let nanos = i128::from(millis) * 1_000_000;
     format.ok().and_then(|format| format.format(nanos, Some(&TimeZone::UTC)).ok()).unwrap_or_default()
