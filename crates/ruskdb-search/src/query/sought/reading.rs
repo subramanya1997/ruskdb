@@ -18,7 +18,7 @@ use crate::query::constant::ConstantQuery;
 use crate::query::covering::CoveringQuery;
 use crate::query::functions::FunctionScoreQuery;
 use crate::query::intervals::Intervals;
-use crate::query::kinds::ColumnPattern;
+use crate::query::kinds::{ColumnPattern, InColumn};
 use crate::query::pattern::PatternQuery;
 use crate::query::phrases::{Phrase, Place};
 use crate::query::positions::{PositionalQuery, Shape, Wanted};
@@ -400,7 +400,12 @@ impl<'a> Making<'a> {
         }
         if let Some(query) = query.downcast_ref::<ColumnPattern>() {
             self.tests += 1;
-            return named.then(|| Looks::Word(Test::Like(query.matcher.clone())));
+            return named.then(|| {
+                Looks::Word(match &query.sought {
+                    InColumn::Like(matcher) => Test::Like(matcher.clone()),
+                    InColumn::Near(near) => Test::Near(near.clone()),
+                })
+            });
         }
         if let Some(query) = query.downcast_ref::<PrunedPhraseQuery>() {
             return self.phrase(query.terms(), 0, named);

@@ -8,7 +8,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use ruskdb_common::{Error, FieldMapping, Kind, METADATA, Mapping, Problem, TIMESTAMP};
 use ruskdb_metastore::names::{aliases_of, date_name, matches, row_of};
-use ruskdb_metastore::{Access, Expand, Row, Stream, now_ms};
+use ruskdb_metastore::{Access, Expand, Manifest, Row, Stream, now_ms};
 use serde_json::{Map, Value, json};
 
 use super::ApiResult;
@@ -79,13 +79,45 @@ pub(super) async fn resolve_cluster(
     let mut out = json!({ "connected": true, "skip_unavailable": false });
     match node.metastore.find(&here.join(","), &expand, staleness).await {
         Ok(found) => {
-            out["matching_indices"] = found.iter().any(|manifest| !manifest.config.closed).into();
+            let is_open = found.iter().any(|manifest| !manifest.config.closed);
+            out["matching_indices"] =
+                (is_open || names_others(&node, &here.join(","), &expand).await?).into();
             out["version"] = json!({ "number": node.version(), "build_flavor": "ruskdb" });
         }
         Err(error @ Error::NotFound(_)) => out["error"] = describe(&error).reason.into(),
         Err(error) => return Err(error.into()),
     }
     Ok(Json(json!({ "(local)": out })))
+}
+
+/// Whether an expression names an alias or a data stream. They count even if
+/// wildcards are not to find the indexes behind them.
+async fn names_others(node: &Node, expression: &str, expand: &Expand) -> Result<bool, Error> {
+    let staleness = node.config.search.manifest_staleness;
+    let (aliases, streams) =
+        (node.metastore.aliases(staleness).await?, node.metastore.streams(staleness).await?);
+    let mut others: Vec<(&str, bool)> = Vec::new();
+    for (name, members) in aliases.iter() {
+        others.push((name, members.iter().any(|member| member.alias.is_hidden == Some(true))));
+    }
+    others.extend(streams.iter().map(|(name, stream)| (name, stream.hidden)));
+    let mut named = BTreeSet::new();
+    for part in expression.split(',') {
+        let (exclude, part) = part.strip_prefix('-').map_or((false, part), |part| (true, part));
+        let name = date_name(row_of(part)?.0, now_ms())?;
+        let name = if name == "_all" { "*" } else { &*name };
+        if exclude {
+            named.retain(|other: &&str| !matches(name, other));
+            continue;
+        }
+        let shows_hidden = |other: &str| {
+            !name.contains('*') || expand.hidden || (name.starts_with('.') && other.starts_with('.'))
+        };
+        let found =
+            others.iter().filter(|(other, hidden)| matches(name, other) && (!hidden || shows_hidden(other)));
+        named.extend(found.map(|(other, _)| *other));
+    }
+    Ok(!named.is_empty())
 }
 
 /// `GET /_resolve/index/{name}`: the indexes, aliases and data streams that an
@@ -127,6 +159,13 @@ pub(super) async fn resolve_index(
                 members.entry((name.to_string(), row)).or_default().extend(indexes);
             }
         }
+    }
+    let fits = |manifest: &Manifest| modes.is_empty() || modes.contains(&manifest.config.mode().name());
+    let left_out = everything.iter().filter(|manifest| !fits(manifest));
+    let left_out: BTreeSet<&str> = left_out.map(|manifest| &*manifest.config.name).collect();
+    if !modes.is_empty() {
+        members.values_mut().for_each(|indexes| indexes.retain(|index| !left_out.contains(index)));
+        members.retain(|_, indexes| !indexes.is_empty());
     }
     let mut chosen: BTreeMap<(&str, Row), &Stream> = BTreeMap::new();
 
@@ -172,7 +211,7 @@ pub(super) async fn resolve_index(
     let indexes: Vec<Value> = everything
         .iter()
         .filter(|manifest| indexes.contains(manifest.config.name.as_str()))
-        .filter(|manifest| modes.is_empty() || modes.contains(&manifest.config.mode().name()))
+        .filter(|manifest| fits(manifest))
         .map(|manifest| {
             let config = &manifest.config;
             let mut attributes = vec![if config.closed { "closed" } else { "open" }];
@@ -193,9 +232,11 @@ pub(super) async fn resolve_index(
         .collect();
     let named: Vec<Value> =
         named.into_iter().map(|known| json!({ "name": known.0, "indices": members[known] })).collect();
-    let chosen = chosen.into_iter().map(|((name, row), stream)| {
-        let indexes: Vec<&str> = stream.row(row).iter().map(|backing| backing.index.as_str()).collect();
-        json!({ "name": name, "backing_indices": indexes, "timestamp_field": TIMESTAMP })
+    let chosen = chosen.into_iter().filter_map(|((name, row), stream)| {
+        let indexes = stream.row(row).iter().map(|backing| backing.index.as_str());
+        let indexes: Vec<&str> = indexes.filter(|index| !left_out.contains(index)).collect();
+        let is_there = modes.is_empty() || !indexes.is_empty();
+        is_there.then(|| json!({ "name": name, "backing_indices": indexes, "timestamp_field": TIMESTAMP }))
     });
     let chosen: Vec<Value> = chosen.collect();
     Ok(Json(json!({ "indices": indexes, "aliases": named, "data_streams": chosen })))

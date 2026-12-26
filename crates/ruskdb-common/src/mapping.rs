@@ -11,6 +11,7 @@ use serde_json::{Map, Value, json};
 
 use crate::kind::mapping_error;
 use crate::names::priority;
+use crate::routing::settle_routing;
 use crate::runtime::{script_text, settle_calculated};
 use crate::source::{merge_source, settle_source};
 use crate::{Error, FieldType, Kind, Problem, Result, features, vectors};
@@ -568,6 +569,15 @@ impl FieldMapping {
             }
         }
         if self.kind.is_object() {
+            // What is not said is not so, and that cannot come about later.
+            let mut included = ["include_in_parent", "include_in_root"].into_iter();
+            if let Some(option) = included.find(|name| self.flag(name, false) && !new.flag(name, false))
+                && new.kind == Kind::Nested
+            {
+                return Err(conflict(format!(
+                    "the [{option}] parameter can't be updated on a nested object mapping"
+                )));
+            }
             let is_open = self.kind == Kind::Passthrough;
             for (option, value) in &new.options {
                 let changeable = match option.as_str() {
@@ -744,7 +754,7 @@ fn illegal(reason: String) -> Problem {
 }
 
 /// Makes `"true"` out of a text, too.
-fn settle_flag(value: &mut Value) -> Result<(), Problem> {
+pub(crate) fn settle_flag(value: &mut Value) -> Result<(), Problem> {
     *value = match value {
         Value::Bool(flag) => *flag,
         Value::String(text) if text == "true" => true,
@@ -966,6 +976,18 @@ fn settle_fields(
     Ok(())
 }
 
+/// Refuses a part of a name that no field can have.
+fn check_name(part: &str, name: &str) -> Result<()> {
+    let why = match part {
+        "" => "field name cannot be an empty string",
+        _ if part.trim().is_empty() => "field name cannot contain only whitespaces",
+        _ if part.trim_matches('.').is_empty() => "field name cannot contain only dots",
+        _ => return Ok(()),
+    };
+    let of = if part == name { String::new() } else { format!(": [{name}]") };
+    Err(Problem::bad("illegal_argument_exception", format!("{why}{of}")).into())
+}
+
 /// Puts fields named `a.b` into an object `a`, unless the names are to have
 /// dots: then those in an object `a` get the name `a.b`. `dynamic` is what
 /// holds in the object at `path`, which has these fields.
@@ -981,9 +1003,7 @@ pub fn arrange(
         return Err(too_deep(DEEPEST as u64));
     }
     if dotted {
-        if let Some(name) = fields.keys().find(|name| name.trim().is_empty()) {
-            return Err(blank_name(name, name));
-        }
+        fields.keys().try_for_each(|name| check_name(name, name))?;
         if let Cow::Owned(joined) = joined(fields, path, dynamic, true)? {
             *fields = joined;
         }
@@ -992,25 +1012,14 @@ pub fn arrange(
         }
     } else {
         for (name, field) in std::mem::take(fields) {
-            if let Some(blank) = name.split('.').find(|part| part.trim().is_empty()) {
-                return Err(blank_name(&name, blank));
-            }
-            insert(fields, &name, field, path, dynamic)?;
+            check_name(&name, &name)?;
+            // Dots at the end say nothing.
+            let trimmed = name.trim_end_matches('.');
+            trimmed.split('.').try_for_each(|part| check_name(part, &name))?;
+            insert(fields, trimmed, field, path, dynamic)?;
         }
     }
     Ok(())
-}
-
-/// The error of a name that is `blank` or has such a part.
-fn blank_name(name: &str, blank: &str) -> Error {
-    let mut why = match blank.is_empty() {
-        true => "field name cannot be an empty string".to_string(),
-        false => "field name cannot contain only whitespaces".to_string(),
-    };
-    if name != blank {
-        why.push_str(&format!(": [{name}]"));
-    }
-    Problem::bad("illegal_argument_exception", why).into()
 }
 
 fn insert(
@@ -1191,6 +1200,9 @@ impl Mapping {
                 self.options.remove("_source");
             }
         }
+        if let Some(routing) = self.options.get_mut("_routing") {
+            settle_routing(routing)?;
+        }
         for name in self.properties.keys().filter(|name| name.starts_with('_')) {
             if METADATA.contains(&name.as_str()) {
                 return Err(mapping_error(format!(
@@ -1342,6 +1354,8 @@ impl Mapping {
                     self.options.insert(option.clone(), Value::Object(fields));
                 }
                 ("_source", known, new) => merge_source(known.as_deref(), new)?,
+                // An empty one takes nothing back.
+                ("_routing", Some(_), Value::Object(new)) if new.is_empty() => {}
                 _ => {
                     self.options.insert(option.clone(), value.clone());
                 }

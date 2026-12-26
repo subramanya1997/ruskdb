@@ -64,7 +64,7 @@ struct Part {
 impl Operation {
     pub fn new(request: Request) -> Self {
         let options = &request.options;
-        let max = options.slices;
+        let max = options.slices.unwrap_or(1);
         let per_second = options.per_second;
         let part = |id: u32| Part {
             slice: match max {

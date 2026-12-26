@@ -4,7 +4,7 @@
 use serde_json::{Value, json};
 
 use super::Api;
-use super::names::{index, nested};
+use super::names::{index, nested, refused};
 
 fn inner_hits(answer: &Value) -> &Vec<Value> {
     answer["hits"]["hits"][0]["inner_hits"]["o"]["hits"]["hits"].as_array().unwrap()
@@ -45,7 +45,7 @@ async fn objects_keep_numbers_of_any_length() {
     let nested_objects = json!({ "type": "nested", "dynamic": false });
     index(&api, "i", json!({ "properties": { "o": nested_objects } }), json!([])).await;
     let (large, low) = ("123456789012345678901234567890", "-18446744073709551616");
-    let object = format!(r#"{{"big":{large},"t":"{large} \"{low}\"","in":[{{"n":{low}}},1.5]}}"#);
+    let object = format!(r#"{{"big":{large},"in":[{{"n":{low}}},1.5],"t":"{large} \"{low}\""}}"#);
     let written =
         api.text("PUT", "/i/_doc/1?refresh=true", format!(r#"{{"o":[{{"t":"x"}},{object}]}}"#)).await;
     assert_eq!(written.0, 201, "{}", written.1);
@@ -104,7 +104,9 @@ async fn names_are_those_of_all_clauses_that_match() {
     let names = |hit: &Value| {
         let named = &hit["matched_queries"];
         let mut names: Vec<String> = match named.as_object() {
-            Some(scores) => scores.iter().map(|(name, score)| format!("{name}:{score:.1}")).collect(),
+            Some(scores) => {
+                scores.iter().map(|(name, score)| format!("{name}:{:.1}", score.as_f64().unwrap())).collect()
+            }
             None => named.as_array().unwrap().iter().map(|name| name.as_str().unwrap().into()).collect(),
         };
         names.sort();
@@ -153,6 +155,6 @@ async fn clauses_that_only_exclude_or_weigh_show_no_objects() {
         assert_eq!(shown.collect::<Value>(), expected, "{query}");
     }
     let both = json!({ "bool": { "must": [objects("x")], "filter": [objects("y")] } });
-    let (status, _, why) = api.refused("POST", "/i/_search", json!({ "query": both })).await;
-    assert_eq!((status, &*why), (400, "[inner_hits] already contains an entry for key [o]"));
+    let twice = "[inner_hits] already contains an entry for key [o]".to_string();
+    assert_eq!(refused(&api, json!({ "query": both })).await, (400, twice));
 }

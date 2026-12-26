@@ -35,6 +35,7 @@ pub(crate) mod regexp;
 pub(crate) mod runtime;
 pub(crate) mod same_word;
 pub(crate) mod scripts;
+mod sequence;
 mod shapes;
 pub(crate) mod shingles;
 pub(crate) mod similarity;
@@ -58,7 +59,8 @@ use std::sync::Arc;
 
 use ruskdb_analysis::{Analyzer, Piece, SynonymSets};
 use ruskdb_common::{
-    Error, FieldType, IndexConfig, Kind, Mapping, MetricScripts, Part, Problem, Result, StoredScripts, glob,
+    DOC_COUNT, Error, FieldType, IndexConfig, Kind, Mapping, MetricScripts, Part, Problem, Result,
+    StoredScripts, glob,
 };
 use ruskdb_geo::Plane;
 use ruskdb_split::{DocMapper, MappedField};
@@ -77,7 +79,8 @@ use self::kinds::{Shingling, is_searched_by_pattern};
 use self::mishap::Mishap;
 pub(crate) use self::nested::shown_twice;
 pub(crate) use self::options::{
-    ON_SHARDS, Options, illegal, is_not_yet, not_created, not_yet, on_shard, scalar_text, unreadable,
+    ON_SHARDS, Options, illegal, is_not_yet, not_created, not_yet, on_shard, only_why, scalar_text,
+    unreadable,
 };
 use self::options::{token, unfit};
 pub(crate) use self::pattern::boosted;
@@ -89,7 +92,7 @@ use self::wrapper::is_inside;
 use crate::knn::{Place, refused};
 use crate::nested::inner::Shown;
 use crate::nested::query::NestedQuery;
-use crate::scripts::{Copies, Fields, Splits};
+use crate::scripts::{Copies, Fields, SEQ_NO, Splits, VERSION};
 use crate::together::Together;
 
 /// Clauses in all of a query, and words a pattern may stand for where each
@@ -124,6 +127,9 @@ pub struct QueryBuilder {
 struct Settings {
     /// Letters in a regular expression.
     max_regex_length: usize,
+    /// The same for the beginning of a word, which costs little however long
+    /// it is.
+    max_prefix_length: usize,
     /// Values of a `terms` clause.
     max_terms_count: usize,
     /// Hits a page may reach to, and values of an `ids` clause.
@@ -143,6 +149,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             max_regex_length: 1000,
+            max_prefix_length: 1000,
             max_terms_count: 65_536,
             max_result_window: 10_000,
             default_fields: vec!["*".to_string()],
@@ -169,8 +176,10 @@ impl Settings {
             _ => defaults.default_fields,
         };
         let lenient = config.settings.get("query_string.lenient");
+        let max_prefix_length = number("max_regex_length", defaults.max_prefix_length);
         Self {
-            max_regex_length: number("max_regex_length", defaults.max_regex_length).min(MAX_REGEX_LENGTH),
+            max_regex_length: max_prefix_length.min(MAX_REGEX_LENGTH),
+            max_prefix_length,
             max_terms_count: number("max_terms_count", defaults.max_terms_count),
             max_result_window: number("max_result_window", defaults.max_result_window),
             default_fields,
@@ -279,9 +288,10 @@ impl QueryBuilder {
 
     fn of(mapper: Arc<DocMapper>, index: &Arc<str>, settings: &Arc<Settings>, copies: &Arc<Copies>) -> Self {
         let paths: Arc<[Arc<str>]> = mapper.levels().iter().map(|level| level.path.clone()).collect();
-        let whole = mapper.clone();
+        let (whole, numbers) = (mapper.clone(), Arc::default());
         let fields = |mapper: &Arc<DocMapper>, level| {
-            Fields::new(mapper.clone(), index.clone(), level, whole.clone(), copies.clone())
+            let (whole, numbers) = (whole.clone(), Arc::clone(&numbers));
+            Fields::new(mapper.clone(), index.clone(), level, whole, numbers, copies.clone())
         };
         let make = |mapper: &Arc<DocMapper>, level, inside| Self {
             mapper: mapper.clone(),
@@ -389,7 +399,9 @@ impl QueryBuilder {
             None if self.mapper.vector(name).is_some() => {
                 Err(refused(format!("Field [{name}] of type [dense_vector] doesn't support term queries")))
             }
-            None if NOT_SEARCHED.contains(&name) => Err(not_yet(format!("searching the field [{name}]"))),
+            None if NOT_SEARCHED.contains(&name) || name == SEQ_NO => {
+                Err(not_yet(format!("searching the field [{name}] like this")))
+            }
             // What looks for a word in it does not come here, see `constants`.
             None if self.is_constant(name) => {
                 Err(not_yet(format!("this query on the field [{name}] of type [{}]", self.kind_name(name))))
@@ -408,16 +420,19 @@ impl QueryBuilder {
 
     /// What a field is searched as.
     fn type_of(&self, name: &str) -> Result<FieldType> {
-        match self.is_constant(name) {
-            true => Ok(FieldType::Keyword),
-            false => self.field(name).map(|(_, field_type)| field_type),
+        match name {
+            SEQ_NO => Ok(FieldType::Long),
+            VERSION | SOURCE => Err(unfit(format!("The {name} field is not searchable"))),
+            DOC_COUNT => Err(unfit(format!("Field [{name}] of type [{name}] is not searchable"))),
+            _ if self.is_constant(name) => Ok(FieldType::Keyword),
+            _ => self.field(name).map(|(_, field_type)| field_type),
         }
     }
 
     /// Whether there is anything to search under a name.
     fn is_known(&self, name: &str) -> bool {
         let own = || self.mapper.keyed(name).is_some() || self.mapper.special(name).is_some();
-        self.mapper.field(name).is_some() || own() || self.is_constant(name)
+        name == SEQ_NO || self.mapper.field(name).is_some() || own() || self.is_constant(name)
     }
 
     /// What holds the values of a field, or of a key of a flattened one.
@@ -768,6 +783,11 @@ impl QueryBuilder {
         Building::new(self, occasion, &spent).at(index, place).named_elsewhere(dsl, Vec::new())
     }
 
+    /// The same for a query within an aggregation.
+    pub(crate) fn build_within(&self, dsl: &Value, occasion: &Occasion) -> Result<Built> {
+        self.build_on(dsl, occasion).map_err(only_why)
+    }
+
     /// The same query in a form that [`Sought`] can be made of.
     pub(crate) fn build_to_mark(&self, dsl: &Value, occasion: &Occasion) -> Result<ToMark> {
         let spent = Spent::new(true);
@@ -1045,7 +1065,10 @@ impl Building<'_> {
 
 /// Fields every document has in Elasticsearch and that are not kept in a
 /// form that can be searched here.
-pub(crate) const NOT_SEARCHED: &[&str] = &["_primary_term", "_seq_no", "_tier", "_version"];
+pub(crate) const NOT_SEARCHED: &[&str] = &["_tier"];
+
+/// The documents as they were sent, which are only there to be read.
+pub(crate) const SOURCE: &str = "_source";
 
 /// Clauses Elasticsearch has and this does not, yet.
 const NOT_YET: &[&str] =

@@ -371,7 +371,8 @@ the shape of Elasticsearch with what is true here:
 Settings of the cluster are accepted if they do something here
 (`action.auto_create_index`, `action.destructive_requires_name`,
 `search.aggs.*metric_scripts`, `search.aggs.rewrite_to_filter_by_filter`,
-`search.max_buckets`) or are about moving shards, which changes nothing. `persistent` ones are in the registry.
+`search.max_buckets`, `search.default_allow_partial_results`,
+`search.default_keep_alive`, `search.max_keep_alive`) or are about moving shards, which changes nothing. `persistent` ones are in the registry.
 `transient` ones hold for the node that was asked, until it stops.
 
 Clients of Elasticsearch that insist on talking to it are told so with
@@ -461,6 +462,16 @@ document many times costs next to nothing.
 Every document has a version and a sequence number, and a write can be made to
 depend on either (`if_seq_no`, `version_type=external`).
 
+Sequence numbers are not a column. A split knows which number each of its
+commits began with, and a document its place in one. Queries, sorting and
+`docvalue_fields` on `_seq_no` work it out from there, and look at all documents
+of the splits that are searched.
+
+An index with `index.disable_sequence_numbers` does not tell them: writes answer
+with -2, and queries and conditions on them are refused. They are still
+there, since commits and operations by query need them to notice other writers,
+so the setting makes nothing smaller here.
+
 ### Changing what a query finds
 
 `_delete_by_query`, `_update_by_query` and `_reindex` are one operation: go
@@ -493,8 +504,10 @@ other write.
   other: of documents that end up with the same id, the last one stays.
 - **`requests_per_second`** is kept by when pages begin, at the page size that
   was asked for. It can be changed while the operation runs.
-- **`slices`** share the work out by places in the snapshot, and `auto` is 1
-  since an index is one shard. A slice that a client asks for by itself is
+- **`slices`** share the work out by places in the snapshot. An index is one
+  shard whatever its settings say, but `auto` goes by what they say: as many as
+  `number_of_shards` of the source, the least of them if there are several
+  sources, and 20 at most. A slice that a client asks for by itself is
   made by a hash of `_id`, as the others may come from later snapshots.
 - **Scripts** (`by_query/change.rs`) run on a page before any of it is written,
   on at most half of the cores, and after them the pipelines, if there are any.
@@ -684,7 +697,12 @@ search goes to shards that know nothing of each other:
   and infinite ones, with `hdr` as well.
 - An order by another aggregation may take more buckets than an answer can
   have. A request gets a thousand times that limit for them.
-- `geohex_grid` and `geo_line` are not supported yet.
+- `geo_line` puts up to `size` points in order and cuts off the rest. In a
+  `time_series` it leaves out the points that bend the line the least instead.
+  Each split does that by itself first, so which points stay can depend on how
+  documents are spread over splits. A line of one point is a `Point`, since
+  GeoJSON has no line with one end.
+- `geohex_grid` is not supported yet.
 
 Gaps between buckets are only filled once it is known that their number stays
 within the limit, so two dates at both ends of time cost as much as any two.
@@ -1639,6 +1657,33 @@ What is different from Elasticsearch:
   `diversify`, `pinned` with the lowest score first, and retrievers in requests
   that change documents by a query.
 - Errors say the same with other words, without the line and the column.
+
+### Where details differ
+
+Differences from Elasticsearch in small things that no section above is about.
+Most are there because the other answer would hide a mistake or say something
+that is not so.
+
+- **Aliases in templates.** A `filter` or a `routing` of the wrong type is
+  refused in every template. Elasticsearch drops it from composable ones, and
+  the alias then shows everything.
+- **`_msearch`.** A search that cannot be read fails by itself, and the others
+  are answered. Elasticsearch refuses all of them. What concerns the request as
+  a whole is refused as a whole: indexes named next to a point in time, or
+  `rest_total_hits_as_int` with a total that is not exact.
+- **Contexts.** `search.max_keep_alive` cannot be more than a day, which is as
+  long as splits that were replaced can be held.
+- **`_routing` with `doc_values`.** A `term` query scores such documents by how
+  common the value is, and not 1. The mapping shows options that were given
+  even if they are the usual ones.
+- **Equal hits.** Hits with the same score or sort value come in the order of
+  the splits. Elasticsearch begins with the segment that has the newest
+  `@timestamp`, if the mapping had that field from the start.
+- **`_capabilities`** says `null`, for unknown, about every path but its own.
+  Elasticsearch has a list of names there, most of which stand for something in
+  its own code.
+- **`_features`** has one entry, `tasks`, and there is no `_reset`.
+- **Aggregations on `_seq_no` and `_version`** are refused.
 
 ## Performance levers
 

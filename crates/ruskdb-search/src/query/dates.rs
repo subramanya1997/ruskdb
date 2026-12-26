@@ -5,7 +5,7 @@
 use std::ops::Bound;
 
 use ruskdb_common::{Error, Kind, Problem, Result, java_text};
-use ruskdb_dates::{DateFormat, Locale, TimeZone, to_nanos};
+use ruskdb_dates::{DateFormat, Locale, TimeZone, to_millis, to_nanos};
 use ruskdb_split::{End, MappedField};
 use serde_json::{Map, Value};
 
@@ -103,9 +103,13 @@ pub(crate) fn ends(field: &MappedField, options: &Options<'_>, now: i128) -> Res
 
 /// A moment that no document can have in the field, and why.
 fn out_of_reach(field: &MappedField, (lower, upper): &(End, End)) -> Option<Problem> {
-    let ends = [lower, upper].into_iter().flatten();
-    let why = ends.filter(|_| step(field) == 1).find_map(|(nanos, _)| to_nanos(*nanos).err())?;
-    Some(Problem::bad("illegal_argument_exception", why.to_string()))
+    let refused = |why: String| Problem::bad("illegal_argument_exception", why);
+    [lower, upper].into_iter().flatten().find_map(|(nanos, _)| match step(field) {
+        1 => to_nanos(*nanos).err().map(|why| refused(why.to_string())),
+        _ => to_millis(*nanos).err().map(|why| {
+            refused(why.to_string()).because(Problem::bad("arithmetic_exception", "long overflow"))
+        }),
+    })
 }
 
 /// The moments from the first to the last one that a range contains, as the

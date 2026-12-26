@@ -31,6 +31,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use base64::Engine;
+use base64::prelude::BASE64_URL_SAFE_NO_PAD;
 use bytes::Bytes;
 use futures::StreamExt;
 use parking_lot::RwLock;
@@ -381,6 +383,11 @@ fn missing(index: &str) -> Error {
     Error::NotFound(format!("index [{index}]"))
 }
 
+/// The id of a new index: 22 letters, digits, `-` and `_`.
+fn new_uuid() -> String {
+    BASE64_URL_SAFE_NO_PAD.encode(ulid::Ulid::new().to_bytes())
+}
+
 /// A name that could not have been created names no index. Checked on every
 /// path that turns a name into object keys: `/` would otherwise address
 /// every index at once, and `a/manifest` a part of one.
@@ -475,7 +482,7 @@ impl Metastore {
             splits: Vec::new(),
             retired: Vec::new(),
             retired_deletes: Vec::new(),
-            uuid: ulid::Ulid::new().to_string().to_lowercase(),
+            uuid: new_uuid(),
             deleted: false,
             deleted_at_ms: 0,
             next_seq_no: 0,

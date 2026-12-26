@@ -4,7 +4,7 @@
 use serde_json::{Value, json};
 
 use super::Api;
-use super::names::{index, nested};
+use super::names::{index, nested, refused};
 
 const NONE: i64 = i64::MAX;
 
@@ -59,10 +59,9 @@ async fn sorting_goes_by_what_is_in_the_objects() {
         assert_eq!(hits, expected, "{sort}");
     }
     for field in ["a.v", "a.b.v", "up.v"] {
-        let (status, _, why) = api.refused("POST", "/i/_search", json!({ "sort": [field] })).await;
         let expected =
             format!("it is mandatory to set the [nested] context on the nested sort field: [{field}].");
-        assert_eq!((status, why), (400, expected));
+        assert_eq!(refused(&api, json!({ "sort": [field] })).await, (400, expected));
     }
 
     let further_in = json!({ "path": "a", "nested": { "path": "a.b" } });
@@ -100,7 +99,7 @@ async fn aggregations_know_fields_that_are_elsewhere() {
     let mapping = json!({ "properties": { "k": word, "o": { "type": "nested", "properties": object } } });
     let docs = json!([
         { "k": "a", "o": [{ "k": "x", "n": 1, "p": { "k": "i" } }, { "k": "y", "n": 2 }] },
-        { "k": "b" },
+        { "k": "b", "o": {} },
     ]);
     index(&api, "i", mapping, docs).await;
     let ask = async |aggs: Value| {
@@ -140,7 +139,7 @@ async fn aggregations_know_fields_that_are_elsewhere() {
         ),
         (json!({ "x": terms("o.t", json!({})) }), "Fielddata is disabled on [o.t] in [i]."),
     ] {
-        let (status, _, why) = api.refused("POST", "/i/_search", json!({ "size": 0, "aggs": aggs })).await;
+        let (status, why) = refused(&api, json!({ "size": 0, "aggs": aggs })).await;
         assert!(status == 400 && why.starts_with(expected), "{status} {why}");
     }
 }

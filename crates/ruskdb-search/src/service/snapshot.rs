@@ -63,7 +63,7 @@ impl SearchService {
     ) -> Result<SearchResponse> {
         self.keep_snapshot(snapshot).await?;
         let mut request = request.clone();
-        request.all_or_nothing = true;
+        request.all_or_nothing = Some(true);
         // Slices are for searches that go on, which this is.
         let slice = request.slice.take();
         request.validate()?;
