@@ -233,19 +233,33 @@ mod tests {
             let words = document.sketch(plane, document.to_bytes(plane).len());
             assert!(!words.is_empty());
             let sketch = Sketch { words: &words, block: plane.block(&document.frame()) };
-            for turn in 0..60 {
-                let (size, from, to) = match turn % 5 {
+            for turn in 0..84 {
+                let (size, from, to) = match turn % 7 {
                     // Some have all of the document in them.
-                    4 => (dice(15.0, 40.0), -12.0, -6.0),
+                    4 | 5 => (dice(15.0, 40.0), -12.0, -6.0),
                     _ => (10f64.powf(dice(-2.0, 1.3)), -9.0, 8.0),
                 };
                 let (x, y) = (dice(from, to), dice(from, to));
-                let text = match turn % 5 {
+                let across =
+                    |x: f64, y: f64, wide: f64| format!("BBOX ({x}, {}, {}, {y})", x + wide, y + size);
+                let text = match turn % 7 {
                     0 => format!("POINT ({x} {y})"),
                     1 => format!("BBOX ({x}, {}, {}, {y})", x + size, y + size),
                     2 | 4 => format!("POLYGON (({x} {y}, {} {y}, {x} {}, {x} {y}))", x + size, y + size),
-                    _ => {
+                    3 => {
                         format!("MULTILINESTRING (({x} {y}, {} {y}), ({x} {}, {y} {x}))", x + size, y + size)
+                    }
+                    // Two halves, which have most of it together, and two
+                    // things apart from each other.
+                    5 => {
+                        let (half, gap) = (size / 2.0, dice(-0.1, 0.1));
+                        let (one, other) = (across(x, y, half), across(x + half + gap, y, half));
+                        format!("GEOMETRYCOLLECTION ({one}, {other})")
+                    }
+                    _ => {
+                        let small = size.min(1.0);
+                        let (one, other) = (across(x, y, small), across(y / 2.0, x / 2.0, small));
+                        format!("GEOMETRYCOLLECTION ({one}, {other})")
                     }
                 };
                 let query = figure(&text, plane);

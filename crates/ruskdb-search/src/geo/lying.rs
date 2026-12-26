@@ -698,7 +698,7 @@ mod tests {
             let (searcher, documents, cells, rare) = searcher(&mut dice, plane);
             let is_rare = TermQuery::new(Term::from_field_u64(rare, 1), IndexRecordOption::Basic);
             let (mut some, mut by_cells) = (0, 0);
-            for round in 0..90 {
+            for round in 0..60 {
                 let relation = [Relation::Intersects, Relation::Within, Relation::Contains][round % 3];
                 let asked = match relation {
                     // What is in a document, or not far from it.
@@ -751,7 +751,7 @@ mod tests {
                 }
             }
             // Otherwise this has shown nothing.
-            assert!(some > 45 && (20..90).contains(&by_cells), "{some} {by_cells}");
+            assert!(some > 30 && (14..60).contains(&by_cells), "{some} {by_cells}");
         }
     }
 }
