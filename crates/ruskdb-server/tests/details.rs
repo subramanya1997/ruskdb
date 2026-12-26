@@ -26,9 +26,9 @@ async fn names_of_fields_have_something_in_them() {
     let named = |name: &str| json!({ "mappings": { "properties": { name: { "type": "long" } } } });
     for (name, why) in [
         ("", "field name cannot be an empty string"),
-        ("a..b", "field name cannot be an empty string"),
+        ("a..b", "field name cannot be an empty string: [a..b]"),
         (" ", "field name cannot contain only whitespaces"),
-        ("a. .b", "field name cannot contain only whitespaces"),
+        ("a. .b", "field name cannot contain only whitespaces: [a. .b]"),
         ("..", "field name cannot contain only dots"),
     ] {
         let (status, answer) = api.call("PUT", "/a", named(name)).await;

@@ -490,6 +490,8 @@ async fn long_words_are_found_whole() {
             "name": "k",
             "format": format,
             "mapping": { "properties": { "whole": text("keyword"), "words": text("whitespace") } },
+            // Prefixes may not be that long by themselves.
+            "settings": { "max_regex_length": 32_766 },
         });
         let cluster = TestCluster::new();
         cluster.create_index(serde_json::from_value(config).unwrap()).await;
