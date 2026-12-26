@@ -178,19 +178,24 @@ impl Lease {
         let more = bytes - self.bytes;
         self.bytes = bytes;
         let held = self.budget.bytes.fetch_add(more, Relaxed) + more;
-        if held <= MAX_BYTES {
-            return Ok(());
-        }
-        let reason = format!(
-            "[request] Data too large, the aggregations of this request would hold [{held}] bytes, which is \
-             more than the limit of [{MAX_BYTES}]"
-        );
-        Err(Problem::new(429, "circuit_breaking_exception", reason)
-            .with("bytes_wanted", held)
-            .with("bytes_limit", MAX_BYTES)
-            .with("durability", "TRANSIENT")
-            .into())
+        too_large(held)
     }
+}
+
+/// Fails if `held` bytes are more than a request may have.
+pub(crate) fn too_large(held: u64) -> Result<()> {
+    if held <= MAX_BYTES {
+        return Ok(());
+    }
+    let reason = format!(
+        "[request] Data too large, the aggregations of this request would hold [{held}] bytes, which is more \
+         than the limit of [{MAX_BYTES}]"
+    );
+    Err(Problem::new(429, "circuit_breaking_exception", reason)
+        .with("bytes_wanted", held)
+        .with("bytes_limit", MAX_BYTES)
+        .with("durability", "TRANSIENT")
+        .into())
 }
 
 impl Drop for Lease {

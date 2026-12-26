@@ -614,3 +614,126 @@ async fn empty_values_are_marked() {
         }
     }
 }
+
+/// The sets are bitmaps as `roaring_bitmap` makes them, and find what `terms`
+/// finds: few numbers, which are looked up, and many, for which each document
+/// is looked at, or each number of the index if there is no column.
+#[tokio::test(flavor = "multi_thread")]
+async fn bitmaps_find_what_lists_of_numbers_find() {
+    let number = |kind: &str| json!({ "type": kind });
+    let bare = |kind: &str| json!({ "type": kind, "doc_values": false });
+    let properties = json!({
+        "i": number("integer"), "l": number("long"), "bi": bare("integer"), "bl": bare("long"),
+        "set": { "type": "keyword" }, "wi": number("integer"), "wl": number("long"),
+    });
+    let far = |n: i64| if n % 5 == 0 { n << 33 } else { n };
+    let doc = |n: i64| {
+        let ints = if n % 4 == 0 { json!([n * 7 % 3000, n]) } else { json!(n * 7 % 3000 - 20) };
+        let longs = if n % 6 == 0 { json!([far(n), n]) } else { json!(far(n) - 9) };
+        json!({ "i": ints, "bi": ints, "l": longs, "bl": longs })
+    };
+    let cluster = index(properties, &(0..60).map(doc).collect::<Vec<_>>()).await;
+    for docs in (60..2060).map(doc).collect::<Vec<_>>().chunks(1000) {
+        cluster.ingest_docs("k", docs).await.unwrap();
+    }
+    let every = |step: usize, most: i64| (0..most).step_by(step).collect::<Vec<_>>();
+    let sets = [
+        ("few", vec![0, 7, 21, 1_000_000]),
+        ("many", every(3, 3000)),
+        ("run", every(1, 3000)),
+        ("later", (2500..2900).collect()),
+        ("none of them", (50_000..50_500).collect()),
+    ];
+    for (name, numbers) in &sets {
+        let longs: Vec<i64> = numbers.iter().map(|n| far(*n)).collect();
+        cluster.ingest_docs("k", &[json!({ "set": name, "wi": numbers, "wl": longs })]).await.unwrap();
+    }
+    let count = async |query: Value| {
+        // Beside another clause, the documents are gone through in jumps.
+        let within = json!({ "bool": { "must": [query, { "range": { "i": { "lt": 700 } } }] } });
+        let mut answers = Vec::new();
+        for query in [query, within] {
+            let body = json!({ "query": query, "size": 5000, "_source": false });
+            let answer = cluster.search("k", body).await.unwrap();
+            assert!(answer.hits.iter().all(|hit| hit.score.unwrap().fract() == 0.0));
+            let mut ids: Vec<String> = answer.hits.iter().map(|hit| hit.id.clone()).collect();
+            ids.sort();
+            answers.push(ids);
+        }
+        answers
+    };
+    let mut most = 0;
+    for (name, numbers) in &sets {
+        let aggs = json!({ "i": { "roaring_bitmap": { "field": "wi" } }, "l": { "roaring_bitmap": { "field": "wl" } } });
+        let body = json!({ "size": 0, "query": { "term": { "set": name } }, "aggs": aggs });
+        let bitmaps = cluster.search("k", body).await.unwrap().aggregations.unwrap();
+        for (field, bitmap) in [("i", "i"), ("bi", "i"), ("l", "l"), ("bl", "l")] {
+            let numbers = numbers.iter().map(|n| if bitmap == "l" { far(*n) } else { *n });
+            let wanted = count(json!({ "terms": { field: numbers.collect::<Vec<_>>() } })).await;
+            let value = &bitmaps[bitmap]["value"];
+            let clause = json!({ "bitmap_terms": { "field": field, "value": value } });
+            assert!(count(clause).await == wanted, "{name} in {field}");
+            most = most.max(wanted[0].len());
+        }
+    }
+    assert!(most > 1500, "{most}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bitmap_has_to_fit_its_field() {
+    let properties = json!({
+        "i": { "type": "integer" }, "l": { "type": "long" }, "s": { "type": "short" },
+        "bare": { "type": "integer", "index": false },
+    });
+    let cluster = index(properties, &[json!({ "i": 1, "l": 5, "s": 1, "bare": 1 })]).await;
+    // One and three, in the format of each width, and the empty ones.
+    let (half, whole) = ("OjAAAAEAAAAAAAEAEAAAAAEAAwA=", "AQAAAAAAAAAAAAAAOjAAAAEAAAAAAAEAEAAAAAEAAwA=");
+    let clause = |field: &str, value: Value| json!({ "bitmap_terms": { "field": field, "value": value } });
+    assert_eq!(found(&cluster, clause("i", json!(half))).await, [(0, 1.0)]);
+    assert_eq!(found(&cluster, clause("i", json!(half.trim_end_matches('=')))).await, [(0, 1.0)]);
+    assert!(found(&cluster, clause("l", json!(whole))).await.is_empty());
+    assert!(found(&cluster, clause("i", json!("OjAAAAAAAAA="))).await.is_empty());
+    assert!(found(&cluster, clause("l", json!("AAAAAAAAAAA="))).await.is_empty());
+    let boosted = json!({ "bitmap_terms": { "field": "i", "value": half, "boost": 2.5 } });
+    assert_eq!(found(&cluster, boosted).await, [(0, 2.5)]);
+    let unfit = "only supported on [integer] and [long] fields indexed";
+    let negative = "OjAAAAEAAAD//wAAEAAAAP//";
+    for (clause, why) in [
+        (clause("s", json!(half)), unfit),
+        (clause("bare", json!(half)), unfit),
+        (clause("nowhere", json!(half)), unfit),
+        (clause("i", json!(whole)), "is not a valid serialized RoaringBitmap"),
+        (clause("l", json!(half)), "64-bit RoaringBitmap in the portable format"),
+        (clause("i", json!("")), "is not a valid serialized RoaringBitmap"),
+        (clause("i", json!("no bitmap!")), "expects a base64-encoded"),
+        (clause("i", json!(negative)), "only supports non-negative values (0 to 2147483647)"),
+        (clause("i", json!([half])), "unknown token [START_ARRAY] after [value]"),
+        (json!({ "bitmap_terms": { "field": "i" } }), "requires a [value]"),
+        (json!({ "bitmap_terms": { "field": "i", "value": half, "x": 1 } }), "does not support [x]"),
+    ] {
+        let refusal = refusal(&cluster, json!({ "query": clause })).await;
+        assert!(refusal.contains(why), "{clause}: {refusal}");
+    }
+}
+
+/// With `index_terms` a number is worth as much as it is rare. The documents
+/// and all else that is found stay the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn numbers_can_be_scored_like_words() {
+    let properties = json!({ "n": { "type": "integer" }, "t": { "type": "integer", "index_terms": true } });
+    let lists =
+        [json!(1), json!(2), json!(3), json!(5), json!(8), json!(8), json!(0), json!(9), json!([1, 100])];
+    let docs: Vec<Value> = lists.iter().map(|list| json!({ "n": list, "t": list })).collect();
+    let cluster = index(properties, &docs).await;
+    cluster.ingest_docs("k", &[json!({ "n": -1, "t": -1 }), json!({})]).await.unwrap();
+    // Ten documents with eleven numbers, one of them a three.
+    let score = 2.069_391;
+    for clause in [json!({ "term": { "t": 3 } }), json!({ "match": { "t": 3 } })] {
+        let [(2, found)] = found(&cluster, clause.clone()).await[..] else { panic!("{clause}") };
+        assert!((found - score).abs() < 1e-5, "{clause}: {found}");
+    }
+    assert_eq!(found(&cluster, json!({ "term": { "n": 3 } })).await, [(2, 1.0)]);
+    for clause in [json!({ "terms": { "t": [3] } }), json!({ "range": { "t": { "gt": 2, "lt": 5 } } })] {
+        assert_eq!(found(&cluster, clause).await, [(2, 1.0)]);
+    }
+}

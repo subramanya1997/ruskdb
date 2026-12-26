@@ -123,10 +123,12 @@ impl QueryBuilder {
     }
 
     /// Whether finding a value in this field says anything about how good a
-    /// match is. It does for words and flags, not for numbers.
+    /// match is. It does for words and flags, and for numbers only if the
+    /// mapping has them be terms.
     fn is_weighed(&self, name: &str) -> bool {
         let weighed =
             matches!(self.field(name), Ok((_, FieldType::Text | FieldType::Keyword | FieldType::Boolean)));
+        let weighed = weighed || self.mapped(name).is_some_and(|field| field.index_terms);
         self.is_old() || (weighed && name != ID_FIELD && self.is_scored(name))
     }
 

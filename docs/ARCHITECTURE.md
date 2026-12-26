@@ -779,6 +779,8 @@ search goes to shards that know nothing of each other:
   Each split does that by itself first, so which points stay can depend on how
   documents are spread over splits. A line of one point is a `Point`, since
   GeoJSON has no line with one end.
+- `roaring_bitmap` holds eight bytes per number until it is written, and
+  counts them against the memory of the request.
 - `geohex_grid` is not supported yet.
 
 Gaps between buckets are only filled once it is known that their number stays
@@ -838,6 +840,9 @@ they did not exist.
   are found by their positions, and a word that was only begun by its range of
   the dictionary, of which the first 4096 words are taken.
 - `token_count`: the number of words, as a column of integers.
+- `integer` and `long` with `index_terms`: the index of numbers is one of terms
+  here in any case, so nothing is added to it. What changes is that `term`
+  scores by how rare the number is, as it does for keywords.
 - `text` with `doc_values`: the words in the index and the whole text in a
   column, to sort and to group by. Without `index`, terms and patterns are
   compared with the whole text.
@@ -1838,6 +1843,11 @@ that is not so.
 - **Equal hits.** Hits with the same score or sort value come in the order of
   the splits. Elasticsearch begins with the segment that has the newest
   `@timestamp`, if the mapping had that field from the start.
+- **`bitmap_terms`** takes an alias for the field it stands for, where
+  Elasticsearch finds nothing. The text of a bitmap may have 100 MiB, and
+  nothing is allocated for numbers that it only claims to have. A segment looks
+  up each number if there are few, and otherwise asks the bitmap about the
+  documents that the other clauses leave.
 - **`_capabilities`** says `null`, for unknown, about every path but its own.
   Elasticsearch has a list of names there, most of which stand for something in
   its own code.

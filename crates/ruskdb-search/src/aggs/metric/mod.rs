@@ -1,5 +1,6 @@
 //! Aggregations that compute numbers from the values of documents.
 
+pub(crate) mod bitmap;
 pub(crate) mod cardinality;
 pub(crate) mod digest;
 pub(crate) mod geo;
