@@ -10,7 +10,7 @@ use ruskdb_vector::{Element, Similarity, Space};
 use serde_json::{Map, Value, json};
 
 use crate::kind::mapping_error;
-use crate::mapping::{FieldMapping, java_text};
+use crate::mapping::{FieldMapping, Mapping, java_text};
 use crate::{Error, Kind, Problem, Result};
 
 /// Vectors with fewer dimensions are quantized to bytes unless a mapping says
@@ -73,7 +73,28 @@ impl DenseVector {
     }
 }
 
+impl Mapping {
+    /// Says of each field of vectors what its numbers are stored as, unless
+    /// that is what a mapping without a word about it means in all indexes.
+    pub fn settle_elements(&mut self, usual: Element) {
+        self.properties.values_mut().for_each(|field| field.settle_element(usual));
+    }
+}
+
 impl FieldMapping {
+    /// See [`Mapping::settle_elements`].
+    pub fn settle_element(&mut self, usual: Element) {
+        if self.kind == Kind::DenseVector {
+            let element = self.options.entry("element_type").or_insert_with(|| usual.name().into());
+            if usual == Element::Float && *element == Element::Float.name() {
+                self.options.remove("element_type");
+            }
+        }
+        for field in self.properties.values_mut().chain(self.fields.values_mut()) {
+            field.settle_element(usual);
+        }
+    }
+
     /// A field of vectors whose dimensions a first document told.
     pub fn with_dims(&self, dims: usize, path: &str) -> Result<Self> {
         let mut field = self.clone().with("dims", dims);
@@ -107,9 +128,6 @@ pub(crate) fn settle(field: &mut FieldMapping, path: &str) -> Result<()> {
             ))
         })?,
     };
-    if element == Element::Float {
-        options.remove("element_type");
-    }
     let dims = options.get("dims").map(|dims| read_dims(dims, element, path)).transpose()?;
     let indexed = options.get("index").and_then(Value::as_bool).unwrap_or(true);
     let similarity = options.remove("similarity");
@@ -490,7 +508,7 @@ mod tests {
             ),
             (
                 json!({"dims": 384, "element_type": "float", "similarity": null, "index_options": null}),
-                json!({"dims": 384, "index": true, "similarity": "cosine", "index_options":
+                json!({"dims": 384, "element_type": "float", "index": true, "similarity": "cosine", "index_options":
                     {"type": "bbq_hnsw", "m": 16, "ef_construction": 100, "rescore_vector": {"oversample": 3.0}}}),
             ),
             (
@@ -515,6 +533,25 @@ mod tests {
             // As it is after it has been stored.
             let stored: FieldMapping = serde_json::from_value(serde_json::to_value(&found).unwrap()).unwrap();
             assert_eq!(stored, found);
+        }
+    }
+
+    #[test]
+    fn what_numbers_are_stored_as_depends_on_the_index() {
+        let settled = |given: Value, usual| {
+            let mut object = FieldMapping::new(Kind::Object);
+            object.properties.insert("v".into(), field(given).unwrap());
+            object.settle_element(usual);
+            object.properties["v"].options.get("element_type").cloned()
+        };
+        for (given, plain, short) in [
+            (json!({}), None, Some("bfloat16")),
+            (json!({"element_type": "float"}), None, Some("float")),
+            (json!({"element_type": "bfloat16"}), Some("bfloat16"), Some("bfloat16")),
+            (json!({"element_type": "bit"}), Some("bit"), Some("bit")),
+        ] {
+            assert_eq!(settled(given.clone(), Element::Float), plain.map(Value::from), "{given}");
+            assert_eq!(settled(given.clone(), Element::Bfloat16), short.map(Value::from), "{given}");
         }
     }
 

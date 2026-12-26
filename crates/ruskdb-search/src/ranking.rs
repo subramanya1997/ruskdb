@@ -863,7 +863,7 @@ pub(crate) fn is_fraction(kind: Kind) -> Option<bool> {
 /// Why ids cannot be read document by document.
 pub(crate) fn no_id_column(mapper: &DocMapper) -> &'static str {
     match mapper.mode() {
-        IndexMode::Standard | IndexMode::LogsDb => {
+        IndexMode::Standard | IndexMode::LogsDb | IndexMode::VectorDb => {
             "Fielddata access on the _id field is disallowed: it has no column"
         }
         IndexMode::TimeSeries => "Fielddata is not supported on [_id] field in [time_series] indices",

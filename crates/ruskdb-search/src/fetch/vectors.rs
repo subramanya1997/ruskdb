@@ -70,10 +70,13 @@ impl Spelled {
 struct Asked {
     /// What it was asked for by.
     name: String,
-    field: Arc<str>,
+    field: VectorField,
     /// As the one value of a field, or its numbers as the values.
     whole: bool,
     binary: bool,
+    /// The other vectors to be shown that are copied to this one. A mapping
+    /// can only say so once the documents are there.
+    copied: Vec<Arc<str>>,
 }
 
 impl VectorPlan {
@@ -88,9 +91,10 @@ impl VectorPlan {
         for (list, whole) in lists.into_iter().filter(|(_, whole)| *whole || !is_nested) {
             plan.asked.extend(named_in(list, mapper)?.into_iter().map(|(name, field, binary)| Asked {
                 name: name.into(),
-                field: field.name.clone(),
+                field: field.clone(),
                 whole,
                 binary,
+                copied: Vec::new(),
             }));
         }
         if ctx.long_fields.is_empty() {
@@ -114,10 +118,29 @@ impl VectorPlan {
                 plan.put_back = shown.cloned().collect();
             }
         }
+        plan.add_copied(ctx, |name| request.returns_source() && !filter.drops(name));
         Ok((plan, Some(filter).filter(SourceFilter::chooses)))
     }
 
-    /// Adds the vectors a document has to the fields of a hit.
+    /// `in_source` says whether the source that is returned has a vector.
+    fn add_copied(&mut self, ctx: &QueryContext, in_source: impl Fn(&str) -> bool) {
+        let mapper = ctx.builder.mapper();
+        let is_shown = |name: &str| {
+            in_source(name) || self.asked.iter().any(|asked| !asked.whole && *asked.field.name == *name)
+        };
+        let copied = |asked: &Asked| -> Vec<Arc<str>> {
+            let sources = ctx.copied_to(&asked.field.name).filter(|_| !asked.whole);
+            let sources = sources.filter(|name| is_shown(name)).filter_map(|name| mapper.vector(name));
+            sources.map(|field| field.name.clone()).collect()
+        };
+        let all: Vec<_> = self.asked.iter().map(copied).collect();
+        for (asked, copied) in self.asked.iter_mut().zip(all) {
+            asked.copied = copied;
+        }
+    }
+
+    /// Adds the vectors a document has to the fields of a hit. A field has
+    /// one, its own if there is one, and `left_out` gets the others.
     pub fn read(
         &self,
         searcher: &Searcher,
@@ -125,9 +148,22 @@ impl VectorPlan {
         doc: DocId,
         opened: &mut Opened,
         fields: &mut Map<String, Value>,
+        left_out: &mut Map<String, Value>,
     ) -> Result<()> {
-        for Asked { name, field, whole, binary } in &self.asked {
-            let Some(numbers) = opened.vector(searcher, segment, field, doc)? else { continue };
+        for Asked { name, field, whole, binary, copied } in &self.asked {
+            let mut found = opened.vector(searcher, segment, &field.name, doc)?;
+            let mut others = Vec::new();
+            for copied in copied {
+                let Some(numbers) = opened.vector(searcher, segment, copied, doc)? else { continue };
+                match as_numbers_of(field, &numbers) {
+                    Some(numbers) if found.is_none() => found = Some(numbers),
+                    _ => others.push(Value::from(shown(&numbers))),
+                }
+            }
+            if !others.is_empty() {
+                left_out.insert(name.clone(), others.into());
+            }
+            let Some(numbers) = found else { continue };
             let values = match (binary, whole) {
                 (true, _) => vec![ruskdb_vector::encode(&numbers).into()],
                 (false, true) => vec![shown(&numbers).into()],
@@ -273,6 +309,15 @@ fn each_at(value: &mut Value, path: &str, with: &mut dyn FnMut(&mut Value)) {
             }
         }
         _ => {}
+    }
+}
+
+/// The numbers of another vector as this field has them, if it can.
+fn as_numbers_of(field: &VectorField, numbers: &Numbers) -> Option<Numbers> {
+    match (numbers, field.vector.element.is_float()) {
+        (Numbers::Bytes(bytes), true) => Some(Numbers::Floats(bytes.iter().map(|n| f32::from(*n)).collect())),
+        (Numbers::Floats(_), false) => None,
+        _ => Some(numbers.clone()),
     }
 }
 
