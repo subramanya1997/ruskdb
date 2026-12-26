@@ -245,7 +245,10 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
         version = env!("CARGO_PKG_VERSION"),
         "ruskdb listening"
     );
-    axum::serve(node.connections.of(listener), api::router(node.clone()))
+    // Made ready once: a router as such is made ready for each connection, with
+    // all of its paths.
+    let service = api::router(node.clone()).into_make_service();
+    axum::serve(node.connections.of(listener), service)
         .with_graceful_shutdown({
             let node = node.clone();
             async move {
