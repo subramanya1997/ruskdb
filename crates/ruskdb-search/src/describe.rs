@@ -13,12 +13,15 @@ use crate::geo::{LyingQuery, WithinQuery};
 use crate::knn::{NearestQuery, RankedQuery, VectorQuery};
 use crate::nested::query::NestedQuery;
 use crate::phrase::PrunedPhraseQuery;
+use crate::query::across::AnyFieldQuery;
 use crate::query::bitmap::BitmapQuery;
+use crate::query::combined::OneTextQuery;
 use crate::query::constant::ConstantQuery;
 use crate::query::covering::CoveringQuery;
 use crate::query::distance_text;
 use crate::query::functions::FunctionScoreQuery;
 use crate::query::guarded::clauses_of;
+use crate::query::more_like_this::TellingWords;
 use crate::query::pattern::PatternQuery;
 use crate::query::positions_text;
 use crate::query::runtime::RuntimeQuery;
@@ -31,6 +34,8 @@ use crate::term::CachedTermQuery;
 
 /// Letters a description may have. A query may have a million words.
 const MAX_LEN: usize = 10_000;
+/// Words told of a query that chooses among them.
+const MOST_WORDS: usize = 1000;
 
 /// A query in words.
 #[derive(Debug, Clone, Default)]
@@ -94,6 +99,11 @@ pub(crate) fn value_of(term: &Term) -> String {
 
 fn term(term: &Term, schema: &Schema) -> String {
     format!("{}:{}", schema.get_field_name(term.field()), value_of(term))
+}
+
+/// What stands after something that counts for more or less.
+fn raised(boost: f32) -> String {
+    if boost == 1.0 { String::new() } else { format!("^{boost:?}") }
 }
 
 fn phrase(terms: &[Term], end: &str, schema: &Schema) -> String {
@@ -229,6 +239,22 @@ fn with_parts(query: &dyn Query, schema: &Schema) -> Described {
         let texts = joined(query.each().map(|clause| describe(clause, schema)), ", ");
         let text = format!("CoveringQuery(queries=[{texts}], minimumNumberMatch={})", query.least());
         return Described::new("CoveringQuery", text);
+    }
+    if let Some(query) = query.downcast_ref::<AnyFieldQuery>() {
+        let word = |(word, boost): &(Term, f32)| term(word, schema) + &raised(*boost);
+        let terms: Vec<String> = query.words().iter().map(word).collect();
+        return Described::new("BlendedTermQuery", format!("blended(terms:[{}])", terms.join(", ")));
+    }
+    if let Some(query) = query.downcast_ref::<TellingWords>() {
+        let words: Vec<String> = query.terms().take(MOST_WORDS).map(|word| term(word, schema)).collect();
+        return Described::new("MoreLikeThisQuery", format!("like:[{}]", words.join(", ")));
+    }
+    if let Some(query) = query.downcast_ref::<OneTextQuery>() {
+        let field = |(field, weight)| schema.get_field_name(field).to_string() + &raised(weight);
+        let fields: Vec<String> = query.fields().map(field).collect();
+        let words: Vec<String> = query.words().iter().map(value_of).collect();
+        let text = format!("CombinedFieldQuery(({})({}))", fields.join(" "), words.join(" "));
+        return Described::new("CombinedFieldQuery", text);
     }
     if let Some(query) = query.downcast_ref::<SameWordQuery>() {
         let terms: Vec<String> = query.terms().iter().map(|word| term(word, schema)).collect();
@@ -418,6 +444,11 @@ mod tests {
                 r#"{ "intervals": { "t": { "match": { "query": "red", "filter": {
                     "not_containing": { "match": { "query": "boat" } } } } } } }"#,
                 "t:NOT_CONTAINING(red,boat)",
+            ),
+            (
+                r#"{ "span_near": { "clauses": [{ "span_term": { "t": "red" } }, { "span_gap": { "t": 1 } },
+                    { "span_multi": { "match": { "prefix": { "t": "bo" } } } }], "slop": 2 } }"#,
+                "spanNear([t:red, SpanGap(:1), SpanMultiTermQueryWrapper(t:bo*)], 2, true)",
             ),
             (
                 r#"{ "multi_match": { "query": "red boat", "fields": ["t", "k^2"] } }"#,

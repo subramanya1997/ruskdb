@@ -2,7 +2,7 @@
 
 use ruskdb_common::IndexConfig;
 use ruskdb_ingest::{Action, DocInput};
-use ruskdb_search::Hit;
+use ruskdb_search::{Hit, SearchRequest};
 use ruskdb_testkit::TestCluster;
 use serde_json::{Value, json};
 
@@ -242,6 +242,45 @@ async fn a_boost_around_functions_goes_to_their_queries() {
         (unscored, vec![(0, 0.0), (1, 0.0), (3, 0.0)]),
     ] {
         check_scores(&cluster, &query, &wanted).await;
+    }
+}
+
+/// The name of a function's filter comes with the factor of the function, as
+/// in Elasticsearch 9.6.
+#[tokio::test(flavor = "multi_thread")]
+async fn names_of_filters_score_as_the_functions_do() {
+    let cluster = small().await;
+    let on =
+        |name: &str, value: &str| json!({ "term": { "k": { "value": value, "_name": name, "boost": 3 } } });
+    let functions = json!([
+        { "filter": on("a", "a"), "field_value_factor": { "field": "n", "factor": 2 }, "weight": 3 },
+        { "filter": on("b", "b"), "weight": 0 },
+        { "filter": { "match_all": { "_name": "all" } }, "script_score": { "script": "_score + 1" } },
+        // Its parts are named as anywhere else.
+        { "filter": { "bool": { "must": on("part", "a"), "_name": "whole" } }, "weight": 7 },
+        { "filter": { "bool": { "filter": { "term": { "n": { "value": 5, "_name": "inner" } } } } }, "weight": 7 },
+    ]);
+    let query = json!({ "function_score": {
+        "query": { "constant_score": { "filter": { "match_all": {} }, "boost": 4 } },
+        "functions": functions, "_name": "top",
+    } });
+    let mut request = SearchRequest::from_json(&json!({ "query": query })).unwrap();
+    request.named_scores = true;
+    let answer = cluster.search.search("p", &request).await.unwrap();
+    assert_eq!(answer.hits.len(), 4);
+    for hit in answer.hits {
+        let hit = serde_json::to_value(&hit).unwrap();
+        let names = &hit["matched_queries"];
+        let score = |name: &str| names.get(name).and_then(Value::as_f64);
+        let (a, b, part, inner) = match hit["_id"].as_str().unwrap() {
+            "0" => (Some(6.0), None, true, None),
+            "1" => (None, Some(0.0), false, Some(1.0)),
+            "2" => (Some(60.0), None, true, None),
+            _ => (None, None, false, None),
+        };
+        assert_eq!((score("a"), score("b"), score("all")), (a, b, Some(5.0)), "{hit}");
+        assert_eq!((score("part").is_some(), score("whole")), (part, part.then_some(7.0)), "{hit}");
+        assert_eq!((score("inner"), score("top")), (inner, hit["_score"].as_f64()), "{hit}");
     }
 }
 

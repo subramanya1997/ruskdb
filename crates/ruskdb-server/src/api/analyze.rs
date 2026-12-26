@@ -6,7 +6,7 @@ use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
 use ruskdb_analysis::{Analyzer, Custom, Registry, Shown, Stage, SynonymSets, sets_of_filters};
-use ruskdb_common::{AnalysisConfig, Error, FieldType, IndexConfig, Problem, Result, SynonymVersion};
+use ruskdb_common::{AnalysisConfig, Error, FieldType, IndexConfig, Part, Problem, Result, SynonymVersion};
 use ruskdb_metastore::Access;
 use serde::ser::{Serialize, SerializeMap, Serializer};
 use serde_json::Value;
@@ -181,12 +181,13 @@ impl Request {
         };
         let limits = index.map(settings::analyze_limits).unwrap_or_default();
         let (name, analyzer) = self.choose(index, &registry)?;
+        let part = self.part_asked(index);
         let answer = if !self.explain {
-            let tokens = analyzer.analyze(&self.texts, &limits)?.tokens;
+            let tokens = analyzer.analyze_for(part, &self.texts, &limits)?.tokens;
             serde_json::to_string(&Answer { tokens: tokens.iter().map(Brief).collect() })
         } else {
             let show = |stage| StageShown { stage, attributes: &self.attributes };
-            if analyzer.is_custom() {
+            if analyzer.is_custom() && part.is_none() {
                 let analysis = analyzer.explain(&self.texts, &limits)?;
                 let char_filters = analysis.char_filters.iter();
                 serde_json::to_string(&Explained {
@@ -200,13 +201,20 @@ impl Request {
                     },
                 })
             } else {
-                let stage = Stage { name, ..analyzer.analyze(&self.texts, &limits)? };
+                let stage = Stage { name, ..analyzer.analyze_for(part, &self.texts, &limits)? };
                 serde_json::to_string(&Explained {
                     detail: Detail::Named { custom_analyzer: false, analyzer: show(&stage) },
                 })
             }
         };
         answer.map_err(Error::internal)
+    }
+
+    /// Which sub-field the request is about that only finds the words of its
+    /// field.
+    fn part_asked(&self, index: Option<&IndexConfig>) -> Option<Part> {
+        let field = self.field.as_ref().filter(|_| self.normalizer.is_none() && self.analyzer.is_none())?;
+        whole_field(index?, field).1
     }
 
     /// The analyzer to use, and what it is called.
@@ -229,9 +237,9 @@ impl Request {
         if let Some(field) = &self.field {
             let index = index
                 .ok_or_else(|| Error::invalid("analysis based on a specific field requires an index"))?;
-            let others = index.mapping.other_names();
-            let own = others.get(field).unwrap_or(field);
-            let Some(mapping) = index.mapping.get(own) else { return analyzer("default") };
+            let Some(mapping) = index.mapping.get(&whole_field(index, field).0) else {
+                return analyzer("default");
+            };
             return match mapping.kind.field_type() {
                 Some(FieldType::Text) => analyzer(mapping.text("analyzer").unwrap_or("default")),
                 Some(FieldType::Keyword) => match mapping.text("normalizer") {
@@ -254,6 +262,17 @@ impl Request {
         };
         Ok((String::new(), registry.custom(&custom)?))
     }
+}
+
+/// The own name of a field, or that of the one it is a part of and what it
+/// finds of the words of that.
+fn whole_field(index: &IndexConfig, name: &str) -> (String, Option<Part>) {
+    let own = index.mapping.other_names().remove(name).unwrap_or_else(|| name.to_string());
+    let part = own.rsplit_once('.').and_then(|(whole, last)| {
+        let (_, part) = index.mapping.get(whole)?.parts().find(|(part, _)| part == last)?;
+        Some((whole.to_string(), Some(part)))
+    });
+    part.unwrap_or((own, None))
 }
 
 /// A string or a list of them.

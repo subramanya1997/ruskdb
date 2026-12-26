@@ -6,11 +6,10 @@ use std::ops::RangeBounds;
 
 use ruskdb_common::Result;
 
-use super::{Budget, Few, Holds, How, Leaf, Looks, Mark, Node, Several, Sought, Test, Together};
+use super::{Budget, Few, Holds, How, Leaf, Looks, Mark, Node, Placing, Several, Sought, Test, Together};
 use crate::fuzzy::{Near, edit_distance};
 use crate::leaf::err;
 use crate::query::Span;
-use crate::query::intervals::Intervals;
 use crate::query::phrases::{Loose, each_exact, few_repeats};
 use crate::query::positions::Wanted;
 use crate::query::stretches::Stretch;
@@ -166,7 +165,7 @@ impl<'a, 'h> Finding<'a, 'h> {
                 }
             }
             Looks::Phrase(places, slop) => self.phrase(places, *slop, key, weight)?,
-            Looks::Intervals(intervals) => self.intervals(intervals, weight)?,
+            Looks::Places(places) => self.standing(&**places, weight)?,
         }
         Ok(self.marks.len() > before)
     }
@@ -288,12 +287,12 @@ impl<'a, 'h> Finding<'a, 'h> {
         }
     }
 
-    fn intervals(&mut self, intervals: &Intervals, weight: f32) -> Result<()> {
+    fn standing(&mut self, sought: &dyn Placing, weight: f32) -> Result<()> {
         let mut words: Vec<u32> = Vec::new();
-        intervals.each_word(false, &mut |wanted| words.extend(self.wanted(wanted)));
+        sought.each_word(false, &mut |wanted| words.extend(self.wanted(wanted)));
         words.sort_unstable();
         words.dedup();
-        if self.sought.how != How::Whole && !intervals.is_phrase() {
+        if self.sought.how != How::Whole && !sought.is_strict() {
             self.add_words(words, weight);
             return Ok(());
         }
@@ -302,8 +301,8 @@ impl<'a, 'h> Finding<'a, 'h> {
             places.dedup();
             places.into_iter().map(|place| Stretch::new(place, place + 1)).collect()
         };
-        let found = intervals.stretches(&mut stretches).map_err(err)?;
-        let beyond = intervals.beyond();
+        let found = sought.stretches(&mut stretches).map_err(err)?;
+        let beyond = sought.beyond();
         let found: Vec<(u32, u32)> = found.iter().map(|one| (one.start, one.end - 1 + beyond)).collect();
         if self.sought.how != How::Whole {
             let inside = within(words.into_iter(), |word| self.position(word), &found).collect();

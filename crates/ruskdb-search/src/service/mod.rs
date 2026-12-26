@@ -933,7 +933,7 @@ impl SearchService {
         if let Some(pit) = &request.point_in_time {
             return self.search_at(pit, request).await;
         }
-        let looked_up = self.looked_up(request, scope.expand).await?;
+        let looked_up = self.looked_up(request, scope).await?;
         let request = looked_up.as_ref().unwrap_or(request);
         let aggs = request.aggs.as_ref().map(aggs::Request::parse).transpose()?.map(Arc::new);
         let aggs = aggs.as_ref();

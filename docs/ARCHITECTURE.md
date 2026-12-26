@@ -1304,6 +1304,20 @@ and `ab12`), Elasticsearch counts one and Tantivy each. So a longer text with
 such words in it seems longer here. A value analyzed whole does not: whatever
 pieces there are of it, it is one word long.
 
+**Where words stand.** The values of an array are apart by
+`position_increment_gap` and by what was dropped at the end of a value, as in
+Elasticsearch. Only a value of nothing but dropped words counts as one place, as
+nobody notices that there is no word in it. A field that keeps each value as one
+word has no places in the index. Its `intervals` find words, any of several or
+all of them; rules that go by an order, a distance or a filter are refused.
+
+`index_phrases` and `index_prefixes` are accepted and change nothing. They make
+phrases faster in Elasticsearch, and also change some answers, which here are
+those of a field without them. The scores are different. A `match_phrase` that
+ends in a dropped word only finds texts there that had a word dropped in the
+same place, and a `match_phrase_prefix` that begins with one only texts where
+something stands before it.
+
 **Shingles are not stored either.** A final shingle filter leaves only words
 and positions in the index, which hold all it would add, at a fraction of the
 size. Queries count them as if they were there: a word occurs once more for
@@ -1334,7 +1348,11 @@ Some more is different where a field has shingles, and finds more:
   refused where only the shingles could answer them, as they are in
   `intervals`. `prefix` is not. On a field without its words it also finds a
   word that no other follows, if the document has a shingle at all: the index
-  does not say where a value ends.
+  does not say where a value ends. For the same reason a second space at the
+  end of a `prefix` of `search_as_you_type` is taken for the first.
+- A `match_phrase_prefix` counts what it may become as one word. Elasticsearch
+  does so for `search_as_you_type`, but on any other field with shingles adds
+  up all words and shingles that begin so, up to 50.
 
 **Nor are the beginnings of words.** A final edge n-gram filter leaves the whole
 words in the index, and a typed beginning stands for all that begin so. For a

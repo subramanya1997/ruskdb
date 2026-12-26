@@ -36,6 +36,11 @@ use crate::nested::inside::InsideQuery;
 use crate::scripts::{SEQ_NO, VERSION};
 use crate::term::CachedTermQuery;
 
+/// What every document has, whether anybody gave it one or not.
+const EVERYWHERE: [&str; 5] = [ID_FIELD, "_index", SEQ_NO, "_tier", VERSION];
+/// Names that Elasticsearch has no answer for when asked who has one.
+const UNANSWERED: [&str; 5] = [DOC_COUNT, "_feature", "_field_names", "_nested_path", SOURCE];
+
 /// More words near a typed one than anybody would want to look at.
 const MOST_EXPANSIONS: usize = 1024;
 
@@ -291,8 +296,8 @@ impl Building<'_> {
         if name == SEQ_NO && mapper.hides_numbers() {
             return Ok(Box::new(EmptyQuery));
         }
-        let numbered = matches!(name, SEQ_NO | VERSION);
-        if name == ID_FIELD || numbered || mapper.series_column(name).is_some() {
+        if EVERYWHERE.contains(&name) && self.constant(name).is_none() || mapper.series_column(name).is_some()
+        {
             return Ok(Box::new(AllQuery));
         }
         if let Some(constant) = self.constant(name) {
@@ -300,6 +305,9 @@ impl Building<'_> {
         }
         if matches!(name, SOURCE | DOC_COUNT) {
             self.index.type_of(name)?;
+        }
+        if UNANSWERED.contains(&name) {
+            return Err(failed_to_create(format!("Cannot run exists query on [{name}]")));
         }
         if let Some(keyed) = mapper.keyed(name) {
             if !keyed.field.indexed && !keyed.field.fast {
@@ -311,9 +319,6 @@ impl Building<'_> {
             return Ok(self.index.unweighed(Box::new(any)));
         }
         let mut each: Vec<Box<dyn Query>> = Vec::new();
-        if super::NOT_SEARCHED.contains(&name) {
-            self.index.field(name)?;
-        }
         if mapper.mapped(name).is_none() && mapper.field(name).is_some() {
             each.push(Box::new(ExistsQuery::new(name.to_string(), false)));
         }
@@ -360,7 +365,8 @@ impl Building<'_> {
         }
         Ok(match each.len() {
             0 => Box::new(EmptyQuery),
-            _ => self.index.unweighed(union(each)),
+            1 => self.index.unweighed(each.pop().expect("length checked")),
+            _ => ConstantQuery::boxed(union(each), 1.0),
         })
     }
 
@@ -562,27 +568,46 @@ impl Building<'_> {
         if name.is_empty() {
             return Err(illegal("field name is null or empty"));
         }
-        let query = if name.contains('*') {
-            let mapper = &self.index.mapper;
-            // Without a list of the fields that documents have, those that
-            // are only in the source are not known to be there.
-            let is_known =
-                |field: &&MappedField| field.indexed || field.fast || mapper.system_fields().is_some();
-            let mut each = Vec::new();
-            for field in mapper.matching(&name).filter(is_known) {
-                each.push(self.exists(&field.name)?);
-            }
-            let vectors = mapper.vectors().map(|field| &field.name[..]);
-            let features = mapper.feature_fields().map(|field| &field.name[..]);
-            let completions = mapper.completions().map(|field| &*field.name);
-            for field in vectors.chain(features).chain(completions).filter(|field| glob(&name, field)) {
-                each.push(self.exists(field)?);
-            }
-            self.index.unweighed(union(each))
-        } else {
-            self.exists(&name)?
-        };
+        let query = self.exists_called(&name)?;
         self.finish(&options, query)
+    }
+
+    /// Documents with any value in one of the fields of a name that may have
+    /// a `*` in it.
+    pub(super) fn exists_called(&self, name: &str) -> Result<Box<dyn Query>> {
+        if !name.contains('*') {
+            return self.exists(name);
+        }
+        // A name without any letter asks for what is in the documents.
+        let is_own = |own: &&&str| name.contains(|c| c != '*') && glob(name, own);
+        let unanswered = UNANSWERED.iter().find(is_own).filter(|_| name.starts_with('_'));
+        if let Some(always) = unanswered.or_else(|| EVERYWHERE.iter().find(is_own)) {
+            return self.exists(always);
+        }
+        let mapper = &self.index.mapper;
+        // Without a list of the fields that documents have, those that are
+        // only in the source are not known to be there.
+        let is_known = |field: &MappedField| field.indexed || field.fast || mapper.system_fields().is_some();
+        let fields = mapper.matching(name).filter(|field| is_known(field)).map(|field| &*field.name);
+        let constants = mapper.constants_called(name).map(|(name, _)| name);
+        let vectors = mapper.vectors().map(|field| &*field.name);
+        let features = mapper.feature_fields().map(|field| &*field.name);
+        let completions = mapper.completions().map(|field| &*field.name);
+        // Their other names.
+        let others = mapper.other_names().filter(|(_, own)| !glob(name, own)).map(|(other, _)| other);
+        let others = others.filter(|other| mapper.mapped(other).is_none_or(is_known));
+        let rest = vectors.chain(features).chain(completions).chain(others);
+        let each = fields.chain(constants).chain(rest.filter(|other| glob(name, other)));
+        let each = each.map(|name| self.exists(name));
+        let mut each = each.collect::<Result<Vec<_>>>()?;
+        if each.iter().any(|query| query.is::<AllQuery>()) {
+            return Ok(Box::new(AllQuery));
+        }
+        each.retain(|query| !query.is::<EmptyQuery>());
+        Ok(match each.len() {
+            0 => Box::new(EmptyQuery),
+            _ => ConstantQuery::boxed(union(each), 1.0),
+        })
     }
 
     pub(super) fn ids(&self, body: &Value) -> Result<Box<dyn Query>> {
@@ -857,7 +882,20 @@ impl Building<'_> {
         self.by_pattern(name, matcher, rewrite)
     }
 
-    /// The matcher of a regular expression no longer than the index allows.
+    /// Refuses what is longer than the index allows, counted as Java does.
+    /// `what` ends in a space unless it is empty.
+    pub(super) fn not_too_long(&self, text: &str, what: &str, place: &str) -> Result<()> {
+        let (length, most) = (text.encode_utf16().count(), self.index.settings.max_regex_length);
+        if length > most {
+            return Err(failed_to_create(format!(
+                "The length of {what}[{length}] used in the {place} has exceeded the allowed maximum of [{most}]. \
+                 This maximum can be set by changing the [index.max_regex_length] index level setting."
+            )));
+        }
+        Ok(())
+    }
+
+    /// The matcher of a regular expression that is not too long.
     pub(super) fn expression(
         &self,
         pattern: &str,
@@ -865,15 +903,6 @@ impl Building<'_> {
         any_case: bool,
         states: u32,
     ) -> Result<Matcher> {
-        let most = self.index.settings.max_regex_length;
-        let length = pattern.chars().count();
-        if length > most {
-            return Err(failed_to_create(format!(
-                "The length of regex [{length}] used in the Regexp Query request has exceeded the allowed \
-                 maximum of [{most}]. This maximum can be set by changing the [index.max_regex_length] index \
-                 level setting."
-            )));
-        }
         self.compile(states.min(MOST_STATES), |effort| {
             regexp::compile(pattern, flags, any_case, effort).map_err(TooComplex)
         })
@@ -895,7 +924,9 @@ impl Building<'_> {
         let states = options.whole("max_determinized_states")?.unwrap_or(DEFAULT_STATES as i32);
         let rewrite = self.rewrite(&options)?;
         let query = self.lenient_field(name, || {
-            self.regular(name, &scalar_text(value)?, flags, any_case, states.max(0) as u32, rewrite)
+            let pattern = scalar_text(value)?;
+            self.not_too_long(&pattern, "regex ", "Regexp Query request")?;
+            self.regular(name, &pattern, flags, any_case, states.max(0) as u32, rewrite)
         })?;
         self.finish(&options, query)
     }
@@ -1054,7 +1085,7 @@ pub(super) fn reach_options(options: &Options<'_>) -> Result<(usize, usize, bool
     Ok((same, (expansions as usize).min(MOST_EXPANSIONS), swaps))
 }
 
-fn set_of(terms: Vec<Term>) -> Box<dyn Query> {
+pub(super) fn set_of(terms: Vec<Term>) -> Box<dyn Query> {
     if terms.is_empty() { Box::new(EmptyQuery) } else { Box::new(TermSetQuery::new(terms)) }
 }
 

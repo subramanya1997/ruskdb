@@ -10,7 +10,7 @@ use futures::future::BoxFuture;
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use parking_lot::Mutex;
 use ruskdb_common::{Error, Problem, Result};
-use ruskdb_metastore::{Expand, SplitMeta};
+use ruskdb_metastore::SplitMeta;
 use serde_json::{Value, json};
 use tantivy::index::SegmentId;
 use tantivy::query::Query;
@@ -562,24 +562,24 @@ impl SearchService {
     }
 
     /// The request with the vectors and terms in place that it wants to be
-    /// taken from documents, if there are any such.
+    /// taken from documents, if there are any such. `scope` is what it searches.
     pub(super) async fn looked_up(
         &self,
         request: &SearchRequest,
-        expand: Expand,
+        scope: Scope<'_>,
     ) -> Result<Option<SearchRequest>> {
         let taken = &mut Taken::nothing();
-        let mut filled = self.sections_looked_up(request, expand, taken).await?;
+        let mut filled = self.sections_looked_up(request, scope, taken).await?;
         if let Some(retriever) = &request.retriever {
             let mut retriever = Retriever::clone(retriever);
             let (searches, passes) = retriever.searches();
             for search in searches {
-                if let Some(filled) = self.sections_looked_up(search, expand, taken).await? {
+                if let Some(filled) = self.sections_looked_up(search, scope, taken).await? {
                     *search = filled;
                 }
             }
             for dsl in passes.into_iter().filter_map(Rescore::query_mut) {
-                self.fill_in(dsl, expand, taken).await?;
+                self.fill_in(dsl, scope, taken).await?;
             }
             filled.get_or_insert_with(|| request.clone()).retriever = Some(Arc::new(retriever));
         }
@@ -590,7 +590,7 @@ impl SearchService {
     async fn sections_looked_up(
         &self,
         request: &SearchRequest,
-        expand: Expand,
+        scope: Scope<'_>,
         taken: &mut Taken,
     ) -> Result<Option<SearchRequest>> {
         let asks = |dsl: &Option<Value>| dsl.as_ref().is_some_and(lookups::asks);
@@ -615,25 +615,26 @@ impl SearchService {
         let passes = request.rescore.iter_mut().filter_map(Rescore::query_mut);
         let marked = request.highlight.iter_mut().flat_map(HighlightSpec::queries_mut);
         for dsl in filters.chain(queries).chain(passes).chain(marked) {
-            self.fill_in(dsl, expand, taken).await?;
+            self.fill_in(dsl, scope, taken).await?;
         }
         Ok(Some(request))
     }
 
     /// The same for the body a request was read from.
-    pub async fn body_looked_up(&self, body: &Value, expand: Expand) -> Result<Option<Value>> {
+    pub async fn body_looked_up(&self, body: &Value, scope: Scope<'_>) -> Result<Option<Value>> {
         if !lookups::asks(body) {
             return Ok(None);
         }
         let mut body = body.clone();
-        self.fill_in(&mut body, expand, &mut Taken::nothing()).await?;
+        self.fill_in(&mut body, scope, &mut Taken::nothing()).await?;
         Ok(Some(body))
     }
 
-    async fn fill_in(&self, dsl: &mut Value, expand: Expand, taken: &mut Taken) -> Result<()> {
+    async fn fill_in(&self, dsl: &mut Value, scope: Scope<'_>, taken: &mut Taken) -> Result<()> {
         unwrap_all(dsl);
-        self.fill_terms(dsl, expand, taken).await?;
-        self.fill_shapes(dsl, expand, taken).await?;
+        self.fill_terms(dsl, scope.expand, taken).await?;
+        self.fill_shapes(dsl, scope.expand, taken).await?;
+        self.fill_liked(dsl, scope, taken).await?;
         // One may be in the filter of another.
         while knn::asks_lookup(dsl) {
             for (clause, lookup) in knn::lookups(dsl)? {
@@ -649,8 +650,8 @@ impl SearchService {
     /// in a [`Snapshot`](super::Snapshot). Every page is of the same: what
     /// has to be looked up is looked up now, and the size of a page may
     /// change.
-    pub async fn for_all_pages(&self, request: &SearchRequest, expand: Expand) -> Result<SearchRequest> {
-        let looked_up = self.looked_up(request, expand).await?;
+    pub async fn for_all_pages(&self, request: &SearchRequest, scope: Scope<'_>) -> Result<SearchRequest> {
+        let looked_up = self.looked_up(request, scope).await?;
         let mut request = looked_up.unwrap_or_else(|| request.clone());
         request.nearest = Some(request.nearest_size());
         Ok(request)

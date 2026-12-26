@@ -604,4 +604,13 @@ fn values_of_an_array_are_as_far_apart_as_asked() {
         last
     };
     assert_eq!([gaps(None), gaps(Some(0)), gaps(Some(7))], [(1, 100), (1, 0), (1, 7)]);
+
+    // One without words has a gap as well, which tantivy does not know of.
+    let mapper = DocMapper::new(&config(json!({ "properties": { "f": { "type": "text" } } }))).unwrap();
+    let (doc, _) = build(&mapper, json!({ "f": ["a", "", " - ", "b", "c", ""] })).unwrap();
+    let texts: Vec<_> = doc.get_all(mapper.field("f").unwrap().0).collect();
+    let [first, second, third] = &texts[..] else { panic!("{texts:?}") };
+    assert_eq!([first.as_str(), third.as_str()], [Some("a"), Some("c")]);
+    let tokens = &second.as_pre_tokenized_text().unwrap().tokens;
+    assert_eq!((tokens.len(), tokens[0].position, tokens[0].position_length), (1, 200, 100));
 }

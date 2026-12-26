@@ -34,7 +34,7 @@ impl SearchService {
         let scope = scope.into();
         let parts = self.parts(scope).await.unwrap_or_default();
         let Some(part) = parts.first() else { return Ok(()) };
-        let looked_up = self.body_looked_up(query, scope.expand).await?;
+        let looked_up = self.body_looked_up(query, scope).await?;
         let query = looked_up.as_ref().unwrap_or(query);
         let ctx = self.context(&part.manifest).await?;
         let scripts = self.scripts_if(calls_stored_scripts(query)).await?;
@@ -52,7 +52,7 @@ impl SearchService {
         let query = query.unwrap_or(&everything);
         let scope = scope.into();
         let parts = self.parts(scope).await?;
-        let looked_up = match self.body_looked_up(query, scope.expand).await {
+        let looked_up = match self.body_looked_up(query, scope).await {
             Err(Error::Problem(problem)) if problem.kind == LOOKUP_FAILED => {
                 return Ok(Validation::Missing(*problem));
             }

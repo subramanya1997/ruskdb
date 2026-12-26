@@ -9,7 +9,7 @@ use ruskdb_dates::{DateFormat, Locale, TimeZone, to_millis, to_nanos};
 use ruskdb_split::{End, MappedField};
 use serde_json::{Map, Value};
 
-use super::options::{Options, illegal, on_shard, scalar_text, token, unreadable};
+use super::options::{Options, illegal, on_shard, scalar_text, token, uncreated, unreadable};
 
 /// The finest step between two values of a field, in nanoseconds.
 fn step(field: &MappedField) -> i128 {
@@ -97,8 +97,12 @@ fn given(field: &MappedField, options: &Options<'_>, now: i128, old: bool) -> Re
 
 /// The same in milliseconds, for a field whose values are ranges of dates.
 pub(crate) fn ends(field: &MappedField, options: &Options<'_>, now: i128) -> Result<(End, End)> {
+    let (lower, upper) = given(field, options, now, false)?;
+    if [lower, upper].into_iter().flatten().any(|(nanos, _)| to_millis(nanos).is_err()) {
+        return Err(uncreated(Problem::bad("arithmetic_exception", "long overflow")));
+    }
     let millis = |end: End| end.map(|(nanos, included)| (nanos.div_euclid(1_000_000), included));
-    given(field, options, now, false).map(|(lower, upper)| (millis(lower), millis(upper)))
+    Ok((millis(lower), millis(upper)))
 }
 
 /// A moment that no document can have in the field, and why.

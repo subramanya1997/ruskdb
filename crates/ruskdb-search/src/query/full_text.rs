@@ -8,6 +8,7 @@ use ruskdb_split::MappedField;
 use serde_json::Value;
 use tantivy::Term;
 use tantivy::query::{AllQuery, BooleanQuery, EmptyQuery, Occur, Query, QueryParser, QueryParserError};
+use tantivy::query_grammar::{UserInputAst, UserInputLeaf};
 use tantivy::schema::{Field, IndexRecordOption};
 
 use super::automaton::{prefixes, states_of};
@@ -295,10 +296,16 @@ impl Building<'_> {
         value: &Value,
         matching: &Matching<'_>,
     ) -> Result<Box<dyn Query>> {
+        let Found { each, beside } = self.found_in(name, value, matching)?;
+        Ok(with_beside(self.together(each, matching)?, beside))
+    }
+
+    /// What finds each word of a text in a field.
+    pub(super) fn found_in(&self, name: &str, value: &Value, matching: &Matching<'_>) -> Result<Found> {
         let field_type = self.index.type_of(name)?;
         self.searchable(name, if matching.prefix_last { "match_bool_prefix" } else { "match" })?;
         if field_type == FieldType::Text {
-            return self.match_text(name, self.index.field(name)?.0, value, matching);
+            return self.words_of(name, self.index.field(name)?.0, value, matching);
         }
         // Everything else is one value, unless the clause brings its own
         // idea of what a word is.
@@ -352,13 +359,13 @@ impl Building<'_> {
             }
         };
         if matching.analyzer.is_none() && !splits {
-            return one(value, true);
+            return Ok(Found::plain(vec![one(value, true)?]));
         }
         let words: Vec<String> = words;
         let last = words.len().saturating_sub(1);
         let each = words.into_iter().enumerate();
         let each: Result<Vec<_>> = each.map(|(n, word)| one(&Value::String(word), n == last)).collect();
-        self.together(each?, matching)
+        Ok(Found::plain(each?))
     }
 
     /// What is typed with mistakes is a word.
@@ -401,17 +408,6 @@ impl Building<'_> {
         }
         let clauses = each.into_iter().map(|query| (occur, query)).collect();
         Ok(combined(clauses, required))
-    }
-
-    fn match_text(
-        &self,
-        name: &str,
-        field: Field,
-        value: &Value,
-        matching: &Matching<'_>,
-    ) -> Result<Box<dyn Query>> {
-        let Found { each, beside } = self.words_of(name, field, value, matching)?;
-        Ok(with_beside(self.together(each, matching)?, beside))
     }
 
     /// What finds each word of a text.
@@ -647,7 +643,7 @@ impl Building<'_> {
         // A phrase in a `search_as_you_type` field is weighed as the shingles
         // of as many words, which are a part of the field.
         let most = self.index.most_side_by_side(name).min(typed.len());
-        if most > 1 && !self.index.is_old() && (slop, begun) == (0, None) && has_no_gap(&typed) {
+        if most > 1 && !self.index.is_old() && slop == 0 && has_no_gap(&typed) {
             let part = format!("{name}._{most}gram");
             return self.words_in_order(&part, field, value, (slop, begun), analyzer, all_if_empty);
         }
@@ -929,6 +925,10 @@ impl Building<'_> {
         matching.lenient = options.flag("lenient", everywhere)?;
         let asked = options.has("lenient");
         let tie_breaker = options.float("tie_breaker")?;
+        if kind == "cross_fields" && !self.index.is_old() {
+            let query = self.across(&fields, value, &matching, tie_breaker.unwrap_or(0.0))?;
+            return self.finish(&options, query.unwrap_or_else(|| self.nothing_typed(matching.all_if_empty)));
+        }
         let analyzer = matching.analyzer.as_ref();
         let mut queries: Vec<Box<dyn Query>> = Vec::new();
         let mut everything = !fields.is_empty();
@@ -1012,16 +1012,70 @@ impl Building<'_> {
             return Err(not_yet(format!("[query_string] on the runtime field [{name}]")));
         }
         let mut parser = QueryParser::new(mapper.schema().clone(), defaults, mapper.tokenizers().clone());
-        if conjunction(options, "default_operator")? {
+        let conjunction = conjunction(options, "default_operator")?;
+        if conjunction {
             parser.set_conjunction_by_default();
         }
-        let query = match parser.build_query_from_user_input_ast(parsed) {
+        let has_objects = self.asks_for_objects(&parsed);
+        let query = match parser.build_query_from_user_input_ast(parsed.clone()) {
             // There is nowhere to look for what names no field.
             Err(QueryParserError::NoDefaultFieldDeclared) => Box::new(EmptyQuery),
             Err(why) => return Err(unfit(format!("Failed to parse query [{text}]: {why}"))),
+            Ok(_) if has_objects => self.with_objects(&parser, conjunction, parsed)?,
             Ok(query) => query,
         };
         self.finish(options, query)
+    }
+
+    /// Whether a query string asks if there is anything under a name that is
+    /// not a field with a column, the only ones that tantivy can tell it of.
+    fn asks_for_objects(&self, ast: &UserInputAst) -> bool {
+        match ast {
+            UserInputAst::Clause(clauses) => clauses.iter().any(|(_, ast)| self.asks_for_objects(ast)),
+            UserInputAst::Boost(ast, _) => self.asks_for_objects(ast),
+            UserInputAst::Leaf(leaf) => match &**leaf {
+                UserInputLeaf::Exists { field } => {
+                    let schema = self.index.mapper.schema();
+                    let field = schema.get_field(field).map(|field| schema.get_field_entry(field));
+                    !field.is_ok_and(|entry| entry.is_fast())
+                }
+                _ => false,
+            },
+        }
+    }
+
+    /// What the parser makes of a query string that asks for such.
+    fn with_objects(
+        &self,
+        parser: &QueryParser,
+        conjunction: bool,
+        ast: UserInputAst,
+    ) -> Result<Box<dyn Query>> {
+        if !self.asks_for_objects(&ast) {
+            return parser.build_query_from_user_input_ast(ast).map_err(|why| unfit(why.to_string()));
+        }
+        Ok(match ast {
+            UserInputAst::Clause(clauses) => {
+                let otherwise = if conjunction { Occur::Must } else { Occur::Should };
+                let mut each = Vec::new();
+                for (occur, ast) in clauses {
+                    let may_be_empty = !self.asks_for_objects(&ast);
+                    let query = self.with_objects(parser, conjunction, ast)?;
+                    // Words that no field keeps ask for nothing.
+                    if !(may_be_empty && query.is::<EmptyQuery>()) {
+                        each.push((occur.unwrap_or(otherwise), query));
+                    }
+                }
+                Box::new(BooleanQuery::new(each))
+            }
+            UserInputAst::Boost(ast, boost) => {
+                boosted(self.with_objects(parser, conjunction, *ast)?, boost.into_inner() as f32)
+            }
+            UserInputAst::Leaf(leaf) => match *leaf {
+                UserInputLeaf::Exists { field } => everything_scored(self.exists_called(&field)?),
+                _ => unreachable!("only these ask for objects"),
+            },
+        })
     }
 }
 

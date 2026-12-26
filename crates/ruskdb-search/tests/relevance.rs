@@ -1,7 +1,8 @@
 //! Queries a product search is built from: several fields at once, boosts,
 //! prefixes and wildcards, near misses, and highlighting.
 
-use ruskdb_common::{CURRENT_FORMAT, FieldType};
+use ruskdb_common::{CURRENT_FORMAT, FieldType, IndexConfig};
+use ruskdb_search::Hit;
 use ruskdb_testkit::{TestCluster, index_config};
 use serde_json::{Value, json};
 
@@ -278,7 +279,7 @@ async fn highlighting_marks_what_matched() {
 /// best.
 #[tokio::test(flavor = "multi_thread")]
 async fn marks_and_fragments_are_those_of_elasticsearch() {
-    let config: ruskdb_common::IndexConfig = serde_json::from_value(json!({
+    let config: IndexConfig = serde_json::from_value(json!({
         "name": "marks",
         "format": CURRENT_FORMAT,
         "analysis": {
@@ -421,11 +422,147 @@ async fn marks_and_fragments_are_those_of_elasticsearch() {
     check("f", "t", phrase, json!({ "fragment_size": 14 }), &["One <em>a! bbb</em>"]).await;
 }
 
+/// People whose names are in two fields, and places that have two names.
+async fn people() -> TestCluster {
+    let names = json!({ "type": "text", "search_analyzer": "names" });
+    let config: IndexConfig = serde_json::from_value(json!({
+        "name": "people",
+        "format": 3,
+        "analysis": {
+            "filter": { "names": {
+                "type": "synonym_graph", "synonyms": ["bill, will", "big apple, york"]
+            } },
+            "analyzer": { "names": { "tokenizer": "standard", "filter": ["lowercase", "names"] } }
+        },
+        "mapping": { "properties": {
+            "first": { "type": "text" },
+            "last": { "type": "text" },
+            "about": { "type": "text", "analyzer": "english" },
+            "home": names,
+            "work": names,
+            "bare": { "type": "text", "norms": false },
+            "k": { "type": "keyword" }
+        } }
+    }))
+    .unwrap();
+    let cluster = TestCluster::new();
+    cluster.create_index(config).await;
+    let docs = json!([
+        { "first": "will", "last": "smith", "about": "a sailor who wills", "home": "york", "k": "will" },
+        { "first": "smith", "last": "will", "about": "the smith of the big ships", "work": "the big apple" },
+        { "first": "anna", "last": "smith", "home": "bill york", "work": "york" },
+        { "first": "anna maria", "last": "jones", "about": "will sail for smith", "home": "big old apple" },
+        { "first": ["will", "bill"], "last": "smith jones smith", "work": "will" },
+        { "first": "john", "last": "smith", "bare": "will", "k": "smith" }
+    ]);
+    let mut docs = docs.as_array().unwrap().clone();
+    for (n, doc) in docs.iter_mut().enumerate() {
+        doc["_id"] = n.to_string().into();
+    }
+    // What a word is worth comes from both splits.
+    cluster.ingest_docs("people", &docs[..4]).await.unwrap();
+    cluster.ingest_docs("people", &docs[4..]).await.unwrap();
+    cluster
+}
+
+/// The scores are those of Elasticsearch 9.6 for the same documents.
+#[tokio::test(flavor = "multi_thread")]
+async fn several_fields_can_be_as_one() {
+    let c = people().await;
+    let clause = |kind: &str, text: &str, fields: &[&str], options: Value| {
+        let mut clause = json!({ "query": text, "fields": fields });
+        clause.as_object_mut().unwrap().extend(options.as_object().unwrap().clone());
+        json!({ kind: clause })
+    };
+    let across = |text: &str, fields: &[&str], mut options: Value| {
+        options["type"] = "cross_fields".into();
+        clause("multi_match", text, fields, options)
+    };
+    let combined =
+        |text: &str, fields: &[&str], options: Value| clause("combined_fields", text, fields, options);
+    let (names, places) = (&["first", "last"][..], &["home", "work"][..]);
+    let and = json!({ "operator": "and" });
+    let words = json!({ "operator": "and", "auto_generate_synonyms_phrase_query": false });
+    let strings = json!({ "type": "cross_fields" });
+    for (query, wanted) in [
+        // Each word may be in another field, but has to be in one of them.
+        (across("will smith", names, and.clone()), vec![(0, 1.639086), (1, 1.040749), (4, 1.304273)]),
+        (
+            across("will smith", &["first^2", "last"], json!({ "tie_breaker": 0.3 })),
+            vec![(0, 2.786004), (1, 1.309386), (2, 0.492168), (4, 2.159051), (5, 0.492168)],
+        ),
+        // Unless its analyzer is another one: that field has to have them all.
+        (
+            across("will smith", &["first", "last", "about"], and.clone()),
+            vec![(0, 1.639086), (1, 1.040749), (3, 0.523548), (4, 1.304273)],
+        ),
+        (across("will smith", &["first", "k"], and.clone()), vec![]),
+        (
+            across("anna jones smith", names, json!({ "minimum_should_match": 2 })),
+            vec![(2, 1.639086), (3, 2.001696), (4, 1.130747)],
+        ),
+        (across("big apple", places, and.clone()), vec![(0, 0.590862), (1, 1.477962), (2, 0.470004)]),
+        (
+            across("big apple", places, words),
+            vec![(0, 0.590862), (1, 1.477962), (2, 0.470004), (3, 1.628546)],
+        ),
+        (
+            clause("query_string", "+will smith", names, strings),
+            vec![(0, 1.639086), (1, 1.040749), (4, 1.304273)],
+        ),
+        // The fields are one text, and a word is as common as in all of it.
+        (combined("will smith", names, and.clone()), vec![(0, 1.639086), (1, 1.639086), (4, 1.245753)]),
+        (
+            combined("will smith", &["first^2.5", "last"], json!({})),
+            vec![(0, 2.054871), (1, 1.773949), (2, 0.469257), (4, 1.809849), (5, 0.469257)],
+        ),
+        (
+            combined("anna jones smith", names, json!({ "minimum_should_match": 2 })),
+            vec![(2, 1.639086), (3, 1.95906), (4, 1.245753)],
+        ),
+        (combined("bill", &["home", "work^3"], json!({})), vec![(2, 1.110645), (4, 1.756369)]),
+        (combined("big apple", places, and), vec![(0, 0.669064), (1, 1.477962), (2, 0.681083)]),
+        (combined("will", &["bare"], json!({})), vec![(5, 0.287682)]),
+        (combined("will", &["nope"], json!({})), vec![]),
+    ] {
+        let answer = c.search("people", json!({ "query": query })).await;
+        let answer = answer.unwrap_or_else(|why| panic!("{query}: {why}"));
+        let scored = |hit: &Hit| (hit.id.parse().unwrap(), f64::from(hit.score.unwrap()));
+        let mut found: Vec<(usize, f64)> = answer.hits.iter().map(scored).collect();
+        found.sort_by_key(|(id, _)| *id);
+        let near = |(a, b): (&(usize, f64), &(usize, f64))| a.0 == b.0 && (a.1 - b.1).abs() <= 1e-4 * b.1;
+        let same = found.len() == wanted.len() && found.iter().zip(&wanted).all(near);
+        assert!(same, "{query}: {found:?} instead of {wanted:?}");
+    }
+
+    // Each word is marked in the field it is in.
+    for query in [across("will jones", names, json!({})), combined("will jones", names, json!({}))] {
+        let body = json!({ "query": query, "highlight": { "fields": { "*": {} } } });
+        let answer = c.search("people", body).await.unwrap().to_json();
+        let hits = answer["hits"]["hits"].as_array().unwrap();
+        let hit = hits.iter().find(|hit| hit["_id"] == "4").unwrap();
+        let marked = json!({ "first": ["<em>will</em>"], "last": ["smith <em>jones</em> smith"] });
+        assert_eq!(hit["highlight"], marked, "{query}");
+    }
+
+    for (query, why) in [
+        (combined("will", &["first", "bare"], json!({})), "norms to be consistent across fields"),
+        (combined("will", &["first", "k"], json!({})), "Field [k] of type [keyword] does not support"),
+        (combined("will", &["first", "about"], json!({})), "must have the same search analyzer"),
+        (combined("will", &[], json!({})), "at least one field must be provided"),
+        (combined("will", names, json!({ "lenient": true })), "does not support [lenient]"),
+        (combined("will", &["first^0.5"], json!({})), "failed to parse field [fields]"),
+    ] {
+        let refused = c.search("people", json!({ "query": query })).await.unwrap_err();
+        assert!(format!("{refused:?}").contains(why), "{query}: {refused:?}");
+    }
+}
+
 /// A catalogue whose fields are analyzed the way a real one is: stemming,
 /// stop words, trade synonyms, sizes written several ways, part numbers
 /// findable by any piece, and prefixes for typing.
 async fn analyzed_catalogue() -> TestCluster {
-    let config: ruskdb_common::IndexConfig = serde_json::from_value(json!({
+    let config: IndexConfig = serde_json::from_value(json!({
         "name": "parts",
         "format": 2,
         "analysis": {
@@ -614,7 +751,7 @@ async fn analyzers_decide_what_matches() {
 
 #[test]
 fn fields_indexed_the_same_way_share_storage() {
-    let config: ruskdb_common::IndexConfig = serde_json::from_value(json!({
+    let config: IndexConfig = serde_json::from_value(json!({
         "name": "x",
         "format": 2,
         "analysis": {

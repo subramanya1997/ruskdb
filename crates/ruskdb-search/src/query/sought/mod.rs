@@ -23,7 +23,8 @@ use self::finding::Finding;
 use self::reading::Making;
 use super::Span;
 use super::automaton::Matcher;
-use super::intervals::Intervals;
+use super::positions::Wanted;
+use super::stretches::Stretch;
 use crate::fuzzy::Near;
 
 /// A match in a text, in bytes.
@@ -145,6 +146,23 @@ pub(crate) struct Granted {
 /// Says of a query whether the document matches it.
 pub(crate) type Holds<'a> = dyn FnMut(&Arc<dyn Query>) -> Result<bool> + 'a;
 
+/// Words that are found by where they stand.
+pub(super) trait Placing: Send + Sync {
+    /// The words it is about, and with `all` those that others are only
+    /// compared with as well.
+    fn each_word(&self, all: bool, visit: &mut dyn FnMut(&Wanted));
+
+    /// How many words after a stretch may still belong to it.
+    fn beyond(&self) -> u32;
+
+    /// Whether its words are only marked where they stand as asked, whatever
+    /// else counts as a match.
+    fn is_strict(&self) -> bool;
+
+    /// Where it is, given where each of its words stands.
+    fn stretches(&self, places: &mut dyn FnMut(&Wanted) -> Vec<Stretch>) -> tantivy::Result<Vec<Stretch>>;
+}
+
 #[derive(Clone)]
 enum Test {
     /// The word with this number.
@@ -159,7 +177,7 @@ enum Looks {
     Word(Test),
     /// Words and how far into the phrase they stand.
     Phrase(Vec<(i64, Test)>, i64),
-    Intervals(Intervals),
+    Places(Box<dyn Placing>),
 }
 
 struct Leaf {
@@ -302,7 +320,7 @@ impl Sought {
                     let places = each.iter().map(|(_, test)| finding.places(test)).collect();
                     phrases.push((leaf.number, *slop, places));
                 }
-                Looks::Intervals(_) => {}
+                Looks::Places(_) => {}
             }
         }
         // All words that are asked for, by where they stand.

@@ -219,6 +219,9 @@ impl Building<'_> {
         has_near: bool,
     ) -> Result<Box<dyn Query>> {
         let Finder { field, matching, .. } = *finder;
+        // What is cut into several is taken as it is, like all words that
+        // stand in one place.
+        let begun = begun && (words.len() < 2 || !phrases.is_empty());
         let mut each = Vec::with_capacity(words.len() + phrases.len());
         for word in words {
             let edits = if has_near { matching.fuzziness.edits(word) } else { 0 };

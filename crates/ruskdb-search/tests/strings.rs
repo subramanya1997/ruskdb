@@ -326,6 +326,47 @@ async fn older_indexes_leave_out_what_is_negated() {
 /// Clauses that match everything count for as much as in Elasticsearch, also
 /// among others.
 #[tokio::test(flavor = "multi_thread")]
+async fn older_indexes_tell_what_is_in_an_object() {
+    let (word, number) = (json!({ "type": "keyword" }), json!({ "type": "integer" }));
+    let config = json!({ "name": "p", "format": 2, "mapping": { "properties": {
+        "t": { "type": "text" },
+        "o": { "properties": { "k": word, "n": number, "in": { "properties": { "k": word } } } },
+        "mixed": { "properties": { "k": word, "t": { "type": "text" } } },
+    } } });
+    let cluster = TestCluster::new();
+    cluster.create_index(serde_json::from_value::<IndexConfig>(config).unwrap()).await;
+    let docs = [
+        json!({ "_id": "0", "t": "red", "o": { "k": "a", "n": 1 } }),
+        json!({ "_id": "1", "t": "red", "o": { "in": { "k": "a" } } }),
+        json!({ "_id": "2", "t": "blue", "mixed": { "t": "a" } }),
+    ];
+    cluster.ingest_docs("p", &docs).await.unwrap();
+    for (text, more, wanted) in [
+        ("o:*", json!({}), vec![(0, 1.0), (1, 1.0)]),
+        ("o:*", json!({ "fields": ["*"] }), vec![(0, 1.0), (1, 1.0)]),
+        ("o:*^3", json!({ "boost": 2 }), vec![(0, 6.0), (1, 6.0)]),
+        ("o.in:*", json!({}), vec![(1, 1.0)]),
+        ("o.in:* o.n:*", json!({}), vec![(0, 1.0), (1, 1.0)]),
+        ("o:* AND NOT o.in:*", json!({}), vec![(0, 1.0)]),
+        ("o.in:* o.n:*", json!({ "default_operator": "and" }), vec![]),
+        ("_exists_:o AND NOT _exists_:o.in", json!({}), vec![(0, 1.0)]),
+        ("nosuch:*", json!({}), vec![]),
+        ("nosuch:* OR o.k:*", json!({}), vec![(0, 1.0)]),
+        ("nosuch:* AND o.k:*", json!({}), vec![]),
+        // There is nothing to look for in `!`.
+        ("o:* AND t:\"!\"", json!({}), vec![(0, 1.0), (1, 1.0)]),
+    ] {
+        check(&cluster, clause("query_string", text, more), &wanted).await;
+    }
+    // Where words are is not listed there.
+    for text in ["t:*", "mixed:*", "red AND mixed:*"] {
+        let request = json!({ "query": clause("query_string", text, json!({})) });
+        let why = format!("{:?}", cluster.search("p", request).await.unwrap_err());
+        assert!(why.contains("needs an index created by a later version"), "{text}: {why}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn what_matches_everything_has_a_score() {
     let cluster = index(3, json!({})).await;
     let nothing_typed = |kind: &str| {

@@ -77,7 +77,7 @@ pub(super) async fn answer(
     // its answer depends on.
     let mut looked_up = false;
     if let Some((.., asked)) = &mut key
-        && let Some(filled) = node.search.body_looked_up(&body, scope.expand).await?
+        && let Some(filled) = node.search.body_looked_up(&body, scope).await?
     {
         *asked = serde_json::to_vec(&filled).map_err(Error::internal)?.into();
         (request, body, looked_up) = (SearchRequest::from_json(&filled)?, filled, true);

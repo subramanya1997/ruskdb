@@ -28,6 +28,7 @@ mod patterns;
 mod readings;
 mod registry;
 mod script;
+mod side_by_side;
 mod stem;
 mod stopwords;
 mod synonyms;
@@ -45,6 +46,7 @@ use crate::filters::Filter;
 pub use crate::readings::Row;
 use crate::registry::Parts;
 pub use crate::registry::{Custom, GramLimits, Registry};
+pub use crate::side_by_side::LONGEST_BEGINNING;
 pub use crate::synonyms::{
     Phrase, Piece, Shelf, SynonymMap, SynonymSets, SynonymSources, for_searches_only, mistake_in_rule,
     needs_all_of_sets, sets_in, sets_of_filters,
@@ -250,7 +252,15 @@ impl Analyzer {
     /// n-gram filter. This is what an index stores. Where they are is told
     /// for the text after the character filters.
     pub fn words(&self, text: &str) -> Vec<Token> {
-        self.kept(self.all_words(&chars::apply(&self.0.parts.char_filters, text), text, false))
+        self.words_and_end(text).0
+    }
+
+    /// The same, and the place after the last word that the text has,
+    /// whether or not it is left.
+    pub fn words_and_end(&self, text: &str) -> (Vec<Token>, usize) {
+        let words = self.all_words(&chars::apply(&self.0.parts.char_filters, text), text, false);
+        let end = words.end;
+        (self.kept(words), end)
     }
 
     /// The same words, with where they are in `text`. A word that an index

@@ -88,6 +88,15 @@ async fn scores(cluster: &TestCluster, query: &Value) -> Vec<(usize, f64)> {
     found
 }
 
+fn near(found: &[(usize, f64)], wanted: &[(usize, f64)], by: f64) -> bool {
+    let near = |(a, b): (&(usize, f64), &(usize, f64))| a.0 == b.0 && (a.1 - b.1).abs() < by * b.1;
+    found.len() == wanted.len() && found.iter().zip(wanted).all(near)
+}
+
+fn same(found: &[(usize, f64)], wanted: &[(usize, f64)]) -> bool {
+    near(found, wanted, 1e-4)
+}
+
 fn query(kind: &str, field: &str, text: &str, more: Value) -> Value {
     let mut options = json!({ "query": text });
     options.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
@@ -224,9 +233,30 @@ async fn fields_of_shingles_score_as_in_elasticsearch() {
         (query("match_phrase", "typed", "new red boat", none()), vec![(7, 1.03841)]),
     ] {
         let found = scores(&cluster, &query).await;
-        let near = |(a, b): (&(usize, f64), &(usize, f64))| a.0 == b.0 && (a.1 - b.1).abs() < 1e-4 * b.1;
-        let same = found.len() == wanted.len() && found.iter().zip(&wanted).all(near);
-        assert!(same, "{query}: {found:?} instead of {wanted:?}");
+        assert!(same(&found, &wanted), "{query}: {found:?} instead of {wanted:?}");
+    }
+}
+
+/// What has been typed so far of up to three words is one word to
+/// Elasticsearch 9.6, whose scores these are.
+#[tokio::test(flavor = "multi_thread")]
+async fn begun_phrases_score_as_beginnings_of_shingles() {
+    let cluster = index(&TEXTS).await;
+    let pair = vec![(0, 1.287899), (2, 1.287899), (6, 1.471572), (7, 1.287899), (10, 1.287899)];
+    let house: Vec<_> = [2, 3, 7, 8, 10].map(|id| (id, 1.287899)).to_vec();
+    let three = vec![(2, 2.589498), (7, 2.589498)];
+    for (field, text, wanted) in [
+        ("free", "red bo", pair.clone()),
+        ("free._2gram", "red bo", pair),
+        ("free", "boat h", house.clone()),
+        ("free", "boat house", house),
+        ("free", "house b", vec![(9, 3.432778)]),
+        ("free", "red boat h", three.clone()),
+        ("free._3gram", "red boat ho", three),
+    ] {
+        let found = scores(&cluster, &query("match_phrase_prefix", field, text, json!({}))).await;
+        // How long the beginnings are together is only known nearly.
+        assert!(near(&found, &wanted, 0.015), "{field} {text}: {found:?}");
     }
 }
 
@@ -339,7 +369,15 @@ async fn a_prefix_needs_a_shingle() {
         assert!(found.iter().all(|(_, score)| *score == 1.0 || kind != "prefix"), "{found:?}");
         found.into_iter().map(|(id, _)| id).collect::<Vec<_>>()
     };
+    let begun = async |field: &str, rule: Value| {
+        let found = scores(&cluster, &json!({ "intervals": { field: rule } })).await;
+        found.into_iter().map(|(id, _)| id).collect::<Vec<_>>()
+    };
+    let house = json!({ "prefix": { "prefix": "house" } });
+    let either = json!({ "any_of": { "intervals": [house, { "match": { "query": "red boat" } }] } });
     for field in ["t.pairs", "t.more", "t.bare"] {
+        assert_eq!(begun(field, house.clone()).await, [2, 3, 7, 8, 9, 10], "{field}");
+        assert_eq!(begun(field, either.clone()).await, [0, 2, 3, 6, 7, 8, 9, 10], "{field}");
         assert_eq!(found("prefix", field, "").await, [0, 1, 2, 3, 6, 7, 8, 9, 10], "{field}");
         assert_eq!(found("prefix", field, "house").await, [2, 3, 7, 8, 9, 10], "{field}");
     }
@@ -351,6 +389,12 @@ async fn a_prefix_needs_a_shingle() {
     }
     for field in ["typed._2gram", "typed._3gram"] {
         assert_eq!(found("prefix", field, "red boat h").await, [2, 7], "{field}");
+    }
+    // The end of a value may follow on a space.
+    for field in ["typed", "typed._2gram"] {
+        assert_eq!(found("prefix", field, "red ").await, [0, 1, 2, 3, 4, 6, 7, 9, 10], "{field}");
+        assert_eq!(found("prefix", field, "boat house ").await, [2, 3, 7, 8, 10], "{field}");
+        assert!(found("prefix", field, " ").await.is_empty(), "{field}");
     }
 }
 

@@ -5,9 +5,11 @@
 //! [`Building`] one request: what time it is, what has been spent on it and
 //! which clauses have names.
 
+pub(crate) mod across;
 pub(crate) mod automaton;
 mod beginnings;
 pub(crate) mod bitmap;
+pub(crate) mod combined;
 pub(crate) mod compound;
 pub(crate) mod constant;
 pub(crate) mod constants;
@@ -27,6 +29,7 @@ mod intervals;
 mod kinds;
 pub(crate) mod lookups;
 pub(crate) mod mishap;
+pub(crate) mod more_like_this;
 mod nested;
 mod options;
 pub(crate) mod pattern;
@@ -43,6 +46,7 @@ mod shapes;
 pub(crate) mod shingles;
 pub(crate) mod similarity;
 pub(crate) mod sought;
+mod spans;
 mod steps;
 mod stretches;
 mod strings;
@@ -1096,11 +1100,13 @@ const CLAUSES: &[&str] = &[
     "bitmap_terms",
     "bool",
     "boosting",
+    "combined_fields",
     "constant_score",
     "dense_vector",
     "dis_max",
     "distance_feature",
     "exists",
+    "field_masking_span",
     "function_score",
     "fuzzy",
     "geo_bounding_box",
@@ -1117,6 +1123,7 @@ const CLAUSES: &[&str] = &[
     "match_none",
     "match_phrase",
     "match_phrase_prefix",
+    "more_like_this",
     "multi_match",
     "nested",
     "prefix",
@@ -1128,6 +1135,14 @@ const CLAUSES: &[&str] = &[
     "script_score",
     "shape",
     "simple_query_string",
+    "span_containing",
+    "span_first",
+    "span_multi",
+    "span_near",
+    "span_not",
+    "span_or",
+    "span_term",
+    "span_within",
     "sparse_vector",
     "term",
     "terms",
@@ -1263,6 +1278,7 @@ impl Building<'_> {
             "match_phrase" => self.match_phrase(body),
             "match_phrase_prefix" => self.match_phrase_prefix(body),
             "multi_match" => self.multi_match(body),
+            "combined_fields" => self.combined_fields(body),
             "dis_max" => self.dis_max(body),
             "constant_score" => self.constant_score(body),
             "boosting" => self.boosting(body),
@@ -1277,6 +1293,7 @@ impl Building<'_> {
             "range" => self.range(body),
             "exists" => self.exists_clause(body),
             "nested" => self.nested(body),
+            "more_like_this" => self.more_like_this(body),
             "prefix" => self.prefix(body),
             "wildcard" => self.wildcard(body),
             "regexp" => self.regexp(body),
@@ -1298,6 +1315,7 @@ impl Building<'_> {
             "distance_feature" => self.distance_feature(body),
             "query_string" => self.query_string(body),
             "simple_query_string" => self.simple_query_string(body),
+            span if spans::SPANS.contains(&span) => self.span_clause(span, body),
             other if NOT_YET.contains(&other) => Err(not_yet(format!("query [{other}]"))),
             other => Err(unknown_clause(other)),
         }
@@ -1345,6 +1363,7 @@ impl Building<'_> {
 pub(crate) fn is_positional(query: &dyn Query) -> bool {
     query.is::<PositionalQuery<phrases::Phrase>>()
         || query.is::<PositionalQuery<intervals::Intervals>>()
+        || query.is::<PositionalQuery<spans::Spans>>()
         || query.is::<PositionalQuery<Shingles>>()
         || query.is::<shingles::ShingledWord>()
 }
@@ -1356,6 +1375,7 @@ pub(crate) fn positions_text(query: &dyn Query, schema: &Schema) -> Option<Strin
     }
     text::<phrases::Phrase>(query, schema)
         .or_else(|| text::<intervals::Intervals>(query, schema))
+        .or_else(|| text::<spans::Spans>(query, schema))
         .or_else(|| text::<Shingles>(query, schema))
 }
 

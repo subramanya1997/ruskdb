@@ -104,6 +104,8 @@ pub struct MappedField {
     /// For text: whether all words of a value are in the same place, and
     /// places are left out of the index for that reason alone.
     pub placeless: bool,
+    /// The places between two values of an array, for text that has places.
+    pub(crate) gap: Option<usize>,
     pub(crate) flat: Option<Flat>,
     pub(crate) reading: Reading,
     pub(crate) null_value: Option<Value>,
@@ -119,6 +121,8 @@ pub struct MappedField {
     /// For text whose queries are analyzed differently from its documents.
     search_analyzer: Option<Analyzer>,
     search_quote_analyzer: Option<Analyzer>,
+    /// The name of what a query on its words is analyzed by.
+    searched_as: Option<Box<str>>,
     /// For keywords.
     pub(crate) normalizer: Option<Analyzer>,
     /// For keywords: whether a synthetic source has the values as they were
@@ -197,6 +201,7 @@ impl MappedField {
             splits_queries: false,
             counts_gaps: false,
             placeless: false,
+            gap: None,
             flat: None,
             reading,
             null_value: None,
@@ -207,6 +212,7 @@ impl MappedField {
             shingled: None,
             search_analyzer: None,
             search_quote_analyzer: None,
+            searched_as: None,
             normalizer: None,
             keeps_original: false,
             copy_to: Vec::new(),
@@ -244,6 +250,7 @@ impl MappedField {
             fielddata: None,
             counts_gaps: false,
             placeless: false,
+            gap: None,
             flat: None,
             reading: reading(config, name, &FieldMapping::new(Kind::Keyword))?,
             null_value: None,
@@ -254,6 +261,7 @@ impl MappedField {
             shingled: None,
             search_analyzer: None,
             search_quote_analyzer: None,
+            searched_as: None,
             normalizer: None,
             keeps_original: false,
             copy_to: Vec::new(),
@@ -590,7 +598,7 @@ impl Fields<'_> {
         let in_field = |e: Error| in_field(name, e);
         let grows = self.config.can_grow();
         let (mut index_analyzer, mut search_analyzer, mut normalizer) = (None, None, None);
-        let mut search_quote_analyzer = None;
+        let (mut search_quote_analyzer, mut searched_as) = (None, None);
         if field_type == FieldType::Text || mapping.kind == Kind::TokenCount {
             let custom =
                 |name: &'static str| self.config.analysis.analyzer.contains_key(name).then_some(name);
@@ -602,11 +610,13 @@ impl Fields<'_> {
             let for_queries = mapping.text("search_analyzer");
             let for_queries =
                 for_queries.or_else(|| given.is_none().then(|| custom("default_search")).flatten());
+            searched_as = for_queries.or(given).map(Box::from);
             search_analyzer = for_queries.map(analyzer).transpose()?;
             search_quote_analyzer = mapping.text("search_quote_analyzer").map(analyzer).transpose()?;
         }
         if field_type == FieldType::Keyword {
             let given = mapping.text("normalizer");
+            searched_as = given.map(Box::from);
             let find = |n: &str| {
                 let unknown = || mapping_error(format!("normalizer [{n}] not found for field [{name}]"));
                 self.registry.find_normalizer(n).map_err(in_field)?.ok_or_else(unknown)
@@ -690,6 +700,11 @@ impl Fields<'_> {
             }
             _ => None,
         };
+        let in_one_place = index_analyzer.as_ref().is_some_and(Analyzer::single_position);
+        // As far as the mapping goes.
+        let has_places = field_type == FieldType::Text
+            && self.config.can_grow()
+            && !matches!(mapping.text("index_options"), Some("docs" | "freqs"));
         let field = MappedField {
             name: name.clone(),
             source: leaf.source.clone(),
@@ -719,9 +734,8 @@ impl Fields<'_> {
             )
             .filter(|_| indexed && !fast),
             counts_gaps: mapping.flag("enable_position_increments", true),
-            placeless: index_analyzer.as_ref().is_some_and(Analyzer::single_position)
-                && self.config.can_grow()
-                && !matches!(mapping.text("index_options"), Some("docs" | "freqs")),
+            placeless: has_places && in_one_place,
+            gap: (has_places && !in_one_place && indexed && !fast).then(|| value_gap(mapping)),
             flat: Flat::of(mapping),
             reading: reading(self.config, name, mapping)?,
             null_value: mapping.options.get("null_value").cloned(),
@@ -735,6 +749,7 @@ impl Fields<'_> {
             shingled: None,
             search_analyzer,
             search_quote_analyzer,
+            searched_as,
             keeps_original: normalizer.as_ref().is_some_and(|normalizer| !skips_original(normalizer)),
             copy_to: targets.into_iter().flatten().filter_map(|t| t.as_str().map(str::to_owned)).collect(),
             normalizer,
@@ -844,7 +859,7 @@ impl Fields<'_> {
                     &registered,
                     TantivyAnalyzer {
                         analyzer: analyzer.clone(),
-                        last_word: if self.config.can_grow() { value_gap(mapping) } else { 1 },
+                        gap: self.config.can_grow().then(|| value_gap(mapping)),
                     },
                 );
                 // A value analyzed whole (a part number and its pieces) has
@@ -994,7 +1009,7 @@ impl Inspected {
     fn of(mapping: &FieldMapping, analyzer: &Analyzer) -> Option<Self> {
         let once = mapping.text("index_options") == Some("docs");
         let analyzer_for_index =
-            || TantivyAnalyzer { analyzer: analyzer.clone(), last_word: value_gap(mapping) };
+            || TantivyAnalyzer { analyzer: analyzer.clone(), gap: Some(value_gap(mapping)) };
         (once || !has_lengths(mapping, analyzer)).then(|| Self { analyzer: analyzer_for_index(), once })
     }
 }
@@ -1503,6 +1518,19 @@ impl DocMapper {
     /// default one.
     pub fn search_analyzer(&self, name: &str) -> Option<&Analyzer> {
         self.mapped(name).and_then(|f| f.search_analyzer.as_ref().or(f.index_analyzer.as_ref()))
+    }
+
+    /// The name of what a query on the words of a field is analyzed by.
+    /// Fields that share it have the same words.
+    pub fn searched_as(&self, name: &str) -> &str {
+        match self.mapped(name) {
+            Some(field) if field.field_type != FieldType::Text && field.splits_queries => "whitespace",
+            Some(field) if field.field_type != FieldType::Text => {
+                field.searched_as.as_deref().unwrap_or("keyword")
+            }
+            Some(field) => field.searched_as.as_deref().unwrap_or("default"),
+            None => "keyword",
+        }
     }
 
     /// The same for phrases.

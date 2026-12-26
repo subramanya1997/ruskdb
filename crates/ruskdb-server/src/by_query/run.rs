@@ -139,7 +139,7 @@ impl Operation {
         let scope = Scope { expression: &self.request.indexes, expand: self.request.expand };
         let snapshot = node.search.snapshot(scope, HOLD).await?;
         self.check_target(&node, &snapshot).await?;
-        let search = node.search.for_all_pages(&self.request.search, self.request.expand).await?;
+        let search = node.search.for_all_pages(&self.request.search, scope).await?;
         // As many as there are slices, but half of the cores at most.
         let cores = std::thread::available_parallelism().map_or(1, |cores| cores.get());
         let run = Arc::new(Run {

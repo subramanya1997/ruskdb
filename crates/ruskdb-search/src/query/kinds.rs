@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use ruskdb_analysis::Analyzer;
+use ruskdb_analysis::{Analyzer, LONGEST_BEGINNING};
 use ruskdb_common::{FieldType, Kind, Part, Result};
 use ruskdb_split::MappedField;
 use serde_json::Value;
@@ -32,9 +32,6 @@ use crate::texts::accepts;
 /// Words that may stand where one was only begun, among others whose places
 /// count.
 const MOST_BEGUN: usize = 4096;
-
-/// The longest beginning that `_index_prefix` has.
-const LONGEST_BEGINNING: usize = 20;
 
 /// Words side by side as the one word that a field of shingles has for them.
 pub(super) fn shingled<T>(
@@ -246,7 +243,7 @@ impl Building<'_> {
         let Some(made) = self.shingles(name) else { return Ok(Box::new(EmptyQuery)) };
         let place = Start::written(field, text, made);
         self.count(place.words.len())?;
-        self.found_shingles(name, field, Some(made), vec![place], 0)
+        self.found_shingles(name, field, Some(made), vec![place], (0, false))
     }
 
     /// Words that begin with `text`, which may be several words itself.
@@ -273,13 +270,26 @@ impl Building<'_> {
                 None => self.exists(name)?,
             });
         }
-        let words: Vec<&str> = text.split(' ').collect();
-        let Some((last, words)) = words.split_last().filter(|(_, words)| words.len() < most) else {
+        let mut words: Vec<&str> = text.split(' ').collect();
+        if words.len() > most {
             return Ok(Box::new(EmptyQuery));
-        };
+        }
+        let mut begun = words.pop();
+        if begun == Some("") && matches!(part, Part::Beginnings(_)) {
+            // At the end of a value spaces stand for the words that it does
+            // not have. The index does not tell where that is.
+            begun = None;
+            let count = words.iter().rposition(|word| !word.is_empty()).map_or(0, |last| last + 1);
+            words.truncate(count);
+        }
         let word = |word: &&str| Wanted::These(vec![Term::from_field_text(field, word)]);
         let mut way: Way = words.iter().map(word).enumerate().collect();
-        way.push((way.len(), self.beginning_of(field, &[last], MOST_BEGUN)?));
+        if let Some(begun) = begun {
+            way.push((way.len(), self.beginning_of(field, &[begun], MOST_BEGUN)?));
+        }
+        if way.is_empty() {
+            return Ok(Box::new(EmptyQuery));
+        }
         Ok(self.begun(field, way, made))
     }
 
@@ -354,7 +364,7 @@ impl Building<'_> {
         field: Field,
         indexed: Option<Made>,
         mut places: Vec<Start>,
-        slop: u32,
+        (slop, begun): (u32, bool),
     ) -> Result<Box<dyn Query>> {
         if places.iter().any(Start::is_empty) {
             return Ok(Box::new(EmptyQuery));
@@ -368,7 +378,8 @@ impl Building<'_> {
             let why = format!("the shingles of the field [{name}], which was indexed without position data");
             return Err(not_yet(why));
         }
-        Ok(PositionalQuery::boxed(Shingles::new(field, made, places, slop), self.splits()))
+        let shingles = Shingles::new(field, made, places, slop);
+        Ok(PositionalQuery::boxed(if begun { shingles.begun() } else { shingles }, self.splits()))
     }
 
     /// A query for single words of a field, whose documents are longer for
@@ -405,7 +416,9 @@ impl Building<'_> {
         let field = self.index.field(name)?.0;
         let begun = matching.prefix_last.then_some(MOST_BEGUN);
         let Places { all, begun } = self.places_of(name, text, matching.analyzer.as_ref(), how, begun)?;
-        let each = all.into_iter().map(|place| self.found_shingles(name, field, how.indexed, vec![place], 0));
+        let each = all
+            .into_iter()
+            .map(|place| self.found_shingles(name, field, how.indexed, vec![place], (0, false)));
         let mut each = each.collect::<Result<Vec<_>>>()?;
         if let (Some(last), Some(begun)) = (each.last_mut(), begun) {
             *last = self.begun_shingles(name, field, how.indexed, begun);
@@ -424,19 +437,23 @@ impl Building<'_> {
         how: Shingling,
     ) -> Result<Option<Box<dyn Query>>> {
         let field = self.index.field(name)?.0;
+        let begins = matches!(self.index.part(name), Some(Part::Shingles(_)));
+        let begun = begun.map(|most| if begins { MOST_BEGUN } else { most });
         let Places { mut all, begun } = self.places_of(name, text, analyzer, how, begun)?;
+        let mut as_one = false;
         if let Some(begun) = begun {
             let is_whole = how.indexed.is_some_and(|made| made.has(begun.size()));
             if all.len() == 1 && !is_whole {
                 return Ok(Some(self.begun_shingles(name, field, how.indexed, begun)));
             }
+            as_one = begins && is_whole && begun.letters() <= LONGEST_BEGINNING;
             all.pop();
             all.extend(is_whole.then_some(begun));
         }
         if all.is_empty() {
             return Ok(None);
         }
-        self.found_shingles(name, field, how.indexed, all, slop).map(Some)
+        self.found_shingles(name, field, how.indexed, all, (slop, as_one)).map(Some)
     }
 
     /// Documents with a word that `matcher` accepts, or with such a value if

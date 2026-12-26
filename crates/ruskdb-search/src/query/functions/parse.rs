@@ -9,7 +9,7 @@ use tantivy::query::{AllQuery, Query};
 use super::decay::Curve;
 use super::{BoostMode, Function, FunctionScoreQuery, Modes, Part, ScoreMode};
 use crate::query::Building;
-use crate::query::constant::everything_scored;
+use crate::query::constant::{everything_scored, narrowed};
 use crate::query::options::{Options, illegal, token, unreadable};
 
 const CLAUSE: &str = "failed to parse [function_score] query.";
@@ -71,13 +71,16 @@ impl<'a> Source<'a> {
 impl Building<'_> {
     pub(in crate::query) fn function_score(&self, body: &Value) -> Result<Box<dyn Query>> {
         let options = Options::body("function_score", body)?;
-        let (mut source, mut parts) = (Source(None), Vec::new());
+        let (mut source, mut parts, mut named) = (Source(None), Vec::new(), Vec::new());
         for (key, value) in options.iter() {
             match (key.as_str(), value) {
                 (_, Value::Null) | ("query", Value::Object(_)) => {}
                 ("functions", Value::Array(entries)) => {
                     source.is(key)?;
-                    parts = entries.iter().map(|entry| self.part(entry)).collect::<Result<_>>()?;
+                    for entry in entries {
+                        parts.push(self.part(entry)?);
+                        named.push(self.name_of_filter(entry));
+                    }
                 }
                 (_, Value::Array(_)) => {
                     return Err(unreadable(format!("{CLAUSE} array [{key}] is not supported")));
@@ -106,13 +109,45 @@ impl Building<'_> {
             min_score: options.float("min_score")?,
         };
         let query = self.inner(&options, "query")?.unwrap_or_else(|| Box::new(AllQuery));
-        let query = everything_scored(query).into();
+        let query: Arc<dyn Query> = everything_scored(query).into();
+        for (part, place) in parts.iter().zip(named) {
+            if let Some(place) = place {
+                self.named.borrow_mut()[place].1 = self.by_itself(part, &query);
+            }
+        }
         if modes.min_score.is_some() {
             // Counting goes by scores too, and has to come to the same ones.
             self.splits().need();
         }
         let (together, mishap) = (self.splits().clone(), self.occasion.mishap.clone());
         self.finish(&options, Box::new(FunctionScoreQuery { query, parts, modes, together, mishap }))
+    }
+
+    /// Where the name of the filter of an entry was put, just now.
+    fn name_of_filter(&self, entry: &Value) -> Option<usize> {
+        let clause = entry["filter"].as_object()?.values().next()?;
+        let on_field = || clause.as_object()?.values().find_map(|body| body.get("_name"));
+        let name = clause.get("_name").or_else(on_field)?;
+        let named = self.named.borrow();
+        let last = named.len().checked_sub(1)?;
+        (Some(&*named[last].0) == name.as_str()).then_some(last)
+    }
+
+    /// What finds the documents that a function goes for, and has its factor
+    /// for the score: what the name of its filter stands for.
+    fn by_itself(&self, part: &Part, query: &Arc<dyn Query>) -> Box<dyn Query> {
+        let query = match part.function {
+            Function::Script(_) => query.clone(),
+            _ => Arc::new(AllQuery),
+        };
+        let modes = Modes { score: None, boost: BoostMode::Replace, max_boost: f32::MAX, min_score: None };
+        let (together, mishap) = (self.splits().clone(), self.occasion.mishap.clone());
+        let parts = vec![Part { filter: None, ..part.clone() }];
+        let factor = Box::new(FunctionScoreQuery { query, parts, modes, together, mishap });
+        match &part.filter {
+            Some(filter) => narrowed(factor, filter.box_clone()),
+            None => factor,
+        }
     }
 
     /// One entry of `functions`.

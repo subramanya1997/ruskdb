@@ -410,7 +410,6 @@ async fn phrases_in_fields_analyzed_whole_find_nothing() {
             (json!({ "match_phrase": { field: "red boat" } }), &[][..]),
             (json!({ "match_phrase": { field: { "query": "red boat", "slop": 2 } } }), &[]),
             (json!({ "match_phrase": { field: "boat" } }), &[0]),
-            (json!({ "intervals": { field: { "match": { "query": "red boat", "ordered": true } } } }), &[]),
             (json!({ "intervals": { field: { "match": { "query": "boat" } } } }), &[0]),
             (json!({ "query_string": { "query": "\"red boat\" big", "fields": ["t", field] } }), &[1, 2]),
             (
@@ -420,6 +419,10 @@ async fn phrases_in_fields_analyzed_whole_find_nothing() {
         ] {
             assert_eq!(ids(&cluster, query.clone()).await, wanted, "{query}");
         }
+        let ordered =
+            json!({ "intervals": { field: { "match": { "query": "red boat", "ordered": true } } } });
+        let refused = refusal(&cluster, json!({ "query": ordered })).await;
+        assert!(refused.contains("which are indexed whole, is not supported yet"), "{field}: {refused}");
     }
     let refused = refusal(&cluster, json!({ "query": { "match_phrase": { "often": "red boat" } } })).await;
     assert_eq!(
@@ -430,6 +433,147 @@ async fn phrases_in_fields_analyzed_whole_find_nothing() {
 
 /// Where a text is kept whole it may be empty, and a filter may leave
 /// nothing of a word. Both are words like others.
+/// As in Elasticsearch 9.6, which counts what Java has for characters.
+#[tokio::test(flavor = "multi_thread")]
+async fn patterns_may_be_so_long() {
+    let properties = json!({ "t": { "type": "text" }, "k": { "type": "keyword" } });
+    let cluster = index(properties, &[json!({ "t": "a", "k": "a" })]).await;
+    let long = "a".repeat(1001);
+    let intervals = |kind: &str| json!({ "intervals": { "t": { kind: { "pattern": long } } } });
+    let text = |clause: &str| format!("The length of {clause} has exceeded the allowed maximum of [1000].");
+    for (query, wanted) in [
+        (json!({ "prefix": { "k": long } }), text("prefix [1001] used in the Prefix Query request")),
+        (
+            json!({ "prefix": { "k": "😀".repeat(501) } }),
+            text("prefix [1002] used in the Prefix Query request"),
+        ),
+        (json!({ "regexp": { "k": long } }), text("regex [1001] used in the Regexp Query request")),
+        (
+            json!({ "query_string": { "query": format!("k:/{long}/") } }),
+            text("regex [1001] used in the [query_string]"),
+        ),
+        (intervals("wildcard"), text("[1001] used in the [wildcard] rule of the Intervals Query request")),
+        (intervals("regexp"), text("[1001] used in the [regexp] rule of the Intervals Query request")),
+    ] {
+        let reason = refusal(&cluster, json!({ "query": query })).await;
+        assert!(reason.contains(&wanted), "{query}: {reason}");
+        // An aggregation tells only what is wrong.
+        let reason = refusal(&cluster, json!({ "size": 0, "aggs": { "a": { "filter": query } } })).await;
+        assert!(reason.starts_with(&wanted), "{reason}");
+    }
+    for query in [
+        json!({ "prefix": { "k": "a".repeat(1000) } }),
+        json!({ "wildcard": { "k": long } }),
+        json!({ "query_string": { "query": format!("k:{long}*") } }),
+        json!({ "intervals": { "t": { "prefix": { "prefix": long } } } }),
+    ] {
+        assert!(ids(&cluster, query).await.is_empty());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_field_that_is_not_indexed_has_what_it_keeps() {
+    let kept = |kind: &str, more: Value| {
+        let mut field = json!({ "type": kind, "index": false, "store": true });
+        field.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        field
+    };
+    let properties = json!({
+        "column": { "type": "keyword", "index": false },
+        "text": kept("text", json!({})),
+        "bare": kept("text", json!({ "norms": false })),
+        "word": kept("keyword", json!({ "doc_values": false })),
+        "measured": kept("keyword", json!({ "doc_values": false, "norms": true })),
+        "n": kept("long", json!({ "doc_values": false })),
+    });
+    let names: Vec<String> = properties.as_object().unwrap().keys().cloned().collect();
+    let doc = |text: &str| -> Value {
+        let value = |name: &String| if name == "n" { json!(1) } else { json!(text) };
+        names.iter().map(|name| (name.clone(), value(name))).collect()
+    };
+    let cluster = index(properties, &[doc("boat"), doc("goat")]).await;
+
+    // By the length it would have, if it was indexed.
+    for name in &names {
+        let there = if ["text", "measured"].contains(&&**name) { vec![] } else { vec![0, 1] };
+        assert_eq!(ids(&cluster, json!({ "exists": { "field": name } })).await, there, "{name}");
+    }
+    let near = |text: &str| json!({ "fuzzy": { "column": { "value": text, "fuzziness": 1 } } });
+    assert_eq!(found(&cluster, near("bat")).await, [(0, 1.0)]);
+    assert_eq!(found(&cluster, near("oat")).await, [(0, 1.0), (1, 1.0)]);
+    assert!(ids(&cluster, near("bait")).await.is_empty());
+}
+
+/// As in Elasticsearch 9.6, but for a `*` alone, which it refuses.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pattern_finds_fields_by_every_name() {
+    let alias = |path: &str| json!({ "type": "alias", "path": path });
+    let word = json!({ "type": "keyword" });
+    let mut properties = json!({
+        "k": word, "other": alias("k"), "o": { "properties": { "a": alias("k"), "n": { "type": "long" } } },
+        "p": { "type": "passthrough", "priority": 1, "properties": { "short": word } },
+        "f": { "type": "flattened" }, "fa": alias("f"), "sv": { "type": "sparse_vector" }, "sva": alias("sv"),
+        "dv": { "type": "dense_vector", "dims": 2, "index": false }, "dva": alias("dv"),
+        "unset": { "type": "constant_keyword" },
+        "n": { "type": "nested", "properties": { "k": word, "again": alias("n.k") } },
+    });
+    let docs = [
+        json!({ "k": "a" }),
+        json!({ "p": { "short": "b" } }),
+        json!({ "o": { "n": 1 } }),
+        json!({ "f": { "x": "y" } }),
+        json!({ "sv": { "a": 1 } }),
+        json!({ "dv": [1, 2] }),
+        json!({ "n": [{ "k": "c" }] }),
+        json!({}),
+    ];
+    let cluster = index(properties.clone(), &docs).await;
+    let all: Vec<usize> = (0..docs.len()).collect();
+    let exists = |name: &str| json!({ "exists": { "field": name } });
+    for (name, wanted) in [
+        ("oth*", vec![0]),
+        ("*her", vec![0]),
+        ("o*", vec![0, 2]),
+        ("o.*", vec![0, 2]),
+        ("sh*", vec![1]),
+        ("fa*", vec![3]),
+        ("sva*", vec![4]),
+        ("dva*", vec![5]),
+        ("uns*", vec![]),
+        ("again*", vec![]),
+        ("*", (0..6).collect()),
+        ("zz*", vec![]),
+        ("_id*", all.clone()),
+        ("_ver*", all.clone()),
+        ("_version", all.clone()),
+        ("_seq_no", all.clone()),
+        ("_routing*", vec![]),
+    ] {
+        assert_eq!(
+            found(&cluster, exists(name)).await,
+            wanted.into_iter().map(|n| (n, 1.0)).collect::<Vec<_>>(),
+            "{name}"
+        );
+    }
+    assert_eq!(ids(&cluster, json!({ "bool": { "must_not": exists("oth*") } })).await, all[1..]);
+    let typed = json!({ "query_string": { "query": "_exists_:oth\\*" } });
+    assert_eq!(found(&cluster, typed).await, [(0, 1.0)]);
+    for name in ["n.a*", "n.k*"] {
+        let inside = json!({ "nested": { "path": "n", "query": exists(name) } });
+        assert_eq!(ids(&cluster, inside).await, [6], "{name}");
+    }
+    let reason = refusal(&cluster, json!({ "query": exists("_source") })).await;
+    assert_eq!(reason, "The _source field is not searchable");
+    let reason = refusal(&cluster, json!({ "query": exists("_field_n*") })).await;
+    assert!(reason.contains("Cannot run exists query on"), "{reason}");
+
+    // The same value in every document is in every document.
+    properties["unset"]["value"] = "c".into();
+    let cluster = index(properties, &docs).await;
+    assert_eq!(ids(&cluster, exists("uns*")).await, all);
+    assert!(ids(&cluster, json!({ "bool": { "must_not": exists("un*") } })).await.is_empty());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_word_may_be_empty() {
     let (whole, numbers) = (
@@ -503,7 +647,9 @@ async fn long_words_are_found_whole() {
             all.iter().copied().filter(|n| format == CURRENT_FORMAT || *n == 0).collect()
         };
         for (n, text) in texts.iter().enumerate() {
-            for kind in ["term", "match", "prefix"] {
+            // Elasticsearch takes no longer beginnings than this.
+            let begins = format == 2 || text.len() <= 1000;
+            for kind in ["term", "match", "prefix"].into_iter().filter(|kind| begins || *kind != "prefix") {
                 let query = json!({ kind: { "whole": text } });
                 let longer: &[usize] = if n < 3 { &[0, 1, 2][n..] } else { &[3] };
                 let wanted = if kind == "prefix" { longer } else { &[n] };
