@@ -80,6 +80,8 @@ From the side-by-side benchmark. The first round took broad queries from 4-20x b
 - [x] Deferred deletion of merged-away split objects after a grace period
 - [ ] Merges restricted to time windows
 - [x] Retention of data streams
+- [x] Snapshots to a folder or another bucket, copying only what is new
+- [ ] Restoring snapshots
 - [ ] Manifest garbage collection, fenced against stalled writers
 - [ ] Manifest as checkpoint plus delta log; metastore behind a trait
 - [x] Quiet indexes consolidate beyond the tiers; `_forcemerge` merges everything that is not mature

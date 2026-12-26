@@ -12,6 +12,7 @@ use ruskdb_ingest::{Action, DocInput, IngestConfig, IngestService, ItemResult, T
 use ruskdb_metastore::streams::{FAILURES_PREFIX, PREFIX};
 use ruskdb_metastore::{Access, Alias, Manifest, Metastore};
 use ruskdb_search::{SearchConfig, SearchService};
+use ruskdb_snapshots::Allowed;
 use ruskdb_split::SplitCache;
 use ruskdb_storage::{Storage, StorageOptions};
 use tokio::sync::Semaphore;
@@ -24,6 +25,7 @@ use crate::connections::Connections;
 use crate::counters::{AllCounters, Volume};
 use crate::identity::Identity;
 use crate::pipelines::Workshop;
+use crate::snapshots::Opened;
 use crate::synonyms;
 use crate::tasks::Tasks;
 use crate::templates::Content;
@@ -58,6 +60,10 @@ pub struct NodeConfig {
     /// Has data streams go on with new indexes and deletes their old ones, as
     /// their lifecycles say. `keep_to_lifecycles` does that.
     pub lifecycles: bool,
+    /// Folders below which repositories for snapshots may be, and buckets,
+    /// as `name` or `name/prefix`. Nothing else is written to or read from.
+    pub snapshot_folders: Vec<PathBuf>,
+    pub snapshot_buckets: Vec<String>,
 }
 
 impl NodeConfig {
@@ -76,6 +82,8 @@ impl NodeConfig {
             http_address: None,
             es_compatible_info: false,
             lifecycles: true,
+            snapshot_folders: Vec::new(),
+            snapshot_buckets: Vec::new(),
         }
     }
 
@@ -127,6 +135,8 @@ pub struct Parts {
     pub(crate) stuck: Mutex<BTreeSet<String>>,
     /// Those that are to be deleted when it looks again, by their uuids.
     pub(crate) announced: Mutex<HashSet<String>>,
+    /// Repositories for snapshots that it has been to.
+    pub(crate) opened: Opened,
     /// Finished search responses by (indexes, their versions, request).
     pub results: Option<ResultCache>,
 }
@@ -163,6 +173,8 @@ impl Node {
             config.search.split_cache = Some(cache);
         }
         config.search.retired_grace = config.ingest.retired_grace;
+        // Now rather than when somebody needs a backup.
+        Allowed::new(&config.snapshot_folders, &config.snapshot_buckets)?;
         let storage = Storage::from_uri(&config.storage_uri, config.storage.clone())?;
         let metastore = Metastore::new(storage.clone());
         let ingest = IngestService::new(storage.clone(), metastore.clone(), config.ingest.clone());
@@ -202,6 +214,7 @@ impl Node {
             synonyms: synonyms::Care::default(),
             stuck: Mutex::default(),
             announced: Mutex::default(),
+            opened: Opened::default(),
             results,
         })))
     }

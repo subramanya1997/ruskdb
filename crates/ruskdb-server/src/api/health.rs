@@ -1,11 +1,14 @@
 //! `_health_report`: what is well about the cluster and what is not.
 //!
 //! Of the indicators clients know, those are here that have something to
-//! tell. The lifecycles of indexes and snapshots are not among them, because
-//! there are none.
+//! tell. The lifecycles of indexes and of snapshots are not among them,
+//! because there are none.
+
+use std::time::Duration;
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
+use futures::StreamExt;
 use ruskdb_common::{Error, Problem, Result};
 use ruskdb_metastore::Expand;
 use serde_json::{Map, Value, json};
@@ -13,6 +16,7 @@ use serde_json::{Map, Value, json};
 use super::ApiResult;
 use super::cluster::CLUSTER_NAME;
 use super::options::{Params, strict_flag};
+use crate::auth::Role;
 use crate::{Node, machine};
 
 /// Free bytes below which a node should be looked at. Merges write their
@@ -25,6 +29,10 @@ const NO_SPACE: u64 = 512 << 20;
 const MAX_NAMED: usize = 10;
 /// Resources listed at most if a request does not say how many.
 const USUAL_SIZE: usize = 1000;
+
+/// Repositories that are looked at at once, and for how long.
+const REPOSITORIES: usize = 16;
+const REPOSITORY_WAIT: Duration = Duration::from_secs(10);
 
 /// From best to worst.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -176,6 +184,56 @@ fn disk(node: &str, disk: Option<machine::Disk>, read_only: usize) -> Indicator 
     Indicator { name: "disk", status, symptom: symptom.into(), details, trouble }
 }
 
+/// Whether the lists of snapshots can be read. What is in the snapshots is
+/// only looked at when they are restored.
+async fn repository_integrity(node: &Node, role: Role) -> Result<Indicator> {
+    let staleness = node.config.search.manifest_staleness;
+    let known = node.repositories(staleness).await?;
+    let name = "repository_integrity";
+    if known.0.is_empty() {
+        return Ok(Indicator::green(name, "No snapshot repositories configured.", Value::Null));
+    }
+    let looking = known.0.iter().map(|(name, definition)| async move {
+        let reading = async { node.open_repository(name, definition)?.catalogue(staleness).await };
+        match tokio::time::timeout(REPOSITORY_WAIT, reading).await {
+            Ok(Ok(_)) => return None,
+            Ok(Err(error)) => tracing::warn!(repository = name, %error, "repository cannot be read"),
+            Err(_) => tracing::warn!(repository = name, "repository does not answer"),
+        }
+        Some(name.clone())
+    });
+    let looking: Vec<_> = looking.collect();
+    let looked: Vec<Option<String>> = futures::stream::iter(looking).buffered(REPOSITORIES).collect().await;
+    let mut lost: Vec<String> = looked.into_iter().flatten().collect();
+    let mut details = json!({ "total_repositories": known.0.len() });
+    if lost.is_empty() {
+        return Ok(Indicator::green(name, "All repositories are healthy.", details));
+    }
+    details["unreadable_repositories"] = lost.len().into();
+    let what = if lost.len() == 1 { "repository" } else { "repositories" };
+    let symptom = format!("This cluster has {} snapshot {what} that cannot be read.", lost.len());
+    // Who may see what they are called, see `auth`.
+    if role < Role::Admin {
+        lost.clear();
+    }
+    Ok(Indicator {
+        name,
+        status: Status::Yellow,
+        symptom,
+        details,
+        trouble: Some(Trouble {
+            impact: "Snapshots in these repositories can be neither made nor restored.".into(),
+            severity: 2,
+            areas: &["backup"],
+            cause: "This node may not go to the place of the repository, does not reach it, or cannot read the \
+                    list of its snapshots.",
+            action: "See the log of this node for the reason. All nodes have to be started with the same \
+                     folders and buckets for snapshots.",
+            affected: ("snapshot_repositories", lost),
+        }),
+    })
+}
+
 /// Whether data streams get to their next indexes and lose their old ones, by
 /// what this node found when it last looked.
 async fn data_stream_lifecycle(node: &Node) -> Result<Indicator> {
@@ -209,7 +267,7 @@ async fn data_stream_lifecycle(node: &Node) -> Result<Indicator> {
     })
 }
 
-async fn look(node: &Node) -> Result<Vec<Indicator>> {
+async fn look(node: &Node, role: Role) -> Result<Vec<Indicator>> {
     let (found, damaged) = node.survey_shards("*", &Expand::EVERYTHING).await?;
     for (index, error) in &damaged {
         tracing::warn!(index, %error, "index cannot be used");
@@ -227,7 +285,7 @@ async fn look(node: &Node) -> Result<Vec<Indicator>> {
             "The cluster has a stable master node",
             json!({ "current_master": who, "recent_masters": [who] }),
         ),
-        Indicator::green("repository_integrity", "No snapshot repositories configured.", Value::Null),
+        repository_integrity(node, role).await?,
         disk(&node.identity.name, machine::disk(&node.config.ingest.data_dir), read_only),
         Indicator::green(
             "shards_capacity",
@@ -240,7 +298,7 @@ async fn look(node: &Node) -> Result<Vec<Indicator>> {
     ])
 }
 
-async fn report(node: &Node, feature: Option<&str>, params: &Params) -> ApiResult {
+async fn report(node: &Node, role: Role, feature: Option<&str>, params: &Params) -> ApiResult {
     let verbose = strict_flag(params, "verbose")?.unwrap_or(true);
     let size = match params.get("size").map(|size| (size, size.parse::<i32>())) {
         None => USUAL_SIZE,
@@ -253,7 +311,7 @@ async fn report(node: &Node, feature: Option<&str>, params: &Params) -> ApiResul
             return Err(Error::invalid(reason).into());
         }
     };
-    let mut indicators = look(node).await?;
+    let mut indicators = look(node, role).await?;
     if let Some(feature) = feature {
         indicators.retain(|indicator| indicator.name == feature);
         if indicators.is_empty() {
@@ -271,17 +329,22 @@ async fn report(node: &Node, feature: Option<&str>, params: &Params) -> ApiResul
 }
 
 /// `GET /_health_report`.
-pub(super) async fn everything(State(node): State<Node>, Query(params): Query<Params>) -> ApiResult {
-    report(&node, None, &params).await
+pub(super) async fn everything(
+    State(node): State<Node>,
+    role: Role,
+    Query(params): Query<Params>,
+) -> ApiResult {
+    report(&node, role, None, &params).await
 }
 
 /// `GET /_health_report/{indicator}`.
 pub(super) async fn one(
     State(node): State<Node>,
+    role: Role,
     Path(feature): Path<String>,
     Query(params): Query<Params>,
 ) -> ApiResult {
-    report(&node, Some(&feature), &params).await
+    report(&node, role, Some(&feature), &params).await
 }
 
 #[cfg(test)]

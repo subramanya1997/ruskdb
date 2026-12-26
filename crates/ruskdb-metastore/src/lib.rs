@@ -43,7 +43,7 @@ use serde::{Deserialize, Serialize};
 pub use aliases::{Alias, Aliases};
 pub use blocks::Access;
 pub use names::{Expand, Target};
-pub use pins::{Pin, SKEW_MS, end_of_pin};
+pub use pins::{Pin, SKEW_MS, end_of_pin, holder_for_snapshot};
 pub use registry::{Registry, Section};
 pub use streams::{
     Backing, Expired, Expiry, FailureOptions, Failures, Lifecycle, Own, Round, Row, Stream, Streams,
@@ -106,6 +106,9 @@ pub struct SplitMeta {
     /// each field that is for vectors.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub vectors: BTreeMap<String, u64>,
+    /// Of the whole file. Splits from before this was recorded have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crc32: Option<u32>,
 }
 
 /// Which documents of a split have another version than 1, by their place
@@ -300,6 +303,17 @@ impl Manifest {
             next_seq_no: 0,
             tombstones: Vec::new(),
         }
+    }
+
+    /// As it is kept in the bucket, for keeping it elsewhere.
+    pub fn to_json(&self) -> Result<Vec<u8>> {
+        encode(self)
+    }
+
+    /// Reads what [`to_json`](Self::to_json) made, here or in another
+    /// version of RuskDB, as the manifest of an index of this name.
+    pub fn from_json(index: &str, bytes: &[u8]) -> Result<Self> {
+        decode(index, "of a copy", bytes)
     }
 
     /// Whether an object of this id, a split or a list of deleted documents,
@@ -712,6 +726,7 @@ impl Metastore {
         }
         let mut objects: std::collections::BTreeSet<String> =
             self.data_objects(index).await?.into_iter().collect();
+        self.check_files_not_copied(index, &objects).await?;
         // What was live when the deletion took effect.
         let mut last: Option<Manifest> = None;
         let recorded = self.commit(index, |m| {
@@ -890,6 +905,7 @@ mod tests {
             first_seq_no: 0,
             versions: None,
             vectors: BTreeMap::new(),
+            crc32: None,
         }
     }
 

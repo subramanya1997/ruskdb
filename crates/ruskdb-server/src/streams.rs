@@ -444,6 +444,10 @@ impl Node {
         if names.is_empty() {
             return Ok(());
         }
+        // Before the streams are gone: their indexes could not be deleted.
+        let backing = names.iter().filter_map(|name| streams.get(name)).flat_map(Stream::all);
+        let backing: Vec<String> = backing.map(|backing| backing.index.clone()).collect();
+        self.metastore.check_not_copied(&backing).await?;
         let node = self.clone();
         let deletion = tokio::spawn(async move {
             let gone = node.forget_streams(&names).await?;

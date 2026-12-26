@@ -211,6 +211,7 @@ mod tests {
             first_seq_no: 0,
             versions: None,
             vectors: Default::default(),
+            crc32: None,
         }
     }
 
