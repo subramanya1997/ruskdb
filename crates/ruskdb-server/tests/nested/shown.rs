@@ -52,7 +52,7 @@ async fn objects_keep_numbers_of_any_length() {
     for (chosen, shown) in [
         (Value::Null, object.clone()),
         (json!({ "excludes": ["o.t"] }), format!(r#"{{"big":{large},"in":[{{"n":{low}}},1.5]}}"#)),
-        (json!(["*n"]), format!(r#"{{"in":[{{"n":{low}}}]}}"#)),
+        (json!(["*.n"]), format!(r#"{{"in":[{{"n":{low}}}]}}"#)),
     ] {
         let mut hits = json!({ "size": 5 });
         if !chosen.is_null() {
