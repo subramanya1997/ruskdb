@@ -7,15 +7,16 @@ use std::ops::RangeInclusive;
 
 use regex::Regex;
 use ruskdb_common::{
-    Dynamic, Error, FieldMapping, FieldType, IndexConfig, Kind, Mapping, Problem, Result, is_runtime_type,
-    java_text, mapping_error, name_length, name_too_long, only_a_name, settle_runtime,
+    Dynamic, Error, FieldMapping, FieldType, IndexConfig, Kind, Mapping, Problem, Result, is_blank,
+    is_runtime_type, java_text, mapping_error, name_length, name_too_long, only_a_name, settle_runtime,
 };
 use ruskdb_dates::DateFormat;
 use ruskdb_geo::{NOT_NUMBERS, points_in};
 use serde_json::{Map, Value, json};
 
+use crate::completion::CompletionField;
 use crate::constant;
-use crate::document::{NO_OBJECT, NOT_GIVEN, check_key, no_object, not_an_object, unreadable};
+use crate::document::{NO_OBJECT, NOT_GIVEN, blank_key, check_key, no_object, not_an_object, unreadable};
 use crate::features::FeatureField;
 use crate::flattened::{Flat, each_value};
 use crate::mapper::{DocMapper, ignores_malformed, reading, takes_anything};
@@ -609,7 +610,7 @@ impl<'a> Finder<'a, '_> {
         value: &Value,
     ) -> Result<()> {
         // Names of the mapping are not looked at again.
-        check_key(key)?;
+        let key = check_key(key)?;
         if let Some((first, rest)) = key.split_once('.') {
             self.check_depth(parent, key, value)?;
             let inner = Map::from_iter([(rest.to_string(), value.clone())]);
@@ -650,7 +651,6 @@ impl<'a> Finder<'a, '_> {
         }
         self.check_depth(parent, key, value)?;
         object.iter().try_for_each(|(inner, value)| {
-            check_key(inner)?;
             self.add_dotted(fields, dynamic, parent, &format!("{key}.{inner}"), value)
         })
     }
@@ -789,10 +789,8 @@ impl<'a> Finder<'a, '_> {
                     let dotted = field.is_dotted();
                     let around = std::mem::replace(&mut self.dimensions, field.has_dimensions());
                     let done = object.iter().try_for_each(|(key, value)| match dotted {
-                        true => {
-                            check_key(key)?;
-                            self.add_dotted(&mut field.properties, dynamic, &path, key, value)
-                        }
+                        true if is_blank(key) => Err(blank_key(key)),
+                        true => self.add_dotted(&mut field.properties, dynamic, &path, key, value),
                         false => self.add(&mut field.properties, dynamic, &path, key, value),
                     });
                     self.dimensions = around;
@@ -813,6 +811,9 @@ impl<'a> Finder<'a, '_> {
         }
         if field.kind.has_features() {
             return FeatureField::check(path, field, self.id, value);
+        }
+        if field.kind == Kind::Completion {
+            return CompletionField::check(path, field, value);
         }
         if field.options.contains_key("script") {
             return Err(unreadable(path, field.kind, self.id, value, NOT_GIVEN.into()));

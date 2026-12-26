@@ -9,6 +9,29 @@ use crate::kind::mapping_error;
 use crate::mapping::full;
 use crate::{Error, FieldMapping, Kind, METADATA, Mapping, Problem, Result};
 
+/// Spaces that a line may be broken at, and the control characters that
+/// separate things.
+pub fn is_whitespace(c: char) -> bool {
+    match c {
+        '\t'..='\r' | '\u{1c}'..='\u{1f}' | ' ' => true,
+        _ if c.is_ascii() => false,
+        '\u{85}' | '\u{a0}' | '\u{2007}' | '\u{202f}' => false,
+        _ => c.is_whitespace(),
+    }
+}
+
+/// Whether there is nothing to be seen of a name.
+pub fn is_blank(name: &str) -> bool {
+    name.chars().all(is_whitespace)
+}
+
+/// The path that the dots in a name make. Those at its end mean nothing. If
+/// it has a blank part, that is the error.
+pub fn path_of(name: &str) -> Result<&str, &str> {
+    let path = name.trim_end_matches('.');
+    path.split('.').find(|part| is_blank(part)).map_or(Ok(path), Err)
+}
+
 /// A `passthrough` object, or a flattened field that is one, too.
 pub(crate) struct Open<'a> {
     path: String,

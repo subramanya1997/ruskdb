@@ -7,6 +7,7 @@ use std::sync::atomic::AtomicUsize;
 use ruskdb_common::{Error, FieldType, Result};
 use ruskdb_metastore::Manifest;
 use ruskdb_split::SegmentVectors;
+use ruskdb_split::completion::weight_bytes;
 use tantivy::Searcher;
 use tantivy::space_usage::{PerFieldSpaceUsage, SearcherSpaceUsage};
 
@@ -44,8 +45,12 @@ pub struct FieldUsage {
 
 impl DiskUsage {
     /// Adds what documents take up in a split, or nested objects at a path.
-    fn add(&mut self, space: &SearcherSpaceUsage, vectors: Vec<(String, u64)>) {
+    fn add(&mut self, Seen { space, vectors, weights }: Seen) {
         self.total += space.total().get_bytes();
+        for (name, bytes) in weights {
+            self.total += bytes;
+            self.fields.entry(name).or_default().terms += bytes;
+        }
         for (name, bytes) in vectors {
             self.total += bytes;
             self.fields.entry(name).or_default().vectors += bytes;
@@ -119,9 +124,8 @@ impl SearchService {
                 }
                 Ok(seen)
             };
-            for (space, vectors) in tokio::task::spawn_blocking(look).await.map_err(join_err)?? {
-                usage.add(&space, vectors);
-            }
+            let seen = tokio::task::spawn_blocking(look).await.map_err(join_err)??;
+            seen.into_iter().for_each(|seen| usage.add(seen));
         }
         for (name, sizes) in &mut usage.fields {
             let words = [FieldType::Text, FieldType::Keyword, FieldType::Boolean, FieldType::Binary];
@@ -133,16 +137,24 @@ impl SearchService {
     }
 }
 
-/// The space that everything takes up, and vectors by field.
-fn look_into(searcher: &Searcher) -> Result<(SearcherSpaceUsage, Vec<(String, u64)>)> {
-    let mut vectors = Vec::new();
+/// The space that everything takes up, with that of what tantivy does not know
+/// by field.
+struct Seen {
+    space: SearcherSpaceUsage,
+    vectors: Vec<(String, u64)>,
+    weights: Vec<(String, u64)>,
+}
+
+fn look_into(searcher: &Searcher) -> Result<Seen> {
+    let (mut vectors, mut weights) = (Vec::new(), Vec::new());
     for segment in searcher.segment_readers() {
         let id = segment.segment_id().uuid_string();
         let own = SegmentVectors::open(searcher.index().directory(), &id)?;
         vectors.extend(own.sizes().map(|(name, bytes)| (name.to_string(), bytes)));
+        weights.extend(weight_bytes(searcher.index().directory(), &id)?);
     }
     let space = searcher.space_usage().map_err(|e| Error::Index(e.to_string()))?;
-    Ok((space, vectors))
+    Ok(Seen { space, vectors, weights })
 }
 
 fn part_of(name: &str) -> &str {

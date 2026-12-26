@@ -294,7 +294,14 @@ impl SearchService {
             candidates.extend(found.candidates.drain(..).map(|candidate| (at, candidate)));
         }
         if let Some(asked) = request.suggest.as_ref().filter(|_| !suggested.is_empty()) {
-            response.suggest = Some(asked.finish(suggested, request.typed_keys)?);
+            let merged = asked.merge(suggested)?;
+            let documents = merged.documents().map(|(index, split, doc, score)| {
+                let (keys, rescored) = (Vec::new(), Vec::new());
+                (index, (split, Candidate { keys, score: Some(score), doc, group: None, rescored }))
+            });
+            let documents: Vec<Placed> = documents.collect();
+            let hits = self.fetch_page(&gathered, &documents, None, |found| &found.fetcher).await?;
+            response.suggest = Some(merged.show(hits, request.typed_keys)?);
         }
         response.stats = stats;
         // Ties break on index, split and document order, so paging is stable.

@@ -370,7 +370,7 @@ impl MappedField {
         if let Some(what) = unread.filter(|_| self.fast) {
             return Err(format!("the {what} field [{name}] cannot be read document by document yet"));
         }
-        if self.fast {
+        if self.has_column() {
             return Ok(self.kind_for_scripts());
         }
         if self.kind == Kind::MatchOnlyText {

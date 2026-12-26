@@ -2,21 +2,26 @@
 
 mod table;
 
+use std::time::Duration;
+
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, header};
 use axum::response::{IntoResponse, Response};
 use ruskdb_common::{Error, Result};
 use ruskdb_metastore::names::{aliases_of, matches};
 use ruskdb_metastore::{Expand, Manifest, now_ms};
+use ruskdb_search::Fielddata;
 use serde_json::Value;
 
 use self::table::{Cell, Column, Table, help};
 use super::cluster::{CLUSTER_NAME, ROLES, health_status};
 use super::nodes::is_selected;
 use super::options::{Params, expand, flag, strict_flag};
+use super::snapshots::{Found, find};
 use super::stats::Wanted;
 use super::{ApiResult, settings, shards};
 use crate::counters::{Count, Tally};
+use crate::snapshots::Definition;
 use crate::tasks::Record;
 use crate::{Node, machine};
 
@@ -202,12 +207,12 @@ pub(super) async fn indices_of(
         // Closed ones as well: to be seen here is all they can do.
         let usual = Expand { closed: true, ..Expand::INDEXES };
         let (found, damaged) = node.survey_shards(&index, &expand(&params, usual)?).await?;
-        let cached = node.cached_bytes();
+        let (cached, held) = (node.cached_bytes(), node.search.fielddata());
         let everything = Wanted::everything();
         let mut rows = Vec::new();
         for manifest in found.iter().filter(|_| wanted.is_none_or(|status| status == "green")) {
             let config = &manifest.config;
-            let mut tally = node.tally(manifest);
+            let mut tally = node.tally(manifest, &held);
             tally[Count::CacheBytes] = cached.get(&config.name).copied().unwrap_or(0);
             // Of a closed index nothing is told that takes opening it.
             let of_open = |cell: Cell| if config.closed { Cell::Empty } else { cell };
@@ -282,7 +287,7 @@ pub(super) async fn shards_of(
     all.extend(statistics_columns(false));
     let rows = async || {
         let (found, _) = node.survey_shards(&index, &expand(&params, Expand::EVERYTHING)?).await?;
-        let everything = Wanted::everything();
+        let (everything, held) = (Wanted::everything(), node.search.fielddata());
         let row = |manifest: &std::sync::Arc<Manifest>| {
             let size = Cell::Size(manifest.size_bytes());
             let mut row: Vec<Cell> = vec![
@@ -302,7 +307,7 @@ pub(super) async fn shards_of(
                 Cell::Empty,
                 manifest.next_seq_no.checked_sub(1).into(),
             ];
-            row.extend(statistics(&everything.describe(&node.tally(manifest)), false));
+            row.extend(statistics(&everything.describe(&node.tally(manifest, &held)), false));
             row
         };
         Ok(found.iter().map(row).collect())
@@ -842,6 +847,91 @@ pub(super) async fn allocation_of(
     show(&params, &headers, columns(ALLOCATION), rows).await
 }
 
+const REPOSITORIES: Columns = &[
+    ("id", "id,repoId", "+what the repository is called"),
+    ("type", "t,type", "+fs for a folder, s3 for a bucket"),
+];
+
+pub(super) async fn repositories(
+    State(node): State<Node>,
+    Query(params): Query<Params>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    let rows = async || {
+        let known = node.repositories(Duration::ZERO).await?;
+        let row = |(name, definition): (&String, &Definition)| {
+            vec![name.clone().into(), definition.kind.clone().into()]
+        };
+        Ok(known.0.iter().map(row).collect())
+    };
+    show(&params, &headers, columns(REPOSITORIES), rows).await
+}
+
+const SNAPSHOTS: Columns = &[
+    ("id", "id,snapshot", "+what the snapshot is called"),
+    ("repository", "re,repo", "+where it is"),
+    ("status", "s,status", "+how it is doing"),
+    ("start_epoch", "ste,startEpoch", "+when it was begun, in seconds since 1970"),
+    ("start_time", "sti,startTime", "+the time of day of that in UTC"),
+    ("end_epoch", "ete,endEpoch", "+when it was done, in seconds since 1970"),
+    ("end_time", "eti,endTime", "+the time of day of that in UTC"),
+    ("duration", "dur,duration", "+how long it took"),
+    ("indices", "i,indices", "+how many indexes are in it"),
+    ("successful_shards", "ss", "+how many of their shards are: each has one"),
+    ("failed_shards", "fs", "+how many could not be copied"),
+    ("total_shards", "ts", "+how many there were to be"),
+    ("reason", "r,reason", "why it failed"),
+];
+
+pub(super) async fn snapshots(
+    node: State<Node>,
+    params: Query<Params>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    snapshots_of(node, Path("_all".into()), params, headers).await
+}
+
+pub(super) async fn snapshots_of(
+    State(node): State<Node>,
+    Path(repositories): Path<String>,
+    Query(params): Query<Params>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    let rows = async || {
+        let ignore_unavailable = strict_flag(&params, "ignore_unavailable")?.unwrap_or(false);
+        let mut found = find(&node, &repositories, "_all", ignore_unavailable).await?;
+        found.sort_by(|a, b| {
+            let of = |one: &Found| (one.line.started_at_ms, one.line.name.clone(), one.repository.clone());
+            of(a).cmp(&of(b))
+        });
+        let mut rows = Vec::with_capacity(found.len());
+        for one in &found {
+            let standing = one.standing().await?;
+            let started = one.line.started_at_ms;
+            let (done, failed, wanted) = one.shards().await?;
+            let ended = standing.ended_at_ms;
+            let seconds = |millis: u64| Cell::from((millis / 1000).to_string());
+            rows.push(vec![
+                one.line.name.clone().into(),
+                one.repository.clone().into(),
+                standing.name.into(),
+                seconds(started),
+                time_of_day(started)?,
+                ended.map_or(Cell::Empty, seconds),
+                ended.map(time_of_day).transpose()?.into(),
+                Cell::Millis(ended.unwrap_or_else(now_ms).saturating_sub(started)),
+                wanted.into(),
+                done.into(),
+                failed.into(),
+                wanted.into(),
+                standing.reason.into(),
+            ]);
+        }
+        Ok(rows)
+    };
+    show(&params, &headers, columns(SNAPSHOTS), rows).await
+}
+
 const RECOVERY: Columns = &[
     ("index", "i,idx", "+the index"),
     ("shard", "s,sh", "+always 0: there is one"),
@@ -926,17 +1016,6 @@ pub(super) async fn recovery_of(
 /// Tables of things there are none of.
 const NOTHING: &[(&str, Columns)] = &[
     (
-        "fielddata",
-        &[
-            ("id", "", "+id of the node"),
-            ("host", "h", "+name of its machine"),
-            ("ip", "", "+its address"),
-            ("node", "n", "+what it calls itself"),
-            ("field", "f", "+a field that is kept in memory; none is"),
-            ("size", "s", "+how much that takes"),
-        ],
-    ),
-    (
         "nodeattrs",
         &[
             ("node", "name", "+what the node calls itself"),
@@ -977,8 +1056,36 @@ async fn nothing(what: &str, params: &Params, headers: &HeaderMap) -> ApiResult<
     show(params, headers, columns(of), async || Ok(Vec::new())).await
 }
 
-pub(super) async fn fielddata(Query(params): Query<Params>, headers: HeaderMap) -> ApiResult<Response> {
-    nothing("fielddata", &params, &headers).await
+const FIELDDATA: Columns = &[
+    ("id", "", "+id of the node"),
+    ("host", "h", "+name of its machine"),
+    ("ip", "", "+its address"),
+    ("node", "n", "+what it calls itself"),
+    ("field", "f", "+a text field whose words are in memory"),
+    ("size", "s", "+how much they take"),
+];
+
+/// `GET /_cat/fielddata/{fields}`: of all indexes together.
+pub(super) async fn fielddata_of(
+    State(node): State<Node>,
+    fields: Option<Path<String>>,
+    Query(params): Query<Params>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    let rows = async || {
+        let wanted = fields.as_ref().map(|Path(fields)| fields).or_else(|| params.get("fields"));
+        let is_wanted =
+            |name: &str| wanted.is_none_or(|names| names.split(',').any(|pattern| matches(pattern, name)));
+        let who = &node.identity;
+        let of_field = |(name, bytes): (String, u64)| -> Vec<Cell> {
+            let node =
+                [who.id.clone().into(), who.host.clone().into(), who.ip().into(), who.name.clone().into()];
+            node.into_iter().chain([name.into(), Cell::Size(bytes)]).collect()
+        };
+        let held = Fielddata::everywhere().fields.into_iter();
+        Ok(held.filter(|(name, _)| is_wanted(name)).map(of_field).collect())
+    };
+    show(&params, &headers, columns(FIELDDATA), rows).await
 }
 
 pub(super) async fn node_attributes(Query(params): Query<Params>, headers: HeaderMap) -> ApiResult<Response> {
@@ -997,11 +1104,11 @@ pub(super) async fn plugins(Query(params): Query<Params>, headers: HeaderMap) ->
 pub(super) async fn list() -> Response {
     const TABLES: &str = "\
         /_cat/aliases\n/_cat/aliases/{alias}\n/_cat/allocation\n/_cat/allocation/{nodes}\n\
-        /_cat/component_templates\n/_cat/count\n/_cat/count/{index}\n/_cat/fielddata\n/_cat/health\n\
+        /_cat/component_templates\n/_cat/count\n/_cat/count/{index}\n/_cat/fielddata\n/_cat/fielddata/{fields}\n/_cat/health\n\
         /_cat/indices\n/_cat/indices/{index}\n/_cat/master\n/_cat/nodeattrs\n/_cat/nodes\n\
-        /_cat/pending_tasks\n/_cat/plugins\n/_cat/recovery\n/_cat/recovery/{index}\n/_cat/segments\n\
-        /_cat/segments/{index}\n/_cat/shards\n/_cat/shards/{index}\n/_cat/tasks\n/_cat/templates\n\
-        /_cat/templates/{name}\n";
+        /_cat/pending_tasks\n/_cat/plugins\n/_cat/recovery\n/_cat/recovery/{index}\n/_cat/repositories\n\
+        /_cat/segments\n/_cat/segments/{index}\n/_cat/shards\n/_cat/shards/{index}\n/_cat/snapshots\n\
+        /_cat/snapshots/{repository}\n/_cat/tasks\n/_cat/templates\n/_cat/templates/{name}\n";
     ([(header::CONTENT_TYPE, "text/plain; charset=UTF-8")], TABLES).into_response()
 }
 

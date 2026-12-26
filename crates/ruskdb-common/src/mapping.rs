@@ -10,11 +10,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::kind::mapping_error;
-use crate::names::priority;
+use crate::names::{is_blank, path_of, priority};
 use crate::routing::settle_routing;
 use crate::runtime::{script_text, settle_calculated};
 use crate::source::{merge_source, settle_source};
-use crate::{Error, FieldType, Kind, Problem, Result, features, vectors};
+use crate::{Error, FieldType, Kind, Problem, Result, completion, features, vectors};
 
 /// What happens to a field of a document that the mapping does not know.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -259,6 +259,14 @@ impl FieldMapping {
                 _ => why,
             })?;
         }
+        if let Some(filter) = self.options.get_mut("fielddata_frequency_filter") {
+            settle_frequencies(path, filter)?;
+        }
+        if self.flag("fielddata", false) && !self.flag("index", true) {
+            return Err(mapping_error(format!(
+                "Cannot enable fielddata on a [text] field that is not indexed: [{path}]"
+            )));
+        }
         if let Some(value) = self.options.get_mut("ignore_above") {
             *value = java_int(value)?.into();
             if value.as_i64().is_some_and(|most| most < 0) {
@@ -279,6 +287,8 @@ impl FieldMapping {
             vectors::settle(self, path)?;
         } else if kind.has_features() {
             features::settle(self)?;
+        } else if kind == Kind::Completion {
+            completion::settle(self)?;
         } else {
             self.options.retain(|option, value| !is_default(kind, option, value));
         }
@@ -423,7 +433,7 @@ impl FieldMapping {
             }
         }
         for (key, field) in &self.properties {
-            if key.split('.').any(|part| part.trim().is_empty()) {
+            if key.split('.').any(is_blank) {
                 return refuse(format!("flattened field [{path}] cannot have a field for the key [{key}]"));
             }
             if field.kind == Kind::ConstantKeyword {
@@ -616,6 +626,7 @@ impl FieldMapping {
             (Kind::Flattened | Kind::GeoPoint | Kind::Point | Kind::RankFeature, "null_value") => false,
             (Kind::Flattened, "depth_limit" | "passthrough") | (Kind::Alias, "path") => true,
             (Kind::ConstantKeyword, "value") => is_completed,
+            (Kind::Completion, "max_input_length") => true,
             (Kind::SparseVector, "store" | "index_options") => true,
             _ => CHANGEABLE.contains(&option),
         };
@@ -632,6 +643,7 @@ impl FieldMapping {
             let said = |options: &Map<String, Value>| match options.get(option) {
                 script if option == "script" => script_text(script),
                 value if self.kind.has_features() => features::said(option, value),
+                value if self.kind == Kind::Completion => completion::said(option, value),
                 Some(point) if is_point && self.kind == Kind::Point => {
                     format!("{}, {}", point["x"], point["y"])
                 }
@@ -693,6 +705,8 @@ const FLAGS: &[&str] = &[
     "normalizer_skip_store_original_value",
     "norms",
     "positive_score_impact",
+    "preserve_position_increments",
+    "preserve_separators",
     "split_queries_on_whitespace",
     "store",
     "time_series_dimension",
@@ -731,6 +745,7 @@ fn is_default(kind: Kind, option: &str, value: &Value) -> bool {
         ("preserve_leaf_arrays", Value::String(name)) => name == "lossy",
         ("position_increment_gap", Value::Number(gap)) => gap.as_u64() == Some(100),
         ("copy_to", Value::Array(names)) => names.is_empty(),
+        ("fielddata_frequency_filter", Value::Object(filter)) => filter.is_empty(),
         _ => false,
     }
 }
@@ -762,6 +777,40 @@ pub(crate) fn settle_flag(value: &mut Value) -> Result<(), Problem> {
         other => return Err(neither(other)),
     }
     .into();
+    Ok(())
+}
+
+/// Writes out which words `fielddata` leaves out.
+fn settle_frequencies(path: &str, filter: &mut Value) -> Result<(), Problem> {
+    const USUAL: [(&str, f64); 3] = [("min", 0.0), ("max", i32::MAX as f64), ("min_segment_size", 0.0)];
+    let wrong = |why: String| Problem::bad("mapper_parsing_exception", why);
+    let Value::Object(given) = filter else {
+        return Err(wrong(format!("[fielddata_frequency_filter] of [{path}] has to be an object")));
+    };
+    if let Some((name, value)) = given.iter().find(|(name, _)| !USUAL.iter().any(|(known, _)| known == name))
+    {
+        let value = java_text(value);
+        return Err(wrong(format!(
+            "Mapping definition for [{path}] has unsupported parameters:  [{name} : {value}]"
+        )));
+    }
+    if given.is_empty() {
+        return Ok(());
+    }
+    for (name, usual) in USUAL {
+        let value = given.get(name).map(java_text);
+        let number = match &value {
+            None => usual,
+            Some(text) => text
+                .trim()
+                .parse()
+                .ok()
+                .filter(|number: &f64| number.is_finite())
+                .ok_or_else(|| wrong(format!("Failed to parse mapping: For input string: \"{text}\"")))?,
+        };
+        let is_whole = name == "min_segment_size";
+        given.insert(name.into(), if is_whole { (number as i32).into() } else { number.into() });
+    }
     Ok(())
 }
 
@@ -976,18 +1025,6 @@ fn settle_fields(
     Ok(())
 }
 
-/// Refuses a part of a name that no field can have.
-fn check_name(part: &str, name: &str) -> Result<()> {
-    let why = match part {
-        "" => "field name cannot be an empty string",
-        _ if part.trim().is_empty() => "field name cannot contain only whitespaces",
-        _ if part.trim_matches('.').is_empty() => "field name cannot contain only dots",
-        _ => return Ok(()),
-    };
-    let of = if part == name { String::new() } else { format!(": [{name}]") };
-    Err(Problem::bad("illegal_argument_exception", format!("{why}{of}")).into())
-}
-
 /// Puts fields named `a.b` into an object `a`, unless the names are to have
 /// dots: then those in an object `a` get the name `a.b`. `dynamic` is what
 /// holds in the object at `path`, which has these fields.
@@ -1003,7 +1040,9 @@ pub fn arrange(
         return Err(too_deep(DEEPEST as u64));
     }
     if dotted {
-        fields.keys().try_for_each(|name| check_name(name, name))?;
+        if let Some(name) = fields.keys().find(|name| is_blank(name)) {
+            return Err(blank_name(name, name));
+        }
         if let Cow::Owned(joined) = joined(fields, path, dynamic, true)? {
             *fields = joined;
         }
@@ -1012,14 +1051,25 @@ pub fn arrange(
         }
     } else {
         for (name, field) in std::mem::take(fields) {
-            check_name(&name, &name)?;
-            // Dots at the end say nothing.
-            let trimmed = name.trim_end_matches('.');
-            trimmed.split('.').try_for_each(|part| check_name(part, &name))?;
-            insert(fields, trimmed, field, path, dynamic)?;
+            let inner = path_of(&name).map_err(|blank| blank_name(&name, blank))?;
+            insert(fields, inner, field, path, dynamic)?;
         }
     }
     Ok(())
+}
+
+/// The error of a name that is `blank` or has such a part.
+fn blank_name(name: &str, blank: &str) -> Error {
+    let only_dots = !name.is_empty() && name.bytes().all(|byte| byte == b'.');
+    let mut why = String::from(match blank.is_empty() {
+        _ if only_dots => "field name cannot contain only dots",
+        true => "field name cannot be an empty string",
+        false => "field name cannot contain only whitespaces",
+    });
+    if name != blank && !only_dots {
+        why.push_str(&format!(": [{name}]"));
+    }
+    Problem::bad("illegal_argument_exception", why).into()
 }
 
 fn insert(
@@ -1199,13 +1249,6 @@ impl Mapping {
         if let Some(routing) = self.options.get_mut("_routing") {
             settle_routing(routing)?;
         }
-        for name in self.properties.keys().filter(|name| name.starts_with('_')) {
-            if METADATA.contains(&name.as_str()) {
-                return Err(mapping_error(format!(
-                    "Field [{name}] is defined more than once: it is a metadata field"
-                )));
-            }
-        }
         settle_subobjects(&mut self.options)?;
         let dynamic = self.dynamic().or_else(|| known.dynamic()).unwrap_or(Dynamic::True);
         let dotted = match self.options.contains_key("subobjects") {
@@ -1213,6 +1256,13 @@ impl Mapping {
             false => known.is_dotted(),
         };
         settle_fields(&mut self.properties, "", dynamic, dotted, known)?;
+        for name in self.properties.keys().filter(|name| name.starts_with('_')) {
+            if METADATA.contains(&name.as_str()) {
+                return Err(mapping_error(format!(
+                    "Field [{name}] is defined more than once: it is a metadata field"
+                )));
+            }
+        }
         self.check_names()
     }
 
@@ -1779,6 +1829,7 @@ mod tests {
         for (name, why) in [
             ("", "field name cannot be an empty string"),
             ("a..b", "field name cannot be an empty string: [a..b]"),
+            ("..", "field name cannot contain only dots"),
             ("a. ", "field name cannot contain only whitespaces: [a. ]"),
         ] {
             let error = Mapping::from_request(&json!({ "properties": { name: long } })).unwrap_err();

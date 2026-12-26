@@ -312,8 +312,8 @@ hold:
   can be cloned, shrunk or split that is not blocked for writes, so what is
   being copied that way stays as well.
 - An index with a pin stays in its stream: a scroll or a point in time that
-  lasts for more than some minutes, or an operation by query.
-  Snapshots, once there are any, will have to pin what they are made of.
+  lasts for more than some minutes, an operation by query, or a snapshot, which
+  pins what it copies.
 - An index that names a policy (`index.lifecycle.name`) is left alone, unless it
   does not prefer that (`index.lifecycle.prefer_ilm`): there are no such policies
   here, but whoever named one did not ask for this. An index of time series stays
@@ -333,6 +333,83 @@ the copy has nothing in common with the original. It appears complete or not at
 all: the name is first recorded as that of a deleted index, which has the sweep
 clear up if the node stops halfway, and the manifest is written last. An index
 whose files take more than 200 seconds to copy cannot be copied yet.
+
+### Snapshots
+
+A snapshot is a copy of the files of indexes as they were at one moment, in a
+repository: a folder (`fs`) or a bucket (`s3`) that is not the cluster's. Files
+never change, so one that the repository already has is not copied again.
+
+```
+<repository>/system/registry/<version>.json   # the catalogue: one line per snapshot, one file per version
+<repository>/snapshots/<S>.json               # what is in a snapshot, with streams, aliases and cluster state
+<repository>/indexes/<index uuid>/<S>.json    # the manifest of an index, and where each of its files is
+<repository>/indexes/synonyms/<S>.json        # the same for the sets of synonyms
+<repository>/files/<S>/<ulid>                 # splits, lists of deleted documents and rules of synonyms that S has copied
+<repository>/plans/<S>.json, alive/<S>        # while S is being made
+```
+
+`S` is the id of one attempt to make a snapshot, and only that attempt ever
+writes a key with it. **A snapshot is what the catalogue has a line `complete`
+for, and nothing else.** The catalogue is changed like the registry, by putting
+the next version if nobody else has. So a crash at any moment leaves either all
+of a snapshot or something that is seen to be nothing.
+
+- **Making one.** A line `running` takes the name. The current manifest of each
+  index is read and pinned, so merges and lifecycles leave alone what it refers
+  to, and the index cannot be deleted while it is copied. Files that an earlier
+  snapshot has are referred to where they are; only snapshots that were complete
+  when the line was added count for that. The others are copied, by the store
+  itself within one bucket and else through the node, in parts. Then come the
+  lists and the record, and with the last step the line becomes `complete`, if it
+  is still there.
+- **Signs of life.** Whoever makes a snapshot writes `alive/<S>` every 30
+  seconds. After ten minutes without that, by the clock of the store, any node
+  that begins or deletes a snapshot calls it failed and removes its files. If it
+  comes back after all, its last step fails.
+- **Deleting one.** The line becomes `removed` and notes which snapshots are
+  running at that moment, as they may refer to its files. Once these have ended, a
+  file goes if no list of a snapshot that is complete, or that still waits like
+  this, has it. The lists are read between two looks at the catalogue, and again
+  if anything that is needed has gone in between: whoever deletes that could have
+  relied on lists that were on their way out. Only lists of the same indexes
+  are read.
+- **Sets of synonyms** go with the state of the cluster, as Elasticsearch has
+  them in the state of a feature: `feature_states` takes `synonyms` and `none`. A
+  snapshot has the newest rules of each set and not those that an index searched
+  with, since an index that is restored uses the sets of the cluster it is in.
+  Nothing pins them, so if one changes while it is being copied they are read
+  again.
+- **`_cleanup`** removes what belongs to no snapshot. It lists the files first and
+  reads the catalogue after, and leaves alone whoever is still at work.
+- **What is copied is what was written.** Splits have a CRC-32 in the manifest.
+  Whatever passes through the node is compared with it. What the store copies by
+  itself is not looked at then, but when it is restored. Splits from before the
+  checksum was recorded are only known by their size.
+
+A store has to refuse to create a key twice, or two nodes could overwrite each
+other's catalogue. This is tried when a repository is made, and once more by
+every node before it first writes to one; a store that does not is refused.
+
+Where repositories may be is up to the operator: only below the folders given
+with `--snapshot-folder` and in the buckets, or below the prefixes, given with
+`--snapshot-bucket`. Otherwise an admin key could have a node send all data to
+any place it can write to. That holds for prefixes of the cluster's own bucket,
+too. Locations with `..` or links in them are refused, and links that somebody
+puts into a repository later are not followed. Credentials are those the node
+was started with; settings that would carry some are refused without repeating
+their values. All routes take the admin role, reading included, since a
+repository tells names of buckets, folders and indexes of the past. Where
+repositories turn up elsewhere (`_nodes/stats`, `_health_report`), other keys are
+not told their names.
+
+A repository in the cluster's own bucket helps against mistakes, not against
+the loss of the bucket. The node says so in its log when it opens one.
+
+Left out: `_mount`, as all data is in the bucket anyway; policies that make
+snapshots by the clock, which a cron job can do; `_clone`; the states of
+features other than `synonyms`: what came of tasks stays where it is;
+`_verify_integrity` and `_analyze`. They cannot be restored yet.
 
 ### What a node tells about itself
 
@@ -764,6 +841,8 @@ they did not exist.
 - `text` with `doc_values`: the words in the index and the whole text in a
   column, to sort and to group by. Without `index`, terms and patterns are
   compared with the whole text.
+- `text` with `fielddata`: its [words by document](#words-of-texts-by-document),
+  in memory.
 - `integer_range`, `long_range`, `float_range`, `double_range`, `date_range`
   and `ip_range`: a column for each end, the second one named like the field
   with `..to` behind it. Ends that a range leaves out are taken off before, so
@@ -805,14 +884,42 @@ they did not exist.
   line is cut in two there. All shapes that a document has in a field are held
   together: two columns, the second one with `..to` behind its name, have the
   south-western and the north-eastern corner of what they lie in, and a column
-  of bytes, `..shape`, all of their edges, if they are more than one place. The
-  hidden field `..cells` has the few cells that have all of the shapes: not
+  of bytes, `..shape`, all of their edges, if they are more than one place. If
+  these take 256 bytes or more, a column of numbers, `..map`, has a coarse map
+  of the areas among them, a sixteenth of that or less. The hidden field `..cells` has the few cells that have all of the shapes: not
   more than 16, and one for most. A `point` is held like a `geo_point`. A
   document's shapes may have 16 MiB as held, and a single one a million places.
   One that crosses the date line several times with each edge is refused.
   A polygon whose edges cross each other is refused, and looking for that ends
   with an error if the edges are so close to each other that it would take
   long. Circles can be asked for, but not held.
+
+### Words of texts by document
+
+An index has the documents of each word. To sort by a text, to count its words
+in an aggregation or to read them in a script takes the words of each document.
+A mapping asks for that with `fielddata: true`, as in Elasticsearch, and it is
+the same trade here: memory for what a `keyword` field has on disk.
+
+- **Nothing is made until a request needs it**, and then only for the segments
+  it looks at. Fields without `fielddata` pay nothing, nor does a mapping that
+  has it until it is used. Nothing of it is in the split.
+- **A document has the codes of its words**, which are their places in the
+  dictionary. That stays where it is, so memory holds 4 bytes for each word of
+  each document and up to 5 for the document.
+- **There is a limit for a node**, 512 MiB unless `--fielddata-mb` says
+  otherwise. How much a segment takes is counted from its dictionary before
+  anything is built. If that is more than is left, what nobody has read for a
+  minute makes room, and if there is none of that the request is refused with
+  a `circuit_breaking_exception`, status 429. What running requests hold
+  counts as well, even if it has been dropped for others.
+- **It goes with its split**: when that is merged away or its index deleted,
+  or with `_cache/clear?fielddata=true`. Deleting documents changes nothing.
+- `fielddata_frequency_filter` leaves out words by how many documents of a
+  segment have them. Segments are cut differently here, so what is left out may
+  differ from Elasticsearch.
+- `_stats`, `_nodes/stats` and `_cat/fielddata` tell the bytes for each field,
+  each node its own.
 
 ### Names with dots
 
@@ -825,16 +932,23 @@ is made, as fields that are there would change their names. A field in Tantivy
 is named by its whole path in either case, so such an index is searched,
 loaded and stored like any other.
 
-What is added to a mapping, by a request or by a template on top of others,
-need not say again that names have dots: it is read with the mapping in mind
-that it is added to (`Mapping::from_request_for`). So an index template can
-only be looked at together with its component templates.
+What a request adds to a mapping need not say again that names have dots: it
+is read with the mapping in mind that it is added to
+(`Mapping::from_request_for`). Templates are laid over each other as they are
+written, and only what they come to is read. So an index template can only be
+looked at together with its component templates. The last one to define an
+object says what it is and which options it has; the fields of all of them
+stay.
 
-A few things follow from that. A value for the name of a sub-field (`t.raw`) is
-passed over, and a field whose name a sub-field has already is refused. Names
-with an empty part (`a..b`) are refused here though Elasticsearch takes them
-in such an index, as the fields that a type brings along are named that way.
-Beside a `flattened` field `l` there may be a field `l.e`. Documents reach it
+Dots at the end of a name mean nothing (`a.` is `a`), and apart from these no
+part of a name may be blank. Only without objects a name is taken as it is,
+and may be `a.` or `a..b`. Some types need a second field in Tantivy, which is
+named that way: `x..to` belongs to a range `x`, `x..cells` to points and
+`x..keyed` to a `flattened` field. A field that has just this name is refused
+beside such an `x`.
+
+A few more things follow. A value for the name of a sub-field (`t.raw`) is
+passed over, and a field whose name a sub-field has already is refused. Beside a `flattened` field `l` there may be a field `l.e`. Documents reach it
 by its whole name only, and an object for `l` keeps its key `e`. A longer name
 that is no field, like `l.x`, is a key of `l`; Elasticsearch drops the value.
 
@@ -967,8 +1081,8 @@ does nothing of all this.
 
 What is different from Elasticsearch:
 
-- For nested objects, `significant_text`, `collapse` in `inner_hits` and
-  `explain` in `top_hits` are refused.
+- For nested objects, `completion`, `significant_text`, `collapse` in
+  `inner_hits` and `explain` in `top_hits` are refused.
 - Inner hits cannot be sorted by a field of the document around them, nor
   documents by a `constant_keyword` field with `nested`.
 - In the hits themselves, words of objects are marked wherever they are in the
@@ -1215,9 +1329,48 @@ The rest of what a search product expects, by milestone:
   walk skips every word that starts too differently. A word not looked up
   before takes 0.3 to 0.7 ms among half a million.
 - Phrase and proximity: `match_phrase` with `slop`, `match_phrase_prefix`.
-- Autocomplete: edge-ngram fields first, a completion suggester later.
+- Autocomplete: `completion` fields, `search_as_you_type`, edge n-grams.
 - Highlighting, field boosts, `multi_match`, `function_score`, `rescore`.
 - Facets through `terms` aggregations on keyword fields.
+
+### Suggestions while somebody types
+
+A field of the type `completion` has texts with weights. Asked for what begins
+the way somebody has typed, it gives the heaviest. Elasticsearch keeps these
+texts in memory. Here they stay in the split and are read like everything
+else, so a field that is not asked costs a node nothing.
+
+- **The terms of a field of their own hold the texts.** A term is the row of
+  words that the analyzer makes of a text, then its weight, the greater the
+  earlier, then the text itself. With contexts it begins with one of those.
+  So what begins the same way is a stretch of neighbours in the dictionary,
+  whose blocks are found with a few reads. A document may have several texts.
+  The same text may have another weight for each context.
+- **A file beside the terms has their weights**, by place, and the greatest of
+  every 1024. The heaviest ten of a stretch of any length come from the chunks
+  with the greatest weights, which are looked at first; most are never read.
+  The file is made from the terms whenever a split is put together, so merging
+  needs nothing of its own.
+- **`fuzzy` and `regex`** walk the dictionary with an automaton and jump over
+  what cannot match. What a request may look at this way is limited, and one
+  that asks for more is refused.
+- **Documents that are deleted** are passed over, and the next text takes
+  their place.
+- `_stats` tells the bytes of terms and weights for each field, which are noted
+  in the manifest when a split is written.
+
+What is different from Elasticsearch:
+
+- Texts with the same score come in the order of their words, whatever split
+  they are in. There it depends on the segments.
+- There are always as many as asked for if there are that many. There some may
+  be missing.
+- The words of the texts are not searched: `match`, `term` and the like on
+  such a field are refused, and clauses on all fields leave it out.
+- Sub-fields of other types have the texts alone. There the names and values
+  that a text comes with are among the words of the sub-field.
+- `regex` goes by letters, not by bytes, and `flags` have to be names.
+- `size` is 10,000 at most, and a pattern has 1,000 letters at most.
 
 ### Scripts
 
@@ -1271,13 +1424,12 @@ document by document.
   no time to make are not taken for missing ones, neither in sorting nor in
   aggregations.
 - **Fields without a column**, texts above all, are there for `field('name')`,
-  not for `doc['name']`. Their values come from the source, sorted and rounded
-  as a column would have them (`ruskdb-search/src/scripts/given.rs`). Only of
-  a text with `fielddata` does `doc['name']` have the words, made of the source
-  of one document at a time rather than held in memory for all. A source
-  is read once for each document, however many of its fields a script asks
-  for, and that takes far longer than looking into columns. The time is looked
-  at before each, as a single source may be long.
+  not for `doc['name']`, which has the [words](#words-of-texts-by-document) of
+  a text with `fielddata`. Their values come from the source, sorted and
+  rounded as a column would have them (`ruskdb-search/src/scripts/given.rs`).
+  A source is read once for each document, however many of its fields a script
+  asks for, and that takes far longer than looking into columns. The time is
+  looked at before each, as a single source may be long.
 - **Aggregations** take a script for their values, alone or to change those of
   a field. Its results for the documents that match are written into columns of
   a segment before the aggregations run (`ruskdb-search/src/aggs/made.rs`), so
@@ -1488,11 +1640,12 @@ nothing else.
   nearest vectors are found. Elasticsearch counts within a shard, and an index
   is one shard here.
 - `distance_feature` is no such field: it reads the column of a date or of
-  points and scores every document that has one, as Elasticsearch does. If
-  only the best hits are wanted and a segment is large, a distance is found
-  out first that as many documents are not farther away than: for points from
-  the documents in the cells around the origin, else from a sample of some
-  thousands. After that only documents within this distance are looked at.
+  points and scores every document that has one, as Elasticsearch does. In a
+  large segment the best hits are found by looking at few: a distance is found
+  out first that as many documents as are wanted are not farther away than, for
+  points from the documents in the cells around the origin, else from a sample
+  of some thousands. After that only documents within this distance are looked
+  at. How many match is counted apart from that, without any distance.
 
 ### Hybrid search
 
@@ -1584,9 +1737,14 @@ A document is listed under cells that have all of its shapes, in one of 15
 sizes, some times as large as the shapes are. The cells that a query touches,
 and all larger ones around these, tell which documents to look at; if they are
 too many, all are looked at. The two corners then tell of most documents
-whether they are found. Of the others the edges are read, for many documents at
-once in the order they are stored in, or one by one if another clause leaves
-few.
+whether they are found. As they are those of the smallest box around a shape,
+it has a place on each side of that: a box with one side in the area asked for
+is found, and one with a side outside is not `within`. Shapes of many corners
+have a coarse map as well, a sixteenth as large as they are at most. It divides
+the box into four again and again where an edge goes through, and tells of a
+small area in a large shape whether it is inside or outside. Of what is left
+the edges are read, for many documents at once in the order they are stored in,
+or one by one if another clause leaves few.
 
 All of this work is counted, also that of cutting up the shape that is asked
 for. It ends when the time of the request is up.
@@ -1750,13 +1908,14 @@ traffic it unlocks:
   pipeline aggregations over their results. It is bound to the mapping of each
   index, reads columns a block at a time, and joins what segments, splits and
   indexes find before anything is cut off or computed from it.
-- `suggest` with `term` and `phrase`; `highlight`; `collapse`; `rescore`;
+- `suggest` with `term`, `phrase` and `completion`; `highlight`; `collapse`; `rescore`;
   `profile`.
 - Page after page: `_search/scroll`, `_pit`, `search_after`, `slice`.
 - `_count`, `_msearch`, `_search/template`, `_msearch/template`,
   `_render/template`.
 - About queries and fields: `_validate/query`, `_explain`, `_field_caps`,
   `_termvectors`, `_mtermvectors`, `_rank_eval`.
+- Snapshots: `_snapshot` for repositories, and to make, list and delete them.
 - `_stats`, `_segments`, `_cat`, `_cluster`, `_nodes`.
 - Analysis: custom analyzers in index settings, `_analyze`, `_synonyms`,
   `_reload_search_analyzers`.
@@ -1782,12 +1941,13 @@ stays out: moving shards between nodes, and searches across clusters.
 | `ruskdb-vector` | Clustered vector index: training, quantization, scan, rerank |
 | `ruskdb-ingest` | Group commit, split building, compaction |
 | `ruskdb-search` | ES DSL parsing, pruning, fan-out, merge, hybrid fusion |
+| `ruskdb-snapshots` | Repositories: making snapshots, deleting them, cleaning up |
 | `ruskdb-server` | REST API, logging, and the `ruskdb` binary |
 | `ruskdb-testkit` | In-memory cluster and deterministic log generator, shared by tests and benchmarks |
 | `ruskdb-bench` | Load generator and benchmark report |
 
 Dependencies point one way: `common` <- `storage` <- `metastore`, `split` <-
-`ingest`, `search` <- `server`. `ruskdb-analysis` and `ruskdb-vector` are
+`ingest`, `search` <- `server`; `metastore` <- `snapshots` <- `server`. `ruskdb-analysis` and `ruskdb-vector` are
 placeholders.
 
 ## Observability

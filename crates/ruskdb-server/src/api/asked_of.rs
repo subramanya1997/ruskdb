@@ -12,9 +12,11 @@ use super::options::Params;
 /// What `/_capabilities` itself can be asked with.
 const PARAMETERS: &[&str] = &["method", "path", "parameters", "capabilities", "error_trace"];
 
-/// `GET /_features`: what keeps something of its own next to the indexes.
+/// `GET /_features`: what keeps something of its own next to the indexes. Of
+/// these only `synonyms` can be in a snapshot, see `snapshots`.
 pub(super) async fn features() -> Json<Value> {
     Json(json!({ "features": [
+        { "name": "synonyms", "description": "Keeps sets of synonyms" },
         { "name": "tasks", "description": "Keeps what came of tasks that nobody waited for" },
     ] }))
 }

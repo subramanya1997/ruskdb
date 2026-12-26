@@ -24,6 +24,7 @@ ruskdb-extract.workspace = true
 ruskdb-ingest.workspace = true
 ruskdb-metastore.workspace = true
 ruskdb-pipeline.workspace = true
+ruskdb-snapshots.workspace = true
 ruskdb-script.workspace = true
 ruskdb-search.workspace = true
 ruskdb-split.workspace = true

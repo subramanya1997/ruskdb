@@ -641,7 +641,9 @@ impl SearchService {
         let everything =
             match_all && hits_query.is_none() && limits.min_score.is_none() && request.slice.is_none();
         if let Some(asked) = request.suggest.as_ref().filter(|asked| !asked.is_empty()) {
-            found.suggested = Some(self.suggested(part, &ctx, asked).await?);
+            let (suggested, splits) = self.suggested(part, &ctx, asked).await?;
+            found.suggested = Some(suggested);
+            found.splits = splits;
         }
         if request.only_suggests() {
             found.stats.splits_pruned = stats.splits_total;

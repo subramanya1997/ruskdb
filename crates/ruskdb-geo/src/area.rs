@@ -36,7 +36,7 @@ impl Block {
             & (lon.wrapping_sub(self.west) <= self.east.wrapping_sub(self.west))
     }
 
-    fn meets(&self, other: &Self) -> bool {
+    pub(crate) fn meets(&self, other: &Self) -> bool {
         self.south <= other.north
             && other.south <= self.north
             && self.west <= other.east
@@ -47,9 +47,25 @@ impl Block {
         self.has(other.south, other.west) && self.has(other.north, other.east)
     }
 
-    fn centre(&self) -> Point {
+    /// The four sides, each a block without a width.
+    pub fn sides(&self) -> [Self; 4] {
+        let Self { south, north, west, east } = *self;
+        [
+            Self { north: south, ..*self },
+            Self { south: north, ..*self },
+            Self { east: west, ..*self },
+            Self { west: east, ..*self },
+        ]
+    }
+
+    /// The place in the middle, as an index holds it.
+    pub(crate) fn middle(&self) -> i64 {
         let middle = |from: u32, to: u32| from + (to - from) / 2;
-        Point::of_held(held(middle(self.south, self.north), middle(self.west, self.east)))
+        held(middle(self.south, self.north), middle(self.west, self.east))
+    }
+
+    fn centre(&self) -> Point {
+        Point::of_held(self.middle())
     }
 
     /// The south-western corner and the north-eastern one, in degrees.
@@ -231,12 +247,12 @@ impl Area {
         self.lies_to(&Block::between(low, high), toll)
     }
 
-    fn meets(&self, other: &Block) -> bool {
+    pub(crate) fn meets(&self, other: &Block) -> bool {
         self.blocks.iter().any(|block| block.meets(other))
     }
 
     /// The same for a block of any size.
-    pub(crate) fn lies_to<T: Toll>(&self, block: &Block, toll: &mut T) -> Result<Lies, Stopped> {
+    pub fn lies_to<T: Toll>(&self, block: &Block, toll: &mut T) -> Result<Lies, Stopped> {
         if !self.meets(block) {
             return Ok(Lies::Outside);
         }

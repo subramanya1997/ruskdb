@@ -215,6 +215,9 @@ impl ColumnAsked {
         if let Some((name, _)) = mapper.lookups().find(|(name, _)| glob(&asked.name, name)) {
             return Err(illegal(super::features::no_column(name, Kind::Lookup)).into());
         }
+        if let Some(field) = mapper.completions().find(|field| glob(&asked.name, &field.name)) {
+            return Err(illegal(super::features::no_column(&field.name, Kind::Completion)).into());
+        }
         let format = asked.format.as_deref();
         let mut columns = Vec::new();
         for (name, constant) in mapper.constants_called(&asked.name) {
@@ -228,7 +231,7 @@ impl ColumnAsked {
             if is_shape && field.fast && format.is_some() {
                 return Err(unformatted(name, field.kind).into());
             }
-            let held = Held::of(field).filter(|_| field.fast);
+            let held = Held::of(field).filter(|_| field.has_column());
             let held = held.ok_or_else(|| no_column(mapper, index, name))?;
             let format = Self::format(field, name, held, format, ctx)?;
             let computed = Computed::of(name, ctx.builder.fields(), occasion);

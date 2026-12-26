@@ -2,8 +2,9 @@
 //!
 //! All shapes that a document has in a field make one figure. Two columns of
 //! numbers have the corners of what it lies in, and a third one, of bytes,
-//! the figure itself, unless it is no more than a place. The cells that it is
-//! listed under are for looking it up.
+//! the figure itself, unless it is no more than a place. Of large ones there
+//! is a coarse map as well, so that they are read less often. The cells that
+//! it is listed under are for looking it up.
 
 use ruskdb_common::Kind;
 use ruskdb_geo::{Budget, Geometry, ShapeKind};
@@ -88,6 +89,9 @@ pub(crate) fn add(
         }
         for (number, piece) in bytes.chunks(PIECE).enumerate() {
             doc.add_bytes(column, &[&[number as u8], piece].concat());
+        }
+        if let Some(column) = field.maps {
+            figure.sketch(plane, bytes.len()).into_iter().for_each(|word| doc.add_u64(column, word));
         }
     }
     if let Some(field) = field.cells {
