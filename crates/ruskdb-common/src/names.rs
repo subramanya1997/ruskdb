@@ -277,6 +277,15 @@ mod tests {
         let error = known.merge(&mapping(json!({ "o": { "type": "nested" } }))).unwrap_err().to_string();
         assert!(error.contains("can't merge a non-nested mapping [o] with a nested mapping"), "{error}");
 
+        let nested = |root: bool| json!({ "n": { "type": "nested", "include_in_root": root, "properties": { "k": keyword } } });
+        let mut known = mapping(nested(true));
+        known.merge(&mapping(nested(true))).unwrap();
+        let error = known.merge(&mapping(nested(false))).unwrap_err().to_string();
+        assert!(
+            error.contains("the [include_in_root] parameter can't be updated on a nested object"),
+            "{error}"
+        );
+
         let alias = |path: &str| json!({ "x": { "type": "alias", "path": path } });
         let mut known = mapping(alias("a"));
         known.merge(&mapping(alias("b"))).unwrap();

@@ -61,6 +61,7 @@ use crate::together::{Split, Together};
 use crate::turn;
 
 pub use capabilities::FieldsAsked;
+pub use contexts::{KeepAlive, LONGEST_KEPT};
 pub use disk_usage::{DiskUsage, FieldUsage};
 pub use snapshot::Snapshot;
 pub use trial::Trial;
@@ -147,21 +148,25 @@ impl QueryContext {
             Some(sets) => QueryBuilder::with_synonyms(config, sets)?,
             None => QueryBuilder::for_index(config)?,
         });
-        let levels = builder.mapper().levels().iter().filter_map(|level| {
-            let config = IndexConfig { mapping: config.mapping.of_objects(&level.path), ..config.clone() };
-            Some(Arc::new(Self::with(number, config, builder.inside(&level.path)?.clone(), Vec::new())))
-        });
-        let levels = levels.collect();
-        Ok(Self::with(number, config.clone(), builder, levels))
-    }
-
-    fn with(number: u64, config: IndexConfig, builder: Arc<QueryBuilder>, levels: Vec<Arc<Self>>) -> Self {
         let long = config.mapping.leaves().into_iter().filter(|leaf| crate::fetch::is_long(leaf.field.kind));
-        let long_fields = match builder.mapper().system_fields() {
+        let long: Vec<String> = match builder.mapper().system_fields() {
             Some(_) => long.map(|leaf| leaf.path).collect(),
             None => Vec::new(),
         };
-        Self { number: Some(number), config: Arc::new(config), builder, levels, long_fields }
+        let levels = builder.mapper().levels().iter().filter_map(|level| {
+            let config = IndexConfig { mapping: config.mapping.of_objects(&level.path), ..config.clone() };
+            let inside = Self::with(number, config, builder.inside(&level.path)?.clone(), Vec::new());
+            // Also those of objects further in, which are shown with these.
+            let long = long.iter().filter(|name| level.has(name)).cloned().collect();
+            Some(Arc::new(Self { long_fields: long, ..inside }))
+        });
+        let levels = levels.collect();
+        Ok(Self { long_fields: long, ..Self::with(number, config.clone(), builder, levels) })
+    }
+
+    fn with(number: u64, config: IndexConfig, builder: Arc<QueryBuilder>, levels: Vec<Arc<Self>>) -> Self {
+        let (config, long_fields) = (Arc::new(config), Vec::new());
+        Self { number: Some(number), config, builder, levels, long_fields }
     }
 
     fn with_runtime(&self, definitions: &Map<String, Value>) -> Result<Self> {
@@ -288,6 +293,8 @@ struct Inner {
     metric_rules: OnceLock<Rule<MetricScripts>>,
     synonyms: Arc<synonyms::Analyzed>,
     aggregation_rules: OnceLock<Rule<AggregationRules>>,
+    partial_rule: OnceLock<Rule<bool>>,
+    keep_alive_rule: OnceLock<Rule<KeepAlive>>,
 }
 
 /// Finds out what a setting of the cluster is at the moment.
@@ -411,6 +418,8 @@ impl SearchService {
                 metric_rules: OnceLock::new(),
                 synonyms: Arc::default(),
                 aggregation_rules: OnceLock::new(),
+                partial_rule: OnceLock::new(),
+                keep_alive_rule: OnceLock::new(),
             }),
         }
     }
@@ -424,6 +433,18 @@ impl SearchService {
     /// Tells where to find the rules for aggregations, for good.
     pub fn rule_aggregations(&self, rules: Rule<AggregationRules>) {
         let _ = self.inner.aggregation_rules.set(rules);
+    }
+
+    /// Says, for good, how to find out whether a search that does not say so
+    /// itself may answer although an index has failed. Without a rule it may.
+    pub fn allow_parts(&self, rule: Rule<bool>) {
+        let _ = self.inner.partial_rule.set(rule);
+    }
+
+    /// Says, for good, how to find out how long scrolls and points in time
+    /// are kept. It is never more than [`LONGEST_KEPT`].
+    pub fn limit_keep_alive(&self, rule: Rule<KeepAlive>) {
+        let _ = self.inner.keep_alive_rule.set(rule);
     }
 
     /// Drops every open split reader and every local split copy, so the
@@ -701,9 +722,14 @@ impl SearchService {
         manifest: &Manifest,
         mut queries: impl Iterator<Item = &'a Value>,
     ) -> Result<Arc<[(String, bool)]>> {
-        if !queries.any(asks_index_name) {
-            return Ok(Arc::default());
+        match queries.any(asks_index_name) {
+            true => self.names_beside(manifest).await,
+            false => Ok(Arc::default()),
         }
+    }
+
+    /// What else an index is called, and whether that name is hidden.
+    async fn names_beside(&self, manifest: &Manifest) -> Result<Arc<[(String, bool)]>> {
         let registry = self.inner.metastore.registry();
         let staleness = self.inner.config.manifest_staleness;
         let (aliases, streams): (Arc<Aliases>, Arc<Streams>) = registry.read_both(staleness).await?;
@@ -736,6 +762,16 @@ impl SearchService {
                 Ok(AggregationRules { most_buckets: rules.most_buckets.min(MAX_BUCKETS), ..rules })
             }
             _ => Ok(AggregationRules::default()),
+        }
+    }
+
+    /// Whether nothing of the answer may be missing. To be asked once
+    /// something is.
+    async fn wants_all(&self, request: &SearchRequest) -> Result<bool> {
+        match (request.all_or_nothing, self.inner.partial_rule.get()) {
+            (Some(all), _) => Ok(all),
+            (None, Some(rule)) => Ok(!rule().await?),
+            (None, None) => Ok(false),
         }
     }
 

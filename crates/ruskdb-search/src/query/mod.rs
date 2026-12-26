@@ -12,7 +12,7 @@ pub(crate) mod constant;
 pub(crate) mod constants;
 pub(crate) mod covering;
 mod dates;
-mod distance;
+pub(crate) mod distance;
 mod features;
 mod flags;
 mod flat;
@@ -35,6 +35,8 @@ pub(crate) mod regexp;
 pub(crate) mod runtime;
 pub(crate) mod same_word;
 pub(crate) mod scripts;
+mod sequence;
+mod shapes;
 pub(crate) mod shingles;
 pub(crate) mod similarity;
 pub(crate) mod sought;
@@ -57,8 +59,10 @@ use std::sync::Arc;
 
 use ruskdb_analysis::{Analyzer, Piece, SynonymSets};
 use ruskdb_common::{
-    Error, FieldType, IndexConfig, Kind, Mapping, MetricScripts, Part, Problem, Result, StoredScripts, glob,
+    DOC_COUNT, Error, FieldType, IndexConfig, Kind, Mapping, MetricScripts, Part, Problem, Result,
+    StoredScripts, glob,
 };
+use ruskdb_geo::Plane;
 use ruskdb_split::{DocMapper, MappedField};
 use serde_json::{Map, Value};
 use tantivy::Term;
@@ -73,8 +77,10 @@ pub(crate) use self::distance::text as distance_text;
 pub(crate) use self::flat::flat_score;
 use self::kinds::{Shingling, is_searched_by_pattern};
 use self::mishap::Mishap;
+pub(crate) use self::nested::shown_twice;
 pub(crate) use self::options::{
-    ON_SHARDS, Options, illegal, not_created, not_yet, on_shard, scalar_text, unreadable,
+    ON_SHARDS, Options, illegal, is_not_yet, not_created, not_yet, on_shard, only_why, scalar_text,
+    unreadable,
 };
 use self::options::{token, unfit};
 pub(crate) use self::pattern::boosted;
@@ -83,10 +89,10 @@ use self::telling::{Bare, Named};
 use self::typed_shingles::Shingles;
 pub(crate) use self::vectors::{Clauses, in_filter};
 use self::wrapper::is_inside;
-use crate::knn::refused;
+use crate::knn::{Place, refused};
 use crate::nested::inner::Shown;
 use crate::nested::query::NestedQuery;
-use crate::scripts::{Copies, Fields, Splits};
+use crate::scripts::{Copies, Fields, SEQ_NO, Splits, VERSION};
 use crate::together::Together;
 
 /// Clauses in all of a query, and words a pattern may stand for where each
@@ -121,6 +127,9 @@ pub struct QueryBuilder {
 struct Settings {
     /// Letters in a regular expression.
     max_regex_length: usize,
+    /// The same for the beginning of a word, which costs little however long
+    /// it is.
+    max_prefix_length: usize,
     /// Values of a `terms` clause.
     max_terms_count: usize,
     /// Hits a page may reach to, and values of an `ids` clause.
@@ -140,6 +149,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             max_regex_length: 1000,
+            max_prefix_length: 1000,
             max_terms_count: 65_536,
             max_result_window: 10_000,
             default_fields: vec!["*".to_string()],
@@ -166,8 +176,10 @@ impl Settings {
             _ => defaults.default_fields,
         };
         let lenient = config.settings.get("query_string.lenient");
+        let max_prefix_length = number("max_regex_length", defaults.max_prefix_length);
         Self {
-            max_regex_length: number("max_regex_length", defaults.max_regex_length).min(MAX_REGEX_LENGTH),
+            max_regex_length: max_prefix_length.min(MAX_REGEX_LENGTH),
+            max_prefix_length,
             max_terms_count: number("max_terms_count", defaults.max_terms_count),
             max_result_window: number("max_result_window", defaults.max_result_window),
             default_fields,
@@ -276,9 +288,10 @@ impl QueryBuilder {
 
     fn of(mapper: Arc<DocMapper>, index: &Arc<str>, settings: &Arc<Settings>, copies: &Arc<Copies>) -> Self {
         let paths: Arc<[Arc<str>]> = mapper.levels().iter().map(|level| level.path.clone()).collect();
-        let whole = mapper.clone();
+        let (whole, numbers) = (mapper.clone(), Arc::default());
         let fields = |mapper: &Arc<DocMapper>, level| {
-            Fields::new(mapper.clone(), index.clone(), level, whole.clone(), copies.clone())
+            let (whole, numbers) = (whole.clone(), Arc::clone(&numbers));
+            Fields::new(mapper.clone(), index.clone(), level, whole, numbers, copies.clone())
         };
         let make = |mapper: &Arc<DocMapper>, level, inside| Self {
             mapper: mapper.clone(),
@@ -373,7 +386,9 @@ impl QueryBuilder {
             None if self.mapper.vector(name).is_some() => {
                 Err(refused(format!("Field [{name}] of type [dense_vector] doesn't support term queries")))
             }
-            None if NOT_SEARCHED.contains(&name) => Err(not_yet(format!("searching the field [{name}]"))),
+            None if NOT_SEARCHED.contains(&name) || name == SEQ_NO => {
+                Err(not_yet(format!("searching the field [{name}] like this")))
+            }
             // What looks for a word in it does not come here, see `constants`.
             None if self.is_constant(name) => {
                 Err(not_yet(format!("this query on the field [{name}] of type [{}]", self.kind_name(name))))
@@ -392,16 +407,19 @@ impl QueryBuilder {
 
     /// What a field is searched as.
     fn type_of(&self, name: &str) -> Result<FieldType> {
-        match self.is_constant(name) {
-            true => Ok(FieldType::Keyword),
-            false => self.field(name).map(|(_, field_type)| field_type),
+        match name {
+            SEQ_NO => Ok(FieldType::Long),
+            VERSION | SOURCE => Err(unfit(format!("The {name} field is not searchable"))),
+            DOC_COUNT => Err(unfit(format!("Field [{name}] of type [{name}] is not searchable"))),
+            _ if self.is_constant(name) => Ok(FieldType::Keyword),
+            _ => self.field(name).map(|(_, field_type)| field_type),
         }
     }
 
     /// Whether there is anything to search under a name.
     fn is_known(&self, name: &str) -> bool {
         let own = || self.mapper.keyed(name).is_some() || self.mapper.special(name).is_some();
-        self.mapper.field(name).is_some() || own() || self.is_constant(name)
+        name == SEQ_NO || self.mapper.field(name).is_some() || own() || self.is_constant(name)
     }
 
     /// What holds the values of a field, or of a key of a flattened one.
@@ -702,10 +720,44 @@ impl QueryBuilder {
 
     pub(crate) fn build_on(&self, dsl: &Value, occasion: &Occasion) -> Result<Built> {
         let spent = Spent::new(false);
+        self.built(Building::new(self, occasion, &spent), dsl)
+    }
+
+    /// The same for the nested objects of a level that is further in.
+    pub(crate) fn build_among(
+        &self,
+        level: Option<usize>,
+        dsl: &Value,
+        occasion: &Occasion,
+    ) -> Result<Built> {
+        let spent = Spent::new(false);
         let building = Building::new(self, occasion, &spent);
+        let building = match level.and_then(|level| self.at(level)) {
+            Some(index) => {
+                building.at(index, Place { level, around: None, scopes: level.into_iter().collect() })
+            }
+            None => building,
+        };
+        self.built(building, dsl)
+    }
+
+    /// A filter for the vectors at a place.
+    pub(crate) fn build_filter(&self, dsl: &Value, place: &Place, occasion: &Occasion) -> Result<Built> {
+        let spent = Spent::new(false);
+        let building = Building::new(self, occasion, &spent);
+        self.built(building.filtering(place)?, dsl)
+    }
+
+    fn built(&self, building: Building<'_>, dsl: &Value) -> Result<Built> {
+        let spent = building.spent;
         let query = building.clause(dsl)?;
         let built = building.done(query);
-        Ok(Built { nested: spent.nested.into_inner(), ..built })
+        Ok(Built { nested: spent.nested.take(), ..built })
+    }
+
+    /// The same for a query within an aggregation.
+    pub(crate) fn build_within(&self, dsl: &Value, occasion: &Occasion) -> Result<Built> {
+        self.build_on(dsl, occasion).map_err(only_why)
     }
 
     /// The same query in a form that [`Sought`] can be made of.
@@ -917,6 +969,16 @@ impl Occasion {
 /// The work on one request, or on what it asks of nested objects.
 struct Building<'a> {
     index: &'a QueryBuilder,
+    /// The one that the request was given to.
+    root: &'a QueryBuilder,
+    /// Where vectors are looked for.
+    place: Place,
+    /// Whether clauses may be on fields of what is further out, as those in
+    /// a filter for vectors may.
+    reaches_out: bool,
+    /// Whether every vector is compared, however many are asked for. That is
+    /// how the objects in the hits are found.
+    is_exact: bool,
     now: i128,
     occasion: &'a Occasion,
     splits: Arc<Together>,
@@ -956,20 +1018,14 @@ impl Building<'_> {
 
 /// Fields every document has in Elasticsearch and that are not kept in a
 /// form that can be searched here.
-pub(crate) const NOT_SEARCHED: &[&str] = &["_primary_term", "_seq_no", "_tier", "_version"];
+pub(crate) const NOT_SEARCHED: &[&str] = &["_tier"];
+
+/// The documents as they were sent, which are only there to be read.
+pub(crate) const SOURCE: &str = "_source";
 
 /// Clauses Elasticsearch has and this does not, yet.
-const NOT_YET: &[&str] = &[
-    "geo_shape",
-    "has_child",
-    "has_parent",
-    "parent_id",
-    "percolate",
-    "rule",
-    "semantic",
-    "shape",
-    "text_expansion",
-];
+const NOT_YET: &[&str] =
+    &["has_child", "has_parent", "parent_id", "percolate", "rule", "semantic", "text_expansion"];
 
 /// For telling what a clause that is misspelt may have meant.
 const CLAUSES: &[&str] = &[
@@ -986,6 +1042,7 @@ const CLAUSES: &[&str] = &[
     "geo_distance",
     "geo_grid",
     "geo_polygon",
+    "geo_shape",
     "ids",
     "intervals",
     "knn",
@@ -1004,6 +1061,7 @@ const CLAUSES: &[&str] = &[
     "regexp",
     "script",
     "script_score",
+    "shape",
     "simple_query_string",
     "sparse_vector",
     "term",
@@ -1017,7 +1075,26 @@ const CLAUSES: &[&str] = &[
 impl<'a> Building<'a> {
     fn new(index: &'a QueryBuilder, occasion: &'a Occasion, spent: &'a Spent) -> Self {
         let (named, shown) = Default::default();
-        Self { index, now: occasion.now, occasion, splits: index.among(occasion), spent, named, shown }
+        let place = Place { level: index.level(), ..Place::default() };
+        Self {
+            index,
+            root: index,
+            place,
+            reaches_out: false,
+            is_exact: false,
+            now: occasion.now,
+            occasion,
+            splits: index.among(occasion),
+            spent,
+            named,
+            shown,
+        }
+    }
+
+    /// The same for clauses about something else.
+    fn at(&self, index: &'a QueryBuilder, place: Place) -> Self {
+        let own = Self::new(index, self.occasion, self.spent);
+        Self { root: self.root, is_exact: self.is_exact, place, ..own }
     }
 
     fn done(self, query: Box<dyn Query>) -> Built {
@@ -1041,8 +1118,13 @@ impl Building<'_> {
                 )));
             }
         };
+        if self.reaches_out
+            && let Some(query) = self.further_out(kind, body)?
+        {
+            return Ok(query);
+        }
         if let Some(level) = self.level_of(body) {
-            let inside = Building::new(level, self.occasion, self.spent);
+            let inside = self.at(level, Place { level: level.level(), ..Place::default() });
             let inner = inside.deeper(|| inside.clause_of(kind, body))?.into();
             return Ok(Box::new(Bare { inner, level: level.level() }));
         }
@@ -1121,6 +1203,8 @@ impl Building<'_> {
             "geo_distance" => self.geo_distance(body),
             "geo_grid" => self.geo_grid(body),
             "geo_polygon" => self.geo_polygon(body),
+            "geo_shape" => self.shape_clause("geo_shape", Plane::Earth, body),
+            "shape" => self.shape_clause("shape", Plane::Flat, body),
             "knn" => self.knn(body),
             "dense_vector" => self.dense_vector(body),
             "sparse_vector" => self.sparse_vector(body),

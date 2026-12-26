@@ -539,10 +539,11 @@ async fn scrolls_and_points_in_time() {
     // A point in time has indexes of its own.
     let (status, reason) = api.refusal("POST", "/a/_search?routing=x", body.clone()).await;
     assert!(status == 400 && reason.contains("[indices]") && reason.contains("[routing]"), "{reason}");
-    let lines = format!("{}\n{body}\n{}\n{body}\n", json!({}), json!({ "index": "a" }));
-    let answers = api.ok("POST", "/_msearch", Value::String(lines)).await;
-    assert_eq!(ids(&answers["responses"][0]), ["4"]);
-    assert_eq!(answers["responses"][1]["status"], 400);
+    let lines = |second: Value| Value::String(format!("{{}}\n{body}\n{second}\n{body}\n"));
+    let answers = api.ok("POST", "/_msearch", lines(json!({}))).await;
+    assert_eq!(ids(&answers["responses"][1]), ["4"]);
+    let (status, reason) = api.refusal("POST", "/_msearch", lines(json!({ "index": "a" }))).await;
+    assert!(status == 400 && reason.contains("[indices]"), "{reason}");
     assert_eq!(api.ok("DELETE", "/_pit", json!({ "id": pit })).await["num_freed"], 1);
     assert_eq!(api.refusal("POST", "/_search", body).await.0, 404);
 
@@ -656,6 +657,59 @@ async fn fields_found_by_a_pattern_and_those_without_a_mapping() {
         let (status, answer) = api.refused("/a/_search", json!({ "fields": [field] })).await;
         let cause = answer["error"]["root_cause"][0]["reason"].as_str().unwrap();
         assert!(status == 400 && cause.starts_with(reason), "{answer}");
+    }
+}
+
+/// Documents list more about a field than its name: that it has a text and no
+/// word, and how many shingles are missing between its values.
+#[tokio::test]
+async fn what_documents_list_about_their_fields_stays_hidden() {
+    let api = Api::new();
+    let analysis = json!({
+        "filter": { "pairs": { "type": "shingle", "output_unigrams": false } },
+        "analyzer": { "pairs": { "tokenizer": "standard", "filter": ["pairs"] } },
+    });
+    let bare = json!({ "type": "text", "analyzer": "pairs", "norms": false });
+    let properties = json!({
+        "t": { "type": "text", "analyzer": "pairs", "fields": { "bare": bare } },
+        "none": { "type": "text" },
+    });
+    api.create(
+        "a",
+        json!({ "settings": { "analysis": analysis }, "mappings": { "properties": properties } }),
+    )
+    .await;
+    let documents = [
+        json!({ "t": ["red boat", "blue sea", "sun"], "none": "?" }),
+        json!({ "t": "sun", "none": "!" }),
+        json!({ "t": ["a b c d e f", "g"], "none": [] }),
+    ];
+    api.fill("a", &documents.map(|document| vec![document])).await;
+    for step in ["written", "merged"] {
+        let caps = "/a/_field_caps?fields=*&include_empty_fields=false&filters=-metadata";
+        let caps = api.ok("GET", caps, Value::Null).await;
+        let names: Vec<&String> = caps["fields"].as_object().unwrap().keys().collect();
+        assert_eq!(names, ["none", "t", "t.bare"], "{step}");
+        let count = async |query: Value| {
+            let answer = api.ok("POST", "/a/_search", json!({ "query": query, "size": 0 })).await;
+            answer["hits"]["total"]["value"].clone()
+        };
+        let exists = |field: &str| json!({ "exists": { "field": field } });
+        for (field, documents) in [("t", 3), ("t.bare", 3), ("t*", 3), ("none", 2), ("none*", 2)] {
+            assert_eq!(count(exists(field)).await, documents, "{field} {step}");
+        }
+        for name in ["t\u{2}2\u{2}1", "t\u{2}2\u{2}none", "t.bare\u{2}2\u{2}2", "none\u{1}"] {
+            assert_eq!(count(exists(name)).await, 0, "{name:?} {step}");
+            assert_eq!(count(json!({ "term": { "_field_names": name } })).await, 0, "{name:?} {step}");
+        }
+        let every = json!({ "query_string": { "query": "_field_names:*" } });
+        assert_eq!(count(every).await, 0, "{step}");
+        let hits = json!({ "query": { "match_all": {} }, "fields": ["*"], "_source": false });
+        for hit in api.ok("POST", "/a/_search", hits).await["hits"]["hits"].as_array().unwrap() {
+            let mut names = hit["fields"].as_object().unwrap().keys();
+            assert!(names.all(|name| ["t", "t.bare", "none"].contains(&&name[..])), "{hit}");
+        }
+        api.ok("POST", "/a/_forcemerge", Value::Null).await;
     }
 }
 
@@ -1591,6 +1645,53 @@ async fn nothing_is_marked_in_what_a_query_excludes() {
         let own = [red, json!({ "prefix": { field: "re" } })];
         for excluded in own {
             assert_eq!(marked(field, excluded.clone()).await, [field == "t"; 2], "{field}: {excluded}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn objects_have_their_stored_values_without_a_source() {
+    let api = Api::new();
+    let stored = json!({ "type": "text", "store": true });
+    let doc = json!({ "n": [
+        { "t": ["quick fox", "red fox"], "u": "a fox", "m": [{ "w": ["b", "a", "b"] }, { "w": "fox" }] },
+        { "t": "no animal", "m": { "w": "c" } },
+    ]});
+    let shown = json!({
+        "stored_fields": ["n.t", "n.m.w"], "highlight": { "require_field_match": false, "fields": { "n.*": {} } },
+    });
+    let marks = json!({ "n.t": ["quick <em>fox</em>", "red <em>fox</em>"] });
+    for (at, source) in
+        [json!({ "enabled": false }), json!({ "excludes": ["n.t", "n.m", "n.u"] })].iter().enumerate()
+    {
+        for (included, name) in [(false, format!("a{at}")), (true, format!("b{at}"))] {
+            let within = json!({ "type": "nested", "include_in_parent": included });
+            let (mut n, mut m) = (within.clone(), within);
+            m["properties"] = json!({ "w": { "type": "keyword", "store": true } });
+            n["properties"] = json!({ "t": stored, "u": { "type": "text" }, "m": m });
+            let mapping = json!({ "mappings": { "_source": source, "properties": { "n": n } } });
+            api.create(&name, mapping).await;
+            // Objects are found by their places after a merge as well.
+            api.fill(&name, &[vec![json!({}), doc.clone()], vec![json!({ "n": { "t": "other" } })]]).await;
+            api.ok("POST", &format!("/{name}/_forcemerge?max_num_segments=1"), Value::Null).await;
+            let mut body = shown.clone();
+            let fox = json!({ "match": { "n.t": "fox" } });
+            body["query"] = json!({ "nested": { "path": "n", "query": fox, "inner_hits": shown } });
+            let answer = api.search(&format!("/{name}/_search"), body).await;
+            let [hit] = &hits(&answer)[..] else { panic!("{answer}") };
+            let [object] = &hits(&hit["inner_hits"]["n"])[..] else { panic!("{answer}") };
+            let mut fields = json!({ "n.t": ["quick fox", "red fox"] });
+            let mut marks = marks.clone();
+            if included {
+                fields["n.m.w"] = json!(["b", "a", "b", "fox"]);
+                marks["n.m.w"] = json!(["<em>fox</em>"]);
+            }
+            assert_eq!((&object["fields"], &object["highlight"]), (&fields, &marks), "{answer}");
+            // The document only has the values of objects that are part of it.
+            let all =
+                json!({ "n.t": ["quick fox", "red fox", "no animal"], "n.m.w": ["b", "a", "b", "fox", "c"] });
+            let all = if included { (all, marks) } else { (Value::Null, Value::Null) };
+            assert_eq!((&hit["fields"], &hit["highlight"]), (&all.0, &all.1), "{answer}");
         }
     }
 }

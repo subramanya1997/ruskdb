@@ -19,7 +19,7 @@ use tokio::sync::Semaphore;
 use crate::api::settings;
 use crate::auth::KeyStore;
 use crate::by_query;
-use crate::cluster::{Transient, aggregation_rules, metric_rules};
+use crate::cluster::{Transient, aggregation_rules, keep_alive_rule, metric_rules, partial_rule};
 use crate::connections::Connections;
 use crate::counters::{AllCounters, Volume};
 use crate::identity::Identity;
@@ -173,6 +173,8 @@ impl Node {
         let staleness = config.search.manifest_staleness;
         search.restrict_metrics(metric_rules(&metastore, &transient, staleness));
         search.rule_aggregations(aggregation_rules(&metastore, &transient, staleness));
+        search.allow_parts(partial_rule(&metastore, &transient, staleness));
+        search.limit_keep_alive(keep_alive_rule(&metastore, &transient, staleness));
         let auth = config.admin_key.as_deref().map(|key| Arc::new(KeyStore::new(storage.clone(), key)));
         let results = (config.result_cache_bytes > 0).then(|| {
             moka::sync::Cache::builder()
@@ -275,6 +277,7 @@ impl Node {
             Action::Update(update) => update.upsert != Upsert::No,
             Action::Delete => false,
         };
+        self.check_not_given_up(index).await?;
         if !self.is_known(index) && may_create && docs.iter().any(brings_document) {
             self.ensure_index(index).await?;
         }
@@ -314,7 +317,9 @@ impl Node {
             Err(e) => return Err(e),
         }
         self.take_out_of_stream(index).await?;
-        self.delete_exactly(index, None).await
+        self.delete_exactly(index, None).await?;
+        self.forget_given_up(index).await;
+        Ok(())
     }
 
     /// Deletes an index that is in no stream, if it still is the one that is

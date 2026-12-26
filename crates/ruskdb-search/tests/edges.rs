@@ -206,7 +206,6 @@ async fn kinds_that_are_not_there_are_told_apart_from_unknown_ones() {
     create(&cluster, "none", all_fields()).await;
     for (kind, reason) in [
         ("geohex_grid", "Aggregation type [geohex_grid] is not supported yet"),
-        ("geo_line", "Aggregation type [geo_line] is not supported yet"),
         ("geo_circle", "Unknown aggregation type [geo_circle]"),
     ] {
         let error = answer(&cluster, "none", json!({}), json!({ kind: {} })).await.unwrap_err();

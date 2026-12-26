@@ -2,7 +2,7 @@
 //! indexed and queried.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Bound;
 use std::sync::Arc;
 
@@ -12,7 +12,7 @@ use ruskdb_common::{
     Result, Routing, SourceFilter, TIMESTAMP, glob, java_text, mapping_error, settle_runtime,
 };
 use ruskdb_dates::{DateError, DateFormat};
-use ruskdb_geo::Rules;
+use ruskdb_geo::{Rules, turns_left};
 use serde_json::{Map, Value};
 use tantivy::schema::{
     BytesOptions, DateOptions, DateTimePrecision, FAST, Field, INDEXED, IndexRecordOption, IpAddrOptions,
@@ -27,12 +27,13 @@ use crate::document::{Node, Tree};
 use crate::features::FeatureField;
 use crate::flattened::{Flat, with_keys};
 use crate::infer::{as_problem, check_templates};
-use crate::left_out::{LeftOut, left_out, with_vectors};
+use crate::left_out::{LeftOut, left_out, returns_as_written, vectors_in_objects, with_vectors};
 use crate::nested::Level;
 use crate::numbers::{IGNORED_FIELD, PLACE_FIELD, ROUTING_FIELD};
 use crate::runtime::{Defined, Definition, FieldScript, Lookup, RuntimeField, calculation, define};
 use crate::scripted::Calculated;
 use crate::series::{self, Series, dimension_keys};
+use crate::shapes;
 use crate::shingles::Shingled;
 use crate::values::{DATE_FORMAT, DATE_NANOS_FORMAT, Reading, Scalar};
 use crate::vectors::VectorField;
@@ -63,9 +64,14 @@ pub struct MappedField {
     /// The name of the field that adds the values: another's, if shared.
     pub stored_as: String,
     /// For ranges: the column of the upper ends. `field` has the lower ones.
+    /// For shapes, of which `field` has the south-western corners, that of
+    /// the north-eastern ones.
     pub(crate) upper: Option<Field>,
-    /// For points: the cells they lie in, by which they are looked up.
+    /// For points and shapes: the cells they lie in, by which they are looked
+    /// up.
     pub cells: Option<Field>,
+    /// The column of shapes.
+    pub(crate) shapes: Option<Field>,
     /// Whether its values can be looked up.
     pub indexed: bool,
     /// Whether each document's values can be read from a column.
@@ -95,7 +101,7 @@ pub struct MappedField {
     pub(crate) ignore_above: Option<usize>,
     pub(crate) ignore_malformed: bool,
     /// For text with an analyzer of its own.
-    index_analyzer: Option<Analyzer>,
+    pub(crate) index_analyzer: Option<Analyzer>,
     /// For text whose words are to be looked at before they are indexed.
     pub(crate) inspected: Option<Inspected>,
     /// For text whose shingles are looked for, in this field or in others that
@@ -125,6 +131,13 @@ pub struct MappedField {
 }
 
 impl MappedField {
+    /// Whether a value is refused even where malformed ones are ignored: an
+    /// object says that the field is meant to be something else. Only dates
+    /// and points overlook that.
+    pub(crate) fn refuses(&self, value: &Value) -> bool {
+        value.is_object() && !matches!(self.field_type, FieldType::Date | FieldType::Point)
+    }
+
     /// Whether its values are those of an object's keys.
     pub fn is_flattened(&self) -> bool {
         self.flat.is_some()
@@ -140,6 +153,7 @@ impl MappedField {
             field: nowhere,
             upper: None,
             cells: None,
+            shapes: None,
             stored_as: name.to_string(),
             indexed: false,
             fast: true,
@@ -184,6 +198,7 @@ impl MappedField {
             stored_as: name.to_owned(),
             upper: None,
             cells: None,
+            shapes: None,
             indexed: false,
             fast: true,
             kept: false,
@@ -244,7 +259,14 @@ impl MappedField {
             }
             _ => self.reading.read(value)?,
         };
-        let Some(Scalar::Text(text)) = taken else { return Ok(taken) };
+        let text = match taken {
+            Some(Scalar::Text(text)) => text,
+            Some(Scalar::Shape(given)) => {
+                return shapes::shown(&self.reading, *given)
+                    .map(|shape| Some(Scalar::Shape(Box::new(shape))));
+            }
+            taken => return Ok(taken),
+        };
         if self.is_too_long(&text) {
             return Err("longer than [ignore_above]".into());
         }
@@ -298,6 +320,18 @@ impl MappedField {
     }
 }
 
+/// Has the values of stored fields held apart if the source may lack them.
+/// Those of several that share a tantivy field are held once.
+pub(crate) fn hold_apart(fields: &mut [MappedField], kept: &KeptSource) {
+    if *kept == KeptSource::Whole {
+        return;
+    }
+    let owners: HashSet<String> =
+        fields.iter().filter(|field| field.stored).map(|field| field.stored_as.clone()).collect();
+    let owners = fields.iter_mut().filter(|field| owners.contains(&field.name));
+    owners.for_each(|field| field.held_apart = true);
+}
+
 /// Fields every document has besides its id and source.
 #[derive(Debug, Clone, Copy)]
 pub struct SystemFields {
@@ -346,6 +380,8 @@ pub struct DocMapper {
     pub(crate) with_vectors: Option<SourceFilter>,
     format: u32,
     mode: IndexMode,
+    /// Whether the sequence numbers of documents are for its own use only.
+    hides_numbers: bool,
     pub(crate) tree: Arc<Tree>,
     pub(crate) levels: Arc<Vec<Level>>,
     pub(crate) series: Option<Arc<Series>>,
@@ -425,7 +461,7 @@ pub(crate) fn reading(config: &IndexConfig, name: &str, mapping: &FieldMapping) 
         (Kind::ScaledFloat, None) => return Err(Error::invalid("Field [scaling_factor] is required")),
         _ => 1.0,
     };
-    let coerce = flag(config, mapping, "coerce", true);
+    let coerce = flag(config, mapping, "coerce", field_type != FieldType::Shape);
     let ends = mapping.kind.ends().and_then(|kind| {
         let (field_type, format) = (kind.field_type()?, format.clone());
         Some(Box::new(Reading {
@@ -439,6 +475,7 @@ pub(crate) fn reading(config: &IndexConfig, name: &str, mapping: &FieldMapping) 
             format,
             ends: None,
             points: Rules::default(),
+            turns_left: false,
         }))
     });
     let points = Rules {
@@ -452,6 +489,7 @@ pub(crate) fn reading(config: &IndexConfig, name: &str, mapping: &FieldMapping) 
         coerce,
         ends,
         points,
+        turns_left: mapping.text("orientation").is_some_and(|name| turns_left(name) == Ok(true)),
         scaling_factor,
         lenient: !grows,
         date_unit: (!grows).then(|| {
@@ -564,14 +602,25 @@ impl Fields<'_> {
                 let column = upper_ends(name);
                 Some(self.column_of_ends(self.free(&column, leaf)?, mapping))
             }
+            FieldType::Shape => {
+                let (column, options) = (upper_ends(name), places(indexed || fast));
+                Some(self.builder.add_i64_field(self.free(&column, leaf)?, options))
+            }
             _ => None,
         };
-        let cells = match field_type {
-            FieldType::Point if indexed => {
+        let shapes = match field_type {
+            FieldType::Shape if indexed || fast => {
+                let (column, options) = (shapes_of(name), BytesOptions::default().set_fast());
+                Some(self.builder.add_bytes_field(self.free(&column, leaf)?, options))
+            }
+            _ => None,
+        };
+        let cells = match field_type.is_geometry() && indexed {
+            true => {
                 let (column, options) = (cells(name), NumericOptions::default().set_indexed());
                 Some(self.builder.add_u64_field(self.free(&column, leaf)?, options))
             }
-            _ => None,
+            false => None,
         };
         let above = || setting(self.config, "ignore_above");
         let limit = mapping.options.get("ignore_above").cloned().or_else(above);
@@ -596,9 +645,10 @@ impl Fields<'_> {
             stored_as,
             upper,
             cells,
+            shapes,
             indexed,
             fast,
-            kept: !fast && (indexed || mapping.flag("store", false)),
+            kept: !fast && (indexed || mapping.flag("store", false) && !counts_words(mapping)),
             stored: mapping.flag("store", false),
             held_apart: false,
             part: None,
@@ -798,10 +848,9 @@ impl Fields<'_> {
                 self.builder.add_bytes_field(name, if fast { options.set_fast() } else { options })
             }
             FieldType::Range => self.column_of_ends(name, mapping),
-            // The cells only tell which points to look at.
-            FieldType::Point => {
-                let options = NumericOptions::default();
-                self.builder.add_i64_field(name, if indexed || fast { options | FAST } else { options })
+            // The cells only tell which of them to look at.
+            FieldType::Point | FieldType::Place | FieldType::Shape => {
+                self.builder.add_i64_field(name, places(indexed || fast))
             }
         })
     }
@@ -828,6 +877,18 @@ pub fn upper_ends(name: &str) -> String {
     format!("{name}..to")
 }
 
+/// The column of the shapes in the field `name`. Those that are no more than
+/// a place are not in it.
+pub fn shapes_of(name: &str) -> String {
+    format!("{name}..shape")
+}
+
+/// How places are held.
+fn places(in_column: bool) -> NumericOptions {
+    let options = NumericOptions::default();
+    if in_column { options | FAST } else { options }
+}
+
 /// The field with the cells that the points in the field `name` lie in.
 fn cells(name: &str) -> String {
     format!("{name}..cells")
@@ -835,6 +896,12 @@ fn cells(name: &str) -> String {
 
 fn norms(mapping: &FieldMapping) -> bool {
     mapping.flag("norms", mapping.kind != Kind::MatchOnlyText)
+}
+
+/// Whether documents would be known to have the field by the length of its
+/// text, which there is only if it is indexed.
+fn counts_words(mapping: &FieldMapping) -> bool {
+    mapping.kind.field_type() == Some(FieldType::Text) && norms(mapping) || mapping.flag("norms", false)
 }
 
 /// Whether the length of a text is recorded. A value of which there are
@@ -863,7 +930,8 @@ impl Inspected {
 }
 
 /// What a document is listed by, next to the names of its fields, if it has a
-/// text in the field `name` but no word. No field has such a name.
+/// text in the field `name` but no word. Nobody gives a field such a name, or
+/// `exists` would find these documents by it.
 pub fn without_words(name: &str) -> String {
     format!("{name}\u{1}")
 }
@@ -900,6 +968,14 @@ impl DocMapper {
             }
         };
         mapper.tree = Arc::new(Tree::new(config, &mapper, &levels)?);
+        if !returns_as_written(config) {
+            let kept = match &mut mapper.kept_source {
+                KeptSource::Part(filter) => Some(filter),
+                _ => None,
+            };
+            let filters = kept.into_iter().chain(&mut mapper.with_vectors);
+            filters.for_each(|filter| filter.always.extend(vectors_in_objects(&levels)));
+        }
         mapper.levels = Arc::new(levels.iter().map(|level| level.known_to(&mapper)).collect());
         Ok(mapper)
     }
@@ -969,12 +1045,7 @@ impl DocMapper {
         let names: HashMap<String, usize> =
             fields.iter().enumerate().map(|(n, field)| (field.name.clone(), n)).collect();
         let kept_source = KeptSource::of(config);
-        if kept_source != KeptSource::Whole {
-            let stored = fields.iter().filter(|field| field.stored);
-            let owners: Vec<usize> =
-                stored.filter_map(|field| names.get(&field.stored_as)).copied().collect();
-            owners.into_iter().for_each(|owner| fields[owner].held_apart = true);
-        }
+        hold_apart(&mut fields, &kept_source);
         let left_out = left_out(config, &kept_source, &vectors, &features);
         // No source has them.
         let calculated = fields.iter_mut().filter(|field| field.script.is_some());
@@ -1006,6 +1077,7 @@ impl DocMapper {
             registry,
             format: config.format,
             mode: config.mode(),
+            hides_numbers: config.hides_numbers(),
             routing: Routing::of(config),
             with_vectors: with_vectors(&kept_source, &left_out),
             kept_source,
@@ -1018,6 +1090,7 @@ impl DocMapper {
     /// further than [`new`](Self::new), which has to take what there is.
     pub fn check(config: &IndexConfig) -> Result<()> {
         config.validate()?;
+        config.mapping.check_other_names()?;
         series::check(config)?;
         let source = config.mapping.options.get("_source");
         let filters = |name: &str| source.is_some_and(|options| options.get(name).is_some());
@@ -1026,7 +1099,6 @@ impl DocMapper {
             return Err(mapping_error(format!("Failed to parse mapping: {reason}")));
         }
         config.mapping.check_timestamp()?;
-        config.mapping.check_other_names()?;
         config.mapping.check_scopes()?;
         Self::new(config).and_then(|_| check_templates(config)).map_err(|cause| {
             let cause = as_problem(cause);
@@ -1051,7 +1123,9 @@ impl DocMapper {
         if let Some(reason) = refused("default", "all") {
             return Err(Problem::bad("mapper_exception", reason).into());
         }
-        let leaves = config.mapping.leaves().into_iter();
+        // Of a count of words nothing is looked for in the words.
+        let is_text = |leaf: &Leaf<'_>| leaf.field.kind != Kind::TokenCount;
+        let leaves = config.mapping.leaves().into_iter().filter(is_text);
         let mut named = leaves.filter_map(|leaf| leaf.field.text("analyzer"));
         match named.find_map(|name| refused(name, "index time")) {
             Some(reason) => {
@@ -1125,6 +1199,12 @@ impl DocMapper {
             levels: Arc::default(),
             ..self.clone()
         }
+    }
+
+    /// Refuses a mapping that does not go with the index being one of time
+    /// series.
+    pub fn check_series(config: &IndexConfig) -> Result<()> {
+        series::check(config).map(|_| ())
     }
 
     /// Refuses a mapping that documents have made grow if it cannot work.
@@ -1396,6 +1476,11 @@ impl DocMapper {
         doc.get_all(self.source).nth(1).and_then(|value| value.as_str())
     }
 
+    /// Whether there are fields whose values are [held apart](Self::held_apart).
+    pub fn holds_apart(&self) -> bool {
+        self.fields.iter().any(|field| field.held_apart)
+    }
+
     /// The fields that a document has values for of which nothing is indexed.
     pub fn ignored(&self, doc: &TantivyDocument) -> Vec<String> {
         let Some(system) = &self.system else { return Vec::new() };
@@ -1421,6 +1506,22 @@ impl DocMapper {
 
     pub fn mode(&self) -> IndexMode {
         self.mode
+    }
+
+    pub fn hides_numbers(&self) -> bool {
+        self.hides_numbers
+    }
+
+    /// Refuses to go by sequence numbers where they are not told.
+    pub fn check_seq_no(&self) -> Result<(), Problem> {
+        match self.hides_numbers {
+            false => Ok(()),
+            true => Err(Problem::bad(
+                "illegal_argument_exception",
+                "Cannot query field [_seq_no]: _seq_no cannot be queried when [index.disable_sequence_numbers] \
+                 is [true]",
+            )),
+        }
     }
 
     /// What the index makes of the routing values of documents.

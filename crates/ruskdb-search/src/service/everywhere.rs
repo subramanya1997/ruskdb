@@ -8,7 +8,7 @@ use std::time::Instant;
 use ruskdb_common::{Error, Result};
 use tokio::sync::OnceCell;
 
-use super::gather::{filtered, half_way, overlaps};
+use super::gather::{filtered, half_way, overlaps, times};
 use super::{Moment, Part, SearchService};
 use crate::request::SearchRequest;
 use crate::together::Split;
@@ -55,7 +55,8 @@ impl<'a> Everywhere<'a> {
         }
         let open_all = || async {
             let until = half_way(self.deadline);
-            let each = self.parts.iter().map(|part| self.open(service, part, until, opened));
+            let parts = self.parts.iter().enumerate();
+            let each = parts.map(|(number, part)| self.open(service, (number, part), until, opened));
             futures::future::join_all(each).await
         };
         let all = self.open.get_or_init(open_all).await;
@@ -67,7 +68,7 @@ impl<'a> Everywhere<'a> {
     async fn open(
         &self,
         service: &SearchService,
-        part: &Part,
+        (number, part): (usize, &Part),
         until: Option<Instant>,
         opened: &AtomicUsize,
     ) -> Result<Vec<Arc<Split>>> {
@@ -77,11 +78,7 @@ impl<'a> Everywhere<'a> {
         let ctx = service.context(&part.manifest).await?;
         let (index, mapper) = (part.manifest.config.name.as_str(), ctx.builder.mapper());
         let request = part.filter.as_ref().map(|filter| filtered(self.request, filter));
-        let query = request.as_ref().unwrap_or(self.request).query.as_ref();
-        let bounds = match (query, &ctx.config.timestamp_field) {
-            (Some(dsl), Some(field)) => ctx.builder.time_bounds(dsl, field, self.now),
-            _ => (None, None),
-        };
+        let bounds = times(&ctx, request.as_ref().unwrap_or(self.request), number, self.now);
         let wanted: Vec<_> =
             part.manifest.splits.iter().filter(|split| overlaps(split.time_range, bounds)).collect();
         let mut splits = Vec::with_capacity(wanted.len());

@@ -14,6 +14,7 @@ use super::meter::Meters;
 use super::partial::Partial;
 use super::source::Shape;
 use super::tree::{BoundAgg, Segment, collectors};
+use super::zeros::Told;
 use crate::aggs::Request;
 use crate::leaf::{SplitStats, for_all};
 
@@ -93,7 +94,7 @@ impl Bound {
         let budget = Budget::new();
         let per_segment = for_all(pool, &segments, |(ordinal, base, reader)| {
             let (ordinal, base, budget) = (*ordinal, *base, &budget);
-            let (sight, meters) = (&Sight::default(), self.meters.as_ref());
+            let (sight, meters, told) = (&Sight::default(), self.meters.as_ref(), &Told::default());
             let doc_counts = if self.has_doc_counts { DocCounts::open(reader)? } else { None };
             let segment = Segment {
                 reader,
@@ -105,13 +106,18 @@ impl Bound {
                 sight,
                 meters,
                 doc_counts: doc_counts.as_ref(),
+                told,
                 documents: None,
             };
-            self.segment(&segment, weight.as_deref(), scored, beyond.as_deref())
+            let (count, mut parts) = self.segment(&segment, weight.as_deref(), scored, beyond.as_deref())?;
+            if self.request.needs_all_splits {
+                parts.push(Partial::Zeros(told.take()));
+            }
+            Ok((count, parts))
         })?;
         let count = per_segment.iter().map(|(count, _)| count).sum();
         let sets = per_segment.into_iter().map(|(_, parts)| parts).collect();
-        Ok(Collected { count, parts: self.request.level.merge(sets)? })
+        Ok(Collected { count, parts: self.request.merge(sets)? })
     }
 
     /// Aggregations that go past the query see what `beyond` finds.

@@ -19,6 +19,7 @@ use super::options::{Options, closest, refused, token, unparsable};
 use super::partial::Partial;
 use super::pipeline::Pipeline;
 use super::source::{Binding, Shape};
+use super::zeros::Told;
 use crate::leaf::SplitStats;
 use crate::nested::levels::{OpenLevel, Way};
 use crate::request::SearchRequest;
@@ -64,6 +65,8 @@ pub(crate) struct Segment<'a> {
     /// If some of its documents may stand for several. Nested objects never
     /// do.
     pub doc_counts: Option<&'a DocCounts>,
+    /// Where to tell of terms without documents.
+    pub told: &'a Told,
     /// The one with the documents, if this has nested objects of theirs.
     pub documents: Option<&'a Segment<'a>>,
 }
@@ -209,6 +212,11 @@ pub(crate) trait Bound: Send + Sync {
     /// Whether buckets of a segment may still be put together at the end, so
     /// that what is in them has to be complete.
     fn joins_buckets(&self) -> bool {
+        false
+    }
+
+    /// Whether it tells of terms without documents.
+    fn lists_zeros(&self) -> bool {
         false
     }
 
@@ -491,7 +499,7 @@ pub(crate) fn collectors<'a>(
     aggs: impl Iterator<Item = &'a BoundAgg>,
     segment: &Segment<'_>,
 ) -> Result<Subs> {
-    let (mut list, mut heavy) = (Vec::new(), false);
+    let (mut list, mut heavy, mut lists_zeros) = (Vec::new(), false, false);
     for agg in aggs {
         let meters = segment.meters.map(|meters| (meters, Instant::now()));
         let alone = segment.alone && !agg.what.joins_buckets();
@@ -511,6 +519,7 @@ pub(crate) fn collectors<'a>(
             }
             Inside::Nothing => Subs::new(Vec::new(), false),
         };
+        lists_zeros |= subs.lists_zeros || agg.what.lists_zeros();
         let collector = agg.what.collector(segment, subs)?;
         list.push(match meters {
             Some((meters, since)) => meters.on(agg.number, collector, since),
@@ -518,7 +527,9 @@ pub(crate) fn collectors<'a>(
         });
         heavy |= agg.what.is_heavy();
     }
-    Ok(Subs::new(list, heavy))
+    let mut subs = Subs::new(list, heavy);
+    subs.lists_zeros = lists_zeros;
+    Ok(subs)
 }
 
 fn collectors_of(aggs: &[BoundAgg], segment: &Segment<'_>) -> Result<Subs> {

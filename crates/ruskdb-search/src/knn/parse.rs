@@ -7,7 +7,8 @@ use ruskdb_vector::Similarity;
 use serde_json::{Map, Value};
 
 use super::{Given, Knn, Known};
-use crate::query::{Options, illegal, not_yet, unreadable};
+use crate::query::{Options, illegal, is_not_yet, not_yet, unreadable};
+use crate::request::InnerHits;
 use crate::request::parse::{token, x_content};
 
 /// The most candidates there may be.
@@ -108,11 +109,9 @@ impl Knn {
     }
 
     fn section(body: &Value) -> Result<Self> {
-        if body.get("inner_hits").is_some() {
-            return Err(not_yet("[knn] with [inner_hits]"));
-        }
-        let (options, _) = options("knn", body, OPTIONS)?;
-        let knn = Self::read(&options, &|why| illegal(why))?;
+        let (options, _) = options("knn", body, &[OPTIONS, &["inner_hits"]].concat())?;
+        let mut knn = Self::read(&options, &|why| illegal(why))?;
+        knn.inner_hits = options.get("inner_hits").map(read_inner_hits).transpose()?;
         match (options.has("query_vector"), options.has("query_vector_builder")) {
             (true, true) => Err(illegal("cannot provide both [query_vector_builder] and [query_vector]")),
             (false, false) => {
@@ -154,6 +153,14 @@ impl Knn {
     }
 
     /// What has been found already, as a section.
+    /// What is known already, if there is nothing left to look for.
+    pub(crate) fn known(&self) -> Option<&Known> {
+        match &self.vector {
+            Given::Known(known) => Some(known),
+            _ => None,
+        }
+    }
+
     pub(crate) fn of_known(known: Known) -> Self {
         Self {
             field: String::new(),
@@ -166,6 +173,7 @@ impl Knn {
             visit: None,
             boost: 1.0,
             name: None,
+            inner_hits: None,
         }
     }
 
@@ -229,7 +237,21 @@ impl Knn {
             visit,
             boost: options.boost()?,
             name: options.name()?,
+            inner_hits: None,
         })
+    }
+}
+
+/// Refuses what is not to be understood. It is read once it is known which
+/// objects it is about.
+fn read_inner_hits(asked: &Value) -> Result<Value> {
+    if !asked.is_object() {
+        return Err(wrong_kind("knn", "inner_hits", asked));
+    }
+    match InnerHits::of_objects(asked) {
+        Ok(_) => Ok(asked.clone()),
+        Err(Error::Problem(cause)) if !is_not_yet(&cause) => Err(in_option("knn", "inner_hits", *cause)),
+        Err(error) => Err(error),
     }
 }
 

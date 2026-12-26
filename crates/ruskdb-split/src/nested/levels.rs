@@ -3,12 +3,13 @@
 use std::sync::Arc;
 
 use ruskdb_analysis::Registry;
-use ruskdb_common::{DOC_COUNT, Error, FieldType, IndexConfig, Result};
+use ruskdb_common::{DOC_COUNT, Error, FieldType, IndexConfig, KeptSource, Kind, Result};
+use serde_json::{Value as Json, json};
 use tantivy::TantivyDocument;
 use tantivy::schema::{Field, Value};
 
 use crate::document::Frame;
-use crate::mapper::DocMapper;
+use crate::mapper::{DocMapper, hold_apart};
 
 /// The objects at one nested path.
 pub struct Level {
@@ -66,12 +67,24 @@ impl Copies {
         for (number, other) in &self.numbers {
             to.counts[*other] = to.counts[*other].saturating_add(from.counts[*number]);
         }
+        for (name, held) in from.apart.iter().filter(|(name, _)| to.mapper.number(name).is_some()) {
+            if let (Json::Array(all), Json::Array(values)) = (to.apart.entry(name).or_insert(json!([])), held)
+            {
+                all.extend_from_slice(values);
+            }
+        }
+        to.apart_bytes += from.apart_bytes;
+        for (number, shapes) in &from.shapes {
+            let Some((_, other)) = self.numbers.iter().find(|(own, _)| own == number) else { continue };
+            shapes.iter().for_each(|shape| to.add_shape(*other, shape.clone()));
+        }
     }
 }
 
 impl Level {
     pub(crate) fn all(config: &IndexConfig, registry: &Arc<Registry>) -> Result<Vec<Self>> {
         let mut levels: Vec<Self> = Vec::new();
+        let kept_source = KeptSource::of(config);
         for nested in config.mapping.nested() {
             if !config.can_grow() {
                 let why = "type [nested] needs an index created by a later version of RuskDB";
@@ -89,16 +102,15 @@ impl Level {
                 let why = "[script] in nested objects is not supported yet";
                 return Err(Error::invalid(format!("field [{}]: {why}", field.name)));
             }
-            if let Some(vector) = mapper.vectors.first() {
-                let why = "type [dense_vector] in nested objects is not supported yet";
-                return Err(Error::invalid(format!("field [{}]: {why}", vector.name)));
-            }
-            if let Some(field) = mapper.features.first().filter(|_| nested.in_above || nested.in_documents) {
-                let (name, kind) = (&field.name, field.options.kind.name());
+            let vector = mapper.vectors.first().map(|field| (&field.name, Kind::DenseVector));
+            let special = vector.or_else(|| mapper.features.first().map(|f| (&f.name, f.options.kind)));
+            if let Some((name, kind)) = special.filter(|_| nested.in_above || nested.in_documents) {
+                let kind = kind.name();
                 let why = "in nested objects that are included in what they are in is not supported yet";
                 return Err(Error::invalid(format!("field [{name}]: type [{kind}] {why}")));
             }
-            Arc::make_mut(&mut mapper.fields).iter_mut().for_each(|field| field.held_apart = false);
+            let fields = Arc::make_mut(&mut mapper.fields);
+            hold_apart(fields, &kept_source);
             let above = nested.above.filter(|_| nested.in_above).map(|above| &levels[above].mapper);
             levels.push(Self {
                 path: nested.path.into(),

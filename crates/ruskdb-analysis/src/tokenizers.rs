@@ -195,6 +195,21 @@ impl Tokenizer {
         }
     }
 
+    /// The bytes no token has more than, unless that depends on the text.
+    pub(crate) fn longest(&self) -> Option<usize> {
+        let most = match self {
+            Self::Standard { max_length }
+            | Self::Addresses { max_length }
+            | Self::Classic { max_length }
+            | Self::Whitespace { max_length } => *max_length,
+            Self::Letter { .. } => MAX_TOKEN_LENGTH,
+            Self::Ngram { max, .. } => *max,
+            _ => return None,
+        };
+        // No character has more than four.
+        Some(most.saturating_mul(4))
+    }
+
     /// How many tokens a text has, if none is longer than `most` bytes and
     /// that is quicker to say than what they are.
     pub(crate) fn count(&self, text: &str, most: usize) -> Option<usize> {

@@ -184,7 +184,7 @@ impl Request {
         }
 
         let mut wrong = Vec::new();
-        if search.slice.is_some() && options.slices > 1 {
+        if search.slice.is_some() && options.slices.is_some_and(|slices| slices > 1) {
             wrong.push("can't specify both manual and automatic slicing at the same time".into());
         }
         if !search.sort.is_empty() {

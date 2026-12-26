@@ -20,9 +20,7 @@ impl Layers {
         for (name, value) in new {
             match (name.as_str(), self.0.get_mut(name), value) {
                 ("properties", Some(Value::Object(old)), Value::Object(new)) => {
-                    let mut taken = HashSet::new();
-                    names_in(new, "", &mut taken);
-                    remove_fields(old, "", &taken);
+                    remove_fields(old, "", &taken_by(new), None);
                     lay_fields(old, new);
                 }
                 ("_routing", Some(old), new) if contradict(old, new) => {
@@ -39,6 +37,11 @@ impl Layers {
     /// Lays `mappings` over the rest the way of legacy templates.
     pub fn fill_in(&mut self, mappings: &Value) -> Result<()> {
         if let Some(new) = members(mappings)? {
+            if let (Some(Value::Object(old)), Some(Value::Object(new))) =
+                (self.0.get_mut("properties"), new.get("properties"))
+            {
+                remove_fields(old, "", &taken_by(new), Some(new));
+            }
             let mut new = new.clone();
             fill_in(&mut new, &self.0);
             self.0 = new;
@@ -138,6 +141,12 @@ fn lay_fields(old: &mut Map<String, Value>, new: &Map<String, Value>) {
     }
 }
 
+fn taken_by(fields: &Map<String, Value>) -> HashSet<String> {
+    let mut names = HashSet::new();
+    names_in(fields, "", &mut names);
+    names
+}
+
 /// Adds the full names of the fields that are no objects.
 fn names_in(fields: &Map<String, Value>, path: &str, names: &mut HashSet<String>) {
     for (name, field) in fields {
@@ -150,15 +159,23 @@ fn names_in(fields: &Map<String, Value>, path: &str, names: &mut HashSet<String>
     }
 }
 
-/// Removes fields however their names are written.
-fn remove_fields(fields: &mut Map<String, Value>, path: &str, taken: &HashSet<String>) {
+/// Removes fields however their names are written, except those that are
+/// written the same way in `like`.
+fn remove_fields(
+    fields: &mut Map<String, Value>,
+    path: &str,
+    taken: &HashSet<String>,
+    like: Option<&Map<String, Value>>,
+) {
     fields.retain(|name, field| {
         let path = format!("{path}{name}");
+        let same = like.and_then(|like| like.get(name));
         if !is_object(field) {
-            return !taken.contains(&path);
+            return same.is_some() || !taken.contains(&path);
         }
         if let Some(Value::Object(inner)) = field.get_mut("properties") {
-            remove_fields(inner, &format!("{path}."), taken);
+            let like = same.and_then(|same| same.get("properties")?.as_object());
+            remove_fields(inner, &format!("{path}."), taken, like);
         }
         true
     });
@@ -341,6 +358,46 @@ mod tests {
     }
 
     #[test]
+    fn the_last_object_written_out_says_what_holds() {
+        let long = json!({ "type": "long" });
+        let nested = |options: Value| {
+            let mut object = json!({ "type": "nested", "properties": { "a": long } });
+            object.as_object_mut().unwrap().extend(options.as_object().unwrap().clone());
+            json!({ "n": object })
+        };
+        let open =
+            |fields: Value| json!({ "n": { "type": "passthrough", "priority": 3, "properties": fields } });
+        let both = json!({ "a": long, "b": long });
+        for (old, new, expected) in [
+            (
+                nested(json!({ "include_in_root": true, "dynamic": "strict" })),
+                json!({ "n": { "type": "nested", "include_in_root": false, "include_in_parent": true } }),
+                nested(json!({ "include_in_root": false, "include_in_parent": true })),
+            ),
+            (
+                json!({ "o.n": { "dynamic": "strict", "properties": { "a": long } } }),
+                json!({ "o": { "properties": { "n.b": long } } }),
+                json!({ "o": { "properties": { "n": { "dynamic": "strict", "properties": both } } } }),
+            ),
+            (
+                json!({ "n": { "type": "object", "enabled": false } }),
+                json!({ "n": { "type": "object" } }),
+                json!({ "n": { "type": "object" } }),
+            ),
+            (
+                json!({ "n": { "subobjects": false, "dynamic": "strict", "properties": { "a.x": long } } }),
+                json!({ "n": { "type": "object", "dynamic": "false" } }),
+                json!({ "n": { "subobjects": false, "dynamic": "false", "properties": { "a.x": long } } }),
+            ),
+            (open(json!({ "a": long })), json!({ "n.b": long }), open(both.clone())),
+        ] {
+            let mapping = laid(&[old.clone(), new.clone()].map(|fields| json!({ "properties": fields })));
+            let expected = laid(&[json!({ "properties": expected })]).unwrap();
+            assert_eq!(mapping.unwrap(), expected, "{new} over {old}");
+        }
+    }
+
+    #[test]
     fn the_last_says_whether_names_have_dots() {
         let long = json!({ "type": "long" });
         let layers = [
@@ -379,6 +436,24 @@ mod tests {
                 expected["type"] = kind.into();
             }
             assert_eq!(json!(all.mapping().unwrap()), of(expected));
+        }
+        // However the name is written it is one field, and the last says more.
+        let short = json!({ "type": "keyword", "ignore_above": 5 });
+        let [inside, dotted] =
+            [json!({ "o": { "properties": { "k": short, "z": long } } }), json!({ "o.k": short })];
+        for (old, new, expected) in [
+            (inside.clone(), json!({ "o.k": long }), json!({ "k": long, "z": long })),
+            (dotted.clone(), json!({ "o": { "properties": { "k": long } } }), json!({ "k": long })),
+            (dotted, json!({ "o.k": { "type": "keyword" } }), json!({ "k": short })),
+            (
+                inside,
+                json!({ "o": { "properties": { "k": { "type": "keyword" } } } }),
+                json!({ "k": short, "z": long }),
+            ),
+        ] {
+            let mut all = Layers::default();
+            [old, new].iter().for_each(|fields| all.fill_in(&json!({ "properties": fields })).unwrap());
+            assert_eq!(json!(all.mapping().unwrap()), of(json!({ "properties": expected })));
         }
     }
 

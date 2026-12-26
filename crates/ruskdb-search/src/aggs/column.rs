@@ -323,6 +323,8 @@ impl Column {
             (Key::Long(number), Held::Long) => Some(number.to_u64()),
             (Key::Long(millis), held) if held.is_date() => held.raw_of_millis(*millis),
             (Key::Unsigned(number), Held::Unsigned) => Some(*number),
+            (Key::Unsigned(number), Held::Long) => i64::try_from(*number).ok().map(i64::to_u64),
+            (Key::Long(number), Held::Unsigned) => u64::try_from(*number).ok(),
             (key, held) if !matches!(held, Held::Word | Held::Address) => {
                 key.number().and_then(|number| held.raw(number))
             }

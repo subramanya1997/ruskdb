@@ -480,6 +480,45 @@ async fn a_word_may_be_empty() {
     }
 }
 
+/// The words of a text may have as many bytes as an index takes. Those of
+/// older formats leave out longer ones than 255.
+#[tokio::test(flavor = "multi_thread")]
+async fn long_words_are_found_whole() {
+    for format in [2, CURRENT_FORMAT] {
+        let text = |analyzer: &str| json!({ "type": "text", "analyzer": analyzer });
+        let config = json!({
+            "name": "k",
+            "format": format,
+            "mapping": { "properties": { "whole": text("keyword"), "words": text("whitespace") } },
+            // Prefixes may not be that long by themselves.
+            "settings": { "max_regex_length": 32_766 },
+        });
+        let cluster = TestCluster::new();
+        cluster.create_index(serde_json::from_value(config).unwrap()).await;
+        let texts = ["a".repeat(255), "a".repeat(256), "a".repeat(32_766), "\u{436}".repeat(200)];
+        let doc =
+            |(n, t): (usize, &String)| json!({ "_id": n.to_string(), "whole": t, "words": format!("{t} b") });
+        cluster.ingest_docs("k", &texts.iter().enumerate().map(doc).collect::<Vec<_>>()).await.unwrap();
+        let known = |all: &[usize]| -> Vec<usize> {
+            all.iter().copied().filter(|n| format == CURRENT_FORMAT || *n == 0).collect()
+        };
+        for (n, text) in texts.iter().enumerate() {
+            for kind in ["term", "match", "prefix"] {
+                let query = json!({ kind: { "whole": text } });
+                let longer: &[usize] = if n < 3 { &[0, 1, 2][n..] } else { &[3] };
+                let wanted = if kind == "prefix" { longer } else { &[n] };
+                assert_eq!(ids(&cluster, query).await, known(wanted), "{format} {kind} {n}");
+            }
+        }
+        let beginning = "a".repeat(200);
+        let like = json!({ "wildcard": { "whole": format!("{beginning}*") } });
+        assert_eq!(ids(&cluster, like).await, known(&[0, 1, 2]), "{format}");
+        let phrase = json!({ "match_phrase": { "words": format!("{} b", texts[3]) } });
+        // Without the word, only the other one is asked for.
+        assert_eq!(ids(&cluster, phrase).await, if format == 2 { vec![0, 1, 2, 3] } else { vec![3] });
+    }
+}
+
 /// Words that lose all their letters are looked for where an index has them.
 /// Those of older formats do not.
 #[tokio::test(flavor = "multi_thread")]

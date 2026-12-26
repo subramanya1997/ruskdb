@@ -37,7 +37,8 @@ impl Default for AggregationRules {
 /// Memory the collectors of one request may hold at a time.
 const MAX_BYTES: u64 = 500 << 20;
 
-/// A document that is in none of the buckets.
+/// The bucket of a document that is in none of them, and the number of a
+/// bucket that no document is in.
 pub(crate) const NOWHERE: u32 = u32::MAX;
 
 /// Which bucket of the parent the documents of a block are in.
@@ -91,7 +92,8 @@ pub(crate) trait Collector {
     }
 
     /// What was gathered for each of these buckets of the parent, some of
-    /// which may not have got any document. Called once.
+    /// which may not have got any document. Several of them may be
+    /// [`NOWHERE`]. Called once.
     fn finish(&mut self, owners: &[u32]) -> Result<Vec<Partial>>;
 
     /// A number of each of the answers as they stand, to order the parent's
@@ -201,6 +203,8 @@ impl Drop for Lease {
 pub(crate) struct Subs {
     list: Vec<Box<dyn Collector>>,
     heavy: bool,
+    /// Whether any here, or inside of them, tells of terms without documents.
+    pub lists_zeros: bool,
     docs: Vec<DocId>,
     owners: Vec<u32>,
     scores: Vec<f32>,
@@ -223,6 +227,7 @@ impl Subs {
         Self {
             list,
             heavy,
+            lists_zeros: false,
             docs: Vec::new(),
             owners: Vec::new(),
             scores: Vec::new(),
@@ -322,6 +327,12 @@ impl Subs {
 
     /// What was gathered for each of these buckets, by collector.
     pub fn finish(&mut self, buckets: &[u32]) -> Result<Vec<Vec<Partial>>> {
+        if std::mem::take(&mut self.lists_zeros) {
+            // Has them tell even if there is no bucket.
+            let mut parts = self.finish(&[buckets, &[NOWHERE]].concat())?;
+            parts.pop();
+            return Ok(parts);
+        }
         let mut out: Vec<Vec<Partial>> =
             buckets.iter().map(|_| Vec::with_capacity(self.list.len())).collect();
         if self.list.is_empty() || buckets.is_empty() {
@@ -431,6 +442,15 @@ impl Later {
         }
         Ok(())
     }
+}
+
+/// The numbers of the buckets inside of these, where each has `width` of them
+/// one after the other. What is inside of [`NOWHERE`] is nowhere as well.
+pub(crate) fn inside_of(owners: &[u32], width: usize) -> Vec<u32> {
+    let number = |owner: u32, place: usize| {
+        u32::try_from(u64::from(owner) * width as u64 + place as u64).unwrap_or(NOWHERE)
+    };
+    owners.iter().flat_map(|&owner| (0..width).map(move |place| number(owner, place))).collect()
 }
 
 /// The error for an answer with more buckets than anyone may ask for.

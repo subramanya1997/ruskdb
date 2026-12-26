@@ -260,6 +260,7 @@ impl<'a> Document<'a> {
             return Ok(Self { index, id, found: Some(false), ..Self::default() });
         };
         let about = hit.about.as_ref().ok_or_else(|| Error::internal("nothing known about a document"))?;
+        let tells = manifest.as_ref().is_none_or(|manifest| !manifest.config.hides_numbers());
         if let Some(wanted) = reading.version.filter(|wanted| u64::try_from(*wanted) != Ok(about.version)) {
             let version = about.version;
             let why = format!("current version [{version}] is different than the one provided [{wanted}]");
@@ -273,10 +274,14 @@ impl<'a> Document<'a> {
             index: &hit.index,
             id,
             version: Some(about.version),
-            seq_no: Some(about.seq_no),
-            primary_term: Some(PRIMARY_TERM),
+            seq_no: tells.then_some(about.seq_no),
+            primary_term: tells.then_some(PRIMARY_TERM),
             ignored: if reading.names("_ignored") { &about.ignored } else { &[] },
-            routing: about.routing.as_deref(),
+            // One that is in a column only is for searches.
+            routing: match routing.is_some_and(|routing| routing.has_column()) {
+                true => None,
+                false => about.routing.as_deref(),
+            },
             found: Some(true),
             source: hit.source.as_deref(),
             fields,
@@ -554,20 +559,20 @@ async fn get_many(node: &Node, index: Option<&str>, params: &Params, body: &[u8]
         docs: Vec<Document<'a>>,
     }
     let docs = wanted.iter_mut().map(|(lookup, id, reading)| {
+        // An index that is not there is told by the name that was given.
+        let mut index = &*indexes[*lookup];
         let document = match &found[*lookup] {
-            Ok((index, own, hits)) => routed(&indexes[*lookup], own.as_ref(), reading.routing.take())
-                .and_then(|routing| {
+            Ok((own_name, own, hits)) => {
+                let routing = routed(index, own.as_ref(), reading.routing.take());
+                index = own_name;
+                routing.and_then(|routing| {
                     reading.routing = routing;
                     Document::new(node, index, id, hits.get(id), reading)
-                }),
+                })
+            }
             Err(error) => Err(error.clone()),
         };
-        document.unwrap_or_else(|error| Document {
-            index: &indexes[*lookup],
-            id,
-            error: Some(error),
-            ..Document::default()
-        })
+        document.unwrap_or_else(|error| Document { index, id, error: Some(error), ..Document::default() })
     });
     let docs: Vec<Document<'_>> = docs.collect();
     // One document can be asked for many times.
@@ -663,6 +668,8 @@ pub(super) struct Telling {
     /// Copies the index is said to have of its data. How many there are is up
     /// to the bucket.
     pub copies: u64,
+    /// Whether it keeps the sequence numbers of its documents to itself.
+    pub hides_numbers: bool,
 }
 
 impl Telling {
@@ -670,6 +677,7 @@ impl Telling {
         let manifest = node.metastore.cached(index);
         Self {
             forced_refresh,
+            hides_numbers: manifest.as_ref().is_some_and(|manifest| manifest.config.hides_numbers()),
             copies: 1 + manifest.map_or(1, |manifest| settings::replicas(&manifest.config)),
         }
     }
@@ -702,6 +710,7 @@ impl Written {
         // These say that there is no document and has not been one.
         let (version, seq_no, primary_term) = match item.outcome {
             Outcome::Declined => (-1, -2, 0),
+            _ if telling.hides_numbers => (signed(item.version), -2, 0),
             _ => (signed(item.version), signed(item.seq_no), PRIMARY_TERM),
         };
         let updated =

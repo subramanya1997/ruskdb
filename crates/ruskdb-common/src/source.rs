@@ -173,6 +173,9 @@ pub struct SourceFilter {
     pub exclude_vectors: Option<bool>,
     /// Paths of fields that are kept whatever the others say.
     pub always: Vec<String>,
+    /// Paths of fields that are left out as if they had never been there: what
+    /// they were in stays, even with nothing in it.
+    pub without: Vec<String>,
 }
 
 impl SourceFilter {
@@ -208,7 +211,7 @@ impl SourceFilter {
 
     /// Whether it names any fields.
     pub fn chooses(&self) -> bool {
-        !self.includes.is_empty() || !self.excludes.is_empty()
+        !self.includes.is_empty() || !self.excludes.is_empty() || !self.without.is_empty()
     }
 
     /// The wanted fields of a document given as JSON text.
@@ -277,7 +280,7 @@ impl SourceFilter {
                 let fields: BTreeMap<String, &RawValue> =
                     serde_json::from_str(raw).map_err(Error::internal)?;
                 let any = self.pick_fields(&fields, path, out)?;
-                Ok(any || (wanted && self.stays_empty(fields.is_empty(), listed)))
+                Ok(any || (wanted && self.stays_empty(self.is_empty(fields.keys(), path), listed)))
             }
             Some(b'[') => {
                 let items: Vec<&RawValue> = serde_json::from_str(raw).map_err(Error::internal)?;
@@ -306,6 +309,19 @@ impl SourceFilter {
         }
     }
 
+    /// Whether an object at `path` has none of the fields that others can be
+    /// about.
+    fn is_empty<'a>(&self, mut keys: impl Iterator<Item = &'a String>, path: &str) -> bool {
+        let is_without = |key: &String| {
+            let inside = |without: &String| {
+                let rest = without.strip_prefix(path).and_then(|rest| rest.strip_prefix('.'));
+                rest.is_some_and(|rest| rest == key)
+            };
+            self.without.iter().any(inside)
+        };
+        keys.all(is_without)
+    }
+
     /// Whether a value with nothing in it is returned, as a member of a list
     /// or as a field.
     fn stays_empty(&self, was_empty: bool, listed: bool) -> bool {
@@ -325,7 +341,8 @@ impl SourceFilter {
 
     /// Whether nothing of the field at `path` is left out.
     pub fn keeps_whole(&self, path: &str) -> bool {
-        self.is_always_kept(path) || self.wants(path) == Kept::Wanted && !reaches_into(&self.excludes, path)
+        let is_whole = || !reaches_into(&self.excludes, path) && !reaches_into(&self.without, path);
+        self.is_always_kept(path) || self.wants(path) == Kept::Wanted && is_whole()
     }
 
     fn is_always_kept(&self, path: &str) -> bool {
@@ -353,7 +370,7 @@ impl SourceFilter {
             glob(pattern, path)
                 || path.strip_prefix(pattern.as_str()).is_some_and(|rest| rest.starts_with('.'))
         };
-        if self.excludes.iter().any(names) {
+        if self.excludes.iter().any(names) || self.without.iter().any(|without| without == path) {
             return Kept::Not;
         }
         if self.includes.is_empty() {
@@ -377,7 +394,7 @@ impl SourceFilter {
             let path = if prefix.is_empty() { key.clone() } else { format!("{prefix}.{key}") };
             let part = match self.keeps(&path) {
                 Kept::Not => None,
-                Kept::Wanted if !reaches_into(&self.excludes, &path) => Some(inner.clone()),
+                Kept::Wanted if self.keeps_whole(&path) => Some(inner.clone()),
                 kept => self.part(inner, &path, kept == Kept::Wanted, false),
             };
             out.extend(part.map(|part| (key.clone(), part)));
@@ -391,7 +408,7 @@ impl SourceFilter {
         match value {
             Value::Object(object) => {
                 let part = self.object(object, path);
-                stays(!part.is_empty(), object.is_empty()).then_some(Value::Object(part))
+                stays(!part.is_empty(), self.is_empty(object.keys(), path)).then_some(Value::Object(part))
             }
             Value::Array(items) => {
                 let part = items.iter().filter_map(|item| self.part(item, path, wanted, true));

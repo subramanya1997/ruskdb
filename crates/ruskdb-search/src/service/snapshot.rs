@@ -32,11 +32,6 @@ impl Snapshot {
         self.parts.iter().map(|part| part.manifest.config.name.as_str())
     }
 
-    /// The versions at which the indexes are held.
-    pub fn versions(&self) -> impl Iterator<Item = (&str, u64)> {
-        self.parts.iter().map(|part| (part.manifest.config.name.as_str(), part.manifest.version))
-    }
-
     /// Which index of this name is meant: another may have taken its place.
     pub fn uuid_of(&self, index: &str) -> Option<&str> {
         let mut parts = self.parts.iter().map(|part| &part.manifest);
@@ -68,7 +63,7 @@ impl SearchService {
     ) -> Result<SearchResponse> {
         self.keep_snapshot(snapshot).await?;
         let mut request = request.clone();
-        request.all_or_nothing = true;
+        request.all_or_nothing = Some(true);
         // Slices are for searches that go on, which this is.
         let slice = request.slice.take();
         request.validate()?;

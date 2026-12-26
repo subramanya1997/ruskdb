@@ -358,6 +358,7 @@ impl Source {
                 return Ok(Values::same(same));
             }
             "_id" => return Err(refused(crate::ranking::no_id_column(mapper))),
+            "_routing" if mapper.routing().has_column() => {}
             DOC_COUNT | "_routing" | "_source" => {
                 return Err(refused(format!(
                     "Fielddata is not supported on field [{name}] of type [{name}]"
@@ -427,7 +428,7 @@ impl Source {
                 let kind = kind.map_or("range", Kind::name);
                 return Err(not_yet(format!("[{agg}] of the field [{name}] of type [{kind}]")));
             }
-            FieldType::Range | FieldType::Point => {
+            FieldType::Range | FieldType::Point | FieldType::Place | FieldType::Shape => {
                 let kind = kind.map_or("range", Kind::name);
                 return Err(refused(format!(
                     "Field [{name}] of type [{kind}] is not supported for aggregation [{agg}]"

@@ -24,7 +24,7 @@ use tantivy::schema::Field;
 
 use crate::fetch::Held;
 use crate::query::sought::{Budget, Few, Granted, Holds, How, Levels, Mark, On, Run, Sought};
-use crate::query::{Occasion, QueryBuilder, Span, ToMark};
+use crate::query::{Occasion, QueryBuilder, Span, ToMark, only_why};
 use crate::service::QueryContext;
 
 use passages::{Cut, forth, units};
@@ -166,7 +166,7 @@ impl Highlighter {
                 ))
                 .into());
             }
-            let own = asked.query.as_ref().map(build).transpose()?;
+            let own = asked.query.as_ref().map(build).transpose().map_err(only_why)?;
             let is_own = own.is_some();
             let query = own.as_ref().unwrap_or(&query);
             let known = ctx.builder.each().flat_map(|builder| {
@@ -193,7 +193,11 @@ impl Highlighter {
             for (builder, field, called, constant) in wanted {
                 let planned = Planned::new(ctx, (builder, &field), asked, query, is_own, &of_words, &budget)?;
                 let planned = Planned { name: called.to_owned(), constant, ..planned };
-                if planned.style.is_ok() && planned.sought.is_empty() && asked.no_match == 0 {
+                // Of other objects a hit has what is in its source, and not
+                // what is stored with them.
+                let is_away = field.stored && builder.level() != ctx.builder.level();
+                let has_none = is_away || (planned.sought.is_empty() && asked.no_match == 0);
+                if planned.style.is_ok() && has_none {
                     continue;
                 }
                 // Of several requests for a field, the last one counts.

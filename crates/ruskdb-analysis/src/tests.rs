@@ -1,7 +1,7 @@
 use ruskdb_common::AnalysisConfig;
 use serde_json::{Value, json};
 
-use crate::{Custom, GramLimits, Limits, Piece, Registry, SynonymSets};
+use crate::{Custom, GramLimits, Limits, MAX_WORD, Piece, Registry, SynonymSets};
 
 mod reference;
 mod synonyms;
@@ -122,8 +122,12 @@ fn words_are_there_or_not() {
         let digits = [n / 100, n / 10 % 10, n % 10];
         digits.iter().map(|digit| letters[*digit]).collect::<String>()
     });
-    let long =
-        ["a".repeat(255), "a".repeat(256), "\u{130}".repeat(100), format!("a{}", "\u{130}".repeat(125))];
+    let long = [
+        "a".repeat(MAX_WORD),
+        "a".repeat(MAX_WORD + 1),
+        "\u{130}".repeat(MAX_WORD / 3),
+        "\u{130}".repeat(MAX_WORD / 2),
+    ];
     let texts: Vec<String> = texts.chain(long).chain([String::new(), "a".into(), "-".into()]).collect();
     for name in analyzers.keys() {
         let analyzer = r.analyzer(name).unwrap();
@@ -374,7 +378,7 @@ fn an_index_keeps_parts_in_one_place() {
     let places: Vec<_> = words.iter().map(|t| (t.position, t.text.as_str(), t.start..t.end)).collect();
     assert_eq!(places, [(0, "ha-ha", 0..5), (0, "ha", 0..2), (0, "ha", 3..5)]);
     // Longer than a term may be.
-    assert!(r.analyzer("keyword").unwrap().words(&"x".repeat(256)).is_empty());
+    assert!(r.analyzer("keyword").unwrap().words(&"x".repeat(MAX_WORD + 1)).is_empty());
     // An empty value is one word nevertheless.
     assert_eq!(r.analyzer("keyword").unwrap().words("").len(), 1);
 }
@@ -590,6 +594,40 @@ fn broken_html() {
     ] {
         let tokens = analyzer.analyze(&[text.to_string()], &Limits::default()).unwrap().tokens;
         assert_eq!(tokens[0].text, expected, "{text}");
+    }
+}
+
+#[test]
+fn documents_with_words_too_long_for_an_index_are_known() {
+    let config = json!({
+        "filter": { "edges": { "type": "edge_ngram", "min_gram": 1, "max_gram": 4 } },
+        "tokenizer": { "wide": { "type": "whitespace", "max_token_length": 40_000 } },
+        "analyzer": {
+            "lower": { "tokenizer": "keyword", "filter": ["lowercase"] },
+            "typing": { "tokenizer": "keyword", "filter": ["edges"] },
+            "wide": { "tokenizer": "wide" },
+        },
+    });
+    let config: AnalysisConfig = serde_json::from_value(config).unwrap();
+    let (new, old) = (Registry::new(&config).unwrap(), Registry::for_index(&config, true, None).unwrap());
+    let lengths = |registry: &Registry, analyzer: &str, text: &str| -> (Vec<usize>, Option<usize>) {
+        let analyzer = registry.analyzer(analyzer).unwrap();
+        let words = analyzer.words(text).into_iter().map(|word| word.text.len());
+        (words.collect(), analyzer.too_long(text).map(|word| word.len()))
+    };
+    let (fits, over) = ("a".repeat(MAX_WORD), "a".repeat(MAX_WORD + 1));
+    assert_eq!(lengths(&new, "lower", &fits), (vec![MAX_WORD], None));
+    assert_eq!(lengths(&new, "lower", &over), (vec![], Some(MAX_WORD + 1)));
+    // Two bytes that become three.
+    assert_eq!(lengths(&new, "lower", &"\u{23a}".repeat(12_000)), (vec![], Some(36_000)));
+    assert_eq!(lengths(&new, "wide", &format!("b {over} c")), (vec![1, 1], Some(MAX_WORD + 1)));
+    assert_eq!(lengths(&new, "whitespace", &over).1, None);
+    assert_eq!(lengths(&new, "typing", &fits), (vec![MAX_WORD], None));
+    assert_eq!(lengths(&new, "typing", &over), (vec![4], None));
+    for analyzer in ["lower", "typing", "keyword"] {
+        assert_eq!(lengths(&old, analyzer, &"a".repeat(255)), (vec![255], None));
+        assert_eq!(lengths(&old, analyzer, &"a".repeat(256)), (vec![], None));
+        assert_eq!(lengths(&old, analyzer, &over), (vec![], None));
     }
 }
 
