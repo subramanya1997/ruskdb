@@ -122,19 +122,24 @@ impl Collector for WeightedCollector {
         self.weight.fetch(block.docs, &mut self.weights);
         self.by_place.clear();
         self.by_place.resize(block.docs.len(), None);
-        let mut held = vec![false; if self.weight.is_multivalued() { block.docs.len() } else { 0 }];
+        let mut several = vec![false; if self.weight.is_multivalued() { block.docs.len() } else { 0 }];
         for (i, &raw) in self.weights.raws.iter().enumerate() {
             let at = self.weights.at(i);
-            if held.get_mut(at).is_some_and(|held| std::mem::replace(held, true)) {
+            if self.by_place[at].replace(self.weight.held().number(raw)).is_some()
+                && let Some(several) = several.get_mut(at)
+            {
+                *several = true;
+            }
+        }
+        for (i, &raw) in self.values.raws.iter().enumerate() {
+            let at = self.values.at(i);
+            // Only a document that has a value needs to have one weight.
+            if several.get(at) == Some(&true) {
                 return Err(refused(
                     "Encountered more than one weight for a single document. Use a script to combine multiple \
                      weights-per-doc into a single value.",
                 ));
             }
-            self.by_place[at] = Some(self.weight.held().number(raw));
-        }
-        for (i, &raw) in self.values.raws.iter().enumerate() {
-            let at = self.values.at(i);
             if let Some(weight) = self.by_place[at] {
                 let (any, all) = &mut self.all[block.owners.of(at) as usize];
                 *any = true;

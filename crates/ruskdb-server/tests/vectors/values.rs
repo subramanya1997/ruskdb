@@ -154,3 +154,47 @@ async fn scripts_do_not_go_through_fields_of_vectors() {
         assert_eq!(answer["hits"]["max_score"], total, "{values}: {answer}");
     }
 }
+
+/// A mapping can say of documents that are there what it would refuse new
+/// ones for: that one vector is copied to another.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_vector_of_its_own_goes_before_those_copied_to_a_field() {
+    let api = Api::new();
+    let vector = |element: &str, target: Option<&str>| {
+        let mut field = json!({ "type": "dense_vector", "dims": 2, "element_type": element });
+        if let Some(target) = target {
+            field["copy_to"] = target.into();
+        }
+        field
+    };
+    let mapping = |target| {
+        let fields = json!({
+            "a": vector("float", target), "d": vector("byte", target), "b": vector("float", None)
+        });
+        json!({ "properties": fields })
+    };
+    api.ok("PUT", "/i", json!({ "mappings": mapping(None) })).await;
+    let both = json!({ "a": [1.5, 2], "b": [4, 5.5] });
+    for (id, document) in [(1, both), (2, json!({ "a": [1.5, 2], "d": [7, 8] })), (3, json!({ "d": [7, 8] }))]
+    {
+        api.ok("PUT", &format!("/i/_doc/{id}?refresh"), document).await;
+    }
+    api.ok("PUT", "/i/_mapping", mapping(Some("b"))).await;
+
+    let ask = async |body: Value| {
+        let mut search = json!({ "_source": false, "sort": "_doc" });
+        search.as_object_mut().unwrap().extend(body.as_object().unwrap().clone());
+        let answer = api.ok("POST", "/i/_search", search).await;
+        let hits = answer["hits"]["hits"].as_array().unwrap().iter();
+        hits.map(|hit| (hit["fields"]["b"].clone(), hit["ignored_field_values"]["b"].clone()))
+            .collect::<Vec<_>>()
+    };
+    let (own, a, d) = (json!([4.0, 5.5]), json!([1.5, 2.0]), json!([7.0, 8.0]));
+    let none = Value::Null;
+    let alone = vec![(own.clone(), none.clone()), (none.clone(), none.clone()), (none.clone(), none.clone())];
+    let all = vec![(own, json!([a])), (a, json!([[7, 8]])), (d, none)];
+    assert_eq!(ask(json!({ "fields": ["*"] })).await, all);
+    assert_eq!(ask(json!({ "fields": ["b"], "_source": { "exclude_vectors": false } })).await, all);
+    // Others are not looked for on its account.
+    assert_eq!(ask(json!({ "fields": ["b"] })).await, alone);
+}

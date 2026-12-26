@@ -4,6 +4,8 @@ use std::borrow::Cow;
 
 use serde_json::Value;
 
+use ruskdb_vector::Element;
+
 use crate::{Error, IndexConfig, Result, java_text};
 
 /// The field that has the mode of its index as the value of every document.
@@ -19,19 +21,39 @@ pub enum IndexMode {
     /// Lines of logs. What is wrong with one of their fields does not keep
     /// them out.
     LogsDb,
+    /// Documents that are found by their vectors.
+    VectorDb,
+    /// What other indexes are joined with, in one piece.
+    Lookup,
 }
 
 /// Those there are in Elasticsearch and not here.
-const NOT_YET: &[&str] = &["columnar", "logsdb_columnar", "lookup"];
+const NOT_YET: &[&str] = &["columnar", "logsdb_columnar", "vectordb_columnar"];
 
 impl IndexMode {
-    const ALL: [Self; 3] = [Self::Standard, Self::TimeSeries, Self::LogsDb];
+    const ALL: [Self; 5] = [Self::Standard, Self::TimeSeries, Self::LogsDb, Self::VectorDb, Self::Lookup];
 
     pub fn name(self) -> &'static str {
         match self {
             Self::Standard => "standard",
             Self::TimeSeries => "time_series",
             Self::LogsDb => "logsdb",
+            Self::VectorDb => "vectordb_document",
+            Self::Lookup => "lookup",
+        }
+    }
+
+    /// Whether each document has to have a time.
+    pub fn has_times(self) -> bool {
+        matches!(self, Self::TimeSeries | Self::LogsDb)
+    }
+
+    /// What the numbers of a vector are stored as where a mapping does not
+    /// say.
+    pub fn element(self) -> Element {
+        match self {
+            Self::VectorDb => Element::Bfloat16,
+            Self::Standard | Self::TimeSeries | Self::LogsDb | Self::Lookup => Element::Float,
         }
     }
 

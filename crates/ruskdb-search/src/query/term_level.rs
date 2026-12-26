@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::ops::{Bound, RangeBounds};
 
-use ruskdb_common::{Error, FieldType, Kind, Part, Problem, Result, glob};
+use ruskdb_common::{DOC_COUNT, Error, FieldType, Kind, Part, Problem, Result, glob};
 use ruskdb_split::{ID_FIELD, MappedField, Scalar, ip_text, parse_ip, value_range};
 use serde_json::{Map, Value};
 use tantivy::query::{
@@ -19,6 +19,7 @@ use super::constant::ConstantQuery;
 use super::constants::all_if;
 use super::flags::FlagQuery;
 use super::guarded::union;
+use super::kinds::InColumn;
 use super::lookups::TermsLookup;
 use super::options::{
     Fuzziness, Options, failed_to_create, field_clause, illegal, one_field, scalar_text, token, unfit,
@@ -28,10 +29,11 @@ use super::pattern::Rewrite;
 use super::positions::Wanted;
 use super::ranges::Relation;
 use super::regexp::{self, Flags};
-use super::{Building, Clauses, QueryBuilder, dates};
-use crate::fuzzy::{MAX_EXPANSIONS, Reach, ScoredFuzzyQuery};
+use super::{Building, Clauses, QueryBuilder, SOURCE, dates};
+use crate::fuzzy::{self, MAX_EXPANSIONS, Reach, ScoredFuzzyQuery};
 use crate::knn::refused;
 use crate::nested::inside::InsideQuery;
+use crate::scripts::{SEQ_NO, VERSION};
 use crate::term::CachedTermQuery;
 
 /// More words near a typed one than anybody would want to look at.
@@ -177,11 +179,15 @@ impl Building<'_> {
         }
     }
 
-    /// Nested objects have the id of the document they are in, which alone
-    /// has it in the index.
+    /// Nested objects have the id and the sequence number of the document they
+    /// are in, which alone has them in the index.
     pub(super) fn of_documents(&self, name: &str, query: Box<dyn Query>) -> Box<dyn Query> {
         match self.index.level() {
-            Some(level) if name == ID_FIELD && !query.is::<EmptyQuery>() && !query.is::<InsideQuery>() => {
+            Some(level)
+                if matches!(name, ID_FIELD | SEQ_NO)
+                    && !query.is::<EmptyQuery>()
+                    && !query.is::<InsideQuery>() =>
+            {
                 Box::new(InsideQuery { around: query.into(), from: None, level })
             }
             _ => query,
@@ -192,6 +198,9 @@ impl Building<'_> {
     pub(super) fn exact(&self, name: &str, value: &Value) -> Result<Box<dyn Query>> {
         if let Some(constant) = self.constant(name) {
             return constant.like(&scalar_text(value)?, false);
+        }
+        if name == SEQ_NO {
+            return self.numbered(std::slice::from_ref(value));
         }
         let (field, field_type) = self.index.field(name)?;
         self.searchable(name, "term")?;
@@ -277,11 +286,18 @@ impl Building<'_> {
     pub(super) fn exists(&self, name: &str) -> Result<Box<dyn Query>> {
         let mapper = &self.index.mapper;
         let name = &*mapper.whole_name(name);
-        if name == ID_FIELD || mapper.series_column(name).is_some() {
+        if name == SEQ_NO && mapper.hides_numbers() {
+            return Ok(Box::new(EmptyQuery));
+        }
+        let numbered = matches!(name, SEQ_NO | VERSION);
+        if name == ID_FIELD || numbered || mapper.series_column(name).is_some() {
             return Ok(Box::new(AllQuery));
         }
         if let Some(constant) = self.constant(name) {
             return Ok(if constant.is_there() { Box::new(AllQuery) } else { Box::new(EmptyQuery) });
+        }
+        if matches!(name, SOURCE | DOC_COUNT) {
+            self.index.type_of(name)?;
         }
         if let Some(keyed) = mapper.keyed(name) {
             if !keyed.field.indexed && !keyed.field.fast {
@@ -311,6 +327,7 @@ impl Building<'_> {
             let fast = mapper.indexed(&field.stored_as).is_some_and(|holder| holder.fast);
             each.push(match (fast, mapper.system_fields()) {
                 (true, _) => Box::new(ExistsQuery::new(field.stored_as.clone(), false)),
+                (false, Some(_)) if !field.kept && field.stored => continue,
                 (false, Some(system)) => {
                     let listed = Term::from_field_text(system.field_names, &field.stored_as);
                     CachedTermQuery::boxed(listed, IndexRecordOption::Basic)
@@ -378,6 +395,9 @@ impl Building<'_> {
             };
             let within = (text(lower)?, text(upper)?);
             return Ok(constant.that(|value| within.contains(&value.to_owned())));
+        }
+        if name == SEQ_NO {
+            return self.numbered_between(lower, upper);
         }
         let (field, field_type) = self.index.field(name)?;
         self.index.in_dictionary(name)?;
@@ -629,6 +649,9 @@ impl Building<'_> {
             let each = values.iter().map(like).collect::<Result<Vec<_>>>()?;
             return Ok(all_if(each.contains(&true)));
         }
+        if name == SEQ_NO {
+            return self.numbered(values);
+        }
         if values.is_empty() {
             self.index.type_of(name)?;
             return Ok(Box::new(EmptyQuery));
@@ -706,8 +729,20 @@ impl Building<'_> {
         let (name, value, options) = field_clause("prefix", body, "value", &["case_insensitive", "rewrite"])?;
         let any_case = options.flag("case_insensitive", false)?;
         let rewrite = self.rewrite(&options)?;
-        let query =
-            self.lenient_field(name, || self.starting(name, scalar_text(value)?, any_case, rewrite))?;
+        let query = self.lenient_field(name, || {
+            let text = scalar_text(value)?;
+            let most = self.index.settings.max_prefix_length;
+            // It is not a pattern where all documents have the same.
+            if text.len() > most && text.encode_utf16().count() > most && self.constant(name).is_none() {
+                return Err(failed_to_create(format!(
+                    "The length of prefix [{}] used in the Prefix Query request has exceeded the allowed \
+                     maximum of [{most}]. This maximum can be set by changing the [index.max_regex_length] \
+                     index level setting.",
+                    text.encode_utf16().count()
+                )));
+            }
+            self.starting(name, text, any_case, rewrite)
+        })?;
         self.finish(&options, query)
     }
 
@@ -898,6 +933,17 @@ impl Building<'_> {
         self.finish(&options, query)
     }
 
+    /// Whether words of this field are found by going through its column.
+    pub(super) fn is_only_in_column(&self, name: &str) -> Result<bool> {
+        Ok(!self.index.is_old() && !self.index.in_dictionary(name)?)
+    }
+
+    /// Words near one, for such a field. All of them count, however many
+    /// there are, as they are looked up document by document anyway.
+    pub(super) fn near_in_column(&self, name: &str, term: Term, reach: Reach) -> Box<dyn Query> {
+        self.in_column(name, InColumn::Near(fuzzy::Near { term, reach }))
+    }
+
     /// Words near `text`, which is in the form of indexed ones.
     pub(super) fn near_word(&self, name: &str, text: &str, near: &Near) -> Result<Box<dyn Query>> {
         match self.of_words(name, "fuzzy", "keyword and text") {
@@ -920,6 +966,10 @@ impl Building<'_> {
             return Ok(self.computed_near(field, text.to_string(), reach));
         }
         let field = self.index.field(name)?.0;
+        let term = Term::from_field_text(field, text);
+        if self.is_only_in_column(name)? {
+            return Ok(self.near_in_column(name, term, reach));
+        }
         if let Some(lengths) = self.index.beginnings(name) {
             return match near.rewrite {
                 None | Some(Rewrite::TopBlended(_)) => {
@@ -928,7 +978,7 @@ impl Building<'_> {
                 _ => self.by_pattern(name, self.near_matcher(text, reach)?, Rewrite::Constant),
             };
         }
-        let query = Box::new(ScoredFuzzyQuery::new(Term::from_field_text(field, text), reach, self.splits()));
+        let query = Box::new(ScoredFuzzyQuery::new(term, reach, self.splits()));
         match near.rewrite {
             None | Some(Rewrite::TopBlended(_)) => {
                 Ok(self.index.scored(name, self.beside_shingles(name, field, query)))

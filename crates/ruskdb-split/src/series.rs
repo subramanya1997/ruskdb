@@ -11,13 +11,14 @@ use std::collections::BTreeMap;
 use base64::Engine;
 use base64::prelude::BASE64_URL_SAFE_NO_PAD;
 use ruskdb_common::{
-    Error, FieldMapping, IndexConfig, IndexMode, Kind, Leaf, Mapping, Problem, Result, TIMESTAMP, glob,
-    java_text, mapping_error, murmur3,
+    Error, FieldMapping, IndexConfig, IndexMode, KeptSource, Kind, Leaf, Mapping, Problem, Result, TIMESTAMP,
+    glob, java_text, mapping_error, murmur3,
 };
 use ruskdb_dates::DateFormat;
 use serde_json::{Map, Value};
 use tantivy::schema::Field;
 
+use crate::left_out::{LEAVES_OUT, returns_as_written};
 use crate::mapper::{DocMapper, MappedField};
 use crate::values::{DATE_FORMAT, Scalar, ip_text};
 use crate::written::Written;
@@ -111,7 +112,7 @@ impl Settings {
                     config.mode().name().to_uppercase()
                 )));
             }
-            return Ok(None);
+            return check_shards(config).map(|()| None);
         };
         let sorts = |name: &&String| name.starts_with("sort.") || *name == "routing_partition_size";
         if let Some(name) = config.settings.keys().find(sorts) {
@@ -129,6 +130,17 @@ impl Settings {
         }
         Ok(Some(settings))
     }
+}
+
+/// Refuses more than one shard for an index that others are joined with.
+pub fn check_shards(config: &IndexConfig) -> Result<()> {
+    let shards = config.number("number_of_shards").unwrap_or(1);
+    if config.mode() == IndexMode::Lookup && shards != 1 {
+        return Err(Error::invalid(format!(
+            "index with [lookup] mode must have [index.number_of_shards] set to 1 or unset; provided {shards}"
+        )));
+    }
+    Ok(())
 }
 
 /// Refuses to change until when the documents of an index may be to an earlier
@@ -150,9 +162,18 @@ pub fn check_times(before: &IndexConfig, now: &IndexConfig) -> Result<()> {
     Err(Error::invalid(reason))
 }
 
-/// Adds to the mapping of a new index what its mode wants to be there.
+/// Adds to a new index what its mode wants to be there.
 pub fn complete(config: &mut IndexConfig) {
-    if config.mode() != IndexMode::Standard {
+    let mode = config.mode();
+    config.mapping.settle_elements(mode.element());
+    if mode == IndexMode::VectorDb {
+        config.settings.entry(LEAVES_OUT.to_owned()).or_insert_with(|| "true".into());
+        // Its source is stored whatever is asked for, and the settings say so.
+        if KeptSource::of(config) == KeptSource::Synthetic {
+            config.settings.insert("mapping.source.mode".to_owned(), "STORED".into());
+        }
+    }
+    if mode.has_times() {
         let wanted = || Value::Object(Map::from_iter([("enabled".to_owned(), Value::Bool(true))]));
         config.mapping.options.entry("_data_stream_timestamp".to_owned()).or_insert_with(wanted);
         if config.mapping.get(TIMESTAMP).is_none() {
@@ -223,7 +244,12 @@ pub(crate) fn check(config: &IndexConfig) -> Result<()> {
     }
     let Mapping { options, .. } = &config.mapping;
     let says = |name: &str, option: &str| options.get(name).and_then(|options| options.get(option));
-    if config.mode() != IndexMode::Standard {
+    if config.mode() == IndexMode::VectorDb && returns_as_written(config) {
+        return Err(Error::invalid(format!(
+            "[index.{LEAVES_OUT}] cannot be set to [false] when [index.mode=vectordb_document]"
+        )));
+    }
+    if config.mode().has_times() {
         let mode = config.settings.get("mapping.source.mode").map(|mode| java_text(mode).to_lowercase());
         if mode.as_deref() == Some("disabled") || says("_source", "enabled") == Some(&Value::Bool(false)) {
             let name = config.mode().name();

@@ -9,11 +9,12 @@
 //! table that says where those of one commit begin.
 
 use std::collections::HashMap;
+use std::ops::{Range, RangeInclusive};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use ruskdb_common::{Error, Result};
-use tantivy::columnar::{Column, StrColumn};
+use tantivy::columnar::{Cardinality, Column, StrColumn};
 use tantivy::directory::Directory;
 use tantivy::directory::error::OpenReadError;
 use tantivy::{DocId, SegmentReader};
@@ -283,6 +284,34 @@ pub struct SegmentNumbers {
 }
 
 impl SegmentNumbers {
+    /// Adds those of `docs` to `found` whose sequence numbers are `wanted`.
+    pub fn find(&self, wanted: &RangeInclusive<u64>, docs: Range<DocId>, found: &mut Vec<DocId>) {
+        let of_split = [(0, self.first_seq_no)];
+        let commits = self.table.as_ref().map_or(&of_split[..], |table| &table.firsts);
+        let mut next = commits.partition_point(|(start, _)| *start <= docs.start);
+        let (mut at, mut some) = (docs.start, Vec::new());
+        while at < docs.end {
+            let first = next.checked_sub(1).map_or(0, |n| commits[n].1);
+            let end = commits.get(next).map_or(docs.end, |(start, _)| docs.end.min(*start));
+            if !wanted.is_empty() && *wanted.end() >= first {
+                let within = wanted.start().saturating_sub(first)..=wanted.end() - first;
+                match &self.places {
+                    Some(places) if places.get_cardinality() == Cardinality::Full => {
+                        some.clear();
+                        places.get_docids_for_value_range(within, at..end, &mut some);
+                        found.append(&mut some);
+                    }
+                    Some(places) => {
+                        found.extend((at..end).filter(|doc| within.contains(&place(places, *doc))))
+                    }
+                    None if within.contains(&0) => found.extend(at..end),
+                    None => {}
+                }
+            }
+            (at, next) = (end, next + 1);
+        }
+    }
+
     pub fn get(&self, doc: DocId) -> DocNumbers {
         let place = self.places.as_ref().map(|places| place(places, doc));
         let at = place.unwrap_or(0);

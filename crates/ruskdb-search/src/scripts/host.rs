@@ -52,7 +52,7 @@ pub(crate) struct Fields {
     pub level: Option<usize>,
     /// What knows the fields of the documents and of all nested objects.
     whole: Arc<DocMapper>,
-    pub numbers: DocsNumbers,
+    pub numbers: Arc<DocsNumbers>,
     pub copies: Arc<Copies>,
 }
 
@@ -85,9 +85,10 @@ impl Fields {
         index: Arc<str>,
         level: Option<usize>,
         whole: Arc<DocMapper>,
+        numbers: Arc<DocsNumbers>,
         copies: Arc<Copies>,
     ) -> Self {
-        Self { mapper, index, level, whole, numbers: DocsNumbers::default(), copies }
+        Self { mapper, index, level, whole, numbers, copies }
     }
 
     /// The fields whose values are copied to this one.
@@ -299,6 +300,9 @@ impl Documents {
         };
         if self.fields.level.is_some() {
             return Err(format!("the field [{name}] cannot be read for nested objects yet"));
+        }
+        if name == SEQ_NO {
+            self.fields.mapper.check_seq_no().map_err(|why| why.reason)?;
         }
         let numbers = self.fields.numbers.of(segment).ok_or_else(|| {
             format!("the field [{name}] can only be read by scripts that have its name written in them")
