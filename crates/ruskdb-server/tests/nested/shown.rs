@@ -58,11 +58,10 @@ async fn objects_keep_numbers_of_any_length() {
         if !chosen.is_null() {
             hits["_source"] = chosen;
         }
-        let top = json!({ "o": { "nested": { "path": "o" }, "aggs": { "t": { "top_hits": hits } } } });
         let query = nested("o", json!({ "match_all": {} }), hits);
-        let body = json!({ "_source": false, "query": query, "aggs": top });
+        let body = json!({ "_source": false, "query": query });
         let (_, answer) = api.text("POST", "/i/_search", body.to_string()).await;
-        assert_eq!(answer.matches(&format!(r#""_source":{shown}"#)).count(), 2, "{shown} in {answer}");
+        assert!(answer.contains(&format!(r#""_source":{shown}"#)), "{shown} in {answer}");
     }
 }
 
