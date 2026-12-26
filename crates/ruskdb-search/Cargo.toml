@@ -34,6 +34,7 @@ zstd.workspace = true
 rand.workspace = true
 tempfile.workspace = true
 icu_properties = "2.4"
+hashbrown = { version = "0.17", default-features = false }
 smallvec = "1.15"
 
 [dev-dependencies]

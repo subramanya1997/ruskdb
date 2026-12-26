@@ -338,6 +338,26 @@ impl Analyzer {
         self.0.indexed.iter().all(|filter| filter.keeps_each())
     }
 
+    /// True when what an index has of a text tells for each word which one is
+    /// next to it: none was dropped, and none shares its place.
+    pub fn keeps_rows(&self) -> bool {
+        let inner = &self.0;
+        // This one drops words that are too long.
+        let drops_long = matches!(inner.parts.tokenizer.part, Tokenizer::Classic { .. });
+        !inner.drops_empty && !drops_long && self.keeps_each_word()
+    }
+
+    /// Whether it adds synonyms to a text. An index leaves them out, and
+    /// queries look for them instead.
+    pub fn adds_synonyms(&self) -> bool {
+        self.0.parts.filters.iter().any(|filter| filter.part.is_synonyms())
+    }
+
+    /// Whether it gives words that an index leaves out.
+    pub fn leaves_out_words(&self) -> bool {
+        self.expansion().is_some() || self.adds_synonyms()
+    }
+
     /// What the final filter adds to the words, if it is one an index
     /// leaves out.
     pub fn expansion(&self) -> Option<Expansion> {

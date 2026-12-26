@@ -7,7 +7,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use ruskdb_common::Result;
-use ruskdb_split::{Frequencies, column_and_key, read_error, value_range};
+use ruskdb_split::{Fielddata, column_and_key, read_error, value_range};
 use tantivy::columnar::{Column, StrColumn, TermOrdHit};
 use tantivy::{DocId, SegmentReader};
 use tantivy_fst::Automaton;
@@ -76,8 +76,8 @@ impl Texts {
     pub fn open(segment: &SegmentReader, name: &str) -> Result<Option<Self>> {
         let whole = name;
         let (name, key) = column_and_key(name);
-        if let Some(frequencies) = key.and_then(Frequencies::of_key) {
-            return Ok(Uninverted::open(segment, whole, frequencies)?.map(Self::from));
+        if let Some(fielddata) = key.and_then(Fielddata::of_key) {
+            return Ok(Uninverted::open(segment, whole, fielddata)?.map(Self::from));
         }
         let Some(column) = segment.fast_fields().str(name).map_err(read_error)? else { return Ok(None) };
         let Some(key) = key else { return Ok(Some(column.into())) };

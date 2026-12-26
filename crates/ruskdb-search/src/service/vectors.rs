@@ -257,9 +257,7 @@ impl SearchService {
                 }
                 _ => document.values(&mapped.source),
             };
-            let expansion =
-                analyzer.as_ref().map_or(of.builder.mapper().index_expansion(name), Analyzer::expansion);
-            if expansion.is_some() {
+            if analyzer.as_ref().map_or(mapped.leaves_out_words(), Analyzer::leaves_out_words) {
                 return Err(refused(format!(
                     "term vectors of [{name}] are not supported yet, as its analyzer makes words that the index does \
                      not hold: leave it out of [fields]"

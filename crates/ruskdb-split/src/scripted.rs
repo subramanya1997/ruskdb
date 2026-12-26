@@ -373,6 +373,9 @@ impl MappedField {
         if self.has_column() {
             return Ok(self.kind_for_scripts());
         }
+        if let Some(why) = self.without_fielddata() {
+            return Err(why);
+        }
         if self.kind == Kind::MatchOnlyText {
             return Err("match_only_text fields do not support sorting and aggregations".into());
         }

@@ -912,6 +912,9 @@ fn unsorted(field: &MappedField) -> Option<String> {
 /// The error for a field whose values cannot be read document by document.
 pub(crate) fn no_column(mapper: &DocMapper, index: &str, name: &str) -> Error {
     let holder = mapper.holder(name).map(|(field, _)| field);
+    if let Some(why) = holder.and_then(MappedField::without_fielddata) {
+        return illegal(why);
+    }
     let (kind, name) = holder.map_or(("keyword", name), |field| (field.kind.name(), &field.name));
     illegal(match mapper.field(name) {
         _ if kind == "match_only_text" => format!("{kind} fields do not support sorting and aggregations"),

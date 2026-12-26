@@ -26,7 +26,7 @@ use crate::completion::CompletionField;
 use crate::constant::ConstantField;
 use crate::document::{Node, Tree};
 use crate::features::FeatureField;
-use crate::fielddata::Frequencies;
+use crate::fielddata::Fielddata;
 use crate::flattened::{Flat, with_keys};
 use crate::infer::{as_problem, check_templates};
 use crate::left_out::{LeftOut, left_out, returns_as_written, vectors_in_objects, with_vectors};
@@ -96,8 +96,9 @@ pub struct MappedField {
     /// For keywords: whether every word of a query's text is a value.
     pub splits_queries: bool,
     /// For text whose mapping asks for its words to be read document by
-    /// document: which of them. None if it has a column all the same.
-    pub fielddata: Option<Frequencies>,
+    /// document: which they are, or why that cannot be. None if it has a column
+    /// all the same.
+    fielddata: Option<Result<Fielddata, &'static str>>,
     /// For counts of words: whether those taken out count as well.
     counts_gaps: bool,
     /// For text: whether all words of a value are in the same place, and
@@ -153,14 +154,21 @@ impl MappedField {
 
     /// Whether its values can be read document by document.
     pub fn has_column(&self) -> bool {
-        self.fast || self.fielddata.is_some()
+        self.fast || matches!(self.fielddata, Some(Ok(_)))
+    }
+
+    /// Why the words of a text cannot be read document by document, although
+    /// its mapping asks for that.
+    pub fn without_fielddata(&self) -> Option<String> {
+        let why = self.fielddata.as_ref()?.as_ref().err()?;
+        Some(format!("fielddata of [{}] is not supported yet: {why}", self.name))
     }
 
     /// The name to open its column by, see [`column_and_key`](crate::column_and_key).
     pub fn column(&self) -> Cow<'_, str> {
         match &self.fielddata {
-            Some(frequencies) => frequencies.column(&self.stored_as).into(),
-            None => self.name.as_str().into(),
+            Some(Ok(fielddata)) => fielddata.column(&self.stored_as).into(),
+            _ => self.name.as_str().into(),
         }
     }
 
@@ -329,6 +337,11 @@ impl MappedField {
             }
             _ => self.index_analyzer.as_ref().and_then(Analyzer::expansion),
         }
+    }
+
+    /// Whether a text has words here that are not in the index.
+    pub fn leaves_out_words(&self) -> bool {
+        self.part.is_some() || self.index_analyzer.as_ref().is_some_and(Analyzer::leaves_out_words)
     }
 
     /// How the values are read.
@@ -698,7 +711,13 @@ impl Fields<'_> {
             held_apart: false,
             part: None,
             splits_queries: mapping.flag("split_queries_on_whitespace", false),
-            fielddata: Frequencies::of(mapping).filter(|_| indexed && !fast),
+            fielddata: Fielddata::of(
+                mapping,
+                index_analyzer.as_ref(),
+                value_gap(mapping),
+                !self.config.can_grow(),
+            )
+            .filter(|_| indexed && !fast),
             counts_gaps: mapping.flag("enable_position_increments", true),
             placeless: index_analyzer.as_ref().is_some_and(Analyzer::single_position)
                 && self.config.can_grow()

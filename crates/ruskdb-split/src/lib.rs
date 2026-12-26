@@ -43,7 +43,7 @@ pub use deletes::DeletedDocs;
 pub use directory::SplitDirectory;
 pub use document::Built;
 pub use features::FeatureField;
-pub use fielddata::Frequencies;
+pub use fielddata::{Fielddata, Frequencies};
 pub use flattened::{Keyed, column_and_key, value_range, without_keys};
 pub use grow::{check_files, combine_metas, complete_lengths, widest_schema};
 pub use infer::ChosenTemplates;
