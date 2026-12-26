@@ -337,7 +337,7 @@ impl Bound for BoundTerms {
             return self.counting(segment, subs);
         };
         let reader = level.segment(&way);
-        let objects = Segment { reader, documents: Some(documents), doc_counts: None, ..*segment };
+        let objects = Segment { reader, documents: Some((documents, &way)), doc_counts: None, ..*segment };
         Ok(Box::new(Unused(self.counting(&objects, subs)?)))
     }
 }
