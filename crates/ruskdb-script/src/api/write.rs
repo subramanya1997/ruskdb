@@ -19,9 +19,10 @@ use crate::value::{List, ListKind, Object, Value};
 use crate::vm::Vm;
 use crate::walk::{Cursor, Walk};
 
-/// A place in the source by its path, which `move` changes.
+/// A place in the source by its path, from the document or from an object in
+/// it. `move` changes both.
 struct WriteField {
-    root: Value,
+    root: RefCell<Value>,
     path: RefCell<Option<String>>,
     /// The conditions of processors get fields that only read.
     class: ClassId,
@@ -33,7 +34,7 @@ impl Object for WriteField {
     }
 
     fn refers(&self, visit: &mut dyn FnMut(&Value)) {
-        visit(&self.root);
+        visit(&self.root.borrow());
     }
 }
 
@@ -77,7 +78,7 @@ fn segments(path: &str) -> Vec<&str> {
 impl WriteField {
     fn made(root: Value, path: &Value, class: ClassId) -> Value {
         let path = RefCell::new(path.as_str().ok().map(str::to_string));
-        Value::obj(WriteField { root, path, class })
+        Value::obj(WriteField { root: RefCell::new(root), path, class })
     }
 
     fn path(&self) -> Result<String> {
@@ -92,7 +93,7 @@ impl WriteField {
     /// such place.
     fn place(&self, vm: &mut Vm, create: bool) -> Result<Option<(Rc<Map>, Value)>> {
         let path = self.path()?;
-        let Some(mut map) = as_map(&self.root).cloned() else { return Ok(None) };
+        let Some(mut map) = as_map(&self.root.borrow()).cloned() else { return Ok(None) };
         let parts = segments(&path);
         let mut rest = path.as_str();
         for (at, part) in parts.iter().enumerate().take(parts.len() - 1) {
@@ -146,11 +147,12 @@ impl WriteField {
         })
     }
 
-    /// `move` and `overwrite`, whose target is a path or another field.
+    /// `move` and `overwrite`, whose target is a path from the same object or
+    /// another field, which may be of another object.
     fn relocate(&self, vm: &mut Vm, name: &str, to: &Value, may_replace: bool) -> Result<()> {
-        let path = match (to, to.as_obj::<WriteField>()) {
-            (Value::Str(path), _) => path.as_str().to_string(),
-            (_, Some(field)) => field.path()?,
+        let (root, path) = match (to, to.as_obj::<WriteField>()) {
+            (Value::Str(path), _) => (self.root.borrow().clone(), path.as_str().to_string()),
+            (_, Some(field)) => (field.root.borrow().clone(), field.path()?),
             _ => {
                 return Err(illegal_argument(format!(
                     "Cannot call {name} with [{}], must be String or WriteField, not [{}]",
@@ -159,8 +161,8 @@ impl WriteField {
                 )));
             }
         };
-        let target =
-            WriteField { root: self.root.clone(), path: RefCell::new(Some(path.clone())), class: self.class };
+        let (root, at) = (RefCell::new(root), RefCell::new(Some(path.clone())));
+        let target = WriteField { root, path: at, class: self.class };
         if !may_replace && target.size(vm)? > 0 {
             return Err(illegal_argument(format!("Cannot move to non-empty destination [{path}]")));
         }
@@ -169,7 +171,8 @@ impl WriteField {
             None if may_replace => _ = target.remove(vm)?,
             None => {}
         }
-        *self.path.borrow_mut() = Some(path);
+        self.root.swap(&target.root);
+        self.path.swap(&target.path);
         Ok(())
     }
 
