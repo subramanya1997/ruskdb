@@ -25,10 +25,17 @@ pub(crate) struct Given {
     path: String,
     /// The paths that lead there, each from the one before.
     steps: Vec<String>,
-    /// A document with its objects, and whether they have their vectors.
-    last: Option<(DocId, bool, Vec<Map<String, Value>>)>,
+    last: Option<Last>,
     around: SegmentId,
     vectors: Option<Arc<SourceVectors>>,
+}
+
+/// A document that has been read.
+struct Last {
+    document: DocId,
+    /// Whether the objects have their vectors.
+    is_whole: bool,
+    objects: Vec<Map<String, Value>>,
 }
 
 impl Given {
@@ -59,12 +66,12 @@ impl Given {
     /// source is not kept, and without vectors unless it is to be `whole`.
     pub fn of(&mut self, object: DocId, whole: bool) -> Result<Value> {
         let document = self.way.parent(object);
-        let is_known = |(last, is_whole, _): &(DocId, bool, _)| *last == document && *is_whole >= whole;
+        let is_known = |last: &Last| last.document == document && last.is_whole >= whole;
         if !self.last.as_ref().is_some_and(is_known) {
-            self.last = Some((document, whole, self.read(document, whole)?));
+            self.last = Some(Last { document, is_whole: whole, objects: self.read(document, whole)? });
         }
         let place = (object - self.way.first(document)) as usize;
-        let found = self.last.as_ref().and_then(|(_, _, objects)| objects.get(place));
+        let found = self.last.as_ref().and_then(|last| last.objects.get(place));
         Ok(found.map_or_else(|| Map::new().into(), |found| wrapped(&self.path, found)))
     }
 

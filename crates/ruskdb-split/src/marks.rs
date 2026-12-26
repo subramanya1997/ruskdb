@@ -158,7 +158,7 @@ impl Walk<'_> {
         if self.copied == 0 {
             self.out.reserve(self.raw.len() - len + field.len() + 16);
         }
-        let object = is_nested.then(|| vector.object.to_string()).unwrap_or_default();
+        let object = if is_nested { vector.object.to_string() } else { String::new() };
         self.out.push_str(&self.raw[self.copied..self.at]);
         self.out.extend([MARK, way.code()]);
         self.out.extend([&object, ":", field]);
