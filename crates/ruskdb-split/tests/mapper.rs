@@ -433,6 +433,7 @@ fn columns_are_not_shared_by_name() {
         ("point", "x..cells"),
         ("geo_shape", "x..to"),
         ("shape", "x..shape"),
+        ("geo_shape", "x..map"),
         ("flattened", "x..keyed"),
     ] {
         let of =

@@ -559,6 +559,33 @@ mod tests {
         }
     }
 
+    /// The answers are those of Elasticsearch 9.6 for nested objects.
+    #[test]
+    fn what_had_only_vectors_stays() {
+        let doc = json!({ "a": { "k": "p", "b": [{ "v": 1 }, { "k": "x", "v": 2 }, {}], "c": { "v": 3 } } });
+        let b = |b: Value| json!({ "b": b, "c": {}, "k": "p" });
+        let all = json!([{}, { "k": "x" }, {}]);
+        for (includes, excludes, left) in [
+            (vec![], vec![], b(all.clone())),
+            (vec![], vec!["zz"], b(all.clone())),
+            (vec![], vec!["a.k"], json!({ "b": all, "c": {} })),
+            (vec!["*"], vec![], b(all.clone())),
+            (vec!["a.b"], vec![], json!({ "b": all })),
+            (vec!["a.b"], vec!["a.b.k"], json!({ "b": [] })),
+            (vec![], vec!["*z"], b(json!([{ "k": "x" }]))),
+        ] {
+            let names = |names: Vec<&str>| names.into_iter().map(str::to_owned).collect();
+            let (includes, excludes) = (names(includes), names(excludes));
+            let without = vec!["a.b.v".to_owned(), "a.c.v".to_owned()];
+            let filter =
+                SourceFilter { includes, excludes, without, across: true, ..SourceFilter::default() };
+            let text = filter.apply_to_text(&doc.to_string()).unwrap();
+            let picked: Value = serde_json::from_str(text.get()).unwrap();
+            assert_eq!(picked["a"], left, "{filter:?}");
+            assert_eq!(filter.apply(&doc), picked, "{filter:?}");
+        }
+    }
+
     #[test]
     fn options_of_the_source_are_checked() {
         for (source, why) in [

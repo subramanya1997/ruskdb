@@ -55,6 +55,15 @@ pub(crate) struct Needs {
 }
 
 impl Binding<'_> {
+    /// The nested objects, or the documents, that have a field which these
+    /// here do not have.
+    fn elsewhere(&self, name: &str) -> Option<&Arc<QueryContext>> {
+        let level = self.root.builder.holding(name).level();
+        let ctx = level.map_or(self.root, |level| &self.root.levels[level]);
+        let has = level != self.ctx.builder.level() && ctx.builder.mapper().holder(name).is_some();
+        has.then_some(ctx)
+    }
+
     /// A script that makes values.
     fn script(&self, asked: &Asked) -> Result<Ready> {
         let ready = Ready::new(asked.clone(), Context::Aggs, self.ctx.builder.fields(), self.occasion)?;
@@ -124,6 +133,17 @@ pub(crate) struct Values {
     pub held: Held,
     pub filler: Option<Filler>,
     pub format: Format,
+    pub belongs: Belongs,
+}
+
+/// Whose field it is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Belongs {
+    #[default]
+    Here,
+    /// That of the nested objects of another level, by its number, or of the
+    /// documents: what is aggregated has no value in it.
+    Elsewhere(Option<usize>),
 }
 
 /// What finishing needs to know about the values of an aggregation.
@@ -350,6 +370,7 @@ impl Source {
             held: read,
             filler,
             format,
+            belongs: Belongs::Here,
         })
     }
 
@@ -397,6 +418,12 @@ impl Source {
         let mapped = holder.as_ref().map(|(field, _)| *field);
         let field_type = mapped.map(|field| field.field_type);
         let Some(field_type) = field_type.or_else(|| Some(mapper.field(name)?.1)) else {
+            if let Some(ctx) = binding.elsewhere(name) {
+                let values = self.bind_field(&Binding { ctx, ..*binding }, accepts, agg)?;
+                if values.maker.is_none() {
+                    return Ok(Values { belongs: Belongs::Elsewhere(ctx.builder.level()), ..values });
+                }
+            }
             return self.bind_unmapped(binding, accepts, agg, zone);
         };
         if mapped.map_or(field_type == FieldType::Text, |field| !field.has_column()) {
@@ -506,7 +533,7 @@ impl Source {
             _ => self.filler(held, &format)?,
         };
         let (column, maker) = (Some(column), computed.map(Maker::Field));
-        Ok(Values { column, maker, kind, stored: held, held: read, filler, format })
+        Ok(Values { column, maker, kind, stored: held, held: read, filler, format, belongs: Belongs::Here })
     }
 
     fn bind_constant(
@@ -581,7 +608,8 @@ impl Source {
         };
         let column = Some(name.to_owned());
         let (maker, kind) = (None, Some(field.kind));
-        let values = Values { column, maker, kind, stored: held, held, filler: None, format };
+        let values =
+            Values { column, maker, kind, stored: held, held, filler: None, format, belongs: Belongs::Here };
         Ok(Some((values, ends.clone())))
     }
 
@@ -614,7 +642,16 @@ impl Source {
         if accepts == Accepts::Points {
             let filler = self.missing.as_ref().map(point_of).transpose()?;
             let (stored, held, format) = (Held::Long, Held::Long, Format::Plain);
-            return Ok(Values { column: None, maker: None, kind: None, stored, held, filler, format });
+            return Ok(Values {
+                column: None,
+                maker: None,
+                kind: None,
+                stored,
+                held,
+                filler,
+                format,
+                belongs: Belongs::Here,
+            });
         }
         let held = self.held_unmapped(accepts);
         self.without_column(held, self.format_unmapped(held, zone)?)
@@ -644,7 +681,16 @@ impl Source {
 
     fn without_column(&self, held: Held, format: Format) -> Result<Values> {
         let (filler, read) = self.filler(held, &format)?;
-        Ok(Values { column: None, maker: None, kind: None, stored: held, held: read, filler, format })
+        Ok(Values {
+            column: None,
+            maker: None,
+            kind: None,
+            stored: held,
+            held: read,
+            filler,
+            format,
+            belongs: Belongs::Here,
+        })
     }
 
     /// What stands in for missing values, and how the column has to be read
@@ -741,7 +787,7 @@ impl Values {
     fn same(text: &str) -> Self {
         let filler = Some(Filler::Text(text.to_owned()));
         let (stored, held, format) = (Held::Word, Held::Word, Format::Plain);
-        Self { column: None, maker: None, kind: None, stored, held, filler, format }
+        Self { column: None, maker: None, kind: None, stored, held, filler, format, belongs: Belongs::Here }
     }
 
     pub fn open(&self, segment: &Segment<'_>) -> Result<Column> {

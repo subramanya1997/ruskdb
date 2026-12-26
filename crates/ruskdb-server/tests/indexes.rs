@@ -1220,6 +1220,11 @@ async fn small_print() {
     let recovery = api.get("/x/_recovery?human").await;
     assert!(recovery["x"]["shards"][0]["start_time"].as_str().unwrap().starts_with("20"), "{recovery}");
     assert_eq!(api.get("/_recovery?active_only").await, json!({}));
+    // A closed index is one that a node holds, too.
+    api.ok("POST", "/x/_close", Value::Null).await;
+    assert!(api.get("/_recovery").await["x"].is_object());
+    assert_eq!(api.get("/x*/_recovery?expand_wildcards=open").await, json!({}));
+    assert_eq!(api.text("GET", "/_cat/recovery/x*?h=index", "").await.1.trim(), "x");
 }
 
 #[tokio::test(flavor = "multi_thread")]

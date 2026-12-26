@@ -18,7 +18,7 @@ use std::time::Duration;
 use ruskdb_common::{Error, IndexConfig, IndexMode, Problem, Result, TIMESTAMP};
 use ruskdb_ingest::{Action, Condition, DocInput};
 use ruskdb_metastore::aliases::{Aliases, Change};
-use ruskdb_metastore::names::{Destination, Within, check_plain, date_name};
+use ruskdb_metastore::names::{Destination, Within, date_name};
 use ruskdb_metastore::streams::{index_name, no_such_stream, validate_stream_name};
 use ruskdb_metastore::{Alias, Backing, Expired, Failures, Manifest, Own, Row, Stream, Streams, now_ms};
 use serde_json::json;
@@ -193,16 +193,25 @@ fn release(config: &mut IndexConfig, before: &IndexConfig) {
     };
 }
 
+/// What the index is wanted for that a name to write to stands for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Purpose {
+    /// To look at it or to change it as it is. Nothing comes to be by that.
+    Use,
+    /// To put documents there. If the name is one for a data stream, that is
+    /// created if it `may_create` it, and one that has been told to roll over
+    /// with the next document does so. As in Elasticsearch that has happened
+    /// even if none of the documents can be taken.
+    Add { may_create: bool },
+}
+
 impl Node {
-    /// Where documents written under a name go to. A stream that is to have
-    /// the documents and does not exist is created, if `creates` says that
-    /// there are some and that this is allowed. As in Elasticsearch it is
-    /// there even if none of them can be taken.
+    /// Where documents written under a name go to.
     pub async fn index_to_write(
         &self,
         name: &str,
         goal: Goal,
-        creates: bool,
+        purpose: Purpose,
     ) -> Result<Destination<'static>> {
         let look_up = async |staleness| {
             let to = self.metastore.index_to_write(name, goal.require_alias, staleness).await?;
@@ -215,7 +224,7 @@ impl Node {
             to = look_up(Duration::ZERO).await?;
             known = to.within.is_some() || self.is_index(&to.index).await?;
         }
-        if !known && creates {
+        if !known && purpose == (Purpose::Add { may_create: true }) {
             let templates = self.templates().await?;
             let template = templates.matching(&to.index, false).map(|(_, template)| template);
             if template.is_some_and(|template| template.data_stream.is_some()) {
@@ -238,7 +247,8 @@ impl Node {
             let problem = Problem::new(404, "index_not_found_exception", reason);
             return Err(problem.with("index_uuid", "_na_").with("index", index.as_ref()).into());
         }
-        if let Some(within) = &to.within
+        if purpose != Purpose::Use
+            && let Some(within) = &to.within
             && within.rollover_on_write
             && !within.direct
         {
@@ -306,11 +316,14 @@ impl Node {
             }
         }
         let created = async {
+            let mut writers = Vec::new();
             let edit = |all: &mut Aliases, streams: &mut Streams| {
                 streams.create(name, stream.clone())?;
-                all.change(design.aliases.iter().map(|(alias, options)| Change::Add {
-                    index: name.to_string(),
-                    uuid: stream.id.clone(),
+                let takes = |(_, alias): &(&String, &Alias)| alias.is_write_index == Some(true);
+                writers = all.writers(design.aliases.iter().filter(takes).map(|(name, _)| name));
+                all.change(design.aliases.iter().map(|(alias, options)| Change::AddToStream {
+                    stream: name.to_string(),
+                    id: stream.id.clone(),
                     name: alias.clone(),
                     alias: options.clone(),
                 }))
@@ -321,6 +334,9 @@ impl Node {
             // sees the other.
             let Err(error) = self.check_not_taken(name).await else { return Ok(()) };
             self.forget_streams(&[name.to_string()]).await?;
+            if !writers.is_empty() {
+                self.metastore.change_names(|all, _| all.restore_writers(&writers)).await?;
+            }
             Err(error)
         };
         if let Err(error) = created.await {
@@ -433,18 +449,12 @@ impl Node {
 
     /// Deletes data streams with all their indexes. Once started this is seen
     /// through even if the caller goes away.
-    pub async fn delete_streams(&self, expression: &str, hidden: bool) -> Result<()> {
-        check_plain(expression)?;
-        let streams = self.metastore.streams(Duration::ZERO).await?;
-        let (chosen, missing) = streams.select(expression, hidden);
-        if let Some(missing) = missing.first() {
-            return Err(no_such_stream(missing));
-        }
-        let names: Vec<String> = chosen.into_iter().map(|(name, _)| name.to_string()).collect();
+    pub async fn delete_streams(&self, names: Vec<String>) -> Result<()> {
         if names.is_empty() {
             return Ok(());
         }
         // Before the streams are gone: their indexes could not be deleted.
+        let streams = self.metastore.streams(Duration::ZERO).await?;
         let backing = names.iter().filter_map(|name| streams.get(name)).flat_map(Stream::all);
         let backing: Vec<String> = backing.map(|backing| backing.index.clone()).collect();
         self.metastore.check_not_copied(&backing).await?;

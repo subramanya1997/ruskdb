@@ -23,6 +23,8 @@ pub struct NestedPath {
     pub in_above: bool,
     /// Whether the documents do, other than by way of the level around it.
     pub in_documents: bool,
+    /// Whether the mapping says that in as many words.
+    pub in_root: bool,
 }
 
 type Fields = BTreeMap<String, FieldMapping>;
@@ -99,8 +101,9 @@ impl Mapping {
                     continue;
                 }
                 let in_above = field.flag("include_in_parent", false);
-                let in_documents = field.flag("include_in_root", false) && !(in_above && seen);
-                out.push(NestedPath { path: path.clone(), above, in_above, in_documents });
+                let in_root = field.flag("include_in_root", false);
+                let in_documents = in_root && !(in_above && seen);
+                out.push(NestedPath { path: path.clone(), above, in_above, in_documents, in_root });
                 walk(&field.properties, &path, Some(out.len() - 1), (in_above && seen) || in_documents, out);
             }
         }

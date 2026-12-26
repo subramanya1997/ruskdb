@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use ruskdb_common::{Error, Problem, Result, Routing};
-use ruskdb_ingest::{DocInput, ItemResult, Outcome, Terms, Together, conflict};
+use ruskdb_ingest::{Action, DocInput, ItemResult, Outcome, Terms, Together, conflict};
 use ruskdb_metastore::names::Destination;
 use ruskdb_search::Hit;
 
@@ -15,7 +15,7 @@ use super::response::{Failure, Tally};
 use super::run::{LARGE, Run};
 use crate::api::{describe, replicas};
 use crate::pipelines::{Arrived, End, Failure as PipelineFailure, Sent};
-use crate::streams::{Fate, Kept, Refused, admit, fate_of, may_be_logs, with_suppressed};
+use crate::streams::{Fate, Kept, Purpose, Refused, admit, fate_of, may_be_logs, with_suppressed};
 
 /// Documents that go through pipelines together. They have a limited time for
 /// that, however many more there are.
@@ -201,7 +201,8 @@ impl Run {
         // Each with the name that has led there.
         let mut by_index: BTreeMap<String, Vec<(Arc<str>, DocInput)>> = BTreeMap::new();
         for (name, docs) in changes.docs {
-            let to = match self.place_of(&name).await {
+            let brings = docs.iter().any(|doc| doc.action != Action::Delete);
+            let to = match self.place_of(&name, brings).await {
                 Ok(to) => to,
                 Err(error) => {
                     let ids = docs.into_iter().map(|doc| doc.id);
@@ -283,11 +284,13 @@ impl Run {
         }
     }
 
-    /// The index that is behind a name to write to.
-    async fn place_of(&self, name: &str) -> Result<Destination<'static>> {
+    /// The index that is behind a name to write to. `brings` says whether
+    /// there are documents for it.
+    async fn place_of(&self, name: &str, brings: bool) -> Result<Destination<'static>> {
         let request = &self.operation.request;
+        let purpose = if brings { Purpose::Add { may_create: request.may_create } } else { Purpose::Use };
         match &request.kind {
-            Kind::Copy(target) => self.node.index_to_write(name, target.goal(), request.may_create).await,
+            Kind::Copy(target) => self.node.index_to_write(name, target.goal(), purpose).await,
             // Documents that stay where they are.
             _ => Ok(Destination { index: Cow::Owned(name.to_string()), within: None, routing: None }),
         }

@@ -61,6 +61,9 @@ impl<'a, T: Toll> Cutter<'a, T> {
     }
 }
 
+/// Why a document cannot have a polygon or a box that is no more than a line.
+const NO_AREA: &str = "at least three non-collinear points required";
+
 fn too_much(_: Stopped) -> String {
     "a polygon has too many edges close to each other".into()
 }
@@ -177,33 +180,53 @@ impl Geometry {
             // Each of them is looked at by itself.
             Self::Collection(_) => Ok(()),
             Self::Box { west, east, north, south } => {
-                [west, east, north, south].into_iter().try_for_each(number)?;
-                match west > east {
-                    true => Err(format!("minX must be lower than maxX, got {west:?} > {east:?}")),
-                    false => Ok(()),
-                }
+                [west, east, north, south].into_iter().try_for_each(number)
             }
             Self::Circle { centre, radius } => place(centre).and_then(|()| number(radius)),
+        }
+    }
+
+    /// Why a query cannot ask for it on a flat map, if it has a box whose
+    /// sides are the wrong way round. In a document that is the same box.
+    pub fn check_boxes(&self) -> Result<(), String> {
+        match self {
+            Self::Box { west, east, .. } if west > east => {
+                Err(format!("minX must be lower than maxX, got {west:?} > {east:?}"))
+            }
+            Self::Collection(shapes) => shapes.iter().try_for_each(Self::check_boxes),
+            _ => Ok(()),
         }
     }
 
     /// Why a document cannot have it, if it has polygons whose edges cross
     /// each other, or none that are around anything. Nothing is left of the
     /// budget if it was too small to find out.
-    pub fn check(&self, budget: &mut Budget) -> Result<(), String> {
+    pub fn check(&self, plane: Plane, budget: &mut Budget) -> Result<(), String> {
         match self {
             Self::Nothing(Kind::Line) => Err("at least 2 line points required".into()),
             Self::Nothing(Kind::Polygon) => Err("at least 4 polygon points required".into()),
-            Self::Polygon(rings) => check_region(rings, budget),
-            Self::MultiPolygon(regions) => regions.iter().try_for_each(|rings| check_region(rings, budget)),
-            Self::Collection(shapes) => shapes.iter().try_for_each(|shape| shape.check(budget)),
+            Self::Polygon(rings) => check_region(rings, plane, budget),
+            Self::MultiPolygon(regions) => {
+                regions.iter().try_for_each(|rings| check_region(rings, plane, budget))
+            }
+            Self::Collection(shapes) => shapes.iter().try_for_each(|shape| shape.check(plane, budget)),
+            Self::Box { west, east, north, south } if plane == Plane::Flat => {
+                let [low, high] =
+                    [(west, south), (east, north)].map(|(x, y)| plane.place(plane.held(*x, *y)));
+                if low.x == high.x || low.y == high.y { Err(NO_AREA.into()) } else { Ok(()) }
+            }
             _ => Ok(()),
         }
     }
 }
 
-fn check_region(rings: &Rings, budget: &mut Budget) -> Result<(), String> {
-    let paths: Vec<Path> = rings.iter().map(|ring| path(ring)).collect();
+fn check_region(rings: &Rings, plane: Plane, budget: &mut Budget) -> Result<(), String> {
+    let path = |ring: &Vec<Position>| match plane {
+        Plane::Earth => path(ring),
+        // What counts there is what the index holds, which is coarser.
+        Plane::Flat => Path::new(ring.iter().map(|at| plane.place(plane.held(at.x, at.y))).collect()),
+    };
+    let paths: Vec<Path> = rings.iter().map(path).collect();
     let Some((outer, holes)) = paths.split_first() else { return Ok(()) };
     let is_flat = |path: &Path| {
         let places = path.places();
@@ -225,7 +248,7 @@ fn check_region(rings: &Rings, budget: &mut Budget) -> Result<(), String> {
         }
     }
     if is_flat(outer) {
-        return Err("at least three non-collinear points required".into());
+        return Err(NO_AREA.into());
     }
     let crossing = |one: &Path, other: &Path, budget: &mut Budget| {
         let mut edges = None;
@@ -712,7 +735,7 @@ mod tests {
 
     #[test]
     fn documents_have_no_edges_that_cross() {
-        let check = |text: &str| read(text).check(&mut Budget(1_000_000));
+        let check = |text: &str| read(text).check(Plane::Earth, &mut Budget(1_000_000));
         for fine in [
             "POLYGON ((0 0, 9 0, 9 9, 0 9, 0 0), (1 1, 1 3, 3 3, 3 1, 1 1))",
             // Holes may touch the ring around them, and each other.
@@ -737,7 +760,42 @@ mod tests {
             assert_eq!(check(wrong).unwrap_err(), why, "{wrong}");
         }
         let flat = |text| read(text).settled(Plane::Flat, false, &mut Free).unwrap_err();
-        assert_eq!(flat("BBOX (2, 1, 1, 0)"), "minX must be lower than maxX, got 2.0 > 1.0");
         assert!(flat("POINT (1e39 0)").starts_with("invalid value 1e39; must be between"));
+    }
+
+    #[test]
+    fn a_flat_map_is_as_coarse_as_its_index() {
+        // Once their corners are rounded, the first one does not cross itself
+        // any more, and the second one has no area.
+        for (text, on_earth, on_flat) in [
+            (
+                "POLYGON ((13.447958077342353 52.2299347118983, 13.447995730677894 52.229943938527654, \
+                 13.448011986319868 52.229916349884114, 13.448063515637257 52.22995567378255, \
+                 13.447958077342353 52.2299347118983))",
+                false,
+                true,
+            ),
+            ("POLYGON ((0 16777216, 0 16777217, 1 16777217, 0 16777216))", true, false),
+            ("POLYGON ((0 0, 1e-9 0, 1e-9 1e-9, 0 0))", true, true),
+            // On the earth boxes may be lines and places.
+            ("BBOX (5, 9, 5, 5)", true, false),
+            ("BBOX (16777216, 16777217, 9, 5)", true, false),
+            ("GEOMETRYCOLLECTION (POINT (1 1), BBOX (5, 5, 9, 5))", true, false),
+            ("BBOX (16777216, 16777219, 9, 5)", true, true),
+        ] {
+            let is_fine = |plane| read(text).check(plane, &mut Budget(1000)).is_ok();
+            assert_eq!([Plane::Earth, Plane::Flat].map(is_fine), [on_earth, on_flat], "{text}");
+        }
+    }
+
+    #[test]
+    fn boxes_on_a_flat_map_do_not_go_around() {
+        let both = ["BBOX (2, 1, 4, 3)", "BBOX (1, 2, 4, 3)"].map(read);
+        let held = |shape: &Geometry| shape.figure(Plane::Flat).to_bytes(Plane::Flat);
+        let [turned, straight] = both.each_ref().map(held);
+        assert_eq!(turned, straight);
+        assert_eq!(both[0].check_boxes().unwrap_err(), "minX must be lower than maxX, got 2.0 > 1.0");
+        assert_eq!(both[1].check_boxes(), Ok(()));
+        assert!(read("GEOMETRYCOLLECTION (POINT (1 1), BBOX (2, 1, 4, 3))").check_boxes().is_err());
     }
 }

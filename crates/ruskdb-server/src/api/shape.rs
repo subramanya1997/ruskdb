@@ -55,7 +55,7 @@ impl Shape {
                 match name.as_str() {
                     "pretty" => shape.pretty = flag(&value)?,
                     "error_trace" => shape.traces = flag(&value)?,
-                    "format" => match value.as_str() {
+                    "format" => match value.to_ascii_lowercase().as_str() {
                         "yaml" | "application/yaml" => shape.yaml = true,
                         "json" | "application/json" => shape.yaml = false,
                         "cbor" | "smile" | "application/cbor" | "application/smile" => {

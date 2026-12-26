@@ -30,7 +30,7 @@ use crate::Node;
 use crate::auth::MayCreate;
 use crate::counters::Count;
 use crate::pipelines::{Arrived, End, Failure, Plan, Sent};
-use crate::streams::{Goal, Kept, Refused, admit, may_be_logs, routed, with_suppressed};
+use crate::streams::{Goal, Kept, Purpose, Refused, admit, may_be_logs, routed, with_suppressed};
 
 pub(super) type Params = HashMap<String, String>;
 
@@ -949,8 +949,11 @@ async fn carry_out(
         End::Drop => return Ok(Left::Dropped(Written::dropped(name, input.id, &input.action).into())),
         End::Write => {}
     }
-    let creates = may_create.0 && matches!(input.action, Action::Create | Action::Index);
-    let to = node.index_to_write(&name, goal, creates).await?;
+    let purpose = match &input.action {
+        Action::Create | Action::Index => Purpose::Add { may_create: may_create.0 },
+        Action::Update(_) | Action::Delete => Purpose::Use,
+    };
+    let to = node.index_to_write(&name, goal, purpose).await?;
     admit(&name, &to, &mut input)?;
     let of_stream = to.within.is_some();
     let refused = |input, error, own| Refused { asked: name.clone(), name, input, error, at: None, own };

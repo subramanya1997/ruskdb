@@ -7,7 +7,7 @@ use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use ruskdb_common::{Error, IndexConfig, IndexMode, Problem, Result, TIMESTAMP, java_text};
 use ruskdb_metastore::names::{check_plain, is_an_alias};
-use ruskdb_metastore::streams::no_such_stream;
+use ruskdb_metastore::streams::{Selected, no_such_stream};
 use ruskdb_metastore::{Backing, Expand, Own, Row, Stream};
 use ruskdb_search::{Scope, SearchRequest};
 use ruskdb_split::{Period, instant};
@@ -41,17 +41,18 @@ pub(super) async fn create(State(node): State<Node>, Path(name): Path<String>, b
     done()
 }
 
-fn sees_hidden(params: &Params) -> Result<bool> {
-    Ok(expand(params, Expand::INDEXES)?.hidden)
-}
-
 /// `DELETE /_data_stream/{names}`.
 pub(super) async fn delete(
     State(node): State<Node>,
     Path(names): Path<String>,
     Query(params): Query<Params>,
 ) -> ApiResult {
-    node.delete_streams(&names, sees_hidden(&params)?).await?;
+    let chosen = select(&node, &names, &params, Duration::ZERO).await?;
+    if chosen.is_empty() && !names.contains('*') && !names.split(',').any(|name| name == "_all") {
+        let reason = format!("data streams [{names}] not found");
+        return Err(Error::from(Problem::new(404, "resource_not_found_exception", reason)).into());
+    }
+    node.delete_streams(chosen.into_iter().map(|(name, _)| name).collect()).await?;
     done()
 }
 
@@ -72,10 +73,13 @@ pub(super) async fn select(
     staleness: Duration,
 ) -> Result<Vec<(String, Stream)>> {
     check_plain(names)?;
-    let hidden = sees_hidden(params)?;
+    let expand = expand(params, Expand::INDEXES)?;
     let streams = node.metastore.streams(staleness).await?;
-    let (chosen, missing) = streams.select(names, hidden);
-    for name in missing {
+    let Selected { streams: chosen, missing, unmatched } = streams.select(names, expand.hidden);
+    if let Some(pattern) = unmatched.first().filter(|_| !expand.allow_no_indices) {
+        return Err(no_such_stream(pattern));
+    }
+    for name in missing.into_iter().filter(|_| !expand.ignore_unavailable) {
         if node.metastore.is_alias(name, staleness).await? {
             return Err(is_an_alias(name));
         }

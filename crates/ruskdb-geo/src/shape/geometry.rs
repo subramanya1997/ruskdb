@@ -162,9 +162,11 @@ impl Geometry {
             Self::MultiPolygon(all) => parts.extend(all.iter().filter_map(region)),
             Self::Collection(all) => all.iter().for_each(|one| one.add_to(plane, parts)),
             Self::Box { west, east, north, south } => {
-                let sides = match west > east {
-                    true => vec![(*west, 180.0), (-180.0, *east)],
-                    false => vec![(*west, *east)],
+                let sides = match (west > east, plane) {
+                    (true, Plane::Earth) => vec![(*west, 180.0), (-180.0, *east)],
+                    // There is no way around a flat map.
+                    (true, Plane::Flat) => vec![(*east, *west)],
+                    (false, _) => vec![(*west, *east)],
                 };
                 parts.extend(sides.into_iter().filter_map(|(west, east)| {
                     let corners = [(west, *south), (east, *south), (east, *north), (west, *north)];

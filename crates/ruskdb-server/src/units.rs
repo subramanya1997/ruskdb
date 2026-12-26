@@ -3,6 +3,7 @@
 use std::fmt::Write;
 
 use ruskdb_common::{Error, Result};
+pub use ruskdb_search::request::nanos as parse_time;
 use serde_json::{Map, Value};
 
 const SIZES: [(&str, u64); 6] =
@@ -60,13 +61,6 @@ pub fn time_unit(name: &str) -> Option<u128> {
     TIMES.iter().find(|(unit, _)| *unit == name).map(|(_, size)| *size)
 }
 
-/// The same for a unit as it is written after a number, in either case. But
-/// `M` is not `m`: elsewhere it stands for a month, and whoever wants to keep
-/// something for `6M` does not mean six minutes.
-pub fn unit_of_time(text: &str) -> Option<u128> {
-    if text == "M" { None } else { time_unit(&text.to_ascii_lowercase()) }
-}
-
 /// `5gb` in bytes, for the parameter or setting `name`.
 pub fn parse_size(name: &str, text: &str) -> Result<u64> {
     let refuse = |why: &str| {
@@ -84,29 +78,6 @@ pub fn parse_size(name: &str, text: &str) -> Result<u64> {
     match trimmed[..digits].parse::<u64>().ok().and_then(|number| number.checked_mul(unit)) {
         Some(bytes) => Ok(bytes),
         None => refuse("failed to parse the number"),
-    }
-}
-
-/// `30s` in nanoseconds, for the parameter or setting `name`.
-pub fn parse_time(name: &str, text: &str) -> Result<u128> {
-    let refuse = |why: &str| {
-        let what = format!("failed to parse setting [{name}] with value [{text}] as a time value");
-        Err(Error::invalid(format!("{what}: {why}")))
-    };
-    let trimmed = text.trim();
-    if trimmed == "0" {
-        return Ok(0);
-    }
-    if trimmed.starts_with('-') {
-        return refuse("negative durations are not supported");
-    }
-    let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
-    let Some(unit) = unit_of_time(&trimmed[digits..]) else {
-        return refuse("unit is missing or unrecognized");
-    };
-    match trimmed[..digits].parse::<u64>() {
-        Ok(number) => Ok(u128::from(number) * unit),
-        Err(_) => refuse("failed to parse the number"),
     }
 }
 
@@ -156,10 +127,6 @@ mod tests {
             [(0, "0s"), (7, "7ms"), (1500, "1.5s"), (90_000, "1.5m"), (86_400_000 * 40, "40d")]
         {
             assert_eq!(time_text(millis * 1_000_000), text);
-        }
-        assert_eq!(parse_time("timeout", "30s").unwrap(), 30_000_000_000);
-        for bad in ["5M", "", "s", "30", "-1s", "1é", "99999999999999999999s"] {
-            assert!(parse_time("timeout", bad).is_err(), "{bad}");
         }
         assert_eq!(parse_size("max_size", "5gb").unwrap(), 5 << 30);
         assert_eq!(parse_size("max_size", " 10B ").unwrap(), 10);

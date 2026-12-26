@@ -31,7 +31,7 @@ const MOST_PIECES: usize = 1 << 8;
 /// have it.
 pub(crate) fn settled(reading: &Reading, given: Geometry, budget: &mut Budget) -> Result<Geometry, String> {
     let shape = given.settled(reading.plane(), reading.turns_left, budget)?;
-    check(reading.kind, &shape, budget)?;
+    check(reading, &shape, budget)?;
     Ok(shape)
 }
 
@@ -41,7 +41,7 @@ pub(crate) fn settled(reading: &Reading, given: Geometry, budget: &mut Budget) -
 pub(crate) fn shown(reading: &Reading, given: Geometry) -> Result<Geometry, String> {
     let shape = given.settled(reading.plane(), reading.turns_left, &mut Budget(MOST_CHECKS))?;
     let mut budget = Budget(FEW_CHECKS);
-    let checked = check(reading.kind, &shape, &mut budget);
+    let checked = check(reading, &shape, &mut budget);
     // On a flat map it is shown whatever it is.
     if reading.kind == Kind::GeoShape && budget.0 > 0 {
         checked?;
@@ -49,17 +49,17 @@ pub(crate) fn shown(reading: &Reading, given: Geometry) -> Result<Geometry, Stri
     Ok(shape)
 }
 
-fn check(kind: Kind, shape: &Geometry, budget: &mut Budget) -> Result<(), String> {
+fn check(reading: &Reading, shape: &Geometry, budget: &mut Budget) -> Result<(), String> {
     if shape.any(&|one| one.kind() == ShapeKind::Circle) {
-        return Err(match kind {
+        return Err(match reading.kind {
             Kind::GeoShape => "CIRCLE geometry is not supported".into(),
             _ => "invalid shape type found [Circle] while indexing shape".into(),
         });
     }
-    if kind == Kind::Shape && shape.any(&|one| matches!(one, Geometry::Nothing(ShapeKind::Box))) {
+    if reading.kind == Kind::Shape && shape.any(&|one| matches!(one, Geometry::Nothing(ShapeKind::Box))) {
         return Err("at least three non-collinear points required".into());
     }
-    shape.check(budget)
+    shape.check(reading.plane(), budget)
 }
 
 /// Adds all shapes that a document has in a field. Tells whether there is a

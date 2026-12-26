@@ -23,7 +23,7 @@ use super::update_body::{UpdateBody, parse_update};
 use crate::Node;
 use crate::auth::MayCreate;
 use crate::pipelines::{Arrived, End, Failure, Own, Plan, Sent};
-use crate::streams::{Goal, Kept, Refused, admit, may_be_logs};
+use crate::streams::{Goal, Kept, Purpose, Refused, admit, may_be_logs};
 
 /// One parsed bulk action, or why it could not be accepted.
 struct Item {
@@ -423,8 +423,11 @@ async fn run_bulk(
         through_pipelines(node, by_name, &mut actions, &mut outcomes, &mut not_taken).await?;
     let mut by_index: HashMap<String, Vec<(usize, DocInput)>> = HashMap::new();
     for ((name, goal), mut docs) in by_name {
-        let creates = may_create.0 && docs.iter().any(|(_, doc)| doc.action != Action::Delete);
-        match node.index_to_write(&name, goal, creates).await {
+        let purpose = match docs.iter().any(|(_, doc)| doc.action != Action::Delete) {
+            true => Purpose::Add { may_create: may_create.0 },
+            false => Purpose::Use,
+        };
+        match node.index_to_write(&name, goal, purpose).await {
             Ok(to) => {
                 docs.retain_mut(|(position, doc)| {
                     let refused = admit(&name, &to, doc).err();

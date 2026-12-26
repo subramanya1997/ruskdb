@@ -2314,6 +2314,7 @@ dependencies = [
  "num-traits",
  "regex",
  "ruskdb-common",
+ "ruskdb-dates",
  "ruskdb-extract",
  "ruskdb-geo",
  "serde",

@@ -22,7 +22,7 @@ use tantivy::{DocAddress, DocId, SegmentReader, TantivyDocument};
 
 use crate::highlight::{Highlighter, Place};
 use crate::leaf::{SplitStats, err};
-use crate::nested::inner::{Section, Shown, Source, unwrapped, wrapped};
+use crate::nested::inner::{Section, Shown, Source, inside, wrapped};
 use crate::profile::{Clock, Step};
 use crate::query::Occasion;
 use crate::query::mishap::Mishap;
@@ -33,6 +33,7 @@ use crate::rescore::{self, Scoring};
 use crate::response::{About, Hit, UNTOLD, single};
 use crate::scripts::{Ready, only_about};
 use crate::service::QueryContext;
+use crate::together::Together;
 use crate::top::Candidate;
 
 use columns::ColumnAsked;
@@ -73,6 +74,9 @@ pub(crate) struct Fetcher {
     /// The context of the documents, for what loads nested objects, and the
     /// path of these with the steps to it.
     objects: Option<(Arc<QueryContext>, String, Vec<String>)>,
+    /// All of the search, for what objects are scored by if no query has
+    /// picked them.
+    together: Arc<Together>,
     index: String,
     with_id: bool,
     with_source: bool,
@@ -133,19 +137,20 @@ impl Fetcher {
         Self::make(root, Some(level), index, request, explain, named, shown, occasion)
     }
 
-    /// The same for objects that no query has picked, so that there is nothing
-    /// to tell of one.
+    /// The same for objects that no query has picked, so that no score is to
+    /// be explained.
     pub fn of_objects_alone(
         root: &Arc<QueryContext>,
         level: usize,
         index: &str,
         request: &SearchRequest,
+        named: Vec<(String, Box<dyn Query>)>,
         occasion: &Occasion,
     ) -> Result<Self> {
         if request.explain {
             return Err(Error::invalid("[explain] of nested objects is not supported yet"));
         }
-        Self::make(root, Some(level), index, request, None, Vec::new(), Vec::new(), occasion)
+        Self::make(root, Some(level), index, request, None, named, Vec::new(), occasion)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -171,7 +176,10 @@ impl Fetcher {
             steps.reverse();
             (root.clone(), levels[level].path.to_string(), steps)
         });
-        let inner = shown.into_iter().map(|shown| Section::new(root, index, shown, occasion));
+        let inner = shown.into_iter().map(|mut shown| {
+            shown.request.named_scores = request.named_scores;
+            Section::new(root, index, shown, occasion)
+        });
         let inner = inner.collect::<Result<_>>()?;
         let limit = ctx.number_setting("max_docvalue_fields_search", MAX_COLUMNS);
         let wanted: usize = request.docvalue_fields.iter().map(|asked| ColumnAsked::count(asked, ctx)).sum();
@@ -236,6 +244,7 @@ impl Fetcher {
         Ok(Self {
             ctx: ctx.clone(),
             objects,
+            together: ctx.builder.among(occasion),
             inner,
             index: index.to_string(),
             // Elasticsearch has it at hand once it runs a script.
@@ -520,7 +529,7 @@ impl Fetcher {
         if object.is_some() || apart.is_some() {
             let made = self.made(segment, doc, opened)?;
             let mut holds = |query: &Arc<dyn Query>| opened.holds(query, split.searcher(), candidate.doc);
-            self.read_object(object, apart, made, doc, &mut holds, hit)?;
+            self.read_object((source, object), apart, made, doc, &mut holds, hit)?;
         }
         if object.is_none() && self.with_source && source.is_known() {
             hit.source = Some(RawValue::from_string("{}".into()).map_err(Error::internal)?);
@@ -541,7 +550,7 @@ impl Fetcher {
 
     fn read_object(
         &self,
-        object: Option<&Map<String, Value>>,
+        (source, object): (&Source, Option<&Map<String, Value>>),
         apart: Option<&str>,
         made: Made,
         doc: DocId,
@@ -550,24 +559,20 @@ impl Fetcher {
     ) -> Result<()> {
         let Some((root, path, _)) = &self.objects else { return Ok(()) };
         // Fields have their full names, in filters as well.
-        let raw = object.map(|object| wrapped(path, object).to_string());
+        let raw = object.map(|object| source.text(&wrapped(path, object)));
         let held = Held::new(raw.as_deref(), apart).with(made.marked);
-        if let (true, Some(object), Some(raw)) = (self.with_source, object, &raw) {
+        if let (true, Some(raw)) = (self.with_source, &raw) {
             let shown = match &self.filter {
-                None if !self.vectors.spells_out() => {
-                    serde_json::to_string(object).map_err(Error::internal)?
-                }
+                None if !self.vectors.spells_out() => inside(path, raw)?,
                 filter => {
                     let picked = match filter {
                         Some(filter) => filter.pick(&held.source.fields)?,
                         None => RawValue::from_string(raw.clone()).map_err(Error::internal)?,
                     };
-                    let picked = self.vectors.spell_out(picked)?;
-                    let picked: Value = serde_json::from_str(picked.get()).map_err(Error::internal)?;
-                    unwrapped(path, &picked).map_or_else(|| "{}".into(), Value::to_string)
+                    inside(path, self.vectors.spell_out(picked)?.get())?
                 }
             };
-            hit.source = Some(RawValue::from_string(shown).map_err(Error::internal)?);
+            hit.source = Some(shown);
         }
         if !self.highlight(&held, doc, holds, hit)? {
             return Ok(());
@@ -630,6 +635,11 @@ impl Fetcher {
         hits: &mut [(&Candidate, &mut Hit)],
         pool: &rayon::ThreadPool,
     ) -> Result<()> {
+        if let Some(number) = self.ctx.builder.level() {
+            let Some(levels) = split.levels() else { return Ok(()) };
+            let Some(level) = levels.level(number)? else { return Ok(()) };
+            return self.account_for(&level.stats.within(&self.together), hits, &[], pool);
+        }
         if self.inner.is_empty() {
             return self.account_for(split, hits, &[], pool);
         }

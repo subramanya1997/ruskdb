@@ -1,6 +1,5 @@
 //! Functions for scoring: decay, random scores and those about vectors.
 
-use std::borrow::Cow;
 use std::rc::Rc;
 
 use super::vectors::{Measure, compared};
@@ -215,28 +214,19 @@ fn date(a: &[Value], curve: Curve) -> Result<Rc<dyn Bound>> {
     Ok(Rc::new(FromDate(origin, Decay::new(curve, scale, offset, a[3].to_f64()))))
 }
 
-/// `10d`: a time in milliseconds.
+/// `10d`: a time in milliseconds, of which only whole ones count.
 fn millis(text: &str, class: &str, part: &str) -> Result<f64> {
-    const UNITS: [(&str, f64); 7] =
-        [("nanos", 1e-6), ("micros", 1e-3), ("ms", 1.0), ("s", 1e3), ("m", 6e4), ("h", 3.6e6), ("d", 8.64e7)];
-    let trimmed: Cow<str> = text.trim().to_lowercase().into();
-    if let "0" | "-1" = &*trimmed {
-        return Ok(if trimmed.len() == 1 { 0.0 } else { -1.0 });
-    }
-    let read = UNITS.iter().find_map(|(unit, factor)| Some((trimmed.strip_suffix(unit)?, *factor)));
-    let Some((number, factor)) = read else {
-        return Err(illegal_argument(format!(
-            "failed to parse setting [{class}.{part}] with value [{text}] as a time value: unit is missing or unrecognized"
-        )));
-    };
-    match number.trim().parse::<i64>() {
-        Ok(number) => Ok((number as f64 * factor).trunc()),
-        Err(_) => {
-            let number = number.trim();
-            let why =
-                if number.parse::<f64>().is_ok() { ", fractional time values are not supported" } else { "" };
-            let cause = crate::error::number_format(format!("For input string: \"{number}\""));
-            Err(illegal_argument(format!("failed to parse [{text}]{why}")).because(&cause))
+    match ruskdb_dates::time_in_nanos(text) {
+        Ok(nanos) => Ok((nanos / 1_000_000) as f64),
+        Err(why) => {
+            let error = illegal_argument(why.describe(text, &format!("{class}.{part}")));
+            Err(match why.number() {
+                None => error,
+                Some(number) => {
+                    let cause = crate::error::number_format(format!("For input string: \"{number}\""));
+                    error.because(&cause)
+                }
+            })
         }
     }
 }

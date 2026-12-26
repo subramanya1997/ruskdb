@@ -209,8 +209,15 @@ impl FieldPlan {
             // Copies to a key are found there, but not shown.
             let own = key.as_deref().unwrap_or(&field.source);
             let copied = ctx.copied_to(&field.source).filter(|_| !is_key);
-            let sources = std::iter::once(own).chain(copied);
-            for value in sources.flat_map(|source| part.given(field, source)) {
+            // Of all that is stored only shapes are shown if the source has
+            // been left without them.
+            let stored = match part {
+                Part::Whole(held) if field.kind == Kind::GeoShape => held.stored(field),
+                _ => None,
+            };
+            let sources = std::iter::once(own).chain(copied).filter(|_| stored.is_none());
+            let sourced = sources.flat_map(|source| part.given(field, source));
+            for value in sourced.chain(stored.iter().flatten().copied()) {
                 if field.kind == Kind::Flattened {
                     match value {
                         Value::Null => {}
