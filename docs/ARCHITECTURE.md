@@ -678,12 +678,12 @@ that is busy or slow to sync does not hold up small batches.
 
 Hits that are equally good come in the order in which their documents are kept,
 which is that of the request, for documents that updates wrote as for others.
-One that a request writes twice stands where it was written last. The updates
-of a request and its other operations are two commits side by side, each in
-order, and either may come first. With several indexing threads this holds for
-its first 128 documents. Those after them are written in groups, each in order,
-and the groups follow each other in the order in which they arrived at a
-thread.
+One that a request writes twice stands where it was written last. With several
+indexing threads this holds for its first 128 documents. Those after them are
+written in groups, each in order, and the groups follow each other in the
+order in which they arrived at a thread. For the sake of this order, a request
+that updates documents, or writes some under a condition, is committed as a
+whole: it makes one split, and if the bucket fails, nothing of it is written.
 
 The write-ahead log (milestone 6) changes more than ack latency. Following
 turbopuffer and Elasticsearch serverless, queries will read the unindexed
@@ -955,6 +955,34 @@ the same trade here: memory for what a `keyword` field has on disk.
   differ from Elasticsearch.
 - `_stats`, `_nodes/stats` and `_cat/fielddata` tell the bytes for each field,
   each node its own.
+
+### New fields
+
+Documents add the fields they bring to the mapping of their index. A request
+leaves the mapping that its operations would leave if they were sent one by
+one: the first of them to have a field settles its type, and one that is
+refused for what it says adds nothing. As in Elasticsearch, one that fails
+since the document there is has another version, or since a suggestion lacks
+its context, does leave its fields.
+
+All documents of a request are read at once, though, with the mapping there
+is. If they bring fields, those are added in one step, and the documents are
+read again. An operation has to wait for the next such round if it sees a
+field otherwise than one before it does, or if what is before it might be
+refused and that would matter to it (`ingest/src/growth.rs`). So a request
+whose documents agree takes one round, whatever their number, and only those
+that do not agree cost more. After ten rounds nothing waits any more, and a
+document that is then refused may have left fields.
+
+What is read again meets the fields of later documents, too. That only matters
+if a field was left out for want of room (`ignore_dynamic_beyond_limit`), or
+is a runtime field, and a later document of the same request brings it as
+something that the first cannot have: the first is refused then, which
+Elasticsearch would take.
+
+Updates have the fields of the document they make, which is only known when
+they are applied. So in a request that has updates, the fields of new
+documents are added then as well.
 
 ### Names with dots
 
@@ -1939,6 +1967,10 @@ that is not so.
   nothing is allocated for numbers that it only claims to have. A segment looks
   up each number if there are few, and otherwise asks the bitmap about the
   documents that the other clauses leave.
+- **Lengths of vectors.** A document with two vectors for a `dense_vector`
+  field without `dims` is refused, and the field stays as it is. In
+  Elasticsearch the refused document settles its `dims` if both have the same
+  length.
 - **`_capabilities`** says `null`, for unknown, about every path but its own.
   Elasticsearch has a list of names there, most of which stand for something in
   its own code.

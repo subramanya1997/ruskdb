@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use ruskdb_common::{CURRENT_FORMAT, Error, IndexConfig, Mapping};
-use ruskdb_ingest::{Action, DocInput, MergeOptions, Outcome, Update, Upsert, merge_splits};
+use ruskdb_ingest::{Action, DocInput, ItemResult, MergeOptions, Outcome, Update, Upsert, merge_splits};
 use ruskdb_testkit::TestCluster;
 use serde_json::{Value, json};
 
@@ -349,7 +349,10 @@ async fn templates_that_do_not_work_refuse_their_documents_only() {
 #[tokio::test(flavor = "multi_thread")]
 async fn refused_documents_leave_no_fields() {
     let templates = json!([{ "ip": { "match": "ip", "mapping": { "type": "ip" } } }]);
-    let cluster = with_mapping(json!({ "dynamic_templates": templates, "numeric_detection": true })).await;
+    let suggested = json!({ "s": { "type": "completion" } });
+    let mapped =
+        json!({ "dynamic_templates": templates, "numeric_detection": true, "properties": suggested });
+    let cluster = with_mapping(mapped).await;
     let docs = [
         json!({ "_id": "1", "x": 1 }),
         // Not for what the mapping says, but for the document before it.
@@ -359,6 +362,7 @@ async fn refused_documents_leave_no_fields() {
         json!({ "_id": "5", "o": [{ "p": 1 }, 5], "b": 1 }),
         json!({ "_id": "6", "ip": "words", "b": 1 }),
         json!({ "_id": "7", "nan": "NaN", "b": 1 }),
+        json!({ "_id": "9", "s": "a\u{1f}b", "b": 1 }),
         json!({ "_id": "8", "word": "nan", "list": [1, 2.5, "3", null, ""], "day": ["2026-01-01", "2026"] }),
     ];
     let of = |field: &str, kind: &str, id: u32, value: &str| {
@@ -376,12 +380,148 @@ async fn refused_documents_leave_no_fields() {
         wrong("object mapping for [o] tried to parse field [o] as object, but found a concrete value".into()),
         wrong(of("ip", "ip", 6, "words")),
         wrong(of("nan", "float", 7, "NaN")),
+        wrong(
+            "failed to parse: Illegal input [a\u{1f}b] UTF-16 codepoint [0x1f] at position 1 is a reserved character"
+                .into(),
+        ),
         (Outcome::Created, String::new()),
     ];
     assert_eq!(outcomes(&cluster, &docs).await, expected);
     let mapping = mapping(&cluster).await;
     let names: Vec<&String> = mapping["properties"].as_object().unwrap().keys().collect();
-    assert_eq!(names, ["day", "list", "word", "x"]);
+    assert_eq!(names, ["day", "list", "s", "word", "x"]);
+}
+
+/// The first vector says how long all are to be, unless it is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_document_settles_no_length_of_vectors() {
+    let vector = json!({ "type": "dense_vector" });
+    let mapped = json!({ "properties": {
+        "n": { "type": "nested", "properties": { "v": vector } }, "o": { "properties": { "v": vector } },
+    }});
+    let cluster = with_mapping(mapped).await;
+    let docs = [
+        json!({ "_id": "1", "n": [{ "v": [1, 2, 3] }, { "v": [1, 2] }] }),
+        json!({ "_id": "2", "o": [{ "v": [1, 2, 3] }, { "v": [1, 2, 3] }] }),
+        json!({ "_id": "3", "n": [{ "v": [1, 2, 3, 4] }, { "v": [4, 3, 2, 1] }], "o": { "v": [1, 2] } }),
+        json!({ "_id": "4", "n": [{ "v": [1, 2, 3] }] }),
+    ];
+    let found = outcomes(&cluster, &docs).await;
+    let expected = [
+        (Outcome::Invalid, "Cannot update parameter [dims] from [3] to [2]"),
+        (
+            Outcome::Invalid,
+            "doesn't support indexing multiple values for the same field in the same document",
+        ),
+        (Outcome::Created, ""),
+        (Outcome::Invalid, "has a different number of dimensions [3] than defined in the mapping [4]"),
+    ];
+    for ((outcome, reason), (expected, part)) in found.iter().zip(expected) {
+        assert!(*outcome == expected && reason.contains(part), "{found:?}");
+    }
+    let mapping = mapping(&cluster).await;
+    let dims = |object: &str| mapping["properties"][object]["properties"]["v"]["dims"].clone();
+    assert_eq!((dims("n"), dims("o")), (json!(4), json!(2)));
+}
+
+/// A request leaves what its operations would if they were sent one by one, be
+/// they refused or not.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mapping_grows_in_the_order_of_a_request() {
+    let templates = json!([
+        { "whole": { "match": "b", "mapping": { "type": "long" } } },
+        { "nested": { "match": "d", "match_mapping_type": "object", "mapping": { "type": "nested" } } },
+        { "words": { "match": "e", "match_mapping_type": "string", "runtime": { "type": "keyword" } } },
+    ]);
+    let vector = json!({ "type": "dense_vector" });
+    let vectors = json!({ "a": vector, "b": { "type": "nested", "properties": { "x": vector } } });
+    let limit = |limit: u32| json!({ "mapping.total_fields.limit": limit });
+    let left_out =
+        json!({ "mapping.total_fields.limit": 4, "mapping.total_fields.ignore_dynamic_beyond_limit": true });
+    let kinds = [
+        (json!({}), json!({})),
+        (json!({}), limit(3)),
+        (json!({}), limit(5)),
+        (json!({}), left_out),
+        (json!({}), json!({ "mapping.ignore_malformed": true })),
+        (
+            json!({ "dynamic": "runtime", "properties": { "d": { "type": "object", "dynamic": true } } }),
+            json!({}),
+        ),
+        (json!({ "dynamic_templates": templates }), json!({})),
+        (json!({ "properties": vectors }), json!({})),
+        (json!({ "subobjects": false }), json!({})),
+    ];
+    let values = json!([
+        1, 1.5, "5", "text", "2026-01-01", true, [1, "x"], { "x": 1 }, { "x": "t" }, { "x": 1.5, "y": "5" }, null, [],
+        [{ "x": 1 }, { "x": "t" }], [1, 2], [1, 2, 3], [{ "x": [1, 2] }, { "x": [1, 2, 3] }],
+        [{ "x": [1, 2] }, { "x": [3, 4] }],
+    ]);
+    let values = values.as_array().unwrap();
+    let cluster = TestCluster::new();
+    let mut random = 7u64;
+    let mut below = |below: usize| {
+        random = random.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        (random >> 33) as usize % below
+    };
+    for round in 0..180 {
+        let (mapping, settings) = &kinds[round % kinds.len()];
+        let is_left_out = settings.get("mapping.total_fields.ignore_dynamic_beyond_limit").is_some();
+        for name in ["whole", "single"] {
+            let mut config = config(mapping.clone());
+            config.name = format!("{name}{round}");
+            config.settings = settings.as_object().unwrap().clone().into_iter().collect();
+            cluster.create_index(config).await;
+        }
+        // Some requests have no updates, and no ids that come twice.
+        let (only_new, ids) = (below(3) == 0, if below(2) == 0 { 3 } else { 100 });
+        let operations: Vec<DocInput> = (0..2 + below(7))
+            .map(|_| {
+                let doc: serde_json::Map<String, Value> = (0..1 + below(3))
+                    .map(|_| {
+                        let field = below(5);
+                        let value = match field {
+                            // What had no room once is not to come as another.
+                            _ if is_left_out => [0, 2, 7, 9, 12][field],
+                            // Not an object where others make it a runtime field.
+                            4 => below(7),
+                            _ => below(values.len()),
+                        };
+                        (["a", "b", "c", "d", "e"][field].to_string(), values[value].clone())
+                    })
+                    .collect();
+                let update = Update { upsert: Upsert::Changes, ..Default::default() };
+                let action = match below(8) {
+                    0..4 if !only_new => Action::Update(update.into()),
+                    4 if !only_new => Action::Create,
+                    _ => Action::Index,
+                };
+                let raw = Value::from(doc).to_string();
+                DocInput { id: Some(below(ids).to_string()), raw, action, ..Default::default() }
+            })
+            .collect();
+        let (whole, single) = (format!("whole{round}"), format!("single{round}"));
+        let of = |items: Vec<ItemResult>| -> Vec<(Outcome, u64)> {
+            items.into_iter().map(|item| (item.outcome, item.version)).collect()
+        };
+        let together = of(cluster.ingest.write(&whole, operations.clone()).await.unwrap());
+        let mut apart = Vec::new();
+        for operation in &operations {
+            apart.extend(of(cluster.ingest.write(&single, vec![operation.clone()]).await.unwrap()));
+        }
+        let sent = |one: &DocInput| {
+            let action = if matches!(one.action, Action::Update(_)) { "update" } else { "write" };
+            format!("{action} {} {}", one.id.as_deref().unwrap_or_default(), one.raw)
+        };
+        let sent: Vec<String> = operations.iter().map(sent).collect();
+        let context = format!("round {round}, {mapping} {settings}: {sent:#?}");
+        assert_eq!(together, apart, "{context}");
+        let mut mappings = Vec::new();
+        for index in [&whole, &single] {
+            mappings.push(json!(cluster.metastore.refresh(index).await.unwrap().config.mapping));
+        }
+        assert_eq!(mappings[0], mappings[1], "{context}");
+    }
 }
 
 /// Nothing to add must not look like something to add, over and over.

@@ -898,6 +898,17 @@ fn add_missing(fields: &mut BTreeMap<String, FieldMapping>, new: &BTreeMap<Strin
     added
 }
 
+/// The field or sub-field at a path.
+fn find<'a>(fields: &'a BTreeMap<String, FieldMapping>, path: &str) -> Option<&'a FieldMapping> {
+    if let Some(field) = fields.get(path) {
+        return Some(field);
+    }
+    path.match_indices('.').find_map(|(at, _)| {
+        let (field, rest) = (fields.get(&path[..at])?, &path[at + 1..]);
+        find(&field.properties, rest).or_else(|| field.fields.get(rest))
+    })
+}
+
 pub(crate) fn full(path: &str, name: &str) -> String {
     if path.is_empty() { name.to_owned() } else { format!("{path}.{name}") }
 }
@@ -1439,8 +1450,36 @@ impl Mapping {
                 None => false,
             })
         }
-        // A runtime field takes any value.
+        // A runtime field takes any value, but no mapped field comes beside it.
+        let is_mapped = |field: Option<&FieldMapping>| field.is_some_and(|field| !field.kind.is_object());
         differ(&self.properties, &found(&new.properties, &self.properties, self.is_dotted()))
+            || new.runtime.keys().any(|name| is_mapped(self.get(name)))
+            || !new.properties.is_empty()
+                && self.runtime().any(|(name, _)| is_mapped(find(&new.properties, name)))
+    }
+
+    /// Whether a mapping with these fields could not have come from documents
+    /// that bring `new` as well.
+    pub fn contradicts(&self, new: &NewFields) -> bool {
+        let known = self.options.get("runtime").and_then(Value::as_object);
+        let is_other =
+            |(name, field)| known.and_then(|known| known.get(name)).is_some_and(|known| known != field);
+        self.differs(new) || new.runtime.iter().any(is_other)
+    }
+
+    /// Whether there is anything at a path or under it, be it a runtime field.
+    pub fn has(&self, path: &str) -> bool {
+        fn under<'a>(name: &'a str, path: &str) -> Option<&'a str> {
+            let rest = name.strip_prefix(path)?;
+            if rest.is_empty() { Some(rest) } else { rest.strip_prefix('.') }
+        }
+        fn has(fields: &BTreeMap<String, FieldMapping>, path: &str) -> bool {
+            fields.iter().any(|(name, field)| {
+                under(name, path).is_some()
+                    || under(path, name).is_some_and(|inside| has(&field.properties, inside))
+            })
+        }
+        has(&self.properties, path) || self.runtime().any(|(name, _)| under(name, path).is_some())
     }
 
     /// Whether there are fields in `new` that are not there yet.
@@ -1505,15 +1544,6 @@ impl Mapping {
 
     /// The field or object at `path`.
     pub fn get(&self, path: &str) -> Option<&FieldMapping> {
-        fn find<'a>(fields: &'a BTreeMap<String, FieldMapping>, path: &str) -> Option<&'a FieldMapping> {
-            if let Some(field) = fields.get(path) {
-                return Some(field);
-            }
-            path.match_indices('.').find_map(|(at, _)| {
-                let (field, rest) = (fields.get(&path[..at])?, &path[at + 1..]);
-                find(&field.properties, rest).or_else(|| field.fields.get(rest))
-            })
-        }
         find(&self.properties, path)
     }
 
@@ -1549,6 +1579,11 @@ pub struct NewFields {
 impl NewFields {
     pub fn is_empty(&self) -> bool {
         self.properties.is_empty() && self.runtime.is_empty()
+    }
+
+    /// Fields, objects and sub-fields.
+    pub fn num_fields(&self) -> usize {
+        self.properties.values().map(FieldMapping::num_fields).sum::<usize>() + self.runtime.len()
     }
 
     /// Adds the fields of `new` that are not there yet. Returns whether there

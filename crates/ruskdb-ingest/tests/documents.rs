@@ -605,11 +605,16 @@ async fn a_failure_is_reported_for_what_failed() {
         let failed = cluster.ingest.write("logs", vec![operation]).await;
         assert!(matches!(failed, Err(Error::Storage(_))), "{failed:?}");
     }
-    // New documents delete nothing, so they get through.
-    let items =
-        run(&cluster, vec![update("a", 3, Upsert::No), input("c", body("c", 4), Action::Index)]).await;
-    assert_eq!(outcomes(&items), [Outcome::Failed, Outcome::Created]);
-    assert!(items[0].error.is_some() && items[1].error.is_none(), "{items:?}");
+    // What comes with an update is committed with it, and fails with it.
+    let new = || input("c", body("c", 4), Action::Index);
+    let failed = cluster.ingest.write("logs", vec![update("a", 3, Upsert::No), new()]).await;
+    assert!(matches!(failed, Err(Error::Storage(_))), "{failed:?}");
+    assert_holds(&cluster, &model(&[("a", 1), ("b", 2)]), "after all have failed").await;
+    // New documents delete nothing, so those of other requests get through.
+    let updating = cluster.ingest.write("logs", vec![update("a", 3, Upsert::No)]);
+    let (failed, items) = tokio::join!(updating, run(&cluster, vec![new()]));
+    assert!(matches!(failed, Err(Error::Storage(_))), "{failed:?}");
+    assert_eq!(outcomes(&items), [Outcome::Created]);
     assert_holds(&cluster, &model(&[("a", 1), ("b", 2), ("c", 4)]), "after the failure").await;
     std::fs::remove_file(&blocked).unwrap();
     run(&cluster, vec![update("a", 3, Upsert::No), delete("b")]).await;

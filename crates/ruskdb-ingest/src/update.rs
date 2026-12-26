@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use parking_lot::Mutex;
-use ruskdb_common::{Error, NewFields, Problem, Result, Routing};
+use ruskdb_common::{Error, Problem, Result, Routing};
 use ruskdb_split::{
     Built, ChosenTemplates, DocMapper, DocNumbers, Names, ROUTING_FIELD, ScriptClock, SourceVectors, Tally,
     read_error,
@@ -27,9 +27,9 @@ use tantivy::indexer::UserOperation;
 use tantivy::{DocAddress, Searcher, TantivyDocument};
 use tokio::sync::{Semaphore, oneshot};
 
-use crate::growth::{MAX_GROWTHS, grow, never_settled};
+use crate::growth::{Brought, MAX_GROWTHS, What, grow, never_settled};
 use crate::ids::Opened;
-use crate::indexer::{self, Document, Done, Draft, IndexerContext, SeqNo, merge_time_range};
+use crate::indexer::{self, Document, Done, Draft, IndexerContext, Ready, SeqNo, merge_time_range};
 use crate::patch::merge;
 use crate::publish::{
     Change, Expected, KNOWN_FOR, NewVersion, Place, WrittenIds, conflict, in_index, live_places, recreated,
@@ -62,6 +62,20 @@ pub(crate) struct Step {
     pub input: usize,
     pub waiter: usize,
     pub place: usize,
+    /// The document it writes, if that has been made. The first round takes
+    /// it, and any other makes it again.
+    pub ready: Mutex<Option<Box<Ready>>>,
+    /// Whether a document it writes brought fields when it was first read.
+    pub brings: bool,
+}
+
+/// The caller of a step, and its place among what that asked for.
+type Turn = (usize, usize);
+
+impl Step {
+    fn turn(&self) -> Turn {
+        (self.waiter, self.place)
+    }
 }
 
 /// Everything a batch does with one id, in order.
@@ -75,8 +89,15 @@ struct Worked {
     done: Vec<Done>,
     /// What it leaves. `None` if everything stays as it is.
     change: Option<Change>,
-    /// Fields that have to be added to the mapping before.
-    missing: NewFields,
+    /// What its steps have to do with fields that the mapping lacks. Any that
+    /// can be added have to be before.
+    brought: Vec<(Turn, What)>,
+}
+
+impl Worked {
+    fn lacks_fields(&self) -> bool {
+        self.brought.iter().any(|(_, what)| what.is_fields())
+    }
 }
 
 /// What came of a round.
@@ -91,8 +112,8 @@ enum Round {
     },
     /// Nothing: the documents had changed before they could be read.
     Outrun,
-    /// Nothing, for want of these fields. With the numbers of the chains.
-    Lacking(Vec<(usize, NewFields)>),
+    /// Nothing, for want of fields that these steps bring, in their order.
+    Lacking(Vec<Turn>, Vec<Brought>),
 }
 
 /// What came of each step: the waiter, the place among its documents, and
@@ -184,7 +205,7 @@ async fn commit(ctx: &Arc<IndexerContext>, chains: Vec<Chain>) -> Results {
     let mut chains: Vec<Arc<Chain>> = chains.into_iter().map(Arc::new).collect();
     // A document stands where it was written last.
     chains.sort_by_key(|chain| chain.steps.last().map(|step| (step.waiter, step.place)));
-    let (mut growths, mut unmapped) = (0, Arc::new(HashMap::new()));
+    let (mut growths, mut refused_steps) = (0, Arc::new(HashMap::new()));
     let script_time = ScriptTime::new(chains.iter().flat_map(|chain| &chain.steps).map(|step| step.waiter));
     let script_time = Arc::new(script_time);
     for round in 0..MAX_ROUNDS {
@@ -193,12 +214,12 @@ async fn commit(ctx: &Arc<IndexerContext>, chains: Vec<Chain>) -> Results {
         }
         let returned = Returned::so_far(&chains, &results);
         let limits = Allowances { returned, script_time: script_time.clone() };
-        let mut ran = run_round(ctx, chains.clone(), limits, unmapped.clone(), round > 0).await;
-        if let Ok(Round::Lacking(missing)) = &ran {
+        let mut ran = run_round(ctx, chains.clone(), limits, refused_steps.clone(), round > 0).await;
+        if let Ok(Round::Lacking(turns, brought)) = &ran {
             growths += 1;
-            match map_fields(ctx, missing, growths).await {
-                Ok(refused) => Arc::make_mut(&mut unmapped)
-                    .extend(refused.into_iter().map(|(number, why)| (chains[number].id.clone(), why))),
+            match map_fields(ctx, brought, growths).await {
+                Ok(refused) => Arc::make_mut(&mut refused_steps)
+                    .extend(refused.into_iter().map(|(number, why)| (turns[number], why))),
                 Err(error) => ran = Err(error),
             }
         }
@@ -222,7 +243,7 @@ async fn commit(ctx: &Arc<IndexerContext>, chains: Vec<Chain>) -> Results {
                 }
                 chains = left;
             }
-            Ok(Round::Outrun | Round::Lacking(_)) => {}
+            Ok(Round::Outrun | Round::Lacking(..)) => {}
             Err(error) => {
                 let error = Arc::new(error);
                 for chain in chains {
@@ -243,18 +264,19 @@ async fn commit(ctx: &Arc<IndexerContext>, chains: Vec<Chain>) -> Results {
     results
 }
 
-/// Adds what chains lack to the mapping. Returns those, by their number, for
-/// which that is not possible, and why.
+/// Adds to the mapping what was brought. Returns what cannot be added, by its
+/// number, and why.
 async fn map_fields(
     ctx: &IndexerContext,
-    missing: &[(usize, NewFields)],
+    brought: &[Brought],
     growths: usize,
 ) -> Result<HashMap<usize, Error>> {
     if growths > MAX_GROWTHS {
-        return Ok(missing.iter().map(|(number, _)| (*number, never_settled())).collect());
+        let fields = brought.iter().enumerate().filter(|(_, brought)| brought.what.is_fields());
+        return Ok(fields.map(|(number, _)| (number, never_settled())).collect());
     }
     let last_rounds = growths > MAX_GROWTHS / 2;
-    let grown = grow(&ctx.metastore, &ctx.index, &ctx.uuid, missing, last_rounds).await?;
+    let grown = grow(&ctx.metastore, &ctx.index, &ctx.uuid, brought, last_rounds).await?;
     let manifest = match grown.manifest {
         Some(manifest) => manifest,
         None => ctx.metastore.manifest(&ctx.index, KNOWN_FOR).await?,
@@ -284,13 +306,13 @@ fn places_of_steps(chains: &[Arc<Chain>]) -> (Vec<u64>, Vec<usize>) {
     (places, firsts)
 }
 
-/// Works out the chains and publishes what comes of them. The fields of those
-/// that are `unmapped` cannot be added.
+/// Works out the chains and publishes what comes of them. The documents of
+/// `refused_steps` are not to be written, for the fields they bring.
 async fn run_round(
     ctx: &Arc<IndexerContext>,
     chains: Vec<Arc<Chain>>,
     limits: Allowances,
-    unmapped: Arc<HashMap<String, Error>>,
+    refused_steps: Arc<HashMap<Turn, Error>>,
     look_again: bool,
 ) -> Result<Round> {
     // An old manifest will do for a start: using one is noticed.
@@ -347,7 +369,7 @@ async fn run_round(
             splits,
             vectors: Mutex::default(),
             limits,
-            unmapped,
+            refused_steps,
             clock: Arc::default(),
             draft,
         });
@@ -391,10 +413,14 @@ async fn run_round(
         Err(_) if publisher.is_outdated(&base).await? => return Ok(Round::Outrun),
         Err(e) => return Err(e),
     };
-    let missing = worked.iter_mut().map(|worked| std::mem::take(&mut worked.missing)).enumerate();
-    let missing: Vec<_> = missing.filter(|(_, missing)| !missing.is_empty()).collect();
-    if !missing.is_empty() {
-        return Ok(Round::Lacking(missing));
+    if worked.iter().any(Worked::lacks_fields) {
+        let brought = worked.iter_mut().map(|worked| std::mem::take(&mut worked.brought)).enumerate();
+        let mut brought: Vec<(Turn, Brought)> = brought
+            .flat_map(|(by, all)| all.into_iter().map(move |(turn, what)| (turn, Brought { by, what })))
+            .collect();
+        brought.sort_by_key(|(turn, _)| *turn);
+        let (turns, brought) = brought.into_iter().unzip();
+        return Ok(Round::Lacking(turns, brought));
     }
     let changes = chains.iter().zip(&worked);
     let changes = changes.filter_map(|(chain, worked)| Some((chain.id.clone(), worked.change?)));
@@ -458,8 +484,8 @@ struct Worker {
     /// have been needed for documents whose source lacks them.
     vectors: Mutex<HashMap<(String, String), Arc<SourceVectors>>>,
     limits: Allowances,
-    /// Ids of documents with fields that cannot be added to the mapping.
-    unmapped: Arc<HashMap<String, Error>>,
+    /// Steps whose documents are refused for the fields they bring, and why.
+    refused_steps: Arc<HashMap<Turn, Error>>,
     /// For scripts that make fields.
     clock: Arc<ScriptClock>,
     /// The new documents. `None` as long as there are none.
@@ -509,17 +535,18 @@ impl Worker {
                 uuid: &self.ctx.uuid,
                 mapper: &self.mapper,
                 limits: &self.limits,
-                unmapped: self.unmapped.get(&chain.id),
+                refused_steps: &self.refused_steps,
                 places: &self.step_places[self.first_steps[number]..],
             };
-            let mut missing = NewFields::default();
-            let (done, end) = work_out(&context, chain, there, &mut tally, &mut missing);
+            let mut brought = Vec::new();
+            let (done, end) = work_out(&context, chain, there, &mut tally, &mut brought);
             let change = match &end {
                 End::Kept => None,
                 End::Removed(change) | End::Written { change, .. } => Some(*change),
             };
+            let worked = Worked { done, change, brought };
             if let End::Written { mut document, times, bytes, routing, change } = end
-                && missing.is_empty()
+                && !worked.lacks_fields()
             {
                 if let Some(place) = change.place {
                     self.mapper.set_place(&mut document.doc, place);
@@ -534,7 +561,7 @@ impl Worker {
                     self.write(std::mem::take(&mut held))?;
                 }
             }
-            out.push(Worked { done, change, missing });
+            out.push(worked);
         }
         held.multi_valued.extend(tally.multi_valued);
         Ok((out, held))
@@ -644,8 +671,8 @@ struct Context<'a> {
     uuid: &'a str,
     mapper: &'a DocMapper,
     limits: &'a Allowances,
-    /// Why the fields it brings cannot be added to the mapping.
-    unmapped: Option<&'a Error>,
+    /// Steps whose documents are refused for the fields they bring, and why.
+    refused_steps: &'a HashMap<Turn, Error>,
     /// Those of its steps among the operations of the commit.
     places: &'a [u64],
 }
@@ -832,33 +859,38 @@ fn routing_after<'a>(
     }
 }
 
-/// Applies the steps of a chain to what is `there`. If fields turn out to be
-/// `missing` from the mapping, it is to be done again once they are there.
+/// Applies the steps of a chain to what is `there`. If fields that they have
+/// `brought` are missing from the mapping, it is to be done again once those
+/// are there.
 fn work_out(
     context: &Context<'_>,
     chain: &Chain,
     there: There,
     tally: &mut Tally,
-    missing_fields: &mut NewFields,
+    brought: &mut Vec<(Turn, What)>,
 ) -> (Vec<Done>, End) {
-    let Context { index, uuid, mapper, limits, unmapped, places } = *context;
+    let Context { index, uuid, mapper, limits, refused_steps, places } = *context;
     // An index from before versions were kept has only first ones.
     let versioned = mapper.system_fields().is_some();
-    // Those of a document that chose templates are in the mapping by now.
-    let none = ChosenTemplates::new();
-    let mut build = |raw: &str| {
-        let built = build(mapper, &chain.id, raw, &none, tally)?;
-        match unmapped {
-            Some(why) if !built.missing.is_empty() => Err(why.clone()),
-            _ => {
-                missing_fields.add_missing(&built.missing);
-                Ok(built)
-            }
+    let mut build = |step: &Step, raw: &str, chosen: &ChosenTemplates| {
+        if let Some(why) = refused_steps.get(&step.turn()) {
+            return Err(why.clone());
         }
+        let built = build(mapper, &chain.id, raw, chosen, tally);
+        let Built { doc, vectors, objects, times, missing, .. } = built.inspect_err(|why| {
+            let refused_at = tally.refused_at.take();
+            brought.extend(refused_at.map(|path| (step.turn(), What::Refused(path, why.clone()))));
+        })?;
+        if !missing.is_empty() {
+            brought.push((step.turn(), What::Fields(missing)));
+        }
+        Ok((Document { doc, vectors, objects }, times))
     };
     let (mut now, mut deleted_version) = (there.live, there.deleted_version);
     // The document made of `now`, if that has been necessary already.
     let mut built = None;
+    // The step that wrote it, if it wrote just what it was given.
+    let mut given: Option<&Step> = None;
     let mut touched = false;
     let missing = |context: &Context<'_>| {
         let reason = format!("[{}]: document missing", chain.id);
@@ -869,6 +901,15 @@ fn work_out(
     let mut done = Vec::with_capacity(chain.steps.len());
     for (&place, step) in places.iter().zip(&chain.steps) {
         let input = &step.inputs[step.input];
+        // The mapping grows before anything else is looked at.
+        let first = step.brings.then(|| build(step, &input.raw, &input.templates)).transpose();
+        let first = match first {
+            Ok(first) => first,
+            Err(error) => {
+                done.push(Done { error: Some(error), ..Outcome::Invalid.into() });
+                continue;
+            }
+        };
         // A document routed elsewhere is not there for whoever wants to do
         // something to it. Written again, it is replaced all the same: there
         // is only one with an id.
@@ -904,7 +945,7 @@ fn work_out(
         done.push(match &input.action {
             Action::Create if now.is_some() => Done { version: last, ..Outcome::Exists.into() },
             Action::Create | Action::Index => {
-                (built, touched) = (None, true);
+                (built, given, touched) = (first, Some(step), true);
                 let routing = input.routing.clone();
                 let raw = Some(Cow::Borrowed(input.raw.as_str()));
                 match now.replace(Now { raw, version, seq_no, routing }) {
@@ -953,7 +994,7 @@ fn work_out(
                             Some(Condition::External { version, .. }) => version,
                             _ => version,
                         };
-                        built = Some(build(&raw)?);
+                        built = Some(build(step, &raw, &ChosenTemplates::new())?);
                         touched = true;
                         now = Some(Now { raw: Some(raw.into()), version, seq_no, routing });
                         Ok(outcome)
@@ -993,26 +1034,41 @@ fn work_out(
             let version = NewVersion::Exactly(deleted_version.unwrap_or(1));
             End::Removed(Change { place: None, version, remember: true })
         }
-        (true, Some(now)) => match built.map_or_else(|| build(now.raw.as_deref().unwrap_or_default()), Ok) {
-            Ok(Built { doc, vectors, objects, times, .. }) => {
-                let place = match now.seq_no {
-                    SeqNo::Place(place) => Some(place),
-                    SeqNo::Known(_) => None,
-                };
-                let version = NewVersion::Exactly(now.version);
-                let change = Change { place, version, remember: false };
-                let document = Document { doc, vectors, objects };
-                let bytes = now.raw.map_or(0, |raw| raw.len());
-                End::Written { document, times, bytes, routing: now.routing, change }
+        (true, Some(now)) => {
+            let made = match (built, given) {
+                (Some(built), _) => Ok(built),
+                (None, Some(step)) => match step.ready.lock().take() {
+                    Some(ready) => {
+                        tally.multi_valued.extend(ready.multi_valued);
+                        Ok((ready.document, ready.times))
+                    }
+                    None => {
+                        let input = &step.inputs[step.input];
+                        build(step, &input.raw, &input.templates)
+                    }
+                },
+                (None, None) => Err(Error::internal("nothing has written the document")),
+            };
+            match made {
+                Ok((document, times)) => {
+                    let place = match now.seq_no {
+                        SeqNo::Place(place) => Some(place),
+                        SeqNo::Known(_) => None,
+                    };
+                    let version = NewVersion::Exactly(now.version);
+                    let change = Change { place, version, remember: false };
+                    let bytes = now.raw.map_or(0, |raw| raw.len());
+                    End::Written { document, times, bytes, routing: now.routing, change }
+                }
+                // Checked before it got here. If it fails all the same, none of
+                // it has happened.
+                Err(e) => {
+                    let failed = || Done { error: Some(e.clone()), ..Outcome::Invalid.into() };
+                    done.iter_mut().for_each(|done| *done = failed());
+                    End::Kept
+                }
             }
-            // Checked before it got here. If it fails all the same, none of
-            // it has happened.
-            Err(e) => {
-                let failed = || Done { error: Some(e.clone()), ..Outcome::Invalid.into() };
-                done.iter_mut().for_each(|done| *done = failed());
-                End::Kept
-            }
-        },
+        }
     };
     (done, end)
 }

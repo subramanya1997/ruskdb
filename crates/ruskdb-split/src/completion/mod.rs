@@ -172,8 +172,7 @@ impl Found {
     ) -> Result<()> {
         match value {
             Value::String(text) => {
-                self.given.push(Given { text: text.clone(), weight: 1, contexts: Vec::new() });
-                Ok(())
+                self.add(name, options, Given { text: text.clone(), weight: 1, contexts: Vec::new() })
             }
             Value::Object(object) => self.take_object(name, options, object),
             other => {
@@ -232,9 +231,22 @@ impl Found {
                 }
             }
         }
-        for text in texts {
-            self.given.push(Given { text, weight, contexts: contexts.clone() });
+        texts
+            .into_iter()
+            .try_for_each(|text| self.add(name, options, Given { text, weight, contexts: contexts.clone() }))
+    }
+
+    fn add(&mut self, name: &str, options: &CompletionOptions, given: Given) -> Result<()> {
+        let text = shortened(&given.text, options.longest);
+        if let Some((at, letter)) = text.char_indices().find(|(_, letter)| RESERVED.contains(letter)) {
+            return Err(illegal(format!(
+                "Illegal input [{text}] UTF-16 codepoint [{:#x}] at position {} is a reserved character",
+                letter as u32,
+                text[..at].encode_utf16().count()
+            )));
         }
+        given.contexts.iter().try_for_each(|(_, value)| check_context(name, value))?;
+        self.given.push(given);
         Ok(())
     }
 
@@ -293,18 +305,9 @@ impl Found {
                 continue;
             }
             let text = shortened(text, options.longest);
-            if let Some((at, letter)) = text.char_indices().find(|(_, letter)| RESERVED.contains(letter)) {
-                return Err(illegal(format!(
-                    "Illegal input [{text}] UTF-16 codepoint [{:#x}] at position {} is a reserved character",
-                    letter as u32,
-                    text[..at].encode_utf16().count()
-                )));
-            }
             let mut values: Vec<Option<(u8, &str)>> = Vec::new();
             for (place, value) in contexts.iter().chain(shared) {
-                if value.contains('\0') {
-                    return Err(illegal(format!("Illegal context [{value}] of field [{name}]")));
-                }
+                check_context(name, value)?;
                 values.push(Some((*place, value)));
             }
             if options.contexts.is_empty() {
@@ -339,6 +342,14 @@ impl Found {
         }
         Ok(terms)
     }
+}
+
+/// Refuses a value of a context that could not be told from what follows it.
+fn check_context(name: &str, value: &str) -> Result<()> {
+    if value.contains('\0') {
+        return Err(illegal(format!("Illegal context [{value}] of field [{name}]")));
+    }
+    Ok(())
 }
 
 /// The beginning of a text with so many UTF-16 units. A character that needs

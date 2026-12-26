@@ -18,13 +18,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use parking_lot::Mutex;
-use ruskdb_common::{Error, NewFields, Problem, Result};
+use ruskdb_common::{Error, Mapping, NewFields, Problem, Result};
 use ruskdb_metastore::{Access, Manifest, Metastore, SplitMeta};
 pub use ruskdb_split::ChosenTemplates;
 use ruskdb_split::{Built, DocMapper, Identity, SplitCache, Tally};
 use ruskdb_storage::Storage;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
+
+use growth::{Brought, What};
 
 pub use compactor::{MergeOptions, MergeReport, collect_garbage, merge_splits};
 pub use ids::SplitLookup;
@@ -340,9 +342,9 @@ pub struct PreparedBatch {
     source_bytes: usize,
     time_range: Option<(i64, i64)>,
     tally: Tally,
-    /// What the mapping lacks, by the operation that brought it. To be added
+    /// What the mapping lacks, in the order of the operations. To be added
     /// before the batch is carried out, which else ignores these fields.
-    missing: Vec<(usize, NewFields)>,
+    missing: Vec<Brought>,
     pub items: Vec<ItemResult>,
 }
 
@@ -352,8 +354,9 @@ impl PreparedBatch {
     }
 
     /// Leaves out what has been `refused` already. Documents often bring the
-    /// same new fields. It takes one of them to have those added, unless they
-    /// are to be `on_their_own` as there is no room for all.
+    /// same new fields. It takes one of them to have those added, and any that
+    /// sees them otherwise, unless they are to be `on_their_own` as there is no
+    /// room for all.
     fn without(
         mapper: &Arc<DocMapper>,
         inputs: impl Into<Arc<Vec<DocInput>>>,
@@ -371,7 +374,12 @@ impl PreparedBatch {
             missing: Vec::new(),
             items: Vec::with_capacity(inputs.len()),
         };
-        let mut found = NewFields::default();
+        // Whatever comes with something that depends on the document there is
+        // gets committed with it: that keeps the documents of a request in
+        // their order, and in one split.
+        let updates = inputs.iter().any(|input| matches!(input.action, Action::Update(_)));
+        let depends = updates || inputs.iter().any(|input| input.condition.is_some());
+        let mut found = Mapping::default();
         for (number, input) in inputs.iter().enumerate() {
             // Documents of time series have ids of their own.
             let made_up = || match mapper.series() {
@@ -381,28 +389,50 @@ impl PreparedBatch {
             let mut id = input.id.clone().unwrap_or_else(made_up);
             let prepared = match refused.get(&number) {
                 Some(error) => Err(error.clone()),
-                None => batch.prepare(&id, input),
+                None => batch.prepare(&id, input, depends),
+            };
+            let refused_at = batch.tally.refused_at.take();
+            // What updates bring is only seen when they are applied. What the
+            // others do waits for that, to have its turn among them.
+            let prepared = match (prepared, &refused_at) {
+                (Err(_), Some(_)) if updates && mapper.series().is_none() => {
+                    Ok(Prepared { brings: true, ..indexer::Write::Update.into() })
+                }
+                (prepared, _) => prepared,
             };
             let (outcome, error) = match prepared {
-                Ok(Prepared { write, doc, missing, identity }) => {
+                Ok(Prepared { write, doc, ready, missing, brings, identity }) => {
                     if let Some(identity) = identity {
                         id = identity.id;
                     }
-                    if !missing.is_empty() && (found.add_missing(&missing) || on_their_own) {
-                        batch.missing.push((number, missing));
+                    let brings = brings || updates && !missing.is_empty();
+                    if !brings && !missing.is_empty() {
+                        let is_other = found.contradicts(&missing);
+                        if found.add_missing(&missing) || is_other || on_their_own {
+                            batch.missing.push(Brought { by: number, what: What::Fields(missing) });
+                        }
                     }
                     batch.source_bytes += input.raw.len();
-                    batch.operations.push(indexer::Operation { id: id.clone(), write, input: number, doc });
+                    let id = id.clone();
+                    let input = number;
+                    batch.operations.push(indexer::Operation { id, write, input, doc, ready, brings });
                     (Outcome::Created, None)
                 }
-                Err(e) => (Outcome::Invalid, Some(e)),
+                Err(e) => {
+                    if let (Some(path), false) = (refused_at, batch.missing.is_empty()) {
+                        batch.missing.push(Brought { by: number, what: What::Refused(path, e.clone()) });
+                    }
+                    (Outcome::Invalid, Some(e))
+                }
             };
             batch.items.push(ItemResult { id, outcome, error, source: None, version: 0, seq_no: 0 });
         }
         batch
     }
 
-    fn prepare(&mut self, id: &str, input: &DocInput) -> Result<Prepared> {
+    /// `depends` is whether what comes of any operation of the batch does so on
+    /// the document there is.
+    fn prepare(&mut self, id: &str, input: &DocInput, depends: bool) -> Result<Prepared> {
         let mapper = self.mapper.clone();
         if matches!(input.action, Action::Update(_)) {
             mapper.routing().check_update()?;
@@ -433,21 +463,27 @@ impl PreparedBatch {
         check_versions(&mapper, input.condition)?;
         if write == indexer::Write::Delete {
             // It may take a look at the document.
-            let plain = input.condition.is_none() && !mapper.routing().matters();
+            let plain = !depends && !mapper.routing().matters();
             return Ok(if plain { write } else { indexer::Write::Update }.into());
+        }
+        if depends {
+            let mut tally = self.tally.part();
+            let built = build(&self.mapper, id, &input.raw, &input.templates, &mut tally);
+            self.tally.refused_at = tally.refused_at;
+            let Built { doc, vectors, times, missing, objects, identity } = built?;
+            let document = indexer::Document { doc, vectors, objects };
+            let ready = indexer::Ready { document, times, multi_valued: tally.multi_valued };
+            let ready = missing.is_empty().then(|| ready.into());
+            return Ok(Prepared { ready, missing, identity, ..indexer::Write::Update.into() });
         }
         let Built { mut doc, vectors, times, missing, objects, identity } =
             build(&self.mapper, id, &input.raw, &input.templates, &mut self.tally)?;
-        // What comes of it depends on the document there is.
-        if input.condition.is_some() {
-            return Ok(Prepared { missing, identity, ..indexer::Write::Update.into() });
-        }
         if let Some(routing) = &input.routing {
             self.mapper.set_routing(&mut doc, routing);
         }
         self.time_range = indexer::merge_time_range(self.time_range, times);
         let doc = Some(indexer::Document { doc, vectors, objects });
-        Ok(Prepared { write, doc, missing, identity })
+        Ok(Prepared { doc, missing, identity, ..write.into() })
     }
 
     /// Operations left after refusing those that cannot be carried out.
@@ -478,14 +514,18 @@ fn parse(raw: &str) -> Result<serde_json::Value> {
 struct Prepared {
     write: indexer::Write,
     doc: Option<indexer::Document>,
+    ready: Option<Box<indexer::Ready>>,
     /// What the mapping lacks of the document.
     missing: NewFields,
+    /// Whether it is to be read again before anything is said of it.
+    brings: bool,
     identity: Option<Identity>,
 }
 
 impl From<indexer::Write> for Prepared {
     fn from(write: indexer::Write) -> Self {
-        Self { write, doc: None, missing: NewFields::default(), identity: None }
+        let missing = NewFields::default();
+        Self { write, doc: None, ready: None, missing, brings: false, identity: None }
     }
 }
 
@@ -718,14 +758,15 @@ impl IngestService {
                 let last_rounds = growths >= growth::MAX_GROWTHS / 2;
                 let grown =
                     growth::grow(&self.inner.metastore, index, &uuid, &batch.missing, last_rounds).await?;
-                more = grown.refused;
+                more = grown.refused.into_iter().map(|(at, why)| (batch.missing[at].by, why)).collect();
             } else {
-                more.extend(batch.missing.iter().map(|(number, _)| (*number, growth::never_settled())));
+                let fields = batch.missing.iter().filter(|brought| brought.what.is_fields());
+                more.extend(fields.map(|brought| (brought.by, growth::never_settled())));
             }
             on_their_own |= !more.is_empty();
             // What was refused before anything new came stays so: documents are
             // taken in order.
-            let before = batch.items.iter().take(batch.missing[0].0).enumerate();
+            let before = batch.items.iter().take(batch.missing[0].by).enumerate();
             more.extend(before.filter_map(|(number, item)| Some((number, item.error.clone()?))));
             Arc::make_mut(&mut refused).extend(more);
         }

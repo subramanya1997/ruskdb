@@ -37,6 +37,9 @@ const MAX_CHAIN: usize = 10;
 pub struct Tally {
     /// Fields that one of them has more than one value for.
     pub multi_valued: BTreeSet<String>,
+    /// Where the last one had something that its own new field cannot take, if
+    /// it was refused for that. A field that another brings might.
+    pub refused_at: Option<String>,
     clock: Arc<ScriptClock>,
 }
 
@@ -51,6 +54,11 @@ impl Tally {
     /// For a part of what a request brings.
     pub fn part_of(clock: &Arc<ScriptClock>) -> Self {
         Self { clock: clock.clone(), ..Self::default() }
+    }
+
+    /// For one of its documents by itself.
+    pub fn part(&self) -> Self {
+        Self::part_of(&self.clock)
     }
 }
 
