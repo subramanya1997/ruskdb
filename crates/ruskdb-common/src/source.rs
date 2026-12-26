@@ -283,7 +283,7 @@ impl SourceFilter {
                 let fields: BTreeMap<String, &RawValue> =
                     serde_json::from_str(raw).map_err(Error::internal)?;
                 let any = self.pick_fields(&fields, path, out)?;
-                Ok(any || (wanted && self.stays_empty(self.is_empty(fields.keys(), path), listed)))
+                Ok(any || (wanted && self.stays_empty(path, self.is_empty(fields.keys(), path), listed)))
             }
             Some(b'[') => {
                 let items: Vec<&RawValue> = serde_json::from_str(raw).map_err(Error::internal)?;
@@ -301,7 +301,7 @@ impl SourceFilter {
                 }
                 let any = out.len() > start;
                 out.push(']');
-                Ok(any || (wanted && self.stays_empty(was_empty, listed)))
+                Ok(any || (wanted && self.stays_empty(path, was_empty, listed)))
             }
             _ => {
                 if wanted {
@@ -325,10 +325,15 @@ impl SourceFilter {
         keys.all(is_without)
     }
 
-    /// Whether a value with nothing in it is returned, as a member of a list
-    /// or as a field.
-    fn stays_empty(&self, was_empty: bool, listed: bool) -> bool {
-        if self.leaves_out_across() { !listed } else { was_empty }
+    /// Whether a value at `path` with nothing in it is returned, as a member
+    /// of a list or as a field.
+    fn stays_empty(&self, path: &str, was_empty: bool, listed: bool) -> bool {
+        match self.leaves_out_across() {
+            // Nothing in it was for `excludes` to take away.
+            _ if !reaches_into(&self.excludes, path) => true,
+            true => !listed,
+            false => was_empty,
+        }
     }
 
     /// Whether a `*` stands for more than one name.
@@ -407,7 +412,7 @@ impl SourceFilter {
 
     /// What is wanted of a value, which may be a member of a list.
     fn part(&self, value: &Value, path: &str, wanted: bool, listed: bool) -> Option<Value> {
-        let stays = |any: bool, was_empty: bool| any || (wanted && self.stays_empty(was_empty, listed));
+        let stays = |any: bool, was_empty: bool| any || (wanted && self.stays_empty(path, was_empty, listed));
         match value {
             Value::Object(object) => {
                 let part = self.object(object, path);
@@ -548,6 +553,33 @@ mod tests {
             let picked: Value = serde_json::from_str(text.get()).unwrap();
             assert_eq!(picked[field], left, "{:?}", filter.excludes);
             assert_eq!(filter.apply(&doc), picked, "{:?}", filter.excludes);
+        }
+    }
+
+    /// The answers are those of Elasticsearch 9.6 for nested objects.
+    #[test]
+    fn what_had_only_vectors_stays() {
+        let doc = json!({ "a": { "k": "p", "b": [{ "v": 1 }, { "k": "x", "v": 2 }, {}], "c": { "v": 3 } } });
+        let b = |b: Value| json!({ "b": b, "c": {}, "k": "p" });
+        let all = json!([{}, { "k": "x" }, {}]);
+        for (includes, excludes, left) in [
+            (vec![], vec![], b(all.clone())),
+            (vec![], vec!["zz"], b(all.clone())),
+            (vec![], vec!["a.k"], json!({ "b": all, "c": {} })),
+            (vec!["*"], vec![], b(all.clone())),
+            (vec!["a.b"], vec![], json!({ "b": all })),
+            (vec!["a.b"], vec!["a.b.k"], json!({ "b": [] })),
+            (vec![], vec!["*z"], b(json!([{ "k": "x" }]))),
+        ] {
+            let names = |names: Vec<&str>| names.into_iter().map(str::to_owned).collect();
+            let (includes, excludes) = (names(includes), names(excludes));
+            let without = vec!["a.b.v".to_owned(), "a.c.v".to_owned()];
+            let filter =
+                SourceFilter { includes, excludes, without, across: true, ..SourceFilter::default() };
+            let text = filter.apply_to_text(&doc.to_string()).unwrap();
+            let picked: Value = serde_json::from_str(text.get()).unwrap();
+            assert_eq!(picked["a"], left, "{filter:?}");
+            assert_eq!(filter.apply(&doc), picked, "{filter:?}");
         }
     }
 

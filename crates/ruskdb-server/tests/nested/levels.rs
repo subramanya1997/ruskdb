@@ -209,4 +209,6 @@ async fn term_vectors_cover_all_objects_of_a_document() {
     };
     assert_eq!(names(&api.get(&format!("{path}*")).await), ["o.t", "t"]);
     assert_eq!(names(&api.get(&format!("{path}t")).await), ["t"]);
+    let given = json!({ "doc": { "t": "red dog", "o": { "t": "blue" } } });
+    assert_eq!(names(&api.ok("POST", "/i/_termvectors", given).await), ["o.t", "t"]);
 }
