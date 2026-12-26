@@ -125,11 +125,14 @@ impl Source {
         !matches!(self, Self::Nothing)
     }
 
-    fn of(&self, raw: String) -> Result<Option<Box<RawValue>>, Error> {
+    /// What an update returns of the document it has made.
+    fn of_updated(&self, raw: String) -> Result<Option<Box<RawValue>>, Error> {
         match self {
             Self::Nothing => Ok(None),
             Self::Whole => RawValue::from_string(raw).map(Some).map_err(Error::internal),
-            Self::Fields(filter) => filter.apply_to_text(&raw).map(Some),
+            Self::Fields(filter) => {
+                SourceFilter { across: true, ..filter.clone() }.apply_to_text(&raw).map(Some)
+            }
         }
     }
 }
@@ -704,7 +707,7 @@ impl Written {
             }
             _ => return Err(item.error.unwrap_or_else(|| Error::internal("no reason given"))),
         };
-        let left = item.source.map(|raw| source.of(raw)).transpose()?.flatten();
+        let left = item.source.map(|raw| source.of_updated(raw)).transpose()?.flatten();
         // Nothing has been done anywhere if there was nothing to change.
         let done = u64::from(!matches!(item.outcome, Outcome::Unchanged | Outcome::Declined));
         // These say that there is no document and has not been one.
@@ -869,7 +872,7 @@ async fn write(
             (Finished::Nothing, Outcome::Unchanged | Outcome::Declined) => {
                 let action = if replaces { Action::Index } else { Action::Create };
                 let mut dropped = Written::dropped(left.0, Some(id), &action);
-                dropped.get = source.of(raw)?.map(|source| Updated {
+                dropped.get = source.of_updated(raw)?.map(|source| Updated {
                     found: true,
                     source: Some(source),
                     ..Updated::default()

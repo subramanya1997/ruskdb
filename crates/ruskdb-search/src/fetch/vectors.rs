@@ -82,11 +82,12 @@ struct Asked {
 impl VectorPlan {
     /// The plan, and what is to be returned of the source.
     pub fn resolve(request: &SearchRequest, ctx: &QueryContext) -> Result<(Self, Option<SourceFilter>)> {
-        let filter = request.source_filter.clone();
         let mut plan = Self::default();
         let mapper = ctx.builder.mapper();
         // Of nested objects these are shown among the other fields.
         let is_nested = ctx.builder.level().is_some();
+        let filter = request.source_filter.clone();
+        let filter = filter.map(|filter| SourceFilter { across: is_nested, ..filter });
         let lists = [(&request.fields, false), (&request.docvalue_fields, true)];
         for (list, whole) in lists.into_iter().filter(|(_, whole)| *whole || !is_nested) {
             plan.asked.extend(named_in(list, mapper)?.into_iter().map(|(name, field, binary)| Asked {
@@ -104,6 +105,11 @@ impl VectorPlan {
         let as_written = returns_as_written(&ctx.config);
         // Naming a field, by a pattern too, is asking for it.
         let named = !filter.includes.is_empty();
+        if !as_written && !filter.across {
+            let wide = SourceFilter { across: true, ..filter.clone() };
+            let is_shown = named && ctx.long_fields.iter().any(|name| wide.shows(name));
+            filter.across = is_shown || filter.exclude_vectors == Some(false);
+        }
         if !named && filter.exclude_vectors.unwrap_or(!as_written) {
             filter.without.extend(ctx.long_fields.iter().cloned());
         } else if !as_written {
@@ -185,6 +191,11 @@ impl VectorPlan {
         let source = mapper.source_of(stored);
         let whole = |source| mapper.put_back(source, mapper.held_apart(stored), &self.put_back, vector);
         source.map(whole).transpose()
+    }
+
+    /// Whether `fields` asks for any.
+    pub fn is_asked(&self) -> bool {
+        self.asked.iter().any(|asked| !asked.whole)
     }
 
     pub fn spells_out(&self) -> bool {
