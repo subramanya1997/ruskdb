@@ -14,6 +14,8 @@ use tantivy::schema::IndexRecordOption;
 use tantivy::{DocId, DocSet, Score, SegmentReader, TERMINATED, TantivyError, Term};
 
 use crate::leaf::SplitStats;
+use crate::query::scripts::asks_script;
+use crate::query::two_steps::{TwoSteps, in_steps, steps_of};
 
 /// The documents of each segment that count. Segments left out have none.
 pub(crate) type Ranges = HashMap<SegmentId, Range<DocId>>;
@@ -181,6 +183,7 @@ impl Query for Restricted {
         let min_score = self.min_score.as_ref().map(|(least, _)| *least);
         Ok(Box::new(RestrictedWeight {
             weight,
+            asks_script: asks_script(&*self.query),
             docs: self.docs.clone(),
             min_score,
             share: self.share.clone(),
@@ -194,6 +197,8 @@ impl Query for Restricted {
 
 struct RestrictedWeight {
     weight: Box<dyn Weight>,
+    /// Whether a script has a say in what matches.
+    asks_script: bool,
     docs: Option<Arc<Ranges>>,
     min_score: Option<Score>,
     share: Option<Share>,
@@ -217,12 +222,11 @@ impl Weight for RestrictedWeight {
             }
             None => None,
         };
-        let mut scorer = RestrictedScorer {
-            inner: self.weight.scorer(reader, boost)?,
-            end: docs.end,
-            min_score: self.min_score,
-            share,
-        };
+        let (inner, min_score) = (self.weight.scorer(reader, boost)?, self.min_score);
+        if self.asks_script {
+            return Ok(in_steps(RestrictedSteps { inner: steps_of(inner), docs, min_score, share }, reader));
+        }
+        let mut scorer = RestrictedScorer { inner, end: docs.end, min_score, share };
         if scorer.inner.doc() < docs.start {
             scorer.inner.seek(docs.start);
         }
@@ -231,11 +235,56 @@ impl Weight for RestrictedWeight {
     }
 
     fn explain(&self, reader: &SegmentReader, doc: DocId) -> tantivy::Result<Explanation> {
-        let mut scorer = self.scorer(reader, 1.0)?;
-        if scorer.doc() > doc || scorer.seek(doc) != doc {
+        if steps_of(self.scorer(reader, 1.0)?).first_within(doc..doc + 1).is_none() {
             return Err(TantivyError::InvalidArgument(format!("Document #({doc}) does not match")));
         }
         self.weight.explain(reader, doc)
+    }
+}
+
+/// The same for a query that asks a script, which sees nothing of what is
+/// left out here.
+struct RestrictedSteps {
+    inner: Box<dyn TwoSteps>,
+    docs: Range<DocId>,
+    min_score: Option<Score>,
+    share: Option<(Share, Numbers)>,
+}
+
+impl TwoSteps for RestrictedSteps {
+    fn propose(&mut self, target: DocId) -> DocId {
+        let mut target = target.max(self.docs.start);
+        while target < self.docs.end {
+            let doc = self.inner.propose(target);
+            if doc < self.docs.end
+                && self.share.as_ref().is_some_and(|(share, numbers)| !share.has(numbers.of(doc)))
+            {
+                target = doc + 1;
+                continue;
+            }
+            return if doc < self.docs.end { doc } else { TERMINATED };
+        }
+        TERMINATED
+    }
+
+    fn follow(&mut self) {
+        self.inner.follow();
+    }
+
+    fn confirm(&mut self) -> bool {
+        self.inner.confirm() && self.min_score.is_none_or(|least| self.inner.score() >= least)
+    }
+
+    fn score(&mut self) -> Score {
+        self.inner.score()
+    }
+
+    fn size_hint(&self) -> u32 {
+        self.inner.size_hint()
+    }
+
+    fn cost(&self) -> u64 {
+        self.inner.cost()
     }
 }
 

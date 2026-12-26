@@ -24,6 +24,7 @@ use tantivy::{DateTime, DocId, DocSet, Score, SegmentReader, TERMINATED};
 use super::constant::no_match;
 use super::mishap::Mishap;
 use super::options::{Options, illegal, not_created, not_yet};
+use super::two_steps::{COST, Clause, Stepping, SteppingWeight, TwoSteps};
 use super::{Building, dates};
 use crate::aggs::java_double;
 use crate::geo::{
@@ -171,6 +172,14 @@ pub(crate) fn boosted(query: &dyn Query, boost: Score) -> Option<Box<dyn Query>>
     of::<Moment>(query, boost).or_else(|| of::<Place>(query, boost))
 }
 
+/// Whether a script makes the values that the distances are to.
+pub(super) fn asks_script(query: &dyn Query) -> bool {
+    fn of<O: Origin>(query: &dyn Query) -> bool {
+        query.downcast_ref::<DistanceQuery<O>>().is_some_and(|query| query.origin.column().is_none())
+    }
+    of::<Moment>(query) || of::<Place>(query)
+}
+
 /// The query in words, if it is about a distance.
 pub(crate) fn text(query: &dyn Query) -> Option<String> {
     let moment = query.downcast_ref::<DistanceQuery<Moment>>().map(DistanceQuery::text);
@@ -184,7 +193,8 @@ impl<O: Origin> Query for DistanceQuery<O> {
             Some(column) if !scoring.is_scoring_enabled() => {
                 ExistsQuery::new(column.to_owned(), false).weight(scoring)
             }
-            _ => Ok(Box::new(self.clone())),
+            Some(_) => Ok(Box::new(self.clone())),
+            None => Ok(Box::new(SteppingWeight(self.clone()))),
         }
     }
 }
@@ -309,6 +319,63 @@ impl<O: Origin> DocSet for DistanceScorer<O> {
 impl<O: Origin> Scorer for DistanceScorer<O> {
     fn score(&mut self) -> Score {
         self.query.score(self.distance, self.boost)
+    }
+}
+
+/// The same where a script makes the values.
+pub(crate) struct DistanceSteps<O: Origin> {
+    query: DistanceQuery<O>,
+    boost: Score,
+    distances: Option<O::Distances>,
+    distance: f64,
+    at: DocId,
+    end: DocId,
+}
+
+impl<O: Origin> Stepping for DistanceQuery<O> {
+    type Steps<C: Clause> = DistanceSteps<O>;
+
+    fn asks_script(&self) -> bool {
+        true
+    }
+
+    fn on<C: Clause>(&self, segment: &SegmentReader, boost: Score) -> tantivy::Result<DistanceSteps<O>> {
+        let (query, distances) = (self.clone(), self.origin.distances(segment)?);
+        Ok(DistanceSteps { query, boost, distances, distance: 0.0, at: 0, end: segment.max_doc() })
+    }
+
+    fn explain<C: Clause>(
+        &self,
+        segment: &SegmentReader,
+        doc: DocId,
+        _: DistanceSteps<O>,
+    ) -> tantivy::Result<Explanation> {
+        Weight::explain(self, segment, doc)
+    }
+}
+
+impl<O: Origin> TwoSteps for DistanceSteps<O> {
+    fn propose(&mut self, target: DocId) -> DocId {
+        self.at = if target < self.end && !self.query.mishap.is_set() { target } else { TERMINATED };
+        self.at
+    }
+
+    fn confirm(&mut self) -> bool {
+        let distance = self.distances.as_mut().and_then(|distances| distances.of(self.at));
+        self.distance = distance.unwrap_or_default();
+        distance.is_some()
+    }
+
+    fn score(&mut self) -> Score {
+        self.query.score(self.distance, self.boost)
+    }
+
+    fn size_hint(&self) -> u32 {
+        self.end
+    }
+
+    fn cost(&self) -> u64 {
+        u64::from(self.end) * COST
     }
 }
 

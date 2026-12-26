@@ -184,6 +184,15 @@ fn emit(vm: &mut Vm, value: Value) -> Result {
     Ok(Value::Null)
 }
 
+/// Of booleans there may be any number that there is memory for.
+fn emit_flag(vm: &mut Vm, value: Value) -> Result {
+    let emitted = &mut vm.globals.emitted;
+    // Whoever takes them over needs room as well.
+    meter::reserve((emitted.len() + 1) * 4 * size_of::<Value>())?;
+    emitted.push(value);
+    Ok(Value::Null)
+}
+
 fn too_many(vm: &Vm, count: usize, what: &str, most: usize) -> crate::error::Thrown {
     illegal_argument(format!(
         "Runtime field [{}] is emitting [{count}] {what} while the maximum number of values allowed is [{most}]",
@@ -232,7 +241,7 @@ fn install_emits(b: &mut Builder) {
     for class in [types::EMIT_LONG, types::EMIT_DATE] {
         b.class(class).fixed("void emit(long)", |vm, a| emit(vm, a[0].clone()));
     }
-    b.class(types::EMIT_BOOLEAN).fixed("void emit(boolean)", |vm, a| emit(vm, a[0].clone()));
+    b.class(types::EMIT_BOOLEAN).fixed("void emit(boolean)", |vm, a| emit_flag(vm, a[0].clone()));
     b.class(types::EMIT_DOUBLE).fixed("void emit(double)", |vm, a| emit(vm, a[0].clone()));
     b.class(types::EMIT_STRING).fixed("void emit(String)", emit_text);
     b.class(types::EMIT_GEOMETRY).fixed("void emit(Object)", |vm, a| match &a[0] {

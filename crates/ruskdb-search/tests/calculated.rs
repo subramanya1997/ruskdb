@@ -62,6 +62,10 @@ async fn what_scripts_make_is_indexed() {
         "letters": { "type": "long", "script": "emit(params._fields.text.value.length())" },
         // `field` needs no column of it.
         "copy": { "type": "keyword", "script": "for (t in field('text')) emit(t + field('size').size())" },
+        // The column will have a word once, which is not made yet.
+        "words": { "type": "long", "script": "emit(doc['word'].size())" },
+        "louds": { "type": "long", "script": "emit(doc['loud'].size())" },
+        "same": { "type": "keyword", "store": true, "script": "for (w in doc['word']) emit(w)" },
     }))
     .await;
     let docs = [
@@ -94,6 +98,12 @@ async fn what_scripts_make_is_indexed() {
     assert_eq!(Value::Object(fields(&cluster, body.clone()).await), expected);
     let stored = json!({ "query": { "ids": { "values": ["a"] } }, "stored_fields": ["twice"] });
     assert_eq!(fields(&cluster, stored).await["twice"], json!([6, 2, 6]));
+    let columns =
+        json!({ "query": { "ids": { "values": ["a"] } }, "docvalue_fields": ["words", "louds", "same"] });
+    let expected = json!({ "words": [3], "louds": [3], "same": ["all", "it"] });
+    assert_eq!(Value::Object(fields(&cluster, columns).await), expected);
+    let stored = json!({ "query": { "ids": { "values": ["a"] } }, "stored_fields": ["same"] });
+    assert_eq!(fields(&cluster, stored).await["same"], json!(["all", "it", "it"]));
     let marked = json!({ "query": { "term": { "loud": "IT" } }, "highlight": { "fields": { "loud": {} } } });
     let marked = cluster.search("things", marked).await.unwrap();
     assert_eq!(marked.hits[0].highlight, Some(json!({ "loud": ["<em>IT</em>"] })));

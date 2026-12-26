@@ -1408,15 +1408,33 @@ document by document.
 - **Searches** take scripts as a query, for scores (`script_score`, rescoring),
   for sorting and for fields of the hits. A script is compiled once per
   request and bound to its columns once per segment. It runs only on documents
-  that everything else in the query has let through, never on deleted ones.
+  that everything else in the query has let through, never on deleted ones:
+  a clause that a field exists guards the script beside it that reads the
+  field. For this, whatever asks a script matches in two steps
+  (`ruskdb-search/src/query/two_steps.rs`). It proposes documents without
+  running anything, and is asked to confirm one only after all other clauses
+  have agreed to it, however deep in the query they are. The same goes for
+  nested objects: a script sees none of a document that is left out. Of the
+  clauses that all have to match, one leads from match to match and the others
+  are only asked about its documents, as a scorer that does both in turns
+  reads the same values again and again.
   Scripted searches give their core back now and then, and end with the
   request's timeout, its cancellation or the client's leaving. The first error
   of a script ends the search and is what the request answers.
+- **When the time is up**, clauses that take long say that nothing more
+  matches: scripts, and those on places and vectors. What they were to leave
+  out or to score would then be found or score too little. So a query with a
+  timeout is watched as a whole (`ruskdb-search/src/query/in_time.rs`), and
+  nothing counts that any clause has said afterwards. Values that scripts had
+  no time to make are not taken for missing ones, neither in sorting nor in
+  aggregations.
 - **Fields without a column**, texts above all, are there for `field('name')`,
-  not for `doc['name']`. Their values come from the source, sorted and rounded
-  as a column would have them (`ruskdb-search/src/scripts/given.rs`). A source
-  is read once for each document, however many of its fields a script asks
-  for, and that takes far longer than looking into columns.
+  not for `doc['name']`, which has the [words](#words-of-texts-by-document) of
+  a text with `fielddata`. Their values come from the source, sorted and
+  rounded as a column would have them (`ruskdb-search/src/scripts/given.rs`).
+  A source is read once for each document, however many of its fields a script
+  asks for, and that takes far longer than looking into columns. The time is
+  looked at before each, as a single source may be long.
 - **Aggregations** take a script for their values, alone or to change those of
   a field. Its results for the documents that match are written into columns of
   a segment before the aggregations run (`ruskdb-search/src/aggs/made.rs`), so

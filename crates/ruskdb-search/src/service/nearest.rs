@@ -25,6 +25,7 @@ use crate::highlight::HighlightSpec;
 use crate::knn::{self, Best, Findings, Found, Given, Knn, Lookup, Nearest, Needs, Place, Sought, Unit};
 use crate::limits;
 use crate::profile::Effort;
+use crate::query::in_time::InTime;
 use crate::query::mishap::{Abandoned, Mishap};
 use crate::query::wrapper::unwrap_all;
 use crate::query::{Built, Clauses, Occasion, calls_stored_scripts, in_filter, narrowed};
@@ -294,7 +295,7 @@ impl Hunt<'_> {
             ctx: (*ctx).clone(),
             sought,
             place: place.clone(),
-            filter: filter.query,
+            filter: filter.query.map(|query| InTime::around(query, &occasion.mishap)),
             wanted,
             occasion: (*occasion).clone(),
         });

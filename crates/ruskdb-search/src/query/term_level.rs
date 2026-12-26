@@ -7,7 +7,7 @@ use ruskdb_common::{DOC_COUNT, Error, FieldType, Kind, Part, Problem, Result, gl
 use ruskdb_split::{ID_FIELD, MappedField, Scalar, ip_text, parse_ip, value_range};
 use serde_json::{Map, Value};
 use tantivy::query::{
-    AllQuery, BooleanQuery, EmptyQuery, ExistsQuery, InvertedIndexRangeQuery, Query, RangeQuery, TermSetQuery,
+    AllQuery, EmptyQuery, ExistsQuery, InvertedIndexRangeQuery, Query, RangeQuery, TermSetQuery,
 };
 use tantivy::schema::{Field, IndexRecordOption};
 use tantivy::{DateTime, Term};
@@ -18,6 +18,7 @@ use super::automaton::{
 use super::constant::ConstantQuery;
 use super::constants::all_if;
 use super::flags::FlagQuery;
+use super::guarded::union;
 use super::kinds::InColumn;
 use super::lookups::TermsLookup;
 use super::options::{
@@ -359,8 +360,7 @@ impl Building<'_> {
         }
         Ok(match each.len() {
             0 => Box::new(EmptyQuery),
-            1 => self.index.unweighed(each.pop().expect("length checked")),
-            _ => self.index.unweighed(Box::new(BooleanQuery::union(each))),
+            _ => self.index.unweighed(union(each)),
         })
     }
 
@@ -1056,15 +1056,6 @@ pub(super) fn reach_options(options: &Options<'_>) -> Result<(usize, usize, bool
 
 fn set_of(terms: Vec<Term>) -> Box<dyn Query> {
     if terms.is_empty() { Box::new(EmptyQuery) } else { Box::new(TermSetQuery::new(terms)) }
-}
-
-/// Documents that match any of `each`.
-pub(super) fn union(mut each: Vec<Box<dyn Query>>) -> Box<dyn Query> {
-    match each.len() {
-        0 => Box::new(EmptyQuery),
-        1 => each.pop().expect("length checked"),
-        _ => Box::new(BooleanQuery::union(each)),
-    }
 }
 
 /// What is wrong with a `terms` lookup nobody took care of.

@@ -1664,10 +1664,10 @@ impl DocMapper {
     }
 
     /// The same by any name, each field once, with the name it has as in
-    /// [`own_name`](Self::own_name).
+    /// [`own_name`](Self::own_name). Where its own name fits, that is the one
+    /// that counts, also if a runtime field has taken it.
     pub fn called<'a>(&'a self, pattern: &'a str) -> impl Iterator<Item = (&'a MappedField, &'a str)> {
-        let is_there = |own: &str| glob(pattern, own) && !self.is_hidden(own);
-        let others = self.other_names().filter(|(name, own)| glob(pattern, name) && !is_there(own));
+        let others = self.other_names().filter(|(name, own)| glob(pattern, name) && !glob(pattern, own));
         let others: BTreeMap<&str, &str> = others.map(|(name, own)| (own, self.own_name(name))).collect();
         let others = others.into_iter().filter_map(|(own, name)| Some((self.indexed(own)?, name)));
         self.matching(pattern).map(|field| (field, field.name.as_str())).chain(others)
