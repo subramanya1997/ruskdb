@@ -22,7 +22,8 @@ pub(crate) struct Within {
     pub level: usize,
     /// Which of the objects count. `None` for all.
     pub filter: Option<Arc<dyn Query>>,
-    /// How many of these at most, from the first one on.
+    /// How many of these at most, from the first one on. Those without a value
+    /// are not counted.
     pub most: usize,
     pub mishap: Mishap,
 }
@@ -63,21 +64,32 @@ impl Within {
 }
 
 impl Counted {
-    /// Calls `with` for the objects of `parent` that count.
+    /// Calls `with` for the objects of `parent` that count, which says whether
+    /// one has a value.
     #[inline]
-    pub fn each(&self, parent: DocId, mut with: impl FnMut(DocId)) {
-        let range = self.way.objects(parent);
+    pub fn each(&self, parent: DocId, mut with: impl FnMut(DocId) -> bool) {
+        let mut range = self.way.objects(parent);
+        let mut left = self.most;
+        if left == 0 {
+            return;
+        }
+        let mut is_enough = |object| {
+            left -= usize::from(with(object));
+            left == 0
+        };
         let Some(filter) = &self.filter else {
-            return range.take(self.most).for_each(with);
+            range.any(is_enough);
+            return;
         };
         if range.is_empty() {
             return;
         }
         let mut objects = filter.lock();
         let mut from = range.start;
-        for _ in 0..self.most {
-            let Some(object) = objects.first_within(from..range.end) else { break };
-            with(object);
+        while let Some(object) = objects.first_within(from..range.end) {
+            if is_enough(object) {
+                break;
+            }
             from = object + 1;
         }
         self.mishap.done_with(self.segment, parent);

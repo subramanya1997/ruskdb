@@ -238,7 +238,9 @@ async fn documents_are_sorted_by_words_made_of_nested_objects() {
         (json!({ "n.r": { "order": "desc", "mode": "min", "nested": all } }), "426135", "d! b! aa! a! - -"),
         (json!({ "n.r": { "mode": "max", "nested": all } }), "214635", "b! c! d! zz! - -"),
         (json!({ "n.r": { "order": "desc", "nested": small } }), "126345", "c! b! aa! - - -"),
+        // Objects without a value do not count.
         (json!({ "n.r": { "nested": { "path": "n", "max_children": 1 } } }), "214635", "b! c! d! e! - -"),
+        (json!({ "n.r": { "nested": { "path": "n", "max_children": 0 } } }), "123456", "- - - - - -"),
         (
             json!({ "n.r": { "nested": { "path": "n", "filter": { "match_none": {} } } } }),
             "123456",

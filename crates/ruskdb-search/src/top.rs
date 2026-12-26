@@ -743,7 +743,11 @@ impl Lane {
     fn of_objects(&self, objects: &Counted, doc: DocId, score: f32) -> Option<i128> {
         if let Some(mode @ (Mode::Sum | Mode::Avg)) = self.key.mode {
             let mut values = Vec::new();
-            objects.each(doc, |object| self.all(object, score, &mut values));
+            objects.each(doc, |object| {
+                let before = values.len();
+                self.all(object, score, &mut values);
+                values.len() > before
+            });
             return combined(mode, values, self.key.held);
         }
         self.one_of_objects(objects, doc, |object| self.own(object, score))
@@ -759,12 +763,13 @@ impl Lane {
         let greatest = self.wants_greatest();
         let mut best = None;
         objects.each(doc, |object| {
-            let Some(value) = own(object) else { return };
+            let Some(value) = own(object) else { return false };
             best = Some(match best.take() {
                 Some(best) if greatest => value.max(best),
                 Some(best) => value.min(best),
                 None => value,
             });
+            true
         });
         best
     }
