@@ -722,6 +722,8 @@ they did not exist.
 - `text` with `doc_values`: the words in the index and the whole text in a
   column, to sort and to group by. Without `index`, terms and patterns are
   compared with the whole text.
+- `text` with `fielddata`: its [words by document](#words-of-texts-by-document),
+  in memory.
 - `integer_range`, `long_range`, `float_range`, `double_range`, `date_range`
   and `ip_range`: a column for each end, the second one named like the field
   with `..to` behind it. Ends that a range leaves out are taken off before, so
@@ -756,6 +758,33 @@ they did not exist.
   `ignore_malformed`, a list that is broken as such is left out as a whole.
   Distances are calculated with the tables that Lucene has, and are the same
   to the last digit on every machine.
+
+### Words of texts by document
+
+An index has the documents of each word. To sort by a text, to count its words
+in an aggregation or to read them in a script takes the words of each document.
+A mapping asks for that with `fielddata: true`, as in Elasticsearch, and it is
+the same trade here: memory for what a `keyword` field has on disk.
+
+- **Nothing is made until a request needs it**, and then only for the segments
+  it looks at. Fields without `fielddata` pay nothing, nor does a mapping that
+  has it until it is used. Nothing of it is in the split.
+- **A document has the codes of its words**, which are their places in the
+  dictionary. That stays where it is, so memory holds 4 bytes for each word of
+  each document and up to 5 for the document.
+- **There is a limit for a node**, 512 MiB unless `--fielddata-mb` says
+  otherwise. How much a segment takes is counted from its dictionary before
+  anything is built. If that is more than is left, what nobody has read for a
+  minute makes room, and if there is none of that the request is refused with
+  a `circuit_breaking_exception`, status 429. What running requests hold
+  counts as well, even if it has been dropped for others.
+- **It goes with its split**: when that is merged away or its index deleted,
+  or with `_cache/clear?fielddata=true`. Deleting documents changes nothing.
+- `fielddata_frequency_filter` leaves out words by how many documents of a
+  segment have them. Segments are cut differently here, so what is left out may
+  differ from Elasticsearch.
+- `_stats`, `_nodes/stats` and `_cat/fielddata` tell the bytes for each field,
+  each node its own.
 
 ### Names with dots
 

@@ -26,6 +26,7 @@ use crate::completion::CompletionField;
 use crate::constant::ConstantField;
 use crate::document::{Node, Tree};
 use crate::features::FeatureField;
+use crate::fielddata::Frequencies;
 use crate::flattened::{Flat, with_keys};
 use crate::infer::{as_problem, check_templates};
 use crate::left_out::{LeftOut, left_out, with_vectors};
@@ -84,9 +85,9 @@ pub struct MappedField {
     pub part: Option<Part>,
     /// For keywords: whether every word of a query's text is a value.
     pub splits_queries: bool,
-    /// For text: whether the mapping asks for its words to be read document
-    /// by document, which cannot be done yet.
-    pub fielddata: bool,
+    /// For text whose mapping asks for its words to be read document by
+    /// document: which of them. None if it has a column all the same.
+    pub fielddata: Option<Frequencies>,
     /// For counts of words: whether those taken out count as well.
     counts_gaps: bool,
     /// For text: whether all words of a value are in the same place, and
@@ -133,6 +134,19 @@ impl MappedField {
         self.flat.is_some()
     }
 
+    /// Whether its values can be read document by document.
+    pub fn has_column(&self) -> bool {
+        self.fast || self.fielddata.is_some()
+    }
+
+    /// The name to open its column by, see [`column_and_key`](crate::column_and_key).
+    pub fn column(&self) -> Cow<'_, str> {
+        match &self.fielddata {
+            Some(frequencies) => frequencies.column(&self.stored_as).into(),
+            None => self.name.as_str().into(),
+        }
+    }
+
     fn computed(name: &str, (reading, runtime): Definition, nowhere: Field) -> Self {
         Self {
             name: name.to_string(),
@@ -147,7 +161,7 @@ impl MappedField {
             stored_as: name.to_string(),
             indexed: false,
             fast: true,
-            fielddata: false,
+            fielddata: None,
             kept: false,
             stored: false,
             held_apart: false,
@@ -196,7 +210,7 @@ impl MappedField {
             held_apart: false,
             part: None,
             splits_queries: false,
-            fielddata: false,
+            fielddata: None,
             counts_gaps: false,
             placeless: false,
             flat: None,
@@ -618,7 +632,7 @@ impl Fields<'_> {
             held_apart: false,
             part: None,
             splits_queries: mapping.flag("split_queries_on_whitespace", false),
-            fielddata: mapping.flag("fielddata", false),
+            fielddata: Frequencies::of(mapping).filter(|_| indexed && !fast),
             counts_gaps: mapping.flag("enable_position_increments", true),
             placeless: index_analyzer.as_ref().is_some_and(Analyzer::single_position)
                 && self.config.can_grow()

@@ -99,7 +99,9 @@ impl Capability {
         let field = mapping.get(path)?;
         let mapped = held_by(mapper, path).mapped(path);
         let (searchable, aggregatable) = match mapped {
-            Some(mapped) => (mapped.indexed || mapped.fast, mapped.fast && field.kind != Kind::Binary),
+            Some(mapped) => {
+                (mapped.indexed || mapped.fast, mapped.has_column() && field.kind != Kind::Binary)
+            }
             None => {
                 let unordered = matches!(
                     field.kind,

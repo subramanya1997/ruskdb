@@ -6,6 +6,7 @@ mod disk_usage;
 mod elsewhere;
 mod everywhere;
 mod failures;
+mod fielddata;
 mod finish;
 mod gather;
 mod inner;
@@ -22,7 +23,7 @@ mod validate;
 mod vectors;
 mod vocabulary;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
@@ -62,6 +63,7 @@ use crate::turn;
 
 pub use capabilities::FieldsAsked;
 pub use disk_usage::{DiskUsage, FieldUsage};
+pub use fielddata::{Fielddata, FielddataSizes};
 pub use snapshot::Snapshot;
 pub use trial::Trial;
 pub use validate::{Validated, Validation};
@@ -476,7 +478,10 @@ impl SearchService {
     pub fn forget_index(&self, index: &str) {
         self.inner.metastore.names_changed();
         self.inner.contexts.lock().remove(index);
-        self.inner.live.lock().remove(index);
+        let views = self.inner.live.lock().remove(index);
+        if let Some((_, views)) = views {
+            self.forget_fielddata(&views);
+        }
         if let Some(cache) = &self.inner.config.split_cache {
             cache.remove_index(index);
         }
@@ -510,6 +515,14 @@ impl SearchService {
         };
         let Some(previous) = previous else { return };
         let now = self.inner.live.lock().get(name).map(|(_, views)| views.clone());
+        let is_there = |view: &str| {
+            let id = view.split('@').next().unwrap_or(view);
+            manifest.splits.iter().any(|split| split.id == id)
+        };
+        let gone: HashSet<String> = previous.iter().filter(|view| !is_there(view)).cloned().collect();
+        if !gone.is_empty() {
+            self.forget_fielddata(&gone);
+        }
         for view in previous.iter().filter(|view| now.as_ref().is_none_or(|now| !now.contains(*view))) {
             self.inner.readers.invalidate(view).await;
             // The data of a split that has only lost documents stays loaded.

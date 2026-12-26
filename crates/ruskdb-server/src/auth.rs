@@ -404,6 +404,7 @@ mod tests {
             (Method::POST, "/logs/_disk_usage"),
             (Method::GET, "/_cat/indices"),
             (Method::GET, "/_cat/aliases/a"),
+            (Method::GET, "/_cat/fielddata/t"),
             (Method::GET, "/_stats/docs"),
             (Method::GET, "/logs/_stats/docs"),
             (Method::GET, "/logs/_segments"),

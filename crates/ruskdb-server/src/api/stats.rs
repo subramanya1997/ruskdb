@@ -1,11 +1,14 @@
 //! `_stats`: what indexes hold, and what this node has done for them.
 
+use std::collections::BTreeMap;
+
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::Uri;
 use ruskdb_common::{Error, Result};
 use ruskdb_metastore::names::matches;
 use ruskdb_metastore::{Expand, Manifest};
+use ruskdb_search::FielddataSizes;
 use serde_json::{Map, Value, json};
 
 use super::ApiResult;
@@ -163,25 +166,19 @@ impl Wanted {
                 "deleted": n(Count::DeletedDocs),
                 "total_size_in_bytes": n(Count::Bytes),
             }),
-            // Columns are read from the files of the splits, and nothing is
-            // built from them that would be kept.
+            // Only of texts whose mapping asks for it. All else is read from
+            // columns in the files of the splits.
             "fielddata" => {
-                let mut out = json!({ "memory_size_in_bytes": 0, "evictions": 0 });
-                if !self.fields.1.is_empty() {
-                    out["fields"] = json!({});
-                }
+                let FielddataSizes { fields, evictions } = &tally.fielddata;
+                let mut out =
+                    json!({ "memory_size_in_bytes": tally.fielddata.bytes(), "evictions": evictions });
+                add_sizes(&mut out, "memory_size_in_bytes", fields, &self.fields.1);
                 out
             }
             "completion" => {
                 let all = &tally.suggested_bytes;
                 let mut out = json!({ "size_in_bytes": all.values().sum::<u64>() });
-                if !self.fields.0.is_empty() {
-                    let is_wanted = |name: &str| self.fields.0.iter().any(|pattern| matches(pattern, name));
-                    let fields = all.iter().filter(|(name, _)| is_wanted(name));
-                    let fields =
-                        fields.map(|(name, bytes)| (name.clone(), json!({ "size_in_bytes": bytes })));
-                    out["fields"] = fields.collect::<Map<_, _>>().into();
-                }
+                add_sizes(&mut out, "size_in_bytes", all, &self.fields.0);
                 out
             }
             // Vectors are compared as they are stored, and all of them: there
@@ -391,6 +388,17 @@ fn shard(node: &Node, manifest: &Manifest, mut stats: Value) -> Value {
     stats
 }
 
+/// Adds the sizes of the fields that were asked for, if any were.
+fn add_sizes(out: &mut Value, size: &str, all: &BTreeMap<String, u64>, wanted: &[String]) {
+    if wanted.is_empty() {
+        return;
+    }
+    let is_wanted = |name: &str| wanted.iter().any(|pattern| matches(pattern, name));
+    let fields = all.iter().filter(|(name, _)| is_wanted(name));
+    out["fields"] =
+        fields.map(|(name, bytes)| (name.clone(), json!({ size: bytes }))).collect::<Map<_, _>>().into();
+}
+
 /// `GET /{index}/_stats/{metrics}`.
 async fn show(node: &Node, uri: &Uri, index: &str, metrics: Option<&str>, params: &Params) -> ApiResult {
     let wanted = Wanted::read(uri.path(), metrics)?.with_details(uri.path(), params, &[])?;
@@ -402,11 +410,11 @@ async fn show(node: &Node, uri: &Uri, index: &str, metrics: Option<&str>, params
     let unloaded = strict_flag(params, "include_unloaded_segments")?.unwrap_or(false);
     let (found, damaged) = node.survey_shards(index, &expand(params, usual)?).await?;
     let cached = if wanted.wants("request_cache") { node.cached_bytes() } else { Default::default() };
-    let mut all = Tally::default();
+    let (mut all, held) = (Tally::default(), node.search.fielddata());
     let mut indexes = Map::new();
     for manifest in &found {
         let config = &manifest.config;
-        let mut tally = node.tally(manifest);
+        let mut tally = node.tally(manifest, &held);
         tally[Count::CacheBytes] = cached.get(&config.name).copied().unwrap_or(0);
         if config.closed && !unloaded {
             tally[Count::Splits] = 0;

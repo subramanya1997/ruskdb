@@ -96,6 +96,11 @@ struct ServeArgs {
     #[arg(long, env = "RUSKDB_RESULT_CACHE_MB", default_value_t = 64)]
     result_cache_mb: u64,
 
+    /// Memory for the words of texts whose mapping asks for `fielddata`, in
+    /// MiB. A request that needs more than is left is refused.
+    #[arg(long, env = "RUSKDB_FIELDDATA_MB", default_value_t = ruskdb_search::USUAL_FIELDDATA_BYTES >> 20)]
+    fielddata_mb: u64,
+
     /// Cores searches may use: the threads that search a split's segments,
     /// and how many splits are searched at once across all requests.
     /// Defaults to every core.
@@ -174,6 +179,7 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
     config.split_cache_bytes = args.disk_cache_mb << 20;
     config.result_cache_bytes = args.result_cache_mb << 20;
     config.split_cache_dir = args.disk_cache_dir;
+    ruskdb_search::limit_fielddata(args.fielddata_mb << 20);
     // A background task keeps manifests fresh, so searches need not check
     // the bucket themselves. Writes through this node are seen at once.
     let refresh = Duration::from_millis(args.refresh_interval_ms.max(100));

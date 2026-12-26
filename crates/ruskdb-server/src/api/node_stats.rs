@@ -135,8 +135,9 @@ fn indexes(node: &Node, wanted: &Wanted, level: &str, found: &[Arc<Manifest>], t
     let mut out = wanted.describe(tally);
     mappings(&mut out, found);
     if level != "node" {
+        let held = node.search.fielddata();
         let each = found.iter().map(|manifest| {
-            let mut stats = wanted.describe(&node.tally(manifest));
+            let mut stats = wanted.describe(&node.tally(manifest, &held));
             if level == "shards" {
                 stats = json!([{ "0": stats }]);
             } else {

@@ -346,7 +346,7 @@ impl MappedField {
         if self.field_type == FieldType::Range && self.fast {
             return Err(format!("the range field [{name}] cannot be read document by document yet"));
         }
-        if self.fast {
+        if self.has_column() {
             return Ok(self.kind_for_scripts());
         }
         if self.kind == Kind::MatchOnlyText {

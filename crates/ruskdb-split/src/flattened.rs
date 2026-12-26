@@ -250,7 +250,7 @@ impl DocMapper {
     /// one, and the name to open its column by.
     pub fn holder<'a>(&'a self, name: &'a str) -> Option<(&'a MappedField, Cow<'a, str>)> {
         let mapped = self.mapped(name).or_else(|| self.series_column(name));
-        let mapped = mapped.map(|field| (field, Cow::Borrowed(field.name.as_str())));
+        let mapped = mapped.map(|field| (field, field.column()));
         mapped.or_else(|| self.keyed(name).map(|keyed| (keyed.field, Cow::Owned(keyed.column()))))
     }
 
@@ -265,7 +265,7 @@ impl DocMapper {
         let mapped = mapped.map(|field| (field, field.name.as_str()));
         let others = self.other_names().filter(move |(name, _)| glob(pattern, name));
         let others = others.filter_map(|(name, _)| Some((self.mapped(name)?, name)));
-        mapped.chain(others).map(|(field, name)| (field, name, field.name.as_str().into())).chain(keyed)
+        mapped.chain(others).map(|(field, name)| (field, name, field.column())).chain(keyed)
     }
 }
 

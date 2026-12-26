@@ -201,7 +201,7 @@ impl ColumnAsked {
             columns.extend(constant.value().map(|value| Self::of_same(name, value)));
         }
         for (field, name, column) in mapper.holders(&asked.name) {
-            let held = Held::of(field).filter(|_| field.fast);
+            let held = Held::of(field).filter(|_| field.has_column());
             let held = held.ok_or_else(|| no_column(mapper, index, name))?;
             let format = Self::format(field, name, held, format, ctx)?;
             let computed = Computed::of(name, ctx.builder.fields(), occasion);
