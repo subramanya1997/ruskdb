@@ -728,7 +728,7 @@ async fn runtime_fields_hide_other_names_but_not_from_them() {
             "f": { "type": "flattened" }, "t": { "type": "text" },
             "a": { "type": "alias", "path": "r" }, "b": { "type": "alias", "path": "n" },
             "d": { "type": "alias", "path": "c" }, "k": { "type": "alias", "path": "f.k" },
-            "u": { "type": "alias", "path": "t" }, "o": { "type": "alias", "path": "only" },
+            "u": { "type": "alias", "path": "t" }, "tt": { "type": "alias", "path": "t" }, "o": { "type": "alias", "path": "only" },
             "p": { "type": "passthrough", "priority": 1, "properties": { "q": { "type": "keyword" } } },
         },
     });
@@ -760,6 +760,23 @@ async fn runtime_fields_hide_other_names_but_not_from_them() {
                 "filter": [{ "term": { "f.k": "K" } }, { "term": { "k": "y" } }],
             } }),
             json!([["2", { "c": ["two"], "d": ["one"], "f.k": ["K"], "k": ["y"] }]]),
+        ),
+        // Only the name itself is taken, not those of the keys under it.
+        (
+            json!({ "f": runtime("long", "emit(3)") }),
+            json!({ "bool": { "must": [{ "term": { "f": 3 } }, { "term": { "f.k": "y" } }] } }),
+            json!([["2", { "f": [3], "f.k": ["y"] }]]),
+        ),
+        // One that is taken is not searched by another name that fits, too.
+        (
+            json!({ "t": runtime("keyword", "emit('N')") }),
+            json!({ "multi_match": { "query": "x", "fields": ["t*"] } }),
+            json!([]),
+        ),
+        (
+            json!({ "t": runtime("keyword", "emit('N')") }),
+            json!({ "multi_match": { "query": "x", "fields": ["tt*"] } }),
+            json!([["1", { "t": ["N"], "tt": ["x"] }]]),
         ),
         (
             json!({ "x": runtime("keyword", "emit(doc['c'].value + doc['d'].value + doc['b'].value)") }),
