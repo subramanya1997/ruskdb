@@ -24,6 +24,8 @@ pub(crate) enum Partial {
     Matrix(Box<matrix::Matrix>),
     Places(Box<geo::Places>),
     Line(Box<line::Line>),
+    /// Whole numbers in ascending order, each once.
+    Distinct(Vec<u64>),
     Strings(Box<strings::Strings>),
     Top(Box<top::Top>),
     /// What the scripts of a metric made of each segment.
@@ -120,6 +122,7 @@ impl Partial {
             | Partial::Digest(_)
             | Partial::Places(_)
             | Partial::Line(_)
+            | Partial::Distinct(_)
             | Partial::Hdr(_)
             | Partial::Strings(_)
             | Partial::Top(_)

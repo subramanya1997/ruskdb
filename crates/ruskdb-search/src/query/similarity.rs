@@ -59,6 +59,7 @@ impl<'a> FieldStats<'a> {
                 let holding = |value| inner.doc_freq(&Term::from_field_bool(field, value));
                 holding(false)? + holding(true)?
             }
+            (Some(_), FieldType::I64(_)) => inner.total_num_tokens(field)?,
             (Some(docs), kind) if !kind.is_str() => docs,
             _ => inner.total_num_tokens(field)?,
         };

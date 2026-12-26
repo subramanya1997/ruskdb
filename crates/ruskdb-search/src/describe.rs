@@ -14,6 +14,7 @@ use crate::geo::{LyingQuery, WithinQuery};
 use crate::knn::{NearestQuery, RankedQuery, VectorQuery};
 use crate::nested::query::NestedQuery;
 use crate::phrase::PrunedPhraseQuery;
+use crate::query::bitmap::BitmapQuery;
 use crate::query::compound::as_asked;
 use crate::query::constant::ConstantQuery;
 use crate::query::covering::CoveringQuery;
@@ -240,6 +241,9 @@ fn with_parts(query: &dyn Query, schema: &Schema) -> Described {
     }
     if let Some(query) = query.downcast_ref::<WithinQuery>() {
         return Described::new("IndexOrDocValuesQuery", query.text());
+    }
+    if let Some(query) = query.downcast_ref::<BitmapQuery>() {
+        return Described::new("BitmapTermsQuery", query.text());
     }
     if let Some(query) = query.downcast_ref::<LyingQuery>() {
         return Described::new("IndexOrDocValuesQuery", query.text());

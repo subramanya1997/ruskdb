@@ -383,6 +383,8 @@ fn only_what_is_asked_for_is_in_the_schema() {
         (json!({ "type": "binary" }), bytes("f", false)),
         (json!({ "type": "binary", "doc_values": true }), bytes("f", true)),
         (json!({ "type": "long" }), whole_numbers.clone()),
+        // They are terms in any case.
+        (json!({ "type": "long", "index_terms": true }), whole_numbers.clone()),
         (json!({ "type": "token_count", "analyzer": "standard" }), whole_numbers),
     ] {
         let found = schema_of(json!({ "properties": { "f": field } }));
