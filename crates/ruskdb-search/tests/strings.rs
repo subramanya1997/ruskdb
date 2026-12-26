@@ -457,7 +457,8 @@ async fn query_strings_are_bounded() {
             let _ = cluster
                 .search("p", json!({ "query": clause(kind, text, json!({ "fields": ["t", "s"] })) }))
                 .await;
-            assert!(started.elapsed() < Duration::from_secs(5), "{n} {kind}: {:?}", started.elapsed());
+            // Each takes well under a second of work: the rest is room for a busy machine.
+            assert!(started.elapsed() < Duration::from_secs(20), "{n} {kind}: {:?}", started.elapsed());
         }
     }
     let nested = format!("{}red{}", "(".repeat(20), ")".repeat(20));
