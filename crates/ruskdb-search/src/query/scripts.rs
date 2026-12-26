@@ -7,17 +7,22 @@ use ruskdb_common::{Error, Problem, Result};
 use ruskdb_script::{Asked, Context};
 use serde_json::Value;
 use tantivy::fastfield::AliveBitSet;
-use tantivy::query::{BooleanQuery, EnableScoring, Explanation, Query, Scorer, Weight};
-use tantivy::{DocId, DocSet, Score, SegmentReader, TERMINATED, Term};
+use tantivy::query::{EnableScoring, Explanation, Query, Weight};
+use tantivy::{DocId, Score, SegmentReader, TERMINATED, Term};
 
-use super::constant::{ConstantQuery, no_match, unscored};
+use super::compound::DemotingQuery;
+use super::constant::{ConstantQuery, unscored};
 use super::covering::CoveringQuery;
+use super::distance;
 use super::functions::FunctionScoreQuery;
-use super::judged::{COST, Judge, JudgedWeight, Judging};
+use super::guarded::clauses_of;
 use super::options::{Options, illegal, token, uncreated, unreadable};
 use super::runtime::RuntimeQuery;
+use super::telling::{BestOf, Boosted};
+use super::two_steps::{COST, Clause, Judge, Judged, Judging, Stepping, SteppingWeight, TwoSteps};
 use super::word_stats::{Words, WordsHere};
 use super::{Building, Occasion, QueryBuilder};
+use crate::nested::inside::InsideQuery;
 use crate::nested::query::NestedQuery;
 use crate::scripts::{Ready, Run};
 use crate::together::{Choice, Together};
@@ -87,22 +92,31 @@ impl Building<'_> {
     }
 }
 
-/// Whether a script has a say in what a query finds.
-pub(super) fn asks_script(query: &dyn Query) -> bool {
-    if let Some(query) = query.downcast_ref::<BooleanQuery>() {
-        query.clauses().iter().any(|(_, clause)| asks_script(&**clause))
+/// Whether a script has a say in what a query finds. The scorers of all these
+/// have [`TwoSteps`], and a query that is made of others has to know.
+pub(crate) fn asks_script(query: &dyn Query) -> bool {
+    if let Some((clauses, _)) = clauses_of(query) {
+        clauses.iter().any(|(_, clause)| asks_script(&**clause))
+    } else if let Some(query) = query.downcast_ref::<BestOf>() {
+        query.each().any(asks_script)
+    } else if let Some(query) = query.downcast_ref::<Boosted>() {
+        asks_script(query.inner())
+    } else if let Some(query) = query.downcast_ref::<DemotingQuery>() {
+        asks_script(&*query.positive)
     } else if let Some(query) = query.downcast_ref::<ConstantQuery>() {
         asks_script(query.inner())
     } else if let Some(query) = query.downcast_ref::<ScriptScoreQuery>() {
         query.min_score.is_some() || asks_script(query.inner())
     } else if let Some(query) = query.downcast_ref::<NestedQuery>() {
         asks_script(&*query.objects)
+    } else if let Some(query) = query.downcast_ref::<InsideQuery>() {
+        asks_script(&*query.around)
     } else if let Some(query) = query.downcast_ref::<FunctionScoreQuery>() {
         query.asks_script()
     } else if let Some(query) = query.downcast_ref::<CoveringQuery>() {
         query.asks_script()
     } else {
-        query.is::<ScriptQuery>() || query.is::<RuntimeQuery>()
+        query.is::<ScriptQuery>() || query.is::<RuntimeQuery>() || distance::asks_script(query)
     }
 }
 
@@ -255,12 +269,13 @@ impl Query for ScriptScoreQuery {
             }
             scoring => scoring,
         };
-        Ok(Box::new(ScriptScoreWeight {
+        Ok(Box::new(SteppingWeight(ScriptScoreWeight {
             inner: self.query.weight(scoring)?,
             script,
             min_score: self.min_score,
             boost: if scored { self.boost } else { 1.0 },
-        }))
+            asks_script: asks_script(self),
+        })))
     }
 
     fn query_terms<'a>(&'a self, visitor: &mut dyn FnMut(&'a Term, bool)) {
@@ -273,37 +288,35 @@ struct ScriptScoreWeight {
     script: ScoreScript,
     min_score: Option<Score>,
     boost: Score,
+    asks_script: bool,
 }
 
-impl ScriptScoreWeight {
-    fn open(&self, segment: &SegmentReader, boost: Score) -> tantivy::Result<ScriptScorer> {
-        Ok(ScriptScorer {
-            inner: self.inner.scorer(segment, 1.0)?,
+impl Stepping for ScriptScoreWeight {
+    type Steps<C: Clause> = ScriptScoreSteps<C>;
+
+    fn asks_script(&self) -> bool {
+        self.asks_script
+    }
+
+    fn on<C: Clause>(&self, segment: &SegmentReader, boost: Score) -> tantivy::Result<ScriptScoreSteps<C>> {
+        Ok(ScriptScoreSteps {
+            inner: C::of(self.inner.scorer(segment, 1.0)?),
             run: self.script.on(segment)?,
             script: self.script.clone(),
             min_score: self.min_score,
             boost: self.boost * boost,
+            at: 0,
             known: None,
         })
     }
-}
 
-impl Weight for ScriptScoreWeight {
-    fn scorer(&self, segment: &SegmentReader, boost: Score) -> tantivy::Result<Box<dyn Scorer>> {
-        let mut scorer = self.open(segment, boost)?;
-        scorer.settle();
-        Ok(Box::new(scorer))
-    }
-
-    fn explain(&self, segment: &SegmentReader, doc: DocId) -> tantivy::Result<Explanation> {
-        let mut scorer = self.open(segment, 1.0)?;
-        if scorer.inner.doc() > doc || scorer.inner.seek(doc) != doc {
-            return Err(no_match(doc));
-        }
-        let Scored { given, boosted } = scorer.scored();
-        if self.min_score.is_some_and(|least| boosted < least) {
-            return Err(no_match(doc));
-        }
+    fn explain<C: Clause>(
+        &self,
+        segment: &SegmentReader,
+        doc: DocId,
+        mut steps: ScriptScoreSteps<C>,
+    ) -> tantivy::Result<Explanation> {
+        let Scored { given, boosted } = steps.scored();
         let what = format!("script score function, computed with script:\"{}\"", self.script);
         let mut explanation = Explanation::new_with_string(what, given);
         if self.script.needs_score() {
@@ -329,63 +342,51 @@ struct Scored {
     boosted: Score,
 }
 
-struct ScriptScorer {
-    inner: Box<dyn Scorer>,
+struct ScriptScoreSteps<C> {
+    inner: C,
     run: ScoreRun,
     script: ScoreScript,
     min_score: Option<Score>,
     boost: Score,
+    at: DocId,
     /// About the document it is at, once somebody has asked.
     known: Option<Scored>,
 }
 
-impl ScriptScorer {
+impl<C: TwoSteps> ScriptScoreSteps<C> {
     fn scored(&mut self) -> Scored {
         if let Some(scored) = self.known {
             return scored;
         }
-        let doc = self.inner.doc();
         let before = if self.script.needs_score() { self.inner.score() } else { 0.0 };
-        let given = self.run.score(doc, before) as Score;
+        let given = self.run.score(self.at, before) as Score;
         let mut scored = Scored { given, boosted: given * self.boost };
         if scored.boosted < 0.0 || scored.boosted.is_nan() {
             let told = if self.min_score.is_some() { given } else { scored.boosted };
-            self.script.refuse_score(told, doc);
+            self.script.refuse_score(told, self.at);
             scored = Scored { given: 0.0, boosted: 0.0 };
         }
         *self.known.insert(scored)
     }
-
-    /// Moves on to the next document that scores enough, if this one does
-    /// not.
-    fn settle(&mut self) -> DocId {
-        self.known = None;
-        if let Some(least) = self.min_score {
-            while self.doc() != TERMINATED && self.scored().boosted < least {
-                self.inner.advance();
-                self.known = None;
-            }
-        }
-        self.doc()
-    }
 }
 
-impl DocSet for ScriptScorer {
-    fn advance(&mut self) -> DocId {
-        self.inner.advance();
-        self.settle()
+impl<C: TwoSteps> TwoSteps for ScriptScoreSteps<C> {
+    fn propose(&mut self, target: DocId) -> DocId {
+        self.known = None;
+        self.at = if self.run.is_over() { TERMINATED } else { self.inner.propose(target) };
+        self.at
     }
 
-    fn seek(&mut self, target: DocId) -> DocId {
-        if self.doc() >= target {
-            return self.doc();
-        }
-        self.inner.seek(target);
-        self.settle()
+    fn follow(&mut self) {
+        self.inner.follow();
     }
 
-    fn doc(&self) -> DocId {
-        if self.run.is_over() { TERMINATED } else { self.inner.doc() }
+    fn confirm(&mut self) -> bool {
+        self.inner.confirm() && self.min_score.is_none_or(|least| self.scored().boosted >= least)
+    }
+
+    fn score(&mut self) -> Score {
+        self.scored().boosted
     }
 
     fn size_hint(&self) -> u32 {
@@ -397,12 +398,6 @@ impl DocSet for ScriptScorer {
             Some(_) => self.inner.cost().saturating_mul(COST),
             None => self.inner.cost(),
         }
-    }
-}
-
-impl Scorer for ScriptScorer {
-    fn score(&mut self) -> Score {
-        self.scored().boosted
     }
 }
 
@@ -418,7 +413,7 @@ impl fmt::Display for ScriptQuery {
 
 impl Query for ScriptQuery {
     fn weight(&self, _: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
-        Ok(Box::new(JudgedWeight(self.0.clone())))
+        Ok(Box::new(SteppingWeight(Judged(self.0.clone()))))
     }
 }
 

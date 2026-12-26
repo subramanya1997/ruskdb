@@ -79,6 +79,9 @@ pub struct MappedField {
     pub(crate) maps: Option<Field>,
     /// Whether its values can be looked up.
     pub indexed: bool,
+    /// For numbers: whether matches score by how rare a value is, as those of
+    /// keywords do. The index is the same either way.
+    pub index_terms: bool,
     /// Whether each document's values can be read from a column.
     pub fast: bool,
     /// Whether a document that has any value is to be known by it.
@@ -176,6 +179,7 @@ impl MappedField {
             maps: None,
             stored_as: name.to_string(),
             indexed: false,
+            index_terms: false,
             fast: true,
             fielddata: None,
             kept: false,
@@ -222,6 +226,7 @@ impl MappedField {
             shapes: None,
             maps: None,
             indexed: false,
+            index_terms: false,
             fast: true,
             kept: false,
             stored: false,
@@ -645,12 +650,12 @@ impl Fields<'_> {
             }
             _ => None,
         };
-        let maps = match shapes {
-            Some(_) => {
+        let maps = match field_type {
+            FieldType::Shape if indexed || fast => {
                 let (column, options) = (maps_of(name), NumericOptions::default().set_fast());
                 Some(self.builder.add_u64_field(self.free(&column, leaf)?, options))
             }
-            None => None,
+            _ => None,
         };
         let cells = match field_type.is_geometry() && indexed {
             true => {
@@ -686,6 +691,7 @@ impl Fields<'_> {
             shapes,
             maps,
             indexed,
+            index_terms: mapping.flag("index_terms", false),
             fast,
             kept: !fast && (indexed || mapping.flag("store", false) && !counts_words(mapping)),
             stored: mapping.flag("store", false),
@@ -1658,10 +1664,10 @@ impl DocMapper {
     }
 
     /// The same by any name, each field once, with the name it has as in
-    /// [`own_name`](Self::own_name).
+    /// [`own_name`](Self::own_name). Where its own name fits, that is the one
+    /// that counts, also if a runtime field has taken it.
     pub fn called<'a>(&'a self, pattern: &'a str) -> impl Iterator<Item = (&'a MappedField, &'a str)> {
-        let is_there = |own: &str| glob(pattern, own) && !self.is_hidden(own);
-        let others = self.other_names().filter(|(name, own)| glob(pattern, name) && !is_there(own));
+        let others = self.other_names().filter(|(name, own)| glob(pattern, name) && !glob(pattern, own));
         let others: BTreeMap<&str, &str> = others.map(|(name, own)| (own, self.own_name(name))).collect();
         let others = others.into_iter().filter_map(|(own, name)| Some((self.indexed(own)?, name)));
         self.matching(pattern).map(|field| (field, field.name.as_str())).chain(others)

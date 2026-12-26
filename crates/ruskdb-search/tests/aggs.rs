@@ -76,6 +76,7 @@ async fn nothing_has_an_answer_for_every_aggregation() {
             json!({ "buckets": { "a": { "doc_count": 0 } } })
         }),
         ("missing", json!({ "field": "tag" }), json!({ "doc_count": 0 })),
+        ("roaring_bitmap", json!({ "field": "count" }), json!({ "value": "AAAAAAAAAAA=" })),
         ("top_hits", json!({}), {
             json!({ "hits": { "total": { "value": 0, "relation": "eq" }, "max_score": null, "hits": [] } })
         }),
@@ -1360,6 +1361,70 @@ async fn points_make_lines() {
     ] {
         let error = format!("{:?}", cluster.search("two", of(options.clone())).await.err());
         assert!(error.contains(reason) && error.contains("status: 400"), "{options}: {error}");
+    }
+}
+
+/// Six documents in three splits, as (group, integer, long, short).
+async fn numbered(cluster: &TestCluster) {
+    let fields = json!({
+        "g": { "type": "keyword" }, "i": { "type": "integer" }, "l": { "type": "long" }, "s": { "type": "short" },
+    });
+    let config = json!({ "name": "numbered", "format": 3, "mapping": { "properties": fields } });
+    cluster.create_index(serde_json::from_value(config).unwrap()).await;
+    let docs = [
+        json!({ "g": "x", "i": 1, "l": 1 }),
+        json!({ "g": "y", "i": 2, "l": 1 }),
+        json!({ "g": "x", "i": 3, "l": 70_000 }),
+        json!({ "g": "y", "i": 4, "l": 5_000_000_000u64 }),
+        json!({ "g": "x", "i": 5 }),
+        json!({ "g": "y", "i": 6, "s": 1 }),
+    ];
+    for docs in docs.chunks(2) {
+        cluster.ingest_docs("numbered", docs).await.unwrap();
+    }
+}
+
+async fn fails(cluster: &TestCluster, index: &str, aggs: Value, reason: &str) {
+    let error = cluster.search(index, json!({ "size": 0, "aggs": aggs })).await.err();
+    let error = format!("{error:?}");
+    assert!(error.contains(reason) && error.contains("status: 400"), "{aggs}: {error}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn numbers_are_put_into_bitmaps() {
+    let cluster = TestCluster::new();
+    numbered(&cluster).await;
+    let of = |options: Value| json!({ "b": { "roaring_bitmap": options } });
+    let of_field = |field: &str| json!({ "field": field });
+    let aggs = json!({
+        "i": { "roaring_bitmap": of_field("i") },
+        "l": { "roaring_bitmap": of_field("l") },
+        "none": { "roaring_bitmap": of_field("nowhere") },
+        "other": { "filter": { "term": { "i": 5 } }, "aggs": of(json!({ "field": "l", "missing": 7.9 })) },
+        "x": { "filter": { "term": { "g": "x" } }, "aggs": of(of_field("i")) },
+    });
+    let answer = aggregate(&cluster, "numbered", json!({ "match_all": {} }), aggs).await;
+    // One run of six, three numbers in three containers of two halves, and
+    // three numbers in a list.
+    assert_eq!(answer["i"]["value"], "OzAAAAEAAAUAAQABAAUA");
+    let far = "AgAAAAAAAAAAAAAAOjAAAAIAAAAAAAAAAQAAABgAAAAaAAAAAQBwEQEAAAA6MAAAAQAAAAUqAAAQAAAAAPI=";
+    assert_eq!(answer["l"]["value"], far);
+    assert_eq!(answer["none"]["value"], Value::Null);
+    // Just the seven.
+    assert_eq!(answer["other"]["b"]["value"], "AQAAAAAAAAAAAAAAOjAAAAEAAAAAAAAAEAAAAAcA");
+    assert_eq!(answer["x"]["b"]["value"], "OjAAAAEAAAAAAAIAEAAAAAEAAwAFAA==");
+
+    cluster.ingest_docs("numbered", &[json!({ "l": -1, "g": "z" })]).await.unwrap();
+    let terms = json!({ "g": { "terms": { "field": "g" }, "aggs": of(of_field("i")) } });
+    for (aggs, reason) in [
+        (terms, "cannot be nested inside an aggregation that collects more than a single bucket"),
+        (of(of_field("l")), "only supports non-negative values, but field produced [-1]"),
+        (of(of_field("s")), "is not supported on field [s] of type [short]"),
+        (of(of_field("g")), "Field [g] of type [keyword] is not supported"),
+        (of(json!({ "field": "i", "missing": 3_000_000_000u64 })), "out-of-range value [3000000000]"),
+        (of(json!({ "script": "1" })), "Required one of fields [field]"),
+    ] {
+        fails(&cluster, "numbered", aggs, reason).await;
     }
 }
 

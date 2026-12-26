@@ -11,6 +11,8 @@ use tantivy::{COLLECT_BLOCK_BUFFER_LEN, DocId, DocSet, Score, SegmentReader, TER
 use super::levels::{Levels, OpenLevel, Way, levels_of};
 use crate::describe::with_names;
 use crate::query::constant::no_match;
+use crate::query::scripts::asks_script;
+use crate::query::two_steps::{TwoSteps, in_steps, steps_of};
 use crate::together::Together;
 
 /// What the score of a document is made of those of its objects.
@@ -113,7 +115,8 @@ impl Query for NestedQuery {
             Mode::None => EnableScoring::disabled_from_searcher(searcher),
             _ => EnableScoring::enabled_from_statistics_provider(&stats, searcher),
         })?;
-        Ok(Box::new(NestedWeight { query: self.clone(), mode, objects, levels, level }))
+        let asks_script = asks_script(&*self.objects);
+        Ok(Box::new(NestedWeight { query: self.clone(), mode, objects, asks_script, levels, level }))
     }
 }
 
@@ -142,6 +145,8 @@ struct NestedWeight {
     query: NestedQuery,
     mode: Mode,
     objects: Box<dyn Weight>,
+    /// Whether a script has a say in which objects match.
+    asks_script: bool,
     levels: Arc<Levels>,
     level: Arc<OpenLevel>,
 }
@@ -156,6 +161,9 @@ impl Weight for NestedWeight {
     fn scorer(&self, reader: &SegmentReader, boost: Score) -> tantivy::Result<Box<dyn Scorer>> {
         let Some(way) = self.way(reader)? else { return Ok(Box::new(EmptyScorer)) };
         let objects = self.objects.scorer(self.level.segment(&way), boost)?;
+        if self.asks_script {
+            return Ok(in_steps(AskedParents::new(steps_of(objects), way, self.mode), reader));
+        }
         Ok(match self.mode {
             Mode::None => Box::new(Parents::new(objects, way)),
             mode => Box::new(ScoredParents::new(objects, way, mode)),
@@ -165,18 +173,16 @@ impl Weight for NestedWeight {
     fn explain(&self, reader: &SegmentReader, doc: DocId) -> tantivy::Result<Explanation> {
         let way = self.way(reader)?.ok_or_else(|| no_match(doc))?;
         let (range, segment) = (way.objects(doc), self.level.segment(&way));
-        let mut objects = self.objects.scorer(segment, 1.0)?;
-        if objects.doc() < range.start {
-            objects.seek(range.start);
-        }
+        let mut objects = steps_of(self.objects.scorer(segment, 1.0)?);
         let (mut scores, mut best) = (Scores::new(self.mode), None);
-        while objects.doc() < range.end {
+        let mut next = objects.first_within(range.clone());
+        while let Some(object) = next {
             let score = if self.mode == Mode::None { 0.0 } else { objects.score() };
             scores.add(score);
             if best.is_none_or(|(_, most)| score > most) {
-                best = Some((objects.doc(), score));
+                best = Some((object, score));
             }
-            objects.advance();
+            next = objects.first_within(object + 1..range.end);
         }
         let Some((best, _)) = best else { return Err(no_match(doc)) };
         let text = format!(
@@ -415,5 +421,79 @@ impl Scorer for ScoredParents {
             self.objects.advance();
         }
         *self.score.insert(scores.result())
+    }
+}
+
+/// The parents of objects that a script is asked about. It sees none of a
+/// parent that some other clause leaves out.
+struct AskedParents {
+    objects: Box<dyn TwoSteps>,
+    way: Way,
+    mode: Mode,
+    doc: DocId,
+    /// Behind the last object of that one.
+    end: DocId,
+    /// The first of its objects that may match, and then the first that does.
+    object: DocId,
+    score: Option<Score>,
+}
+
+impl AskedParents {
+    fn new(objects: Box<dyn TwoSteps>, way: Way, mode: Mode) -> Self {
+        let mut parents = Self { objects, way, mode, doc: 0, end: 0, object: 0, score: None };
+        parents.go_to(0);
+        parents
+    }
+
+    /// Goes to the parent of the next object from `first` on.
+    fn go_to(&mut self, first: DocId) {
+        self.score = None;
+        self.object = self.objects.propose(if first < self.way.num_objects() { first } else { TERMINATED });
+        (self.doc, self.end) = match self.object {
+            TERMINATED => (TERMINATED, TERMINATED),
+            object => {
+                let doc = self.way.parent(object);
+                (doc, self.way.first(doc + 1))
+            }
+        };
+    }
+}
+
+impl TwoSteps for AskedParents {
+    fn propose(&mut self, target: DocId) -> DocId {
+        if self.doc < target {
+            self.go_to(self.way.first(target));
+        }
+        self.doc
+    }
+
+    fn follow(&mut self) {
+        self.objects.follow();
+    }
+
+    fn confirm(&mut self) -> bool {
+        let found = self.objects.first_within(self.object..self.end);
+        found.inspect(|object| self.object = *object).is_some()
+    }
+
+    fn score(&mut self) -> Score {
+        if let Some(score) = self.score {
+            return score;
+        }
+        let mut scores = Scores::new(self.mode);
+        let mut next = Some(self.object).filter(|_| self.mode != Mode::None);
+        while let Some(object) = next {
+            scores.add(self.objects.score());
+            next = self.objects.first_within(object + 1..self.end);
+        }
+        *self.score.insert(scores.result())
+    }
+
+    fn size_hint(&self) -> u32 {
+        self.objects.size_hint()
+    }
+
+    fn cost(&self) -> u64 {
+        self.objects.cost()
     }
 }

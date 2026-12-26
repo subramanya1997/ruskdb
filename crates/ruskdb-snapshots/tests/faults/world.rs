@@ -287,6 +287,7 @@ pub fn split(id: &str, is_known: bool) -> SplitMeta {
         versions: None,
         vectors: BTreeMap::new(),
         crc32: is_known.then_some(content.crc32),
+        suggested_bytes: Default::default(),
     }
 }
 

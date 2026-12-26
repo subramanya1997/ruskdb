@@ -9,7 +9,10 @@ use tantivy::query::{
 };
 use tantivy::{Score, Term};
 
+use super::guarded::best_of;
+use super::handed_down::handed_down;
 use super::positions::Wanted;
+use super::scripts::asks_script;
 
 /// `inner` with its scores multiplied.
 #[derive(Debug, Clone)]
@@ -34,8 +37,13 @@ impl Boosted {
 
 impl Query for Boosted {
     fn weight(&self, scoring: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
-        let inner = self.inner.weight(scoring)?;
-        Ok(if scoring.is_scoring_enabled() { Box::new(BoostWeight::new(inner, self.boost)) } else { inner })
+        if !scoring.is_scoring_enabled() {
+            return self.inner.weight(scoring);
+        }
+        match handed_down(self.inner(), self.boost) {
+            Some(query) => query.weight(scoring),
+            None => Ok(Box::new(BoostWeight::new(self.inner.weight(scoring)?, self.boost))),
+        }
     }
 
     fn query_terms<'a>(&'a self, visitor: &mut dyn FnMut(&'a Term, bool)) {
@@ -67,6 +75,9 @@ impl BestOf {
 
 impl Query for BestOf {
     fn weight(&self, scoring: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
+        if self.each().any(asks_script) {
+            return best_of(&self.each, self.share, scoring);
+        }
         let each = self.each.iter().map(|query| Ok((Occur::Should, query.weight(scoring)?)));
         let (each, share) = (each.collect::<tantivy::Result<_>>()?, self.share);
         let combined = Box::new(move || DisjunctionMaxCombiner::with_tie_breaker(share));

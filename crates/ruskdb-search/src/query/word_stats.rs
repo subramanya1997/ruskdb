@@ -5,12 +5,13 @@ use std::sync::Arc;
 
 use ruskdb_script::{Summary, TermStats};
 use tantivy::postings::{Postings, SegmentPostings};
-use tantivy::query::{Bm25StatisticsProvider, BooleanQuery, Occur, Query};
+use tantivy::query::{Bm25StatisticsProvider, Occur, Query};
 use tantivy::schema::{IndexRecordOption, Type};
 use tantivy::{DocId, DocSet, SegmentReader, TERMINATED, Term};
 
 use super::constant::ConstantQuery;
 use super::functions::FunctionScoreQuery;
+use super::guarded::clauses_of;
 use super::scripts::ScriptScoreQuery;
 use super::shingles::ShingledQuery;
 use super::similarity::FieldQuery;
@@ -41,8 +42,8 @@ fn add(summary: &mut Summary, number: f64) {
 
 /// Every word that a match may have been found by.
 fn collect(query: &dyn Query, words: &mut BTreeSet<Term>) {
-    if let Some(query) = query.downcast_ref::<BooleanQuery>() {
-        let wanted = query.clauses().iter().filter(|(occur, _)| *occur != Occur::MustNot);
+    if let Some((clauses, _)) = clauses_of(query) {
+        let wanted = clauses.iter().filter(|(occur, _)| *occur != Occur::MustNot);
         wanted.for_each(|(_, clause)| collect(&**clause, words));
     } else if let Some(query) = query.downcast_ref::<ConstantQuery>() {
         collect(query.inner(), words);

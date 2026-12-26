@@ -7,13 +7,14 @@ use std::time::{Duration, Instant};
 
 use ruskdb_common::Result;
 use serde_json::{Value, json};
-use tantivy::query::{EnableScoring, Query, Scorer, Weight};
+use tantivy::query::{EnableScoring, Query, Weight};
 use tantivy::schema::Schema;
 use tantivy::{DocId, SegmentReader};
 
 use crate::describe::{Described, describe};
 use crate::leaf::{SplitStats, err};
 use crate::query::scripts::{ScoreRun, ScoreScript};
+use crate::query::two_steps::Among;
 use crate::query::{Occasion, QueryBuilder};
 use crate::request::{Rescore, Rescorer, ScoreMode};
 use crate::response::single;
@@ -107,7 +108,7 @@ enum Begun<'a> {
 impl<'a> Begun<'a> {
     fn on(&self, segment: &SegmentReader) -> tantivy::Result<Again<'a>> {
         Ok(match self {
-            Begun::Query(weight) => Again::Query(weight.scorer(segment, 1.0)?),
+            Begun::Query(weight) => Again::Query(Among::new(weight.scorer(segment, 1.0)?)),
             Begun::Script(script) => Again::Script(script, script.on(segment)?.into()),
         })
     }
@@ -115,17 +116,14 @@ impl<'a> Begun<'a> {
 
 /// Scores documents of one segment again, which it takes in their order.
 enum Again<'a> {
-    Query(Box<dyn Scorer>),
+    Query(Among),
     Script(&'a ScoreScript, Box<ScoreRun>),
 }
 
 impl Again<'_> {
     fn score(&mut self, doc: DocId, first: f32) -> Option<f32> {
         match self {
-            Again::Query(scorer) => {
-                let found = scorer.doc() == doc || (scorer.doc() < doc && scorer.seek(doc) == doc);
-                found.then(|| scorer.score())
-            }
+            Again::Query(among) => among.has(doc).then(|| among.score()),
             Again::Script(script, run) => {
                 let score = run.score(doc, first) as f32;
                 if score < 0.0 || score.is_nan() {

@@ -242,6 +242,7 @@ impl Kind {
             "fields",
             "ignore_malformed",
             "index",
+            "index_terms",
             "meta",
             "null_value",
             "on_script_error",
@@ -473,6 +474,7 @@ impl Kind {
         }
         let is_known = match option {
             "scaling_factor" => self == Kind::ScaledFloat,
+            "index_terms" => !matches!(self, Kind::ScaledFloat | Kind::UnsignedLong),
             "time_series_dimension" => self != Kind::ScaledFloat,
             _ => true,
         };

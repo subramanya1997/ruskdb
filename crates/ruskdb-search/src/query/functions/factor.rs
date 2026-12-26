@@ -120,6 +120,13 @@ impl Factor {
     }
 }
 
+impl Factor {
+    /// Whether a script makes the numbers.
+    pub fn is_made(&self) -> bool {
+        self.field.as_ref().is_some_and(FieldColumn::is_made)
+    }
+}
+
 pub(super) struct FactorHere {
     factor: Factor,
     numbers: Option<Numbers>,
