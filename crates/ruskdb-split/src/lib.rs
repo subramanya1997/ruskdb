@@ -50,7 +50,8 @@ pub use infer::ChosenTemplates;
 pub use left_out::{LeftOut, returns_as_written};
 pub use local::{SplitCache, SplitCacheStats};
 pub use mapper::{
-    DocMapper, ID_FIELD, MappedField, SOURCE_FIELD, SystemFields, shapes_of, upper_ends, without_words,
+    DocMapper, ID_FIELD, MappedField, SOURCE_FIELD, SystemFields, maps_of, shapes_of, upper_ends,
+    without_words,
 };
 pub use nested::{LEVELS_FILE, Level, Links, MergedSegment, NestedParts, Objects, SplitLevel, write_objects};
 pub use numbers::{

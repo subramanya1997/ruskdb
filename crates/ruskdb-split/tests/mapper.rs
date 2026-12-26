@@ -455,13 +455,13 @@ fn shapes_have_columns_and_cells() {
         });
         used.map(|field| field["name"].as_str().unwrap().to_owned()).collect::<Vec<_>>().join(" ")
     };
-    let all = "f f..to f..shape f..cells";
+    let all = "f f..to f..shape f..map f..cells";
     for (kind, options, wanted) in [
         ("shape", json!({}), all),
         ("geo_shape", json!({}), all),
         // Those that are found by their cells are compared with the columns.
         ("geo_shape", json!({ "doc_values": false }), all),
-        ("geo_shape", json!({ "index": false }), "f f..to f..shape"),
+        ("geo_shape", json!({ "index": false }), "f f..to f..shape f..map"),
         ("geo_shape", json!({ "index": false, "doc_values": false }), ""),
         ("point", json!({}), "f f..cells"),
     ] {
