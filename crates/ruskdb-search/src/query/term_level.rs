@@ -343,9 +343,11 @@ impl Building<'_> {
             let inside = |field: &str| {
                 field.strip_prefix(name).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
             };
-            let vectors = mapper.vectors().map(|field| (&field.name, Kind::DenseVector));
-            let features = mapper.feature_fields().map(|field| (&field.name, field.options.kind));
-            for (field, kind) in vectors.chain(features).filter(|(field, _)| inside(field)) {
+            let vectors = mapper.vectors().map(|field| (&*field.name, Kind::DenseVector));
+            let features = mapper.feature_fields().map(|field| (&*field.name, field.options.kind));
+            let completions = mapper.completions().map(|field| (&*field.name, Kind::Completion));
+            let named = vectors.chain(features).chain(completions);
+            for (field, kind) in named.filter(|(field, _)| inside(field)) {
                 if kind == Kind::RankFeatures {
                     return Err(refused("[rank_features] fields do not support [exists] queries"));
                 }
@@ -570,7 +572,8 @@ impl Building<'_> {
             }
             let vectors = mapper.vectors().map(|field| &field.name[..]);
             let features = mapper.feature_fields().map(|field| &field.name[..]);
-            for field in vectors.chain(features).filter(|field| glob(&name, field)) {
+            let completions = mapper.completions().map(|field| &*field.name);
+            for field in vectors.chain(features).chain(completions).filter(|field| glob(&name, field)) {
                 each.push(self.exists(field)?);
             }
             self.index.unweighed(union(each))

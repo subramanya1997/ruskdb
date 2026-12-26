@@ -15,6 +15,7 @@ use tantivy::schema::{Field, Value as _};
 use tantivy::tokenizer::{PreTokenizedString, Token};
 use tantivy::{DateTime, TantivyDocument};
 
+use crate::completion;
 use crate::constant;
 use crate::features;
 use crate::flattened::{Found, Keyed, MOST_WITH_KEYS, each_value};
@@ -81,6 +82,8 @@ pub(crate) struct Node {
     constants: Vec<usize>,
     /// The fields that take its values for features.
     features: Vec<usize>,
+    /// The fields that suggest its values.
+    completions: Vec<usize>,
     /// Paths of the fields that get a copy of the values.
     copy_to: Vec<String>,
     /// Whether it is a field, though maybe one nothing is indexed of.
@@ -395,6 +398,8 @@ struct Draft<'a> {
     times: Option<(i64, i64)>,
     /// Those of the nested objects that are done.
     vectors: Vec<DocVector>,
+    /// By the number of the field. Only documents have any.
+    completions: Vec<(usize, completion::Found)>,
     /// What may still be spent on cutting shapes, and on looking for edges that
     /// cross each other.
     checks: Budget,
@@ -434,6 +439,16 @@ impl Draft<'_> {
             return Err(Problem::bad("document_parsing_exception", reason).into());
         }
         Ok(())
+    }
+
+    /// What it has so far in a field of suggestions, by the number of it.
+    fn suggestions(&mut self, number: usize) -> &mut completion::Found {
+        let place = self.completions.iter().position(|(known, _)| *known == number);
+        let place = place.unwrap_or_else(|| {
+            self.completions.push((number, completion::Found::default()));
+            self.completions.len() - 1
+        });
+        &mut self.completions[place].1
     }
 }
 
@@ -555,6 +570,9 @@ impl Tree {
         }
         for (number, field) in documents.constants.iter().enumerate() {
             root.at(&field.source).constants.push(number);
+        }
+        for (number, field) in documents.completions.iter().enumerate() {
+            root.at(&field.source).completions.push(number);
         }
         let exact = config.can_grow();
         let inference = exact.then(|| Inference::new(config)).transpose()?;
@@ -733,6 +751,9 @@ impl DocMapper {
                 frame.apart.insert(field.name.to_string(), vec![Value::Object(vector)].into());
             }
         }
+        if draft.missing.is_empty() {
+            self.add_suggestions(value, draft.completions, &mut frame, &mut draft.ignored)?;
+        }
         frame.store(source.as_deref());
         for (field, count) in self.fields.iter().zip(&frame.counts) {
             if *count > 1 && !tally.multi_valued.contains(&field.name) {
@@ -773,6 +794,7 @@ impl DocMapper {
             num_objects: 0,
             times: None,
             vectors: Vec::new(),
+            completions: Vec::new(),
             checks: Budget(shapes::MOST_CHECKS),
             ignored: BTreeSet::new(),
             missing: NewFields::default(),
@@ -860,7 +882,10 @@ impl DocMapper {
                 self.nested(child, draft, |draft| self.entry(child, path, rest, value, draft))
             }
             Some(rest) if child.flat => self.flatten(child, path, Some(rest), value, draft),
-            Some(rest) if !child.features.is_empty() && child.dotted.is_none() => {
+            Some(rest)
+                if child.dotted.is_none()
+                    && !(child.features.is_empty() && self.suggesting(child).is_none()) =>
+            {
                 let object = Value::Object(Map::from_iter([(rest.to_string(), value.clone())]));
                 self.found(child, path, &object, draft)
             }
@@ -907,6 +932,9 @@ impl DocMapper {
         }
         if !node.features.is_empty() {
             return self.found_features(node, value, draft);
+        }
+        if let Some(number) = self.suggesting(node) {
+            return self.found_suggestions(number, node, value, draft);
         }
         match value {
             Value::Array(items)
@@ -1033,6 +1061,10 @@ impl DocMapper {
     /// shapes and places on a flat map nothing.
     fn give<'a>(&'a self, node: &'a Node, value: &Value, draft: &mut Draft<'a>) -> Result<()> {
         self.compare(node, value, draft)?;
+        for number in &node.completions {
+            let field = &self.completions[*number];
+            draft.suggestions(*number).take(&field.name, &field.options, value)?;
+        }
         if !(node.point || node.shape) || node.fields.len() < 2 {
             return node.fields.iter().try_for_each(|number| self.add(*number, value, draft));
         }
@@ -1192,6 +1224,9 @@ impl DocMapper {
                 self.entry(node, path, &target[start..], value, draft)
             }
             (None, Some(number)) => self.add_vector(number, value, draft),
+            (None, None) if self.suggesting(node).is_some() => {
+                self.found(node, &mut target.to_string(), value, draft)
+            }
             (None, None) => {
                 self.add_features(node, value, draft)?;
                 self.give(node, value, draft)
@@ -1408,6 +1443,73 @@ impl DocMapper {
             }
             _ => node.copy_to.iter().try_for_each(|target| self.copy(target, value, draft)),
         }
+    }
+
+    /// The field itself that is found at a node, if it holds suggestions.
+    fn suggesting(&self, node: &Node) -> Option<usize> {
+        node.completions.iter().copied().find(|number| {
+            let field = &self.completions[*number];
+            field.source == *field.name
+        })
+    }
+
+    /// A value of a field that has suggestions. Its sub-fields get the texts,
+    /// and those that have suggestions as well all there is about them.
+    fn found_suggestions<'a>(
+        &'a self,
+        number: usize,
+        node: &'a Node,
+        value: &Value,
+        draft: &mut Draft<'a>,
+    ) -> Result<()> {
+        let field = &self.completions[number];
+        let mut found = completion::Found::default();
+        found.take(&field.name, &field.options, value)?;
+        for other in node.completions.iter().filter(|other| **other != number) {
+            let completion::CompletionField { name, options, .. } = &self.completions[*other];
+            for one in found.each(&field.options) {
+                draft.suggestions(*other).take(name, options, &one)?;
+            }
+        }
+        for text in found.texts().filter(|_| !node.fields.is_empty()) {
+            let text = Value::String(text.to_string());
+            node.fields.iter().try_for_each(|number| self.add(*number, &text, draft))?;
+        }
+        draft.suggestions(number).join(found);
+        let items = value.as_array().map_or(std::slice::from_ref(value), Vec::as_slice);
+        for item in items.iter().filter(|item| !item.is_null()) {
+            if item.is_object() && !node.copy_to.is_empty() {
+                return Err(not_copied(&field.name, &node.copy_to));
+            }
+            node.copy_to.iter().try_for_each(|target| self.copy(target, item, draft))?;
+        }
+        Ok(())
+    }
+
+    /// Adds the terms of all that a document suggests. Only once it is clear
+    /// that nothing is missing from the mapping: contexts may come from other
+    /// fields.
+    fn add_suggestions(
+        &self,
+        value: &Value,
+        completions: Vec<(usize, completion::Found)>,
+        frame: &mut Frame<'_>,
+        ignored: &mut BTreeSet<Cow<'_, str>>,
+    ) -> Result<()> {
+        for (number, found) in completions {
+            let field = &self.completions[number];
+            let mut is_ignored = false;
+            for term in found.terms(field, &self.contexts_of(field, value)?, &mut is_ignored)? {
+                frame.doc.add_bytes(field.field, &term);
+            }
+            if is_ignored {
+                ignored.insert(field.name.to_string().into());
+            }
+            if let (Some(system), true) = (self.system_fields(), found.is_there()) {
+                frame.doc.add_text(system.field_names, &field.name);
+            }
+        }
+        Ok(())
     }
 
     fn add_features(&self, node: &Node, value: &Value, draft: &mut Draft<'_>) -> Result<()> {

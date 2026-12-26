@@ -2,6 +2,7 @@
 //!
 //! Everything other crates need to agree on lives here, and nothing else.
 
+mod completion;
 mod constant;
 mod error;
 mod features;
@@ -27,6 +28,7 @@ use std::fmt::Write;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+pub use completion::{CompletionOptions, Context, ContextKind, letters_of};
 pub use constant::MOST_CONSTANT_BYTES;
 pub use error::{Cause, Detail, Error, FailedShard, Problem, Result};
 pub use features::{FeatureOptions, Pruning};

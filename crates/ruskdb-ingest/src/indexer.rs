@@ -769,6 +769,7 @@ async fn publish_split(
         versions: None,
         vectors,
         crc32: None,
+        suggested_bytes: built.suggested_bytes,
     };
     let publisher = ctx.publisher();
 

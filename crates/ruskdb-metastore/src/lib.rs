@@ -109,6 +109,9 @@ pub struct SplitMeta {
     /// Of the whole file. Splits from before this was recorded have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crc32: Option<u32>,
+    /// Bytes of each field of suggestions, which are part of the size.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub suggested_bytes: BTreeMap<String, u64>,
 }
 
 /// Which documents of a split have another version than 1, by their place
@@ -906,6 +909,7 @@ mod tests {
             versions: None,
             vectors: BTreeMap::new(),
             crc32: None,
+            suggested_bytes: BTreeMap::new(),
         }
     }
 

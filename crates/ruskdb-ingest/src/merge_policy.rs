@@ -212,6 +212,7 @@ mod tests {
             versions: None,
             vectors: Default::default(),
             crc32: None,
+            suggested_bytes: Default::default(),
         }
     }
 

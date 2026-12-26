@@ -29,7 +29,7 @@ use crate::fetch::{Held as Stored, Values as Opened, stored_values};
 use crate::knn::{Read, VectorReader};
 use crate::nested::given::Given as Objects;
 use crate::query::mishap::Mishap;
-use crate::ranking::{Held, no_fielddata};
+use crate::ranking::Held;
 use crate::texts::Texts;
 use crate::turn::Pace;
 
@@ -157,8 +157,8 @@ impl Fields {
         if let Some(kind) = self.mapper.special(name) {
             return Err(crate::fetch::no_column(name, kind));
         }
-        match self.mapper.holder(name).or_else(|| Some((self.mapped(name)?, name.into()))) {
-            Some((field, _)) if field.fielddata => Err(no_fielddata(name)),
+        let elsewhere = || self.mapped(name).map(|field| (field, field.column()));
+        match self.mapper.holder(name).or_else(elsewhere) {
             Some((field, column)) => {
                 let kind = field.seen_by_scripts(&self.index)?;
                 Ok(Held::of(field).map(|held| (Some((column, held)), kind)))

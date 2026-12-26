@@ -1,4 +1,4 @@
-//! The features of the documents of a page.
+//! The features of the documents of a page, and what they suggest.
 
 use std::collections::BTreeMap;
 
@@ -15,49 +15,75 @@ use crate::service::QueryContext;
 /// The error for whoever wants the values of such a field in columns.
 pub(crate) fn no_column(name: &str, kind: Kind) -> String {
     match kind {
-        Kind::Lookup => format!("Fielddata is not supported on field [{name}] of type [lookup]"),
+        Kind::Lookup | Kind::Completion => {
+            format!("Fielddata is not supported on field [{name}] of type [{}]", kind.name())
+        }
         kind => format!("[{}] fields do not support sorting, scripting or aggregating", kind.name()),
     }
 }
 
-/// Which of the fields that hold features to return, and by what names.
+/// Which of the fields that hold features or suggestions to return, and by
+/// what names.
 #[derive(Debug, Default)]
-pub(super) struct FeaturePlan(BTreeMap<String, FeatureField>);
+pub(super) struct FeaturePlan {
+    features: BTreeMap<String, FeatureField>,
+    /// The same for suggestions, with where these are in the source.
+    suggestions: BTreeMap<String, String>,
+}
 
 impl FeaturePlan {
     pub fn resolve(asked: &[FieldAsked], ctx: &QueryContext) -> Result<Self> {
-        let mut plan = BTreeMap::new();
+        let mut plan = Self::default();
         for asked in asked {
+            let no_formats = |of: String| {
+                let why = format!("Field {of} doesn't support formats.");
+                let whole = format!("error fetching [{}]: {why}", asked.name);
+                let cause = Problem::bad("illegal_argument_exception", why);
+                Problem::bad("illegal_argument_exception", whole).because(cause)
+            };
             for (name, field) in ctx.builder.mapper().features_called(&asked.name) {
                 if asked.format.is_some() {
                     let of_type = match field.options.kind {
                         Kind::RankFeature => " of type [rank_feature]",
                         _ => "",
                     };
-                    let why = format!("Field [{}]{of_type} doesn't support formats.", field.name);
-                    let whole = format!("error fetching [{}]: {why}", asked.name);
-                    let cause = Problem::bad("illegal_argument_exception", why);
-                    return Err(Problem::bad("illegal_argument_exception", whole).because(cause).into());
+                    return Err(no_formats(format!("[{}]{of_type}", field.name)).into());
                 }
-                plan.entry(name.to_string()).or_insert_with(|| field.clone());
+                plan.features.entry(name.to_string()).or_insert_with(|| field.clone());
+            }
+            for (name, field) in ctx.builder.mapper().completions_called(&asked.name) {
+                if asked.format.is_some() {
+                    return Err(no_formats(format!("[{}] of type [completion]", field.name)).into());
+                }
+                plan.suggestions.insert(name.to_string(), field.source.clone());
             }
         }
-        Ok(Self(plan))
+        Ok(plan)
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.features.is_empty() && self.suggestions.is_empty()
     }
 
     pub fn read(&self, part: Part<'_>, ctx: &QueryContext, found: &mut Map<String, Value>) {
-        for (name, field) in &self.0 {
+        let values = |source: &str| -> Vec<&Value> {
+            let sources = std::iter::once(source).chain(ctx.copied_to(source));
+            sources.flat_map(|source| part.values(source)).collect()
+        };
+        for (name, source) in &self.suggestions {
+            let given = values(source).into_iter().filter(|value| !value.is_null());
+            let given: Vec<Value> = given.cloned().collect();
+            if !given.is_empty() {
+                found.insert(name.clone(), given.into());
+            }
+        }
+        for (name, field) in &self.features {
             let mut given = match field.options.kind {
                 Kind::SparseVector => part.apart(&field.name),
                 _ => Vec::new(),
             };
             if given.is_empty() {
-                let sources = std::iter::once(field.source.as_str()).chain(ctx.copied_to(&field.source));
-                given = sources.flat_map(|source| part.values(source)).collect();
+                given = values(&field.source);
             }
             let values = shown(field, given);
             if !values.is_empty() {

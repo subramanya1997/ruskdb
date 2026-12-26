@@ -844,23 +844,149 @@ async fn numbers_from_columns_have_the_format_asked_for() {
     assert_eq!(hits(&found)[0]["fields"], expected);
 }
 
+/// Expected is what Elasticsearch 9.6 answers.
 #[tokio::test]
-async fn text_that_asks_for_a_column_is_told_that_there_is_none() {
+async fn the_words_of_texts_are_read_by_document_if_the_mapping_asks_for_it() {
     let api = Api::new();
-    api.index("a", json!({ "t": { "type": "text", "fielddata": true } }), &[json!({ "t": "x" })]).await;
-    let script = json!({ "s": { "script": { "source": "doc['t'].value" } } });
-    for body in [
-        json!({ "sort": ["t"] }),
-        json!({ "aggs": { "a": { "terms": { "field": "t" } } } }),
-        json!({ "script_fields": script }),
-    ] {
-        let (status, answer) = api.refused("/a/_search", body.clone()).await;
+    let properties = json!({
+        "t": { "type": "text", "fielddata": true }, "u": { "type": "text" }, "n": { "type": "integer" },
+        "whole": { "type": "text", "fielddata": true, "doc_values": true },
+        "often": { "type": "text", "fielddata": true,
+            "fielddata_frequency_filter": { "min": 2, "min_segment_size": 3 } },
+        "k": { "type": "keyword", "fields": { "words": { "type": "text", "fielddata": true } } }
+    });
+    let texts = [json!("The quick brown fox the fox"), json!("lazy dog Fox"), json!(["a b", "b c"])];
+    let texts = texts.into_iter().map(Some).chain([None, Some(json!("")), Some(json!("zebra"))]);
+    let doc = |(n, text): (usize, Option<Value>)| match text {
+        Some(text) => json!({ "t": text, "often": text, "k": text, "whole": text, "n": n }),
+        None => json!({ "n": n }),
+    };
+    let docs: Vec<Value> = texts.enumerate().map(doc).collect();
+    api.create("a", json!({ "mappings": { "properties": properties } })).await;
+    api.fill("a", &[docs[..4].to_vec(), docs[4..].to_vec()]).await;
+
+    let statistics = async || {
+        let (status, answer) = api.call(Method::GET, "/a/_stats?fielddata_fields=*", String::new()).await;
+        assert_eq!(status, 200, "{answer}");
+        answer["indices"]["a"]["primaries"]["fielddata"].clone()
+    };
+    assert_eq!(statistics().await, json!({ "memory_size_in_bytes": 0, "evictions": 0, "fields": {} }));
+
+    let terms = async |field: &str| -> String {
+        let aggs = json!({ "a": { "terms": { "field": field, "size": 20 } } });
+        let answer = api.search("/a/_search", json!({ "size": 0, "aggs": aggs })).await;
+        let buckets = answer["aggregations"]["a"]["buckets"].as_array().unwrap().iter();
+        buckets.map(|b| format!("{}{} ", b["key"].as_str().unwrap(), b["doc_count"])).collect()
+    };
+    let all = "fox2 a1 b1 brown1 c1 dog1 lazy1 quick1 the1 zebra1 ";
+    assert_eq!(terms("t").await, all);
+    assert_eq!(terms("k.words").await, all);
+    // A column of whole texts is preferred.
+    assert_eq!(terms("whole").await, "1 The quick brown fox the fox1 a b1 b c1 lazy dog Fox1 zebra1 ");
+    // The second split is too small to leave anything out.
+    assert_eq!(terms("often").await, "fox2 zebra1 ");
+
+    let sorted = async |by: Value| -> String {
+        let answer = api.search("/a/_search", json!({ "sort": [by, "n"] })).await;
+        let hits = hits(&answer).iter();
+        hits.map(|hit| format!("{}{} ", hit["_id"].as_str().unwrap(), hit["sort"][0])).collect()
+    };
+    let up = r#"2"a" 0"brown" 1"dog" 5"zebra" 3null 4null "#;
+    assert_eq!(sorted(json!("t")).await, up);
+    assert_eq!(sorted(json!({ "t": "desc" })).await, r#"5"zebra" 0"the" 1"lazy" 2"c" 3null 4null "#);
+    let stand_in = json!({ "t": { "order": "asc", "missing": "dd" } });
+    assert_eq!(sorted(stand_in).await, r#"2"a" 0"brown" 3"dd" 4"dd" 1"dog" 5"zebra" "#);
+
+    let body = json!({ "sort": "n", "size": 3, "docvalue_fields": ["t"],
+        "script_fields": { "s": { "script": "doc['t'].size() + doc['t'].value" } } });
+    let found = api.search("/a/_search", body).await;
+    let expected = [
+        json!({ "t": ["brown", "fox", "quick", "the"], "s": ["4brown"] }),
+        json!({ "t": ["dog", "fox", "lazy"], "s": ["3dog"] }),
+        json!({ "t": ["a", "b", "c"], "s": ["3a"] }),
+    ];
+    assert_eq!(hits(&found).iter().map(|hit| hit["fields"].clone()).collect::<Vec<_>>(), expected);
+
+    let (_, caps) = api.call(Method::GET, "/a/_field_caps?fields=t,u", String::new()).await;
+    let can = |field: &str| caps["fields"][field]["text"]["aggregatable"].clone();
+    assert_eq!([can("t"), can("u")], [json!(true), json!(false)]);
+    for body in [json!({ "sort": ["u"] }), json!({ "aggs": { "a": { "terms": { "field": "u" } } } })] {
+        let (status, answer) = api.refused("/a/_search", body).await;
         assert_eq!(status, 400, "{answer}");
-        assert!(
-            answer.to_string().contains("[fielddata] on the text field [t] is not supported yet"),
-            "{body}: {answer}"
-        );
+        assert!(answer.to_string().contains("Fielddata is disabled on [u] in [a]"), "{answer}");
     }
+
+    // A document that is gone has no words any more, though they are held.
+    let held = statistics().await;
+    let size = |held: &Value, field: &str| held["fields"][field]["memory_size_in_bytes"].as_u64();
+    assert!(["t", "often", "k.words"].iter().all(|field| size(&held, field).unwrap() > 0), "{held}");
+    assert_eq!(size(&held, "u"), None);
+    let (status, _) = api.call(Method::DELETE, "/a/_doc/1?refresh=true", String::new()).await;
+    assert_eq!(status, 200);
+    assert_eq!(terms("t").await, "a1 b1 brown1 c1 fox1 quick1 the1 zebra1 ");
+    assert_eq!(size(&statistics().await, "t"), size(&held, "t"));
+
+    let (status, _) = api.call(Method::POST, "/a/_cache/clear?fielddata=true&fields=t", String::new()).await;
+    assert_eq!(status, 200);
+    let left = statistics().await;
+    assert_eq!((size(&left, "t"), size(&left, "often")), (Some(0), size(&held, "often")));
+    assert_eq!(terms("t").await, "a1 b1 brown1 c1 fox1 quick1 the1 zebra1 ");
+}
+
+/// Their words are held for segments that the documents do not have.
+#[tokio::test]
+async fn the_words_of_nested_texts_are_held_and_cleared_as_well() {
+    let api = Api::new();
+    let text = json!({ "type": "text", "fielddata": true });
+    let properties = json!({ "n": { "type": "nested", "properties": { "t": text } } });
+    api.create("a", json!({ "mappings": { "properties": properties } })).await;
+    let docs =
+        [json!({ "n": [{ "t": "red fox" }, { "t": "blue" }] }), json!({ "n": { "t": "red" } }), json!({})];
+    api.fill("a", &[docs.to_vec()]).await;
+    let held = async || {
+        let (_, answer) = api.call(Method::GET, "/a/_stats?fielddata_fields=*", String::new()).await;
+        answer["indices"]["a"]["primaries"]["fielddata"]["fields"]["n.t"]["memory_size_in_bytes"].as_u64()
+    };
+    assert_eq!(held().await, None);
+    let terms = json!({ "terms": { "field": "n.t" } });
+    let aggs = json!({ "o": { "nested": { "path": "n" }, "aggs": { "t": terms } } });
+    let by_word = json!({ "n.t": { "order": "desc", "mode": "min", "nested": { "path": "n" } } });
+    for _ in 0..2 {
+        let answer = api.search("/a/_search", json!({ "aggs": aggs, "sort": [by_word] })).await;
+        let keys: Vec<_> = hits(&answer).iter().map(|hit| hit["sort"][0].clone()).collect();
+        assert_eq!(keys, [json!("red"), json!("blue"), Value::Null], "{answer}");
+        let buckets = answer["aggregations"]["o"]["t"]["buckets"].as_array().unwrap().iter();
+        let found: String =
+            buckets.map(|b| format!("{}{} ", b["key"].as_str().unwrap(), b["doc_count"])).collect();
+        assert_eq!(found, "red2 blue1 fox1 ");
+        assert!(held().await.unwrap() > 0);
+        let (status, _) = api.call(Method::POST, "/a/_cache/clear?fields=n.t&fielddata", String::new()).await;
+        assert_eq!(status, 200);
+        assert_eq!(held().await, Some(0));
+    }
+}
+
+#[tokio::test]
+async fn what_fielddata_leaves_out_has_to_make_sense() {
+    let api = Api::new();
+    let create = async |filter: Value| {
+        let field = json!({ "type": "text", "fielddata": true, "fielddata_frequency_filter": filter });
+        let body = json!({ "mappings": { "properties": { "t": field } } });
+        api.call(Method::PUT, "/a", body.to_string()).await
+    };
+    for wrong in [json!({ "min": "x" }), json!({ "foo": 1 }), json!(3)] {
+        let (status, answer) = create(wrong).await;
+        assert_eq!((status, &answer["error"]["type"]), (400, &json!("mapper_parsing_exception")), "{answer}");
+    }
+    let properties = json!({ "t": { "type": "text", "fielddata": true, "index": false } });
+    let body = json!({ "mappings": { "properties": properties } }).to_string();
+    let (status, answer) = api.call(Method::PUT, "/a", body).await;
+    assert_eq!(status, 400);
+    assert!(answer.to_string().contains("text] field that is not indexed: [t]"), "{answer}");
+    assert_eq!(create(json!({ "min": "0.5" })).await.0, 200);
+    let (_, mapping) = api.call(Method::GET, "/a/_mapping", String::new()).await;
+    let shown = &mapping["a"]["mappings"]["properties"]["t"]["fielddata_frequency_filter"];
+    assert_eq!(shown, &json!({ "min": 0.5, "max": 2147483647.0, "min_segment_size": 0 }));
 }
 
 /// Wherever something is highlighted, and nothing else calls the script.
@@ -1008,6 +1134,127 @@ async fn suggestions_that_cannot_be_right_are_refused() {
     let (status, answer) = api.refused("/castle/_search", term("other", "x")).await;
     let cause = &answer["error"]["root_cause"][0]["reason"];
     assert_eq!((status, cause), (400, &json!("no mapping found for field [other]")));
+}
+
+/// What the search itself finds is tested where it is done. This is about
+/// everything around it.
+#[tokio::test]
+async fn texts_are_completed_until_their_document_is_gone() {
+    let api = Api::new();
+    let place = json!({ "name": "place", "type": "category", "path": "place" });
+    let mapping = json!({ "mappings": { "properties": {
+        "name": { "type": "text", "fields": { "typed": { "type": "completion" } } },
+        "menu": { "type": "completion", "contexts": [place] },
+        "place": { "type": "keyword" }, "unused": { "type": "completion" }
+    } } });
+    api.create("tea", mapping).await;
+    api.create("none", json!({ "mappings": { "properties": { "name": { "type": "text" } } } })).await;
+    let of = |name: &str, place: &str, weight: u64| {
+        let menu = json!({ "input": [name, format!("Hot {name}")], "weight": weight });
+        json!({ "name": name, "place": place, "menu": menu })
+    };
+    let docs = [of("Green tea", "home", 2), of("Green apple", "shop", 5), of("Black tea", "shop", 1)];
+    api.fill("tea", &docs.clone().map(|doc| vec![doc])).await;
+    let typed = |text: &str| {
+        json!({ "suggest": {
+            "text": text,
+            "names": { "completion": { "field": "name.typed" } },
+            "here": { "completion": { "field": "menu", "contexts": { "place": ["shop"] } } }
+        } })
+    };
+    let texts = |answer: &Value| ["names", "here"].map(|section| suggested(answer, section).concat());
+
+    let answer = api.search("/tea/_search", typed("gre")).await;
+    assert_eq!(texts(&answer), [vec!["Green apple", "Green tea"], vec!["Green apple"]]);
+    let option = &answer["suggest"]["here"][0]["options"][0];
+    let expected = json!({ "text": "Green apple", "_index": "tea", "_id": "1", "_score": 5.0,
+        "_source": docs[1], "contexts": { "place": ["shop"] } });
+    assert_eq!(option, &expected);
+    let answer = api.search("/tea/_search", typed("hot")).await;
+    assert_eq!(texts(&answer), [vec![], vec!["Hot Green apple", "Hot Black tea"]]);
+
+    // A document that is replaced or deleted has no say any more.
+    let grey = json!({ "name": "Grey" }).to_string();
+    let (status, _) = api.call(Method::PUT, "/tea/_doc/1?refresh=true", grey).await;
+    assert_eq!(status, 200);
+    let answer = api.search("/tea/_search", typed("gre")).await;
+    assert_eq!(texts(&answer), [vec!["Green tea", "Grey"], vec![]]);
+    let (status, _) = api.call(Method::DELETE, "/tea/_doc/0?refresh=true", String::new()).await;
+    assert_eq!(status, 200);
+    let answer = api.search("/tea/_search", typed("gre")).await;
+    assert_eq!(texts(&answer), [vec!["Grey"], vec![]]);
+
+    // How much space they take, of which there is none without documents.
+    let sizes = async |path: &str| {
+        let (status, answer) = api.call(Method::GET, path, String::new()).await;
+        assert_eq!(status, 200, "{answer}");
+        answer["_all"]["total"]["completion"].clone()
+    };
+    let all = sizes("/tea/_stats/completion?fields=*").await;
+    let of = |field: &str| all["fields"][field]["size_in_bytes"].as_u64().unwrap();
+    assert!(of("menu") > 0 && of("name.typed") > 0, "{all}");
+    assert_eq!(all["size_in_bytes"], of("menu") + of("name.typed"));
+    assert_eq!(all["fields"].as_object().unwrap().len(), 2);
+    let some = sizes("/tea/_stats/completion?fields=menu&completion_fields=na*,x").await;
+    assert_eq!(some["fields"], json!({ "name.typed": all["fields"]["name.typed"] }));
+    assert_eq!(sizes("/none/_stats?fields=*").await, json!({ "size_in_bytes": 0, "fields": {} }));
+    assert_eq!(sizes("/tea/_stats?fields=").await, json!({ "size_in_bytes": all["size_in_bytes"] }));
+
+    let filled = json!({ "query": { "exists": { "field": "menu" } } });
+    let answer = api.search("/tea/_search", filled).await;
+    assert_eq!(
+        (&answer["hits"]["hits"][0]["_id"], &answer["hits"]["total"]["value"]),
+        (&json!("2"), &json!(1))
+    );
+    let path = "/tea/_field_caps?fields=menu,unused&include_empty_fields=false";
+    let (_, answer) = api.call(Method::GET, path, String::new()).await;
+    let kind = &answer["fields"]["menu"]["completion"];
+    assert_eq!((&kind["searchable"], &kind["aggregatable"]), (&json!(true), &json!(false)), "{answer}");
+    assert!(answer["fields"].get("unused").is_none(), "{answer}");
+
+    // They are returned as they were given, and sub-fields have the texts.
+    let sub_fields = json!({ "words": { "type": "text", "store": true }, "whole": { "type": "keyword" } });
+    let mapping = json!({ "mappings": { "properties": {
+        "drink": { "type": "completion", "fields": sub_fields }, "any": { "type": "alias", "path": "drink" }
+    } } });
+    api.create("menu", mapping).await;
+    let drinks = json!([{ "input": ["Mint tea", "Tea"], "weight": 3 }, "Cocoa"]);
+    api.fill("menu", &[vec![json!({ "drink": drinks })]]).await;
+    let body = json!({
+        "_source": false, "fields": ["drink*", "any"], "query": { "match": { "drink.words": "tea" } },
+        "highlight": { "fields": { "drink.words": {} } }
+    });
+    let answer = api.search("/menu/_search", body).await;
+    let (hit, inputs) = (&answer["hits"]["hits"][0], ["Mint tea", "Tea", "Cocoa"]);
+    let expected = json!({ "drink": drinks, "any": drinks, "drink.words": inputs, "drink.whole": inputs });
+    assert_eq!(hit["fields"], expected);
+    assert_eq!(hit["highlight"]["drink.words"], json!(["Mint <em>tea</em>", "<em>Tea</em>"]));
+    let answer = api.search("/menu/_search", json!({ "stored_fields": ["drink.words"] })).await;
+    assert_eq!(answer["hits"]["hits"][0]["fields"], json!({ "drink.words": inputs }));
+
+    // They are for nothing else.
+    let no_column = "Fielddata is not supported on field [menu] of type [completion]";
+    for (body, why) in [
+        (json!({ "sort": ["menu"] }), no_column),
+        (json!({ "docvalue_fields": ["menu"] }), no_column),
+        (json!({ "docvalue_fields": ["men*"] }), no_column),
+        (
+            json!({ "fields": [{ "field": "menu", "format": "x" }] }),
+            "error fetching [menu]: Field [menu] of type [completion] doesn't support formats.",
+        ),
+        (json!({ "aggs": { "a": { "terms": { "field": "menu" } } } }), no_column),
+        (json!({ "query": { "prefix": { "menu": "a" } } }), "Can only use prefix queries on"),
+        (json!({ "query": { "range": { "menu": { "gte": "a" } } } }), "does not support range queries"),
+        (json!({ "query": { "match": { "menu": "tea" } } }), "searching for words in the field [menu]"),
+        (json!({ "query": { "term": { "menu": "tea" } } }), "searching for words in the field [menu]"),
+    ] {
+        let (status, answer) = api.refused("/tea/_search", body).await;
+        assert_eq!(status, 400, "{answer}");
+        assert!(answer["error"]["root_cause"][0]["reason"].as_str().unwrap().contains(why), "{answer}");
+    }
+    // An index without the field fails, and the other does not.
+    let answer = api.search("/tea,none/_search", typed("gre")).await;
+    assert_eq!((&texts(&answer)[0], &answer["_shards"]["failed"]), (&vec!["Grey".to_string()], &json!(1)));
 }
 
 #[tokio::test]

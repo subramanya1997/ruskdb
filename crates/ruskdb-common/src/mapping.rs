@@ -14,7 +14,7 @@ use crate::names::{is_blank, path_of, priority};
 use crate::routing::settle_routing;
 use crate::runtime::{script_text, settle_calculated};
 use crate::source::{merge_source, settle_source};
-use crate::{Error, FieldType, Kind, Problem, Result, features, vectors};
+use crate::{Error, FieldType, Kind, Problem, Result, completion, features, vectors};
 
 /// What happens to a field of a document that the mapping does not know.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -259,6 +259,14 @@ impl FieldMapping {
                 _ => why,
             })?;
         }
+        if let Some(filter) = self.options.get_mut("fielddata_frequency_filter") {
+            settle_frequencies(path, filter)?;
+        }
+        if self.flag("fielddata", false) && !self.flag("index", true) {
+            return Err(mapping_error(format!(
+                "Cannot enable fielddata on a [text] field that is not indexed: [{path}]"
+            )));
+        }
         if let Some(value) = self.options.get_mut("ignore_above") {
             *value = java_int(value)?.into();
             if value.as_i64().is_some_and(|most| most < 0) {
@@ -279,6 +287,8 @@ impl FieldMapping {
             vectors::settle(self, path)?;
         } else if kind.has_features() {
             features::settle(self)?;
+        } else if kind == Kind::Completion {
+            completion::settle(self)?;
         } else {
             self.options.retain(|option, value| !is_default(kind, option, value));
         }
@@ -616,6 +626,7 @@ impl FieldMapping {
             (Kind::Flattened | Kind::GeoPoint | Kind::Point | Kind::RankFeature, "null_value") => false,
             (Kind::Flattened, "depth_limit" | "passthrough") | (Kind::Alias, "path") => true,
             (Kind::ConstantKeyword, "value") => is_completed,
+            (Kind::Completion, "max_input_length") => true,
             (Kind::SparseVector, "store" | "index_options") => true,
             _ => CHANGEABLE.contains(&option),
         };
@@ -632,6 +643,7 @@ impl FieldMapping {
             let said = |options: &Map<String, Value>| match options.get(option) {
                 script if option == "script" => script_text(script),
                 value if self.kind.has_features() => features::said(option, value),
+                value if self.kind == Kind::Completion => completion::said(option, value),
                 Some(point) if is_point && self.kind == Kind::Point => {
                     format!("{}, {}", point["x"], point["y"])
                 }
@@ -693,6 +705,8 @@ const FLAGS: &[&str] = &[
     "normalizer_skip_store_original_value",
     "norms",
     "positive_score_impact",
+    "preserve_position_increments",
+    "preserve_separators",
     "split_queries_on_whitespace",
     "store",
     "time_series_dimension",
@@ -731,6 +745,7 @@ fn is_default(kind: Kind, option: &str, value: &Value) -> bool {
         ("preserve_leaf_arrays", Value::String(name)) => name == "lossy",
         ("position_increment_gap", Value::Number(gap)) => gap.as_u64() == Some(100),
         ("copy_to", Value::Array(names)) => names.is_empty(),
+        ("fielddata_frequency_filter", Value::Object(filter)) => filter.is_empty(),
         _ => false,
     }
 }
@@ -762,6 +777,40 @@ pub(crate) fn settle_flag(value: &mut Value) -> Result<(), Problem> {
         other => return Err(neither(other)),
     }
     .into();
+    Ok(())
+}
+
+/// Writes out which words `fielddata` leaves out.
+fn settle_frequencies(path: &str, filter: &mut Value) -> Result<(), Problem> {
+    const USUAL: [(&str, f64); 3] = [("min", 0.0), ("max", i32::MAX as f64), ("min_segment_size", 0.0)];
+    let wrong = |why: String| Problem::bad("mapper_parsing_exception", why);
+    let Value::Object(given) = filter else {
+        return Err(wrong(format!("[fielddata_frequency_filter] of [{path}] has to be an object")));
+    };
+    if let Some((name, value)) = given.iter().find(|(name, _)| !USUAL.iter().any(|(known, _)| known == name))
+    {
+        let value = java_text(value);
+        return Err(wrong(format!(
+            "Mapping definition for [{path}] has unsupported parameters:  [{name} : {value}]"
+        )));
+    }
+    if given.is_empty() {
+        return Ok(());
+    }
+    for (name, usual) in USUAL {
+        let value = given.get(name).map(java_text);
+        let number = match &value {
+            None => usual,
+            Some(text) => text
+                .trim()
+                .parse()
+                .ok()
+                .filter(|number: &f64| number.is_finite())
+                .ok_or_else(|| wrong(format!("Failed to parse mapping: For input string: \"{text}\"")))?,
+        };
+        let is_whole = name == "min_segment_size";
+        given.insert(name.into(), if is_whole { (number as i32).into() } else { number.into() });
+    }
     Ok(())
 }
 

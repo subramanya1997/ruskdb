@@ -92,6 +92,8 @@ From the side-by-side benchmark. The first round took broad queries from 4-20x b
 - [x] API keys with read, write and admin roles, hashed at rest in the bucket
 - [x] Admin console served at `/_ui`
 - [x] `_suggest`: completions and spelling corrections from an in-memory vocabulary
+- [x] `completion` fields, with weights, contexts and typing errors
+- [x] `fielddata` of texts: sorting, aggregations and scripts by their words
 - [x] Fuzzy `match` (`fuzziness`) and `match_bool_prefix` for search as you type
 - [x] Splits preloaded into the cache and manifests refreshed in the background, so queries make no bucket requests
 - [x] Readers of merged-away splits are closed when the manifest changes
@@ -221,7 +223,7 @@ Goal: filtered approximate nearest-neighbour search with a cold query in single-
 
 ## Later
 
-- Completion suggester, learned sparse retrieval
+- Learned sparse retrieval
 - Built-in embedding generation
 - Per-tenant isolation, quotas, auth
 - Cloudflare Workers front door for R2-local reads

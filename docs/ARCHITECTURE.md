@@ -841,6 +841,8 @@ they did not exist.
 - `text` with `doc_values`: the words in the index and the whole text in a
   column, to sort and to group by. Without `index`, terms and patterns are
   compared with the whole text.
+- `text` with `fielddata`: its [words by document](#words-of-texts-by-document),
+  in memory.
 - `integer_range`, `long_range`, `float_range`, `double_range`, `date_range`
   and `ip_range`: a column for each end, the second one named like the field
   with `..to` behind it. Ends that a range leaves out are taken off before, so
@@ -890,6 +892,33 @@ they did not exist.
   A polygon whose edges cross each other is refused, and looking for that ends
   with an error if the edges are so close to each other that it would take
   long. Circles can be asked for, but not held.
+
+### Words of texts by document
+
+An index has the documents of each word. To sort by a text, to count its words
+in an aggregation or to read them in a script takes the words of each document.
+A mapping asks for that with `fielddata: true`, as in Elasticsearch, and it is
+the same trade here: memory for what a `keyword` field has on disk.
+
+- **Nothing is made until a request needs it**, and then only for the segments
+  it looks at. Fields without `fielddata` pay nothing, nor does a mapping that
+  has it until it is used. Nothing of it is in the split.
+- **A document has the codes of its words**, which are their places in the
+  dictionary. That stays where it is, so memory holds 4 bytes for each word of
+  each document and up to 5 for the document.
+- **There is a limit for a node**, 512 MiB unless `--fielddata-mb` says
+  otherwise. How much a segment takes is counted from its dictionary before
+  anything is built. If that is more than is left, what nobody has read for a
+  minute makes room, and if there is none of that the request is refused with
+  a `circuit_breaking_exception`, status 429. What running requests hold
+  counts as well, even if it has been dropped for others.
+- **It goes with its split**: when that is merged away or its index deleted,
+  or with `_cache/clear?fielddata=true`. Deleting documents changes nothing.
+- `fielddata_frequency_filter` leaves out words by how many documents of a
+  segment have them. Segments are cut differently here, so what is left out may
+  differ from Elasticsearch.
+- `_stats`, `_nodes/stats` and `_cat/fielddata` tell the bytes for each field,
+  each node its own.
 
 ### Names with dots
 
@@ -1051,8 +1080,8 @@ does nothing of all this.
 
 What is different from Elasticsearch:
 
-- For nested objects, `significant_text`, `collapse` in `inner_hits` and
-  `explain` in `top_hits` are refused.
+- For nested objects, `completion`, `significant_text`, `collapse` in
+  `inner_hits` and `explain` in `top_hits` are refused.
 - Inner hits cannot be sorted by a field of the document around them, nor
   documents by a `constant_keyword` field with `nested`.
 - In the hits themselves, words of objects are marked wherever they are in the
@@ -1299,9 +1328,48 @@ The rest of what a search product expects, by milestone:
   walk skips every word that starts too differently. A word not looked up
   before takes 0.3 to 0.7 ms among half a million.
 - Phrase and proximity: `match_phrase` with `slop`, `match_phrase_prefix`.
-- Autocomplete: edge-ngram fields first, a completion suggester later.
+- Autocomplete: `completion` fields, `search_as_you_type`, edge n-grams.
 - Highlighting, field boosts, `multi_match`, `function_score`, `rescore`.
 - Facets through `terms` aggregations on keyword fields.
+
+### Suggestions while somebody types
+
+A field of the type `completion` has texts with weights. Asked for what begins
+the way somebody has typed, it gives the heaviest. Elasticsearch keeps these
+texts in memory. Here they stay in the split and are read like everything
+else, so a field that is not asked costs a node nothing.
+
+- **The terms of a field of their own hold the texts.** A term is the row of
+  words that the analyzer makes of a text, then its weight, the greater the
+  earlier, then the text itself. With contexts it begins with one of those.
+  So what begins the same way is a stretch of neighbours in the dictionary,
+  whose blocks are found with a few reads. A document may have several texts.
+  The same text may have another weight for each context.
+- **A file beside the terms has their weights**, by place, and the greatest of
+  every 1024. The heaviest ten of a stretch of any length come from the chunks
+  with the greatest weights, which are looked at first; most are never read.
+  The file is made from the terms whenever a split is put together, so merging
+  needs nothing of its own.
+- **`fuzzy` and `regex`** walk the dictionary with an automaton and jump over
+  what cannot match. What a request may look at this way is limited, and one
+  that asks for more is refused.
+- **Documents that are deleted** are passed over, and the next text takes
+  their place.
+- `_stats` tells the bytes of terms and weights for each field, which are noted
+  in the manifest when a split is written.
+
+What is different from Elasticsearch:
+
+- Texts with the same score come in the order of their words, whatever split
+  they are in. There it depends on the segments.
+- There are always as many as asked for if there are that many. There some may
+  be missing.
+- The words of the texts are not searched: `match`, `term` and the like on
+  such a field are refused, and clauses on all fields leave it out.
+- Sub-fields of other types have the texts alone. There the names and values
+  that a text comes with are among the words of the sub-field.
+- `regex` goes by letters, not by bytes, and `flags` have to be names.
+- `size` is 10,000 at most, and a pattern has 1,000 letters at most.
 
 ### Scripts
 
@@ -1815,7 +1883,7 @@ traffic it unlocks:
   pipeline aggregations over their results. It is bound to the mapping of each
   index, reads columns a block at a time, and joins what segments, splits and
   indexes find before anything is cut off or computed from it.
-- `suggest` with `term` and `phrase`; `highlight`; `collapse`; `rescore`;
+- `suggest` with `term`, `phrase` and `completion`; `highlight`; `collapse`; `rescore`;
   `profile`.
 - Page after page: `_search/scroll`, `_pit`, `search_after`, `slice`.
 - `_count`, `_msearch`, `_search/template`, `_msearch/template`,

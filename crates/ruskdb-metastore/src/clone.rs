@@ -162,6 +162,7 @@ mod tests {
             versions: Some(VersionsMeta::Listed(versions)),
             vectors: Default::default(),
             crc32: Some(5),
+            suggested_bytes: Default::default(),
         };
         let add = |manifest: &mut Manifest| {
             manifest.splits.push(split.clone());
