@@ -19,7 +19,7 @@ use tantivy::{DocSet, SegmentReader, TERMINATED, Term};
 
 use super::{OpenSplit, QueryContext, SearchService, join_err};
 use crate::fetch::Document;
-use crate::leaf::{err, for_all};
+use crate::leaf::{SplitStats, err, for_all};
 use crate::response::single;
 use crate::together::Split;
 
@@ -91,6 +91,8 @@ type Places = BTreeMap<String, Vec<Place>>;
 /// The words of a field in a document.
 struct Vector {
     name: String,
+    /// The nested objects that have the field, by the number of their level.
+    level: Option<usize>,
     field: Field,
     /// Whether the index knows how often a word occurs in a document.
     counted: bool,
@@ -184,6 +186,15 @@ fn places(
     words
 }
 
+/// The fields of documents, or of the nested objects of a level, that have a
+/// name.
+fn matching<'a>(
+    of: &'a Arc<QueryContext>,
+    name: &'a str,
+) -> impl Iterator<Item = (&'a str, (&'a Arc<QueryContext>, &'a MappedField))> {
+    of.builder.mapper().matching(name).map(move |field| (field.name.as_str(), (of, field)))
+}
+
 impl SearchService {
     /// The words of a document, by field.
     pub async fn vectors(
@@ -200,15 +211,18 @@ impl SearchService {
             let option = ctx.config.mapping.get(name).and_then(|field| field.text("term_vector"));
             option.is_some_and(|option| option != "no")
         };
-        let chosen: BTreeMap<&str, &MappedField> = match &asked.fields {
-            Some(names) => names
-                .iter()
-                .flat_map(|name| mapper.matching(name))
-                .map(|field| (field.name.as_str(), field))
-                .collect(),
+        let chosen: BTreeMap<&str, (&Arc<QueryContext>, &MappedField)> = match &asked.fields {
+            Some(names) => {
+                // Copies that the documents have go before what is in objects.
+                let all = ctx.levels.iter().rev().chain([&ctx]);
+                let named = |of| names.iter().flat_map(move |name| matching(of, name));
+                all.flat_map(named).collect()
+            }
             None => {
-                let all = mapper.matching("*").filter(|field| given.stored.is_none() || kept(&field.name));
-                all.map(|field| (field.name.as_str(), field)).collect()
+                // Those of nested objects are never kept.
+                let of_objects = ctx.levels.iter().rev().filter(|_| given.stored.is_none());
+                let all = of_objects.chain([&ctx]).flat_map(|of| matching(of, "*"));
+                all.filter(|(name, _)| given.stored.is_none() || kept(name)).collect()
             }
         };
         let document = Document::new(given.source.unwrap_or("{}"));
@@ -219,7 +233,7 @@ impl SearchService {
             .collect();
         let mut vectors: Vec<Vector> = Vec::new();
         let mut found = 0;
-        for (name, mapped) in chosen {
+        for (name, (of, mapped)) in chosen {
             if !mapped.indexed || !matches!(mapped.field_type, FieldType::Text | FieldType::Keyword) {
                 continue;
             }
@@ -243,7 +257,8 @@ impl SearchService {
                 }
                 _ => document.values(&mapped.source),
             };
-            let expansion = analyzer.as_ref().map_or(mapper.index_expansion(name), Analyzer::expansion);
+            let expansion =
+                analyzer.as_ref().map_or(of.builder.mapper().index_expansion(name), Analyzer::expansion);
             if expansion.is_some() {
                 return Err(refused(format!(
                     "term vectors of [{name}] are not supported yet, as its analyzer makes words that the index does \
@@ -255,7 +270,7 @@ impl SearchService {
                 _ => None,
             });
             let taken: Vec<String> = taken.collect();
-            let words = places(&ctx, mapped, analyzer.as_ref(), &taken);
+            let words = places(of, mapped, analyzer.as_ref(), &taken);
             found += words.values().map(Vec::len).sum::<usize>();
             if found > most_words {
                 return Err(refused(format!(
@@ -265,10 +280,11 @@ impl SearchService {
             if words.is_empty() {
                 continue;
             }
-            let entry = mapper.schema().get_field_entry(mapped.field);
+            let entry = of.builder.mapper().schema().get_field_entry(mapped.field);
             let counted = mapped.field_type == FieldType::Text
                 && entry.field_type().get_index_record_option() != Some(IndexRecordOption::Basic);
-            vectors.push(Vector { name: name.to_string(), field: mapped.field, counted, words });
+            let level = of.builder.level();
+            vectors.push(Vector { name: name.to_string(), level, field: mapped.field, counted, words });
         }
         drop(document);
         let statistics = Statistics::read(self, &ctx, index, &manifest.splits, asked, &vectors).await?;
@@ -315,41 +331,42 @@ impl Statistics {
         }
         let opened = AtomicUsize::new(0);
         let mapper = ctx.builder.mapper();
-        let schema = mapper.schema();
         let open: Vec<_> = splits.iter().map(|split| service.reader(index, split, mapper, &opened)).collect();
         let concurrency = service.inner.config.split_concurrency.max(1);
         let open: Vec<OpenSplit> = futures::stream::iter(open).buffered(concurrency).try_collect().await?;
         // Documents of fields that do not keep their lengths.
         let mut exists = Vec::new();
         for (at, vector) in vectors.iter().enumerate() {
-            if !schema.get_field_entry(vector.field).has_fieldnorms() {
+            let builder = &vector.level.map_or(ctx, |level| &ctx.levels[level]).builder;
+            if !builder.mapper().schema().get_field_entry(vector.field).has_fieldnorms() {
                 let query = json!({ "exists": { "field": vector.name } });
-                exists.push((at, ctx.builder.build(&query)?));
+                exists.push((at, vector.level, builder.build(&query)?));
             }
         }
-        let wanted: Vec<(Field, bool, Vec<String>)> = vectors
+        let wanted: Vec<(Option<usize>, Field, bool, Vec<String>)> = vectors
             .iter()
             .map(|vector| {
                 let words = if of_words { vector.words.keys().cloned().collect() } else { Vec::new() };
-                (vector.field, vector.counted, words)
+                (vector.level, vector.field, vector.counted, words)
             })
             .collect();
         let _core = service.inner.cores.turn().await.map_err(Error::internal)?;
         let pool = service.inner.io_pool.clone();
         let count = move || {
             let mut all = nothing;
-            for (at, exists) in &exists {
-                for split in &open {
-                    all.fields[*at].doc_count += split.stats.run(&**exists, &Count)? as u64;
+            for (at, level, exists) in &exists {
+                for stats in held_in(&open, *level)? {
+                    all.fields[*at].doc_count += stats.run(&**exists, &Count)? as u64;
                 }
             }
-            let segments = open.iter().flat_map(|split| {
-                let split: &Split = split.stats.split();
-                split.searcher.segment_readers().iter().map(move |segment| (split, segment))
-            });
-            let segments: Vec<(&Split, &SegmentReader)> = segments.collect();
             let left = AtomicU64::new(MOST_POSTINGS);
-            for (at, (field, counted, words)) in wanted.iter().enumerate() {
+            for (at, (level, field, counted, words)) in wanted.iter().enumerate() {
+                let splits = held_in(&open, *level)?;
+                let segments = splits.iter().flat_map(|stats| {
+                    let split: &Split = stats.split();
+                    split.searcher.segment_readers().iter().map(move |segment| (split, segment))
+                });
+                let segments: Vec<(&Split, &SegmentReader)> = segments.collect();
                 let each = |(split, segment): &(&Split, &SegmentReader)| {
                     let held = held_words(segment, *field, *counted, words, &left)?;
                     Ok((of_segment(split, segment, *field, *counted)?, held))
@@ -370,6 +387,18 @@ impl Statistics {
         };
         tokio::task::spawn_blocking(count).await.map_err(join_err)?
     }
+}
+
+/// What splits have of their documents, or of the nested objects of a level.
+fn held_in(splits: &[OpenSplit], level: Option<usize>) -> Result<Vec<Arc<SplitStats>>> {
+    let of = |split: &OpenSplit| match level {
+        None => Ok(Some(split.stats.clone())),
+        Some(level) => {
+            let Some(levels) = split.stats.levels() else { return Ok(None) };
+            Ok(levels.level(level)?.map(|level| level.stats.clone()))
+        }
+    };
+    splits.iter().filter_map(|split| of(split).transpose()).collect()
 }
 
 /// How common words are in a segment.

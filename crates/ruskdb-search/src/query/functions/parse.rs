@@ -150,7 +150,7 @@ impl Building<'_> {
                 return Err(unreadable(format!("{CLAUSE} {why}")));
             }
         };
-        let filter = self.inner(&options, "filter")?;
+        let filter = self.hidden(|| self.inner(&options, "filter"))?;
         let own = options.get("filter").and_then(own_name);
         self.name_after_function(options.name()?, own, filter.as_deref(), &function, weight);
         let filter = filter.filter(|filter| !filter.is::<AllQuery>());

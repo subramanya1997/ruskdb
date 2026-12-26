@@ -1093,12 +1093,16 @@ fn insert(
     match name.split_once('.') {
         Some((parent, rest)) => {
             let object = fields.entry(parent.to_string()).or_insert_with(|| FieldMapping::new(Kind::Object));
-            if !object.kind.is_object() {
+            let refused = match object.kind {
+                Kind::Nested => Some(("non-nested", "a nested")),
+                kind if !kind.is_object() => Some(("non object", "an object")),
+                _ => None,
+            };
+            if let Some((given, known)) = refused {
                 let parent = full(path, parent);
-                return Err(Problem::bad(
-                    "illegal_argument_exception",
-                    format!("can't merge a non object mapping [{parent}] with an object mapping"),
-                )
+                return Err(illegal(format!(
+                    "can't merge a {given} mapping [{parent}] with {known} mapping"
+                ))
                 .into());
             }
             insert(&mut object.properties, rest, field, &full(path, parent), dynamic)
@@ -1856,6 +1860,16 @@ mod tests {
         // However it is written, a path has an end.
         let deep = (0..40).fold(long, |field, _| json!({ "properties": { "o.o": field } }));
         assert!(Mapping::from_request(&flat(json!({ "o": deep }))).is_err());
+    }
+
+    #[test]
+    fn names_with_dots_speak_of_plain_objects() {
+        let long = json!({ "type": "long" });
+        let nested = json!({ "properties": { "n": { "type": "nested", "properties": { "k": long } } } });
+        let error = Mapping::from_request(&json!({ "properties": { "o": nested, "o.n.z": long } }));
+        let error = error.unwrap_err().to_string();
+        assert!(error.contains("can't merge a non-nested mapping [o.n] with a nested mapping"), "{error}");
+        mapping(json!({ "properties": { "o": nested, "o.z": long } }));
     }
 
     #[test]

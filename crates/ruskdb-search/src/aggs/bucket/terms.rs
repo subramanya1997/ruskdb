@@ -10,11 +10,11 @@ use super::counter::Counter;
 use super::include::Filter;
 use super::tally::{Counted, Tally};
 use crate::aggs::answer::{Answer, Bucket, Finishing, object};
-use crate::aggs::block::{Block, Collector, Lease, NOWHERE, Subs, check_buckets_of};
+use crate::aggs::block::{Block, Collector, Lease, NOWHERE, Owners, Subs, check_buckets_of};
 use crate::aggs::options::{Options, refused};
 use crate::aggs::order::{self, Order, sort_by};
 use crate::aggs::partial::{Group, Keyed, Partial, UNKNOWN, join_keyed};
-use crate::aggs::source::{Accepts, Binding, Shape, Source, Values};
+use crate::aggs::source::{Accepts, Belongs, Binding, Shape, Source, Values};
 use crate::aggs::tree::{Agg, Aggregation, Bound, Level, Segment};
 use crate::aggs::value::{Held, Key};
 use crate::aggs::zeros::{self, Told, Zeros};
@@ -323,6 +323,27 @@ impl Bound for BoundTerms {
     }
 
     fn collector(&self, segment: &Segment<'_>, subs: Subs) -> Result<Box<dyn Collector>> {
+        let (true, Belongs::Elsewhere(level)) = (self.zeros.is_some(), self.values.belongs) else {
+            return self.counting(segment, subs);
+        };
+        // The values are listed where they are, while none is found here.
+        let documents = segment.documents();
+        let Some(level) = level else {
+            return Ok(Box::new(Unused(self.counting(documents, subs)?)));
+        };
+        let Some(levels) = documents.split.levels() else { return self.counting(segment, subs) };
+        let way = levels.way(None, level, documents.reader.segment_id())?;
+        let (Some(way), Some(level)) = (way, levels.level(level)?) else {
+            return self.counting(segment, subs);
+        };
+        let reader = level.segment(&way);
+        let objects = Segment { reader, documents: Some((documents, &way)), doc_counts: None, ..*segment };
+        Ok(Box::new(Unused(self.counting(&objects, subs)?)))
+    }
+}
+
+impl BoundTerms {
+    fn counting(&self, segment: &Segment<'_>, subs: Subs) -> Result<Box<dyn Collector>> {
         // A runtime field has values for all documents then.
         let sight = (self.zeros.is_some() && self.values.maker.is_some()).then(|| segment.sight.of_all());
         let segment = &Segment { sight: sight.as_ref().unwrap_or(segment.sight), ..*segment };
@@ -333,6 +354,24 @@ impl Bound for BoundTerms {
         TermsCollector::boxed(column.possible(), &self.order, &self.sizes, segment, subs, zeros, |subs| {
             Counter::new(column, allowed, subs, segment.budget)
         })
+    }
+}
+
+/// Tells of values that nothing here has.
+struct Unused(Box<dyn Collector>);
+
+impl Collector for Unused {
+    fn collect(&mut self, block: &Block<'_>) -> Result<()> {
+        let none = Block { docs: &[], owners: Owners::Each(&[]), scores: None, weights: None, ..*block };
+        self.0.collect(&none)
+    }
+
+    fn finish(&mut self, owners: &[u32]) -> Result<Vec<Partial>> {
+        self.0.finish(owners)
+    }
+
+    fn peek(&mut self, owners: &[u32], steps: &[usize], property: Option<&str>) -> Result<Vec<f64>> {
+        self.0.peek(owners, steps, property)
     }
 }
 
