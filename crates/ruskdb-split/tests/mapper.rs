@@ -1,5 +1,7 @@
 //! Document mapping: JSON values to typed tantivy fields.
 
+use std::borrow::Cow;
+
 use ruskdb_common::{CURRENT_FORMAT, Error, FieldType, IndexConfig, Mapping, NewFields};
 use ruskdb_split::{DocMapper, ID_FIELD, SOURCE_FIELD};
 use ruskdb_testkit::{index_config, logs_config};
@@ -524,11 +526,15 @@ fn stored_values_are_held_apart_if_the_source_may_lack_them() {
         // Splits from before sources could be left out are still read.
         assert_eq!(schema_of(mapping.clone()), whole);
         let mapper = DocMapper::new(&config(mapping)).unwrap();
+        let source = |doc: &tantivy::TantivyDocument| {
+            let source = mapper.source_of(doc, 0, |_| true, || panic!("it has no vectors"));
+            source.unwrap().map(Cow::into_owned)
+        };
         let doc = mapper.build("1", raw, &serde_json::from_str(raw).unwrap()).unwrap().doc;
-        assert_eq!((mapper.source_of(&doc), mapper.held_apart(&doc)), (kept, apart));
+        assert_eq!((source(&doc).as_deref(), mapper.held_apart(&doc)), (kept, apart));
         let raw = r#"{"b":"y"}"#;
         let doc = mapper.build("2", raw, &serde_json::from_str(raw).unwrap()).unwrap().doc;
-        assert_eq!((mapper.source_of(&doc), mapper.held_apart(&doc)), (kept.map(|_| raw), None));
+        assert_eq!((source(&doc).as_deref(), mapper.held_apart(&doc)), (kept.map(|_| raw), None));
     }
 }
 

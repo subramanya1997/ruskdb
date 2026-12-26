@@ -8,7 +8,7 @@ use ruskdb_common::{DOC_COUNT, FieldType, Kind, MODE_FIELD, Problem, Result, glo
 use ruskdb_dates::DateFormat;
 use ruskdb_geo::{Geometry, Place, Point};
 use ruskdb_split::{
-    DocNumbers, IGNORED_FIELD, MappedField, Names, ROUTING_FIELD, Reading, Scalar, SegmentVectors, Span,
+    DocNumbers, IGNORED_FIELD, MappedField, Names, ROUTING_FIELD, Reading, Scalar, SourceVectors, Span,
     base64_text, ip_text, read_error,
 };
 use ruskdb_vector::Numbers;
@@ -450,7 +450,7 @@ pub(crate) fn show_date(nanos: i128, format: &Format) -> Value {
 #[derive(Default)]
 pub(crate) struct Opened {
     columns: HashMap<(SegmentId, String), Values>,
-    vectors: HashMap<SegmentId, SegmentVectors>,
+    vectors: HashMap<SegmentId, Arc<SourceVectors>>,
     runs: Vec<(SegmentId, Ready, Run)>,
     readers: Vec<(SegmentId, Computed, Reader)>,
     /// By where the query is, which stays there for as long as it is here.
@@ -499,14 +499,19 @@ impl Opened {
         field: &str,
         doc: DocId,
     ) -> Result<Option<Numbers>> {
-        let id = segment.segment_id();
-        let vectors = match self.vectors.entry(id) {
-            Entry::Occupied(found) => found.into_mut(),
+        let vectors = self.vectors(searcher, segment.segment_id())?;
+        vectors.own().field(field).map_or(Ok(None), |field| field.of(doc))
+    }
+
+    /// The vectors of a segment and of the nested objects in it.
+    pub fn vectors(&mut self, searcher: &Searcher, segment: SegmentId) -> Result<Arc<SourceVectors>> {
+        Ok(match self.vectors.entry(segment) {
+            Entry::Occupied(found) => found.get().clone(),
             Entry::Vacant(free) => {
-                free.insert(SegmentVectors::open(searcher.index().directory(), &id.uuid_string())?)
+                let vectors = SourceVectors::open(searcher.index().directory(), &segment.uuid_string())?;
+                free.insert(Arc::new(vectors)).clone()
             }
-        };
-        vectors.field(field).map_or(Ok(None), |field| field.of(doc))
+        })
     }
 
     pub fn run(&mut self, script: &Ready, segment: &SegmentReader) -> &mut Run {

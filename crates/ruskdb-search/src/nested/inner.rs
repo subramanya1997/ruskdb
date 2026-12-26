@@ -83,6 +83,11 @@ impl Section {
         self.fetcher.needs_numbers()
     }
 
+    /// Whether the text of a vector is needed to show these.
+    pub fn takes_vector(&self, name: &str) -> bool {
+        self.fetcher.takes_any(name)
+    }
+
     /// The path of the outermost objects that are needed to show these.
     pub fn outermost<'a>(&self, root: &'a QueryContext) -> &'a str {
         let levels = root.builder.mapper().levels();

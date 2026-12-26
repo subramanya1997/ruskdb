@@ -9,7 +9,7 @@ use ruskdb_split::{DocMapper, LeftOut, VectorField, returns_as_written};
 use ruskdb_vector::Numbers;
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
-use tantivy::{DocId, Searcher, SegmentReader, TantivyDocument};
+use tantivy::{DocId, Searcher, SegmentReader};
 
 use super::columns::Opened;
 use super::document::Part;
@@ -185,12 +185,15 @@ impl VectorPlan {
     pub fn put_back<'a>(
         &self,
         mapper: &DocMapper,
-        stored: &'a TantivyDocument,
+        source: Cow<'a, str>,
+        apart: Option<&str>,
         vector: impl FnMut(&str) -> Result<Option<Numbers>>,
-    ) -> Result<Option<Cow<'a, str>>> {
-        let source = mapper.source_of(stored);
-        let whole = |source| mapper.put_back(source, mapper.held_apart(stored), &self.put_back, vector);
-        source.map(whole).transpose()
+    ) -> Result<Cow<'a, str>> {
+        if self.put_back.is_empty() {
+            return Ok(source);
+        }
+        let whole = mapper.put_back(&source, apart, &self.put_back, vector)?.into_owned();
+        Ok(whole.into())
     }
 
     /// Whether `fields` asks for any.
@@ -268,6 +271,10 @@ impl InObjects {
 
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    pub fn has(&self, name: &str) -> bool {
+        self.0.iter().any(|(_, field, _)| *field.name == *name)
     }
 
     pub fn read(&self, part: Part<'_>, found: &mut Map<String, Value>) {

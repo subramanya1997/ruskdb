@@ -18,7 +18,7 @@ use std::sync::{Arc, Weak};
 use parking_lot::Mutex;
 use ruskdb_common::{Error, Problem, Result as OrError};
 use ruskdb_script::{Asked, Context, Env, Lang, Limits, Script, ScriptError};
-use ruskdb_split::{FieldScript, read_error};
+use ruskdb_split::{FieldScript, SourceVectors, read_error};
 use tantivy::index::SegmentId;
 use tantivy::{DocId, Searcher, SegmentReader};
 
@@ -53,6 +53,20 @@ impl Splits {
     /// The nested objects in a segment of a level.
     fn given(&self, level: usize, segment: SegmentId) -> OrError<Given> {
         Given::open(self.levels(level, segment)?, level, segment)
+    }
+
+    /// The vectors of a segment of documents, which are opened once.
+    fn vectors(
+        &self,
+        segment: SegmentId,
+        known: &mut Option<Arc<SourceVectors>>,
+    ) -> OrError<Arc<SourceVectors>> {
+        if let Some(known) = known {
+            return Ok(known.clone());
+        }
+        let searcher = self.with(segment)?;
+        let vectors = SourceVectors::open(searcher.index().directory(), &segment.uuid_string())?;
+        Ok(known.insert(Arc::new(vectors)).clone())
     }
 
     /// The searcher that has a segment of a level.

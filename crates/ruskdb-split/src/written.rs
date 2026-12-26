@@ -84,7 +84,7 @@ fn is_of_number(byte: &u8) -> bool {
 }
 
 /// Where the string that begins at `at` ends.
-fn end_of_string(bytes: &[u8], at: usize) -> usize {
+pub(crate) fn end_of_string(bytes: &[u8], at: usize) -> usize {
     let mut at = at + 1;
     while at < bytes.len() && bytes[at] != b'"' {
         at += if bytes[at] == b'\\' { 2 } else { 1 };

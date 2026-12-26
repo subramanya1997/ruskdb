@@ -7,9 +7,11 @@
 mod kernel;
 mod score;
 mod text;
+mod way;
 
 pub use score::{Scorer, product_score};
 pub use text::{decode, decode_query, encode};
+pub use way::{Notation, Way};
 
 /// What the numbers of a vector are held as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

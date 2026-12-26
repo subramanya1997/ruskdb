@@ -13,7 +13,7 @@ use ruskdb_geo::Point;
 use ruskdb_script::{Column, FieldKind, Host, Refusal, Script, Values};
 use ruskdb_split::{
     ConstantField, DocMapper, DocNumbers, ID_FIELD, MappedField, ROUTING_FIELD, Scalar, SegmentNumbers,
-    SegmentVectors, as_precise, ip_text, metadata, read_error,
+    SegmentVectors, SourceVectors, as_precise, ip_text, metadata, read_error,
 };
 use ruskdb_vector::{Element, Numbers};
 use serde_json::Value;
@@ -199,6 +199,7 @@ pub(super) struct Documents {
     chain: Chain,
     named: RefCell<Vec<Rc<Named>>>,
     left_out: RefCell<HashMap<Box<str>, Option<VectorReader>>>,
+    source_vectors: RefCell<Option<Arc<SourceVectors>>>,
     store: OnceCell<StoreReader>,
     /// Instead of that for nested objects.
     objects: OnceCell<RefCell<Objects>>,
@@ -253,6 +254,7 @@ impl Documents {
             chain,
             named,
             left_out,
+            source_vectors: RefCell::default(),
             store,
             objects,
             given: RefCell::default(),
@@ -360,8 +362,26 @@ impl Documents {
         store.get(doc).map(Some).map_err(|error| self.unreadable(read_error(error)))
     }
 
-    /// A nested object as it was given. This looks at the time, too.
-    fn object(&self, level: usize, object: DocId) -> Result<Option<String>, String> {
+    /// The source of a document, without its vectors unless it is to be
+    /// `whole`.
+    fn source_of<'a>(
+        &self,
+        stored: &'a TantivyDocument,
+        doc: DocId,
+        whole: bool,
+    ) -> Result<Option<Cow<'a, str>>, String> {
+        let mapper = &self.fields.mapper;
+        let open = || {
+            let id = self.segment.as_ref().map(SegmentReader::segment_id).ok_or_else(Splits::unknown)?;
+            self.splits.vectors(id, &mut self.source_vectors.borrow_mut())
+        };
+        let source = mapper.source_of(stored, doc, |name| whole || mapper.is_shared(name), open);
+        source.map_err(|error| self.unreadable(error))
+    }
+
+    /// A nested object as it was given, but for its vectors if it is not to
+    /// be `whole`. This looks at the time, too.
+    fn object(&self, level: usize, object: DocId, whole: bool) -> Result<Option<String>, String> {
         let Some(segment) = &self.segment else { return Ok(None) };
         if self.mishap.is_due() {
             return Err(OVER.into());
@@ -374,7 +394,7 @@ impl Documents {
                 self.objects.get_or_init(|| RefCell::new(objects))
             }
         };
-        let object = objects.borrow_mut().of(object).map_err(|error| self.unreadable(error))?;
+        let object = objects.borrow_mut().of(object, whole).map_err(|error| self.unreadable(error))?;
         Ok(Some(object.to_string()))
     }
 
@@ -385,12 +405,13 @@ impl Documents {
             return Ok(values);
         }
         if let Some(level) = self.fields.level {
-            let Some(object) = self.object(level, doc)? else { return Ok(Rc::default()) };
+            let Some(object) = self.object(level, doc, false)? else { return Ok(Rc::default()) };
             given.read(doc, &Stored::new(Some(&object), None), &self.fields);
         } else {
             let Some(stored) = self.document(doc)? else { return Ok(Rc::default()) };
             let mapper = &self.fields.mapper;
-            let held = Stored::new(mapper.source_of(&stored), mapper.held_apart(&stored));
+            let source = self.source_of(&stored, doc, false)?;
+            let held = Stored::new(source.as_deref(), mapper.held_apart(&stored));
             given.read(doc, &held, &self.fields);
         }
         Ok(given.of(doc, field).unwrap_or_default())
@@ -556,7 +577,8 @@ impl Host for Documents {
             return Some(vec![id.into()]);
         }
         let field = mapper.mapped(field).filter(|field| field.stored)?;
-        let held = Stored::new(mapper.source_of(&stored), mapper.held_apart(&stored));
+        let source = self.source_of(&stored, doc, false).ok()?;
+        let held = Stored::new(source.as_deref(), mapper.held_apart(&stored));
         Some(stored_values(field, &held))
     }
 
@@ -565,14 +587,14 @@ impl Host for Documents {
             return Ok(None);
         }
         if let Some(level) = self.fields.level {
-            return Ok(self.object(level, doc)?.map(Cow::Owned));
+            return Ok(self.object(level, doc, true)?.map(Cow::Owned));
         }
         let Some(stored) = self.document(doc)? else { return Ok(None) };
         // Where it is not kept there is an empty one.
         let mapper = &self.fields.mapper;
-        let source = mapper.source_of(&stored).unwrap_or("{}");
+        let source = self.source_of(&stored, doc, true)?.unwrap_or("{}".into());
         let vector = |name: &str| self.left_out(name, doc);
-        let source = mapper.put_back(source, mapper.held_apart(&stored), mapper.left_out(), vector);
+        let source = mapper.put_back(&source, mapper.held_apart(&stored), mapper.left_out(), vector);
         let source = source.map_err(|error| self.unreadable(error))?;
         Ok(Some(Cow::Owned(source.into_owned())))
     }

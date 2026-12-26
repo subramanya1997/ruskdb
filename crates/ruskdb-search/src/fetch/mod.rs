@@ -8,12 +8,13 @@ mod fields;
 mod lookups;
 mod vectors;
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use ruskdb_common::{DOC_COUNT, Error, KeptSource, MODE_FIELD, Problem, Result};
 use ruskdb_script::Context;
-use ruskdb_split::{DocNumbers, SplitNumbers, read_error};
+use ruskdb_split::{DocMapper, DocNumbers, SplitNumbers, read_error};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 use tantivy::query::{EnableScoring, Query};
@@ -338,11 +339,14 @@ impl Fetcher {
             score: candidate.score,
             ..Hit::default()
         };
+        let source =
+            self.source_of(mapper, &stored, split, address, opened, |name| self.takes_vector(name))?;
+        let apart = mapper.held_apart(&stored);
         let vector = |name: &str| opened.vector(split.searcher(), segment, name, doc);
-        let source = self.vectors.put_back(mapper, &stored, vector)?;
+        let whole = |source| self.vectors.put_back(mapper, source, apart, vector);
+        let source = source.map(whole).transpose()?;
         let made = self.made(segment, doc, opened)?;
         let mut holds = |query: &Arc<dyn Query>| opened.holds(query, split.searcher(), address);
-        let apart = mapper.held_apart(&stored);
         self.read_source(source.as_deref(), apart, made, doc, &mut holds, &mut hit)?;
         self.show_computed(segment, doc, opened, &mut hit)?;
         // What `fields` shows is not shown again as `docvalue_fields` would,
@@ -389,6 +393,33 @@ impl Fetcher {
             })?;
         }
         Ok(hit)
+    }
+
+    /// The source of a document. Vectors that nobody wants to see are not
+    /// read for it.
+    fn source_of<'a>(
+        &self,
+        mapper: &DocMapper,
+        stored: &'a TantivyDocument,
+        split: &SplitStats,
+        DocAddress { segment_ord, doc_id: doc }: DocAddress,
+        opened: &mut Opened,
+        wanted: impl Fn(&str) -> bool,
+    ) -> Result<Option<Cow<'a, str>>> {
+        let segment = split.searcher().segment_reader(segment_ord).segment_id();
+        let vectors = || opened.vectors(split.searcher(), segment);
+        mapper.source_of(stored, doc, |name| wanted(name) || mapper.is_shared(name), vectors)
+    }
+
+    /// Whether what is shown of a hit needs the text of a vector.
+    fn takes_vector(&self, name: &str) -> bool {
+        let is_shown = self.with_source && self.filter.as_ref().is_none_or(|filter| !filter.drops(name));
+        is_shown || self.fields.takes_vector(name)
+    }
+
+    /// The same with the objects that are shown in the hit.
+    pub fn takes_any(&self, name: &str) -> bool {
+        self.takes_vector(name) || self.inner.iter().any(|section| section.takes_vector(name))
     }
 
     fn made(&self, segment: &SegmentReader, doc: DocId, opened: &mut Opened) -> Result<Made> {
@@ -483,10 +514,11 @@ impl Fetcher {
         let stored: TantivyDocument =
             self.timed(Step::Stored, || split.searcher().doc(around)).map_err(read_error)?;
         let mapper = root.builder.mapper();
-        let source = match mapper.source_of(&stored) {
-            Some(raw) => Source::read(raw, &[&*self.steps()[0]])?,
-            None => Source::default(),
-        };
+        let source =
+            match self.source_of(mapper, &stored, split, around, opened, |name| self.takes_any(name))? {
+                Some(raw) => Source::read(&raw, &[&*self.steps()[0]])?,
+                None => Source::default(),
+            };
         let source = source.with(numbers_of(split, numbers, around)?);
         let mut hit = Hit {
             index: self.index.clone(),
@@ -645,10 +677,12 @@ impl Fetcher {
         }
         let mapper = self.ctx.builder.mapper();
         let paths: Vec<&str> = self.inner.iter().map(|section| section.outermost(&self.ctx)).collect();
+        let mut opened = Opened::default();
         let source = |(Candidate { doc, .. }, _): &(&Candidate, &mut Hit)| {
             let stored: TantivyDocument = split.searcher().doc(*doc).map_err(read_error)?;
-            let source = match mapper.source_of(&stored) {
-                Some(raw) => Source::read(raw, &paths)?,
+            let wanted = |name: &str| self.inner.iter().any(|section| section.takes_vector(name));
+            let source = match self.source_of(mapper, &stored, split, *doc, &mut opened, wanted)? {
+                Some(raw) => Source::read(&raw, &paths)?,
                 None => Source::default(),
             };
             Ok(source.with(numbers_of(split, numbers, *doc)?))

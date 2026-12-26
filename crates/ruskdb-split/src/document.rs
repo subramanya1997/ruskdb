@@ -21,6 +21,7 @@ use crate::features;
 use crate::flattened::{Found, Keyed, MOST_WITH_KEYS, each_value};
 use crate::infer::{ChosenTemplates, Inference, full_name, not_allowed};
 use crate::mapper::{DocMapper, Inspected, MappedField, without_words};
+use crate::marks::mark;
 use crate::nested::{Level, Objects};
 use crate::ranges::ip_at;
 use crate::scripted::{Made, Tally};
@@ -791,6 +792,7 @@ impl DocMapper {
                 frame.apart.insert(field.name.to_string(), vec![Value::Object(vector)].into());
             }
         }
+        let source = source.map(|source| mark(source, &frame.vectors, &draft.vectors));
         if draft.missing.is_empty() {
             self.add_suggestions(value, draft.completions, &mut frame, &mut draft.ignored)?;
         }
