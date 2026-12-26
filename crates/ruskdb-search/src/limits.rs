@@ -72,7 +72,7 @@ fn merged(ast: UserInputAst) -> UserInputAst {
     let clauses = match ast {
         UserInputAst::Clause(clauses) => clauses,
         UserInputAst::Boost(ast, by) => return UserInputAst::Boost(Box::new(settled(*ast)), by),
-        leaf => return leaf,
+        UserInputAst::Leaf(leaf) => return UserInputAst::Leaf(Box::new(having(*leaf))),
     };
     let part = |(occur, ast): (Option<Occur>, UserInputAst)| match merged(ast) {
         UserInputAst::Clause(mut inner)
@@ -83,6 +83,17 @@ fn merged(ast: UserInputAst) -> UserInputAst {
         ast => (occur, out_of_all(ast)),
     };
     UserInputAst::Clause(clauses.into_iter().map(part).collect())
+}
+
+/// Elasticsearch has two ways to ask for all that have a field. The parser
+/// knows `field:*`, and takes the field for a word in `_exists_:field`.
+fn having(leaf: UserInputLeaf) -> UserInputLeaf {
+    match leaf {
+        UserInputLeaf::Literal(name) if name.field_name.as_deref() == Some("_exists_") => {
+            UserInputLeaf::Exists { field: name.phrase }
+        }
+        other => other,
+    }
 }
 
 fn depth(ast: &UserInputAst) -> usize {

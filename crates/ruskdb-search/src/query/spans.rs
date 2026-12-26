@@ -803,6 +803,7 @@ impl Building<'_> {
                 self.compile(DEFAULT_STATES, |effort| wildcard(&text, folds, effort))?
             }
             "regexp" => {
+                self.not_too_long(&asked, "regex ", "Regexp Query request")?;
                 let flags = options.text("flags")?;
                 let flags = flags.map_or(Ok(Flags::ALL), |flags| Flags::parse(&flags));
                 let flags = flags.map_err(|unknown| illegal(format!("Unknown regexp flag [{unknown}]")))?;

@@ -1048,6 +1048,9 @@ impl Building<'_> {
             Some(_) if kind != "prefix" => self.whole_words(&name, kind, &text)?,
             _ => {}
         }
+        if matches!(kind, "wildcard" | "regexp") {
+            self.not_too_long(&text, "", &format!("[{kind}] rule of the Intervals Query request"))?;
+        }
         let matcher = match kind {
             "prefix" => self.compile(states_of(&text), |effort| prefix(&text, false, effort))?,
             "wildcard" => {

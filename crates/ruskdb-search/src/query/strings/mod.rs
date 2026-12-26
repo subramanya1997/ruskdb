@@ -261,8 +261,9 @@ impl Asked<'_> {
     fn having(&self, name: &str) -> Result<Option<Made>> {
         let elsewhere = self.building.reaching(name);
         let there = elsewhere.as_ref().unwrap_or(self.building);
-        let made = Self::exists(there, name)?;
-        Ok(made.map(|made| made.each(&|query| self.building.joined_in(query, there.index.level()))))
+        let query = everything_scored(there.exists_called(name)?);
+        let made = Made::One(there.on("_field_names", || None, query));
+        Ok(Some(made.each(&|query| self.building.joined_in(query, there.index.level()))))
     }
 
     /// Nothing, if there were no words to look for.
@@ -442,14 +443,7 @@ impl Asked<'_> {
 
     /// Words that a regular expression describes.
     fn expression(&self, field: Option<&str>, pattern: &str) -> Result<Option<Made>> {
-        let (length, most) = (pattern.chars().count(), self.building.index.settings.max_regex_length);
-        if length > most {
-            return Err(failed_to_create(format!(
-                "The length of regex [{length}] used in the [{}] has exceeded the allowed maximum of [{most}]. \
-                 This maximum can be set by changing the [index.max_regex_length] index level setting.",
-                self.clause
-            )));
-        }
+        self.building.not_too_long(pattern, "regex ", &format!("[{}]", self.clause))?;
         self.in_each(self.fields_of(field)?, self.tie_breaker, |there, name| {
             let query = there.regular(name, pattern, Flags::ALL, false, self.states, self.rewrite)?;
             Ok(Some(Made::One(query)))

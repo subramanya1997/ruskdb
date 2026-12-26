@@ -236,6 +236,15 @@ async fn dates_with_nanoseconds_have_an_end() {
         assert!(format!("{why:?}").contains("cannot be stored in nanosecond resolution"), "{query}: {why:?}");
     }
 
+    // Beyond what milliseconds can say.
+    for year in [522_000_000, -522_000_000] {
+        for end in ["gte", "lt"] {
+            let query = json!({ "range": { "at": { end: year, "format": "date_optional_time" } } });
+            let why = cluster.search("fine", json!({ "query": query })).await.unwrap_err();
+            assert!(format!("{why:?}").contains("in a long milliseconds variable"), "{query}: {why:?}");
+        }
+    }
+
     // The first moment there is comes with its date, not as a missing one. The
     // last one does, there and here.
     let format = "strict_date_optional_time_nanos";
