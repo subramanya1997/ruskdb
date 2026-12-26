@@ -2,12 +2,11 @@
 //! returned.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
 
 use serde_json::{Map, Value, value::RawValue};
 
 use crate::glob::{glob, glob_around};
-use crate::{Error, IndexConfig, Problem, Result, java_text, mapping_error};
+use crate::{Error, Fields, IndexConfig, Problem, Result, java_text, mapping_error};
 use crate::{flag, names, parsing, token, unknown_key};
 
 /// Patterns that the mapping may have for what is kept, and bytes in each.
@@ -231,7 +230,7 @@ impl SourceFilter {
 
     /// The wanted ones of a document's fields, as they were written. Only
     /// what is wanted in part is taken apart.
-    pub fn pick(&self, fields: &BTreeMap<String, &RawValue>) -> Result<Box<RawValue>> {
+    pub fn pick(&self, fields: &Fields<'_>) -> Result<Box<RawValue>> {
         let mut out = String::new();
         self.pick_fields(fields, "", &mut out)?;
         RawValue::from_string(out).map_err(Error::internal)
@@ -239,16 +238,11 @@ impl SourceFilter {
 
     /// Writes an object with the wanted ones of its fields. Returns whether
     /// there are any.
-    fn pick_fields(
-        &self,
-        fields: &BTreeMap<String, &RawValue>,
-        prefix: &str,
-        out: &mut String,
-    ) -> Result<bool> {
+    fn pick_fields(&self, fields: &Fields<'_>, prefix: &str, out: &mut String) -> Result<bool> {
         out.push('{');
         let start = out.len();
-        for (key, value) in fields {
-            let path = if prefix.is_empty() { key.clone() } else { format!("{prefix}.{key}") };
+        for (key, value) in fields.iter() {
+            let path = path_in(prefix, key);
             let kept = self.keeps(&path);
             if kept == Kept::Not {
                 continue;
@@ -287,10 +281,15 @@ impl SourceFilter {
     ) -> Result<bool> {
         match raw.as_bytes().first() {
             Some(b'{') => {
-                let fields: BTreeMap<String, &RawValue> =
-                    serde_json::from_str(raw).map_err(Error::internal)?;
+                let fields: Fields<'_> = serde_json::from_str(raw).map_err(Error::internal)?;
                 let any = self.pick_fields(&fields, path, out)?;
-                Ok(any || (wanted && self.stays_empty(self.is_empty(fields.keys(), path), path, listed)))
+                Ok(any
+                    || (wanted
+                        && self.stays_empty(
+                            self.is_empty(fields.iter().map(|(key, _)| key), path),
+                            path,
+                            listed,
+                        )))
             }
             Some(b'[') => {
                 let items: Vec<&RawValue> = serde_json::from_str(raw).map_err(Error::internal)?;
@@ -321,8 +320,8 @@ impl SourceFilter {
 
     /// Whether an object at `path` has none of the fields that others can be
     /// about.
-    fn is_empty<'a>(&self, mut keys: impl Iterator<Item = &'a String>, path: &str) -> bool {
-        let is_without = |key: &String| {
+    fn is_empty<'a>(&self, mut keys: impl Iterator<Item = &'a str>, path: &str) -> bool {
+        let is_without = |key: &str| {
             let inside = |without: &String| {
                 let rest = without.strip_prefix(path).and_then(|rest| rest.strip_prefix('.'));
                 rest.is_some_and(|rest| rest == key)
@@ -382,7 +381,7 @@ impl SourceFilter {
 
     fn wants(&self, path: &str) -> Kept {
         // Named itself, or inside something named.
-        let names = |pattern: &String| glob_around(pattern, path);
+        let names = |pattern: &String| may_concern(pattern, path) && glob_around(pattern, path);
         if self.excludes.iter().any(names) || self.without.iter().any(|without| without == path) {
             return Kept::Not;
         }
@@ -391,6 +390,7 @@ impl SourceFilter {
         }
         let across = self.is_across();
         let keeps = |pattern: &String| match pattern.contains('*') {
+            _ if !may_concern(pattern, path) => Kept::Not,
             true if !across => name_by_name(pattern, path),
             _ if names(pattern) => Kept::Wanted,
             _ if reaches_into(std::slice::from_ref(pattern), path) => Kept::Perhaps,
@@ -402,7 +402,7 @@ impl SourceFilter {
     fn object(&self, object: &Map<String, Value>, prefix: &str) -> Map<String, Value> {
         let mut out = Map::new();
         for (key, inner) in object {
-            let path = if prefix.is_empty() { key.clone() } else { format!("{prefix}.{key}") };
+            let path = path_in(prefix, key);
             let part = match self.keeps(&path) {
                 Kept::Not => None,
                 Kept::Wanted if self.keeps_whole(&path) => Some(inner.clone()),
@@ -419,7 +419,8 @@ impl SourceFilter {
         match value {
             Value::Object(object) => {
                 let part = self.object(object, path);
-                stays(!part.is_empty(), self.is_empty(object.keys(), path)).then_some(Value::Object(part))
+                stays(!part.is_empty(), self.is_empty(object.keys().map(String::as_str), path))
+                    .then_some(Value::Object(part))
             }
             Value::Array(items) => {
                 let part = items.iter().filter_map(|item| self.part(item, path, wanted, true));
@@ -431,15 +432,31 @@ impl SourceFilter {
     }
 }
 
+fn path_in<'a>(prefix: &str, key: &'a str) -> Cow<'a, str> {
+    if prefix.is_empty() { key.into() } else { format!("{prefix}.{key}").into() }
+}
+
+/// Whether `pattern` can be about `path`, or something in it or around it, as
+/// far as their first letters say. Every field of every hit is held against
+/// every name, and most of them end here.
+fn may_concern(pattern: &str, path: &str) -> bool {
+    match (pattern.as_bytes().first(), path.as_bytes().first()) {
+        (Some(b'*'), _) | (None, _) | (_, None) => true,
+        (wanted, first) => wanted == first,
+    }
+}
+
 /// Whether one of `patterns` may name something in the object at `path`.
 fn reaches_into(patterns: &[String], path: &str) -> bool {
-    patterns.iter().any(|pattern| {
-        let literal = pattern.split('*').next().unwrap_or_default();
-        let inside = |rest: &str| rest.starts_with('.');
-        literal.strip_prefix(path).is_some_and(inside)
-            || (literal.len() < pattern.len()
-                && (path.starts_with(literal) || literal.strip_prefix(path) == Some(".")))
-    })
+    patterns.iter().any(|pattern| may_concern(pattern, path) && reaches(pattern, path))
+}
+
+fn reaches(pattern: &str, path: &str) -> bool {
+    let literal = pattern.split('*').next().unwrap_or_default();
+    let inside = |rest: &str| rest.starts_with('.');
+    literal.strip_prefix(path).is_some_and(inside)
+        || (literal.len() < pattern.len()
+            && (path.starts_with(literal) || literal.strip_prefix(path) == Some(".")))
 }
 
 /// What a pattern that is read name by name makes of the field at `path`.
@@ -526,6 +543,30 @@ mod tests {
         let mut old = config(json!({ "enabled": false }), None).unwrap();
         old.format = 2;
         assert_eq!(KeptSource::of(&old), KeptSource::Whole);
+    }
+
+    #[test]
+    fn names_that_begin_otherwise_are_of_no_concern() {
+        let texts = |letters: &str, most: usize| {
+            let mut texts = vec![String::new()];
+            let mut from = 0;
+            for _ in 0..most {
+                let longer =
+                    texts[from..].iter().flat_map(|t| letters.chars().map(move |c| format!("{t}{c}")));
+                let longer: Vec<String> = longer.collect();
+                from = texts.len();
+                texts.extend(longer);
+            }
+            texts
+        };
+        let paths = texts("ab.", 5);
+        for pattern in texts("ab.*", 4) {
+            for path in paths.iter().filter(|path| !may_concern(&pattern, path)) {
+                assert!(!glob_around(&pattern, path), "{pattern} {path}");
+                assert!(!reaches(&pattern, path), "{pattern} {path}");
+                assert_eq!(name_by_name(&pattern, path), Kept::Not, "{pattern} {path}");
+            }
+        }
     }
 
     /// The answers are those of Elasticsearch 9.6.

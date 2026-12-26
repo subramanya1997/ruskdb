@@ -1,9 +1,9 @@
 //! The parts of a stored document, parsed no further than they are needed.
 
 use std::cell::OnceCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
-use ruskdb_common::Kind;
+use ruskdb_common::{Fields, Kind};
 use ruskdb_geo::points_in;
 use ruskdb_split::MappedField;
 use serde_json::value::RawValue;
@@ -37,7 +37,7 @@ impl<'a> Held<'a> {
         if let Some(made) = self.made.get(&field.name) {
             return Some(made.iter().collect());
         }
-        let there = field.stored && self.apart.fields.contains_key(&field.stored_as);
+        let there = field.stored && self.apart.fields.contains(&field.stored_as);
         there.then(|| self.apart.given(field, &field.stored_as))
     }
 }
@@ -45,9 +45,10 @@ impl<'a> Held<'a> {
 /// A document by its top-level fields. A product is mostly long text that
 /// is searched but not shown, and parsing it all costs more than finding it.
 pub(crate) struct Document<'a> {
-    pub fields: BTreeMap<String, &'a RawValue>,
-    /// The values looked into so far. Most hits are shown as they are.
-    parsed: OnceCell<BTreeMap<String, OnceCell<Value>>>,
+    pub fields: Fields<'a>,
+    /// The values looked into so far, in the same order. Most hits are shown
+    /// as they are.
+    parsed: OnceCell<Vec<OnceCell<Value>>>,
 }
 
 impl<'a> Document<'a> {
@@ -55,28 +56,25 @@ impl<'a> Document<'a> {
         Self { fields: serde_json::from_str(raw).unwrap_or_default(), parsed: OnceCell::new() }
     }
 
-    fn parsed(&self) -> &BTreeMap<String, OnceCell<Value>> {
-        self.parsed.get_or_init(|| self.fields.keys().map(|key| (key.clone(), OnceCell::new())).collect())
-    }
-
     pub fn top(&self) -> impl Iterator<Item = (&str, &Value)> {
-        self.parsed().keys().map(|key| (key.as_str(), self.value(key)))
+        self.fields.iter().enumerate().map(|(at, (key, raw))| (key, self.parsed(at, raw)))
     }
 
-    fn value(&self, key: &str) -> &Value {
-        static NULL: Value = Value::Null;
-        match (self.parsed().get(key), self.fields.get(key)) {
-            (Some(cell), Some(raw)) => {
-                cell.get_or_init(|| serde_json::from_str(raw.get()).unwrap_or_default())
-            }
-            _ => &NULL,
-        }
+    fn parsed(&self, at: usize, raw: &RawValue) -> &Value {
+        let cells = self.parsed.get_or_init(|| vec![OnceCell::new(); self.fields.len()]);
+        cells[at].get_or_init(|| serde_json::from_str(raw.get()).unwrap_or_default())
+    }
+
+    fn value(&self, key: &str) -> Option<&Value> {
+        let (at, raw) = self.fields.get(key)?;
+        Some(self.parsed(at, raw))
     }
 
     /// The fields that hold what is at `path`.
-    pub fn holding(&self, path: &str) -> impl Iterator<Item = (&String, &Value)> {
+    pub fn holding(&self, path: &str) -> impl Iterator<Item = (&str, &Value)> {
         let holds = move |key: &str| rest_of(path, key).is_some() || rest_of(key, path).is_some();
-        self.parsed().keys().filter(move |key| holds(key)).map(|key| (key, self.value(key)))
+        let held = self.fields.iter().enumerate().filter(move |(_, (key, _))| holds(key));
+        held.map(|(at, (key, raw))| (key, self.parsed(at, raw)))
     }
 
     /// Every value at `path`, those in lists one by one.
@@ -92,12 +90,10 @@ impl<'a> Document<'a> {
     /// What is at `path`, in each of the objects of a list.
     fn at(&self, path: &str) -> Vec<&Value> {
         let mut out = Vec::new();
-        if self.fields.contains_key(path) {
-            out.push(self.value(path));
-        }
+        out.extend(self.value(path));
         for (at, _) in path.match_indices('.') {
-            if self.fields.contains_key(&path[..at]) {
-                collect(self.value(&path[..at]), &path[at + 1..], &mut out);
+            if let Some(value) = self.value(&path[..at]) {
+                collect(value, &path[at + 1..], &mut out);
             }
         }
         out

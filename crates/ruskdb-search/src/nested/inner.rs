@@ -341,8 +341,8 @@ fn nth_object(fields: &Map<String, Value>, path: &str, number: u32) -> Option<Ma
 
 /// Goes through the objects that indexing makes of what is at `path`, until
 /// `with` has seen enough.
-pub(crate) fn each_object<'v>(
-    fields: impl IntoIterator<Item = (&'v String, &'v Value)>,
+pub(crate) fn each_object<'v, Name: AsRef<str>>(
+    fields: impl IntoIterator<Item = (Name, &'v Value)>,
     path: &str,
     with: &mut dyn FnMut(Cow<'v, Map<String, Value>>) -> ControlFlow<()>,
 ) -> ControlFlow<()> {
@@ -359,6 +359,7 @@ pub(crate) fn each_object<'v>(
         }
     }
     fields.into_iter().try_for_each(|(key, value)| {
+        let key = key.as_ref();
         // Dots at the end mean nothing, unless they are in the name.
         let key = if key == path { key } else { key.trim_end_matches('.') };
         if let Some(rest) = rest_of(path, key) {

@@ -6,6 +6,7 @@ mod completion;
 mod constant;
 mod error;
 mod features;
+mod fields;
 mod glob;
 mod kind;
 mod mapping;
@@ -32,6 +33,7 @@ pub use completion::{CompletionOptions, Context, ContextKind, letters_of};
 pub use constant::MOST_CONSTANT_BYTES;
 pub use error::{Cause, Detail, Error, FailedShard, Problem, Result};
 pub use features::{FeatureOptions, Pruning};
+pub use fields::Fields;
 pub use glob::glob;
 pub use kind::{FieldType, Kind, mapping_error};
 pub use mapping::{
