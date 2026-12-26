@@ -1056,6 +1056,15 @@ async fn requests_choose_the_templates_of_new_fields() {
         assert!(refused["error"]["reason"].as_str().unwrap().contains(why), "{refused}");
     }
 
+    // None may be said to be chosen for any operation.
+    let none = json!({ "_id": "e", "dynamic_templates": {} });
+    let [upsert, delete] = ["update", "delete"].map(|action| json!({ action: none }));
+    let lines = format!("{upsert}\n{}\n{delete}\n", json!({ "doc": { "number": 2 }, "doc_as_upsert": true }));
+    let (_, answer) = api.text("POST", "/d/_bulk", lines).await;
+    let answer: Value = serde_json::from_str(&answer).unwrap();
+    assert_eq!(answer["items"][0]["update"]["status"], 201, "{answer}");
+    assert_eq!(answer["items"][1]["delete"]["status"], 200, "{answer}");
+
     // Pipelines can choose some as well.
     let set = json!({ "set": { "field": "_dynamic_templates", "value": { "p": "word" } } });
     api.ok("PUT", "/_ingest/pipeline/p", json!({ "processors": [set] })).await;

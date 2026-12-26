@@ -152,6 +152,7 @@ fn parse_action(line: &str, number: usize) -> Result<(&'static str, Map<String, 
 fn chosen(op: &str, number: usize, templates: &Value) -> Result<ChosenTemplates, Error> {
     let templates = match (templates, op) {
         (Value::Null, _) => return Ok(ChosenTemplates::new()),
+        (Value::Object(none), "update" | "delete") if none.is_empty() => return Ok(ChosenTemplates::new()),
         (Value::Object(_), "update") => Err(format!("Update request in line [{number}] does not accept")),
         (Value::Object(_), "delete") => Err(format!("Delete request in line [{number}] does not accept")),
         (Value::Object(templates), _) => Ok(templates),

@@ -37,6 +37,9 @@ const MAX_CHAIN: usize = 10;
 pub struct Tally {
     /// Fields that one of them has more than one value for.
     pub multi_valued: BTreeSet<String>,
+    /// Where the last one had something that its own new field cannot take, if
+    /// it was refused for that. A field that another brings might.
+    pub refused_at: Option<String>,
     clock: Arc<ScriptClock>,
 }
 

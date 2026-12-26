@@ -63,6 +63,9 @@ pub(crate) struct Operation {
     pub doc: Option<Document>,
     /// What an operation writes that may turn out not to.
     pub ready: Option<Box<Ready>>,
+    /// Whether it has something to do with fields the mapping lacked, which are
+    /// to be added in turn with those that updates bring.
+    pub brings: bool,
 }
 
 /// A document that is written unless the one there is speaks against it.
@@ -288,6 +291,7 @@ struct Written {
     /// Its own among the operations of the commit.
     place: u64,
     ready: Option<Box<Ready>>,
+    brings: bool,
 }
 
 struct Waiter {
@@ -401,7 +405,7 @@ async fn add(ctx: &IndexerContext, pending: &mut Option<Pending>, batch: Batch) 
     let mut writes = Vec::with_capacity(batch.operations.len());
     // To the draft: the id whose document goes, and the one that comes.
     let mut changes = Vec::with_capacity(batch.operations.len());
-    for Operation { id, write, input, mut doc, ready } in batch.operations {
+    for Operation { id, write, input, mut doc, ready, brings } in batch.operations {
         let place = p.operations;
         if let Some(document) = &mut doc {
             batch.mapper.set_place(&mut document.doc, place);
@@ -410,7 +414,7 @@ async fn add(ctx: &IndexerContext, pending: &mut Option<Pending>, batch: Batch) 
         if write == Write::New {
             p.new += 1;
             p.operations += 1;
-            writes.push(Written { write, id: 0, input, place, ready });
+            writes.push(Written { write, id: 0, input, place, ready, brings });
             changes.push((None, doc));
             continue;
         }
@@ -419,7 +423,7 @@ async fn add(ctx: &IndexerContext, pending: &mut Option<Pending>, batch: Batch) 
             p.known.insert(id.clone(), p.ids.len() - 1);
             p.ids.len() - 1
         });
-        writes.push(Written { write, id: number, input, place, ready });
+        writes.push(Written { write, id: number, input, place, ready, brings });
         let state = &mut p.ids[number];
         if state.update {
             continue;
@@ -567,11 +571,12 @@ async fn commit(
     let mut updates_too = vec![false; waiters.len()];
     if !chains.is_empty() {
         for (number, waiter) in waiters.iter_mut().enumerate() {
-            for (place, Written { write, id, input, ready, .. }) in waiter.writes.iter_mut().enumerate() {
+            for (place, written) in waiter.writes.iter_mut().enumerate() {
+                let Written { write, id, input, ready, brings, .. } = written;
                 if let (true, Some(chain)) = (*write != Write::New, chain_of.get(id)) {
                     let ready = Mutex::new(ready.take());
                     let inputs = waiter.inputs.clone();
-                    let step = Step { inputs, input: *input, waiter: number, place, ready };
+                    let step = Step { inputs, input: *input, waiter: number, place, ready, brings: *brings };
                     chains[*chain].steps.push(step);
                     updates_too[number] = true;
                 }

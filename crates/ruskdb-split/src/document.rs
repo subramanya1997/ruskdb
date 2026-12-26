@@ -414,6 +414,8 @@ struct Draft<'a> {
     checks: Budget,
     ignored: BTreeSet<Cow<'a, str>>,
     missing: NewFields,
+    /// Where it has something that the field in `missing` cannot take.
+    refused_at: Option<String>,
     /// How many fields `missing` counts for.
     brought: usize,
     /// Objects seen in lists.
@@ -720,7 +722,8 @@ impl DocMapper {
         tally: &mut Tally,
     ) -> Result<Built> {
         let hash = self.series.as_ref().map(|series| series.hash(raw, value)).transpose()?;
-        let mut draft = self.read((if hash.is_some() { "" } else { id }, chosen), raw, value)?;
+        let known_id = if hash.is_some() { "" } else { id };
+        let mut draft = self.read((known_id, chosen), raw, value, &mut tally.refused_at)?;
         if let Some(calculated) = &self.calculated {
             let here = &mut draft.here;
             for (number, made) in calculated.values(self, id, raw, (&mut here.doc, &mut here.words), tally)? {
@@ -789,6 +792,7 @@ impl DocMapper {
         (id, chosen): (&'a str, &'a ChosenTemplates),
         raw: &'a str,
         value: &'a Value,
+        refused_at: &mut Option<String>,
     ) -> Result<Draft<'a>> {
         let Value::Object(object) = value else {
             let reason = "Malformed content, must start with an object";
@@ -808,6 +812,7 @@ impl DocMapper {
             checks: Budget(shapes::MOST_CHECKS),
             ignored: BTreeSet::new(),
             missing: NewFields::default(),
+            refused_at: None,
             brought: 0,
             listed_objects: 0,
             apart_bytes: 0,
@@ -825,7 +830,8 @@ impl DocMapper {
             return Err(Problem::bad("document_parsing_exception", reason).into());
         }
         if !self.tree.root.disabled {
-            self.object(&self.tree.root, &mut String::new(), object, &mut draft)?;
+            let read = self.object(&self.tree.root, &mut String::new(), object, &mut draft);
+            read.inspect_err(|_| *refused_at = draft.refused_at.take())?;
         }
         Ok(draft)
     }
@@ -1298,7 +1304,10 @@ impl DocMapper {
                     brought,
                     &mut draft.ignored,
                 );
-                within(properties, parent, |fields| finder.add_dotted(fields, dynamic, parent, name, value))
+                let found = within(properties, parent, |fields| {
+                    finder.add_dotted(fields, dynamic, parent, name, value)
+                });
+                found.inspect_err(|_| draft.refused_at = Some(full))
             }
             _ => self.unmapped(node.dynamic, parent, name, value, draft),
         }
@@ -1409,7 +1418,9 @@ impl DocMapper {
                     brought,
                     &mut draft.ignored,
                 );
-                within(properties, parent, |fields| finder.add(fields, dynamic, parent, key, value))
+                let found =
+                    within(properties, parent, |fields| finder.add(fields, dynamic, parent, key, value));
+                found.inspect_err(|_| draft.refused_at = Some(full_name(parent, key)))
             }
             _ => match &self.series {
                 Some(series) => series.check_left_out(parent, key, value),
@@ -1537,13 +1548,16 @@ impl DocMapper {
 
     fn add_vector(&self, number: usize, value: &Value, draft: &mut Draft<'_>) -> Result<()> {
         let field = &draft.here.mapper.vectors[number];
-        if draft.here.vectors.iter().any(|vector| vector.field == field.name) {
+        let several = || {
             let why = format!(
                 "Field [{}] of type [dense_vector] doesn't support indexing multiple values for the same field in \
                  the same document",
                 field.name
             );
-            return Err(refused(format!("failed to parse: {why}"), why));
+            refused(format!("failed to parse: {why}"), why)
+        };
+        if draft.here.vectors.iter().any(|vector| vector.field == field.name) {
+            return Err(several());
         }
         if value.is_null() {
             return Ok(());
@@ -1557,9 +1571,20 @@ impl DocMapper {
             Taken::Completed(completed) => {
                 let name = &field.name;
                 let (parent, key) = name.rsplit_once('.').unwrap_or(("", name));
-                within(&mut draft.missing.properties, parent, |fields| {
-                    fields.insert(key.to_string(), completed);
-                    Ok(())
+                let in_nested = draft.here.level.is_some();
+                within(&mut draft.missing.properties, parent, |fields| match fields.get(key) {
+                    Some(first) if first.options["dims"] != completed.options["dims"] => {
+                        Err(Error::invalid(format!(
+                            "Mapper for [{name}] conflicts with existing mapper:\n\tCannot update parameter \
+                             [dims] from [{}] to [{}]",
+                            first.options["dims"], completed.options["dims"]
+                        )))
+                    }
+                    Some(_) if !in_nested => Err(several()),
+                    _ => {
+                        fields.insert(key.to_string(), completed);
+                        Ok(())
+                    }
                 })
             }
         }
