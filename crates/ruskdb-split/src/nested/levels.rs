@@ -23,6 +23,8 @@ pub struct Level {
     pub(crate) to_above: Option<Arc<Copies>>,
     pub(crate) to_documents: Option<Arc<Copies>>,
     in_documents: bool,
+    /// Whether the mapping says so in as many words.
+    pub in_root: bool,
 }
 
 /// Fields that are in two schemas.
@@ -122,6 +124,7 @@ impl Level {
                 to_above: above.map(|above| Copies::between(&mapper, above).into()),
                 to_documents: None,
                 in_documents: nested.in_documents || (nested.in_above && nested.above.is_none()),
+                in_root: nested.in_root,
                 mapper: Arc::new(mapper),
             });
         }

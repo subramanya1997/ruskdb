@@ -5,12 +5,19 @@ use serde_json::{Value, json};
 
 use super::Api;
 
-async fn index(api: &Api, name: &str, mapping: Value, docs: Value) {
+pub async fn index(api: &Api, name: &str, mapping: Value, docs: Value) {
     api.ok("PUT", &format!("/{name}"), json!({ "mappings": mapping })).await;
     for (number, doc) in docs.as_array().unwrap().iter().enumerate() {
         api.ok("PUT", &format!("/{name}/_doc/{}", number + 1), doc.clone()).await;
     }
     api.ok("POST", &format!("/{name}/_refresh"), Value::Null).await;
+}
+
+/// The status and the first cause of what is wrong with a search.
+pub async fn refused(api: &Api, body: Value) -> (u16, String) {
+    let (status, answer) = api.call("POST", "/i/_search", body).await;
+    let why = answer.pointer("/error/root_cause/0/reason").and_then(Value::as_str);
+    (status, why.unwrap_or_else(|| panic!("{answer}")).to_string())
 }
 
 /// What there is at `part` of each hit, by its id or its place in its document.
@@ -29,7 +36,7 @@ fn ids(answer: &Value) -> Vec<&str> {
     answer["hits"]["hits"].as_array().unwrap().iter().map(|hit| hit["_id"].as_str().unwrap()).collect()
 }
 
-fn nested(path: &str, query: Value, hits: Value) -> Value {
+pub fn nested(path: &str, query: Value, hits: Value) -> Value {
     json!({ "nested": { "path": path, "query": query, "inner_hits": hits } })
 }
 

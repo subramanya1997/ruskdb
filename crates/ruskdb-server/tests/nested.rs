@@ -2,8 +2,12 @@
 //! Elasticsearch 9.6.
 
 mod common;
+#[path = "nested/levels.rs"]
+mod levels;
 #[path = "nested/names.rs"]
 mod names;
+#[path = "nested/shown.rs"]
+mod shown;
 
 use std::collections::BTreeMap;
 
@@ -292,6 +296,7 @@ fn sorted_by(order: &Value, document: &Value) -> f64 {
     let counted = objects(document, nested["path"].as_str().unwrap())
         .into_iter()
         .filter(|object| least.is_none_or(|least| object["n"].as_u64().is_some_and(|n| n >= least)));
+    // An object without a value is none of the children.
     let values: Vec<f64> = counted.filter_map(|object| object["n"].as_f64()).take(most).collect();
     let sum: f64 = values.iter().sum();
     match options["mode"].as_str().unwrap() {

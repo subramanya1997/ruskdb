@@ -328,6 +328,9 @@ impl<'a> Building<'a> {
             self.spent.by_words.set(true);
             return Ok(Box::new(AllQuery));
         }
+        if self.spent.is_elsewhere {
+            return Ok(Box::new(EmptyQuery));
+        }
         let nearest = &self.occasion.nearest;
         let not_here = || not_yet("query [knn] here");
         if let Clauses::Refused = nearest {
