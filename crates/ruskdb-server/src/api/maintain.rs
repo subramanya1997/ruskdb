@@ -8,6 +8,7 @@ use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
 use ruskdb_common::{Error, Problem};
+use ruskdb_metastore::names::matches;
 use ruskdb_metastore::{Expand, Manifest};
 use serde_json::{Map, Value, json};
 
@@ -67,8 +68,9 @@ pub(super) async fn flush_all(state: State<Node>, params: Query<Params>) -> ApiR
     flush(state, Path("_all".into()), params).await
 }
 
-/// `POST /{index}/_cache/clear`. Of the caches it is about, there is the one
-/// of whole responses. It is emptied for all indexes at once.
+/// `POST /{index}/_cache/clear`. Of the caches it is about, there are the one
+/// of whole responses, which is emptied for all indexes at once, and the words
+/// of texts in memory.
 pub(super) async fn clear_cache(
     State(node): State<Node>,
     Path(index): Path<String>,
@@ -81,6 +83,14 @@ pub(super) async fn clear_cache(
         && let Some(results) = &node.results
     {
         results.invalidate_all();
+    }
+    if strict_flag(&params, "fielddata")?
+        .unwrap_or(!["query", "request"].iter().any(|name| flag(&params, name)))
+    {
+        let fields = params.get("fields").or_else(|| params.get("fielddata_fields"));
+        let is_meant =
+            |name: &str| fields.is_none_or(|fields| fields.split(',').any(|pattern| matches(pattern, name)));
+        found.iter().for_each(|manifest| node.search.clear_fielddata(manifest, is_meant));
     }
     Ok(Json(json!({ "_shards": shards(&found) })))
 }

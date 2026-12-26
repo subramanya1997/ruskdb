@@ -258,6 +258,16 @@ impl Source {
         Ok(source)
     }
 
+    /// The options of those that take a field and what stands in for it, and
+    /// nothing else.
+    pub fn of_numbers(options: &Options<'_>) -> Result<Self> {
+        let field = options.text("field")?.map(str::to_owned);
+        if field.is_none() {
+            return Err(refused("Required one of fields [field], but none were specified."));
+        }
+        Ok(Self { field, missing: stand_in(options)?, ..Self::default() })
+    }
+
     pub fn of_field(field: &str) -> Self {
         Self { field: Some(field.to_owned()), ..Self::default() }
     }
@@ -391,7 +401,7 @@ impl Source {
         let Some(field_type) = field_type.or_else(|| Some(mapper.field(name)?.1)) else {
             return self.bind_unmapped(binding, accepts, agg, zone);
         };
-        if mapped.map_or(field_type == FieldType::Text, |field| !field.fast) {
+        if mapped.map_or(field_type == FieldType::Text, |field| !field.has_column()) {
             return Err(crate::ranking::no_column(mapper, binding.index, name));
         }
         let kind = mapped.map(|field| field.kind);

@@ -59,6 +59,7 @@ impl<'a> FieldStats<'a> {
                 let holding = |value| inner.doc_freq(&Term::from_field_bool(field, value));
                 holding(false)? + holding(true)?
             }
+            (Some(_), FieldType::I64(_)) => inner.total_num_tokens(field)?,
             (Some(docs), kind) if !kind.is_str() => docs,
             _ => inner.total_num_tokens(field)?,
         };
@@ -116,7 +117,11 @@ pub(crate) fn documents_with_words(searcher: &Searcher, field: Field) -> tantivy
     }
     match schema.get_field("_field_names") {
         Ok(names) if !entry.is_fast() => {
-            let name = without_keys(entry.name());
+            // Only a flattened field has both.
+            let name = match without_keys(entry.name()) {
+                name if schema.get_field(name).is_ok() => name,
+                _ => entry.name(),
+            };
             let listed = searcher.doc_freq(&Term::from_field_text(names, name))?;
             let wordless = searcher.doc_freq(&Term::from_field_text(names, &without_words(name)))?;
             Ok(listed.saturating_sub(wordless))

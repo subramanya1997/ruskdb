@@ -197,6 +197,77 @@ async fn documents_are_sorted_by_runtime_fields() {
     assert_eq!(ids(&trips.search("trips", body).await.unwrap()), ["c"]);
 }
 
+/// Words that scripts make of nested objects, in the orders that Elasticsearch
+/// 9.6 gives.
+#[tokio::test(flavor = "multi_thread")]
+async fn documents_are_sorted_by_words_made_of_nested_objects() {
+    let cluster = TestCluster::new();
+    let mapping = json!({
+        "runtime": {
+            "n.r": { "type": "keyword", "script": "if (doc['n.k'].size() > 0) emit(doc['n.k'].value + '!')" },
+            "n.m.x": { "type": "keyword", "script": "if (doc['n.m.w'].size() > 0) emit(doc['n.m.w'].value + '?')" },
+        },
+        "properties": { "id": { "type": "keyword" }, "n": { "type": "nested", "properties": {
+            "k": { "type": "keyword" }, "v": { "type": "long" },
+            "m": { "type": "nested", "properties": { "w": { "type": "keyword" } } },
+        } } },
+    });
+    let config = json!({ "name": "nests", "format": 3, "mapping": mapping });
+    cluster.create_index(serde_json::from_value::<IndexConfig>(config).unwrap()).await;
+    let deep = json!([{ "k": "c", "v": 1, "m": [{ "w": "q" }, { "w": "b" }] }, { "k": "a", "v": 2 }]);
+    let documents = [
+        json!({ "_id": "1", "id": "1", "n": deep }),
+        json!({ "_id": "2", "id": "2", "n": [{ "k": "b", "v": 1, "m": [{ "w": "z" }] }] }),
+        json!({ "_id": "3", "id": "3" }),
+        json!({ "_id": "4", "id": "4", "n": [{ "v": 5 }, { "k": "d", "v": 3 }] }),
+        json!({ "_id": "5", "id": "5" }),
+        json!({ "_id": "6", "id": "6", "n": [{ "k": "e", "v": 7 }, { "k": "aa", "v": 0 }, { "k": "zz", "v": 9 }] }),
+    ];
+    cluster.ingest_docs("nests", &documents).await.unwrap();
+    let all = json!({ "path": "n" });
+    let small = json!({ "path": "n", "filter": { "range": { "n.v": { "lt": 3 } } } });
+    let made = |kind: &str, more: Value| {
+        let script = "doc['n.k'].size() > 0 ? doc['n.k'].value : '~'";
+        let mut sort = json!({ "type": kind, "script": script, "nested": all });
+        sort.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        json!({ "_script": sort })
+    };
+    for (sort, order, words) in [
+        (json!({ "n.r": { "nested": all } }), "162435", "a! aa! b! d! - -"),
+        (json!({ "n.r": { "order": "desc", "nested": all } }), "641235", "zz! d! c! b! - -"),
+        (json!({ "n.r": { "order": "desc", "mode": "min", "nested": all } }), "426135", "d! b! aa! a! - -"),
+        (json!({ "n.r": { "mode": "max", "nested": all } }), "214635", "b! c! d! zz! - -"),
+        (json!({ "n.r": { "order": "desc", "nested": small } }), "126345", "c! b! aa! - - -"),
+        // Objects without a value do not count.
+        (json!({ "n.r": { "nested": { "path": "n", "max_children": 1 } } }), "214635", "b! c! d! e! - -"),
+        (json!({ "n.r": { "nested": { "path": "n", "max_children": 0 } } }), "123456", "- - - - - -"),
+        (
+            json!({ "n.r": { "nested": { "path": "n", "filter": { "match_none": {} } } } }),
+            "123456",
+            "- - - - - -",
+        ),
+        (json!({ "n.r": { "missing": "_first", "nested": all } }), "351624", "- - a! aa! b! d!"),
+        (json!({ "n.r": { "missing": "bb", "nested": all } }), "162354", "a! aa! b! bb bb d!"),
+        (
+            json!({ "n.m.x": { "nested": { "path": "n", "nested": { "path": "n.m" } } } }),
+            "123456",
+            "b? z? - - - -",
+        ),
+        (made("string", json!({})), "162435", "a aa b d - -"),
+        (made("string", json!({ "mode": "max", "order": "desc" })), "461235", "~ zz c b - -"),
+        (made("version", json!({ "order": "desc" })), "461235", "~ zz c b - -"),
+    ] {
+        let found = cluster.search("nests", json!({ "sort": [sort, "id"] })).await;
+        let found = found.unwrap_or_else(|why| panic!("{sort}: {why}"));
+        let keys: Vec<&str> = found.hits.iter().map(|hit| hit.sort[0].as_str().unwrap_or("-")).collect();
+        assert_eq!((ids(&found).concat().as_str(), keys.join(" ").as_str()), (order, words), "{sort}");
+    }
+    // Going on after what was seen last.
+    let body =
+        json!({ "sort": [{ "n.r": { "nested": all } }, "id"], "search_after": ["aa!", "6"], "size": 2 });
+    assert_eq!(ids(&cluster.search("nests", body).await.unwrap()), ["2", "4"]);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn runtime_fields_are_shown() {
     let trips = trips().await;
@@ -626,4 +697,61 @@ async fn points_have_to_be_on_the_earth() {
     let near = json!({ "geo_distance": { "distance": "1km", "off": "0,0" } });
     let error = failure_in("harbours", &harbours, with(json!({ "query": near }))).await;
     assert!(error.contains("invalid latitude 91.0; must be between -90.0 and 90.0"), "{error}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn values_are_written_the_way_java_writes_them() {
+    let cluster = TestCluster::new();
+    let mapping = json!({ "dynamic": "false", "runtime": {
+        "word": { "type": "keyword" },
+        "of": { "type": "composite", "script": "emit('a', params._source.word)",
+                "fields": { "a": { "type": "keyword" } } },
+        "whole": { "type": "long", "script": "emit(9007199254740993L)" },
+        "zero": { "type": "double", "script": "emit(params._source.word == 100 ? 0.0 : -0.0)" },
+    }, "properties": {} });
+    let config = json!({ "name": "numbers", "format": 3, "mapping": mapping });
+    cluster.create_index(serde_json::from_value::<IndexConfig>(config).unwrap()).await;
+    let big = "123456789012345678901234567890";
+    let raw = format!(r#"{{ "x": [{{}}], "word": [{big}, 1e7, 0.0001, 12345678.90, 7, -0, true, "1e7"] }}"#);
+    let doc = DocInput { id: Some("a".into()), raw, ..DocInput::default() };
+    cluster.ingest.write("numbers", vec![doc]).await.unwrap();
+    cluster.ingest_docs("numbers", &[json!({ "_id": "b", "word": 100 })]).await.unwrap();
+
+    let body = json!({ "fields": ["word"], "query": { "ids": { "values": ["a"] } } });
+    let found = cluster.search("numbers", body).await.unwrap();
+    let words = json!(["0", "1.0E-4", "1.0E7", "1.23456789E7", big, "1e7", "7", "true"]);
+    assert_eq!(found.hits[0].fields["word"], words);
+    for (query, expected) in [
+        (json!({ "term": { "word": big } }), "a"),
+        (json!({ "term": { "word": 1e7 } }), "a"),
+        (json!({ "range": { "word": { "gte": 1.0e-4, "lte": 0.0001 } } }), "a"),
+        (json!({ "term": { "of.a": 100 } }), "b"),
+        // Zero has a sign only among several.
+        (json!({ "term": { "zero": 0 } }), "ab"),
+        (json!({ "term": { "zero": -0.0 } }), "ab"),
+        (json!({ "terms": { "zero": [0] } }), "b"),
+        (json!({ "terms": { "zero": [0.0, -0.0] } }), "ab"),
+    ] {
+        let mut ids = cluster.search_ids("numbers", json!({ "query": query })).await;
+        ids.sort();
+        assert_eq!(ids.concat(), expected, "{query}");
+    }
+    let body = json!({ "docvalue_fields": [{ "field": "whole", "format": "#,##0.0" }] });
+    let found = cluster.search("numbers", body).await.unwrap();
+    assert_eq!(found.hits[0].fields["whole"], json!(["9,007,199,254,740,993.0"]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_field_may_have_any_number_of_flags() {
+    let cluster = trips().await;
+    let flags = |count: u32| {
+        let script = format!("for (int i = 0; i < {count}; i++) emit(i % 2 == 0)");
+        json!({ "size": 1, "fields": ["flag"], "query": { "term": { "flag": true } },
+                "runtime_mappings": { "flag": { "type": "boolean", "script": script } } })
+    };
+    let found = cluster.search("trips", flags(101)).await.unwrap();
+    let shown = found.hits[0].fields["flag"].as_array().unwrap();
+    assert_eq!((shown.len(), &shown[49], &shown[50]), (101, &json!(false), &json!(true)));
+    let why = failure(&cluster, flags(100_000_000)).await;
+    assert!(why.contains("more memory than one run may"), "{why}");
 }

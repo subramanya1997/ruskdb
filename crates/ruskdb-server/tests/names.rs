@@ -131,27 +131,127 @@ async fn no_field_has_a_blank_name() {
     for dynamic in [json!(true), json!(false), json!("runtime")] {
         let index = format!("/{}", dynamic.as_str().unwrap_or(if dynamic == true { "on" } else { "off" }));
         api.ok("PUT", &index, json!({ "mappings": { "dynamic": dynamic, "properties": known } })).await;
-        for document in [
-            json!({ "": 1 }),
-            json!({ " ": 1, "a": 2 }),
-            json!({ "o": { " ": 1 } }),
-            json!({ "o": { "b": 1, "": { "c": 1 } } }),
-            json!({ "o. .b": 1 }),
-            json!({ "new": [{ "x": { " ": null } }] }),
-            json!({ "new": { "x..y": 1 } }),
-            json!({ "a": 1, "new": { "\t": 1 } }),
+        let (empty, blank) =
+            ("field name cannot be an empty string", "Field name cannot contain only whitespace");
+        let (part, around) =
+            ("field name cannot contain only whitespace: ['", "makes object resolution ambiguous");
+        for (document, why) in [
+            (json!({ "": 1 }), empty),
+            (json!({ " ": 1, "a": 2 }), blank),
+            (json!({ "..": 1 }), "field name cannot contain only dots"),
+            (json!({ ".a": 1 }), part),
+            (json!({ "o": { "\u{1c}\u{2003}": 1 } }), blank),
+            (json!({ "o": { "b": 1, "": { "c": 1 } } }), empty),
+            (json!({ "o. .b": 1 }), around),
+            (json!({ "new": [{ "x": { " ": null } }] }), blank),
+            (json!({ "new": { "x..y": 1 } }), part),
+            (json!({ "a": 1, "new": { "\t": 1 } }), blank),
         ] {
             // Where nothing is added to the mapping, new objects are not looked into.
             if document.get("new").is_some() && dynamic == false {
                 continue;
             }
             let (status, _, reason) = api.refused("PUT", &format!("{index}/_doc/1"), document.clone()).await;
-            assert!(status == 400 && reason.contains("field name cannot"), "{document}: {reason}");
+            assert!(status == 400 && reason.contains(why), "{document}: {reason}");
         }
         // None of them has left anything behind.
         assert_eq!(api.get(&format!("{index}/_mapping")).await[&index[1..]]["mappings"]["properties"], known);
-        api.ok("PUT", &format!("{index}/_doc/1"), json!({ "a": 1, "o.b": 2, "o": { " x": 3 } })).await;
+        // Dots at the end mean nothing, and not all that is blank is a space.
+        let document = json!({ "a..": 1, "o.b.": 2, "o": { " x": 3 }, "new.x.": 4, "new": { "\u{a0}": 5 } });
+        api.ok("PUT", &format!("{index}/_doc/1?refresh"), document.clone()).await;
+        let query =
+            json!({ "query": { "bool": { "filter": [{ "term": { "a": 1 } }, { "term": { "o.b": 2 } }] } } });
+        let found = api.ok("POST", &format!("{index}/_search"), query).await;
+        assert_eq!(found["hits"]["hits"][0]["_source"], document);
+        let long = json!({ "type": "long" });
+        let mapping = api.get(&format!("{index}/_mapping")).await[&index[1..]]["mappings"].clone();
+        let mut expected = known.clone();
+        if dynamic == true {
+            expected["o"]["properties"][" x"] = long.clone();
+            expected["new"] = json!({ "properties": { "x": long, "\u{a0}": long } });
+        }
+        assert_eq!(mapping["properties"], expected);
+        if dynamic == "runtime" {
+            assert_eq!(mapping["runtime"], json!({ "o. x": long, "new.x": long, "new.\u{a0}": long }));
+        }
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_objects_any_name_will_do() {
+    let api = Api::new();
+    let long = json!({ "type": "long" });
+    api.ok(
+        "PUT",
+        "/n",
+        json!({ "mappings": { "subobjects": false, "properties": { "a": long, "a.": long } } }),
+    )
+    .await;
+    let document = json!({
+        "a": 1, "a.": 2, "a..b": 3, ".a": 4, ".": 5, "a. .b": 6, "o": { "": 7, " ": { ".x": 8 } }, "_id.": 9,
+    });
+    api.ok("PUT", "/n/_doc/1?refresh", document).await;
+    let names = ["a", "a.", "a..b", ".a", ".", "a. .b", "o.", "o. ..x", "_id."];
+    let mapping = api.get("/n/_mapping").await["n"]["mappings"]["properties"].clone();
+    assert_eq!(
+        mapping,
+        Value::Object(names.map(|name| (name.to_string(), long.clone())).into_iter().collect())
+    );
+    for (name, value) in names.iter().zip(1..) {
+        let body = json!({ "query": { "term": { *name: value } }, "fields": [name], "sort": [name] });
+        let hits = api.ok("POST", "/n/_search", body).await["hits"]["hits"].clone();
+        assert_eq!(
+            (&hits[0]["fields"][*name], &hits[0]["sort"]),
+            (&json!([value]), &json!([value])),
+            "{name}"
+        );
+    }
+    for name in ["", " ", "\t "] {
+        for document in [json!({ name: 1 }), json!({ name: { "x": 1 } })] {
+            assert_eq!(api.refused("PUT", "/n/_doc/2", document).await.0, 400);
+        }
+    }
+    // But the way to such an object has to be one.
+    let inner = json!({ "properties": { "m": { "type": "object", "subobjects": false } } });
+    api.ok("PUT", "/i", json!({ "mappings": inner })).await;
+    api.ok("PUT", "/i/_doc/1", json!({ "m": { "a..b": 1, "c.": 2 }, "m.d.": 3 })).await;
+    let mapping = api.get("/i/_mapping").await["i"]["mappings"]["properties"]["m"]["properties"].clone();
+    assert_eq!(mapping, json!({ "a..b": long, "c.": long, "d": long }));
+    assert_eq!(api.refused("PUT", "/i/_doc/2", json!({ "m.a..b": 1 })).await.0, 400);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn metadata_fields_are_not_objects() {
+    let api = Api::new();
+    let long = json!({ "type": "long" });
+    for name in ["_id.x", "_id.", "_doc_count.x", "_source"] {
+        let mapping = json!({ "mappings": { "properties": { name: long } } });
+        assert_eq!(api.refused("PUT", "/m", mapping).await.0, 400, "{name}");
+        assert_eq!(api.refused("PUT", "/n/_doc/1", json!({ name: 1 })).await.0, 400, "{name}");
+    }
+    // How many documents it stands for, wherever names have dots.
+    for (index, subobjects) in [("/o", true), ("/d", false)] {
+        api.ok("PUT", index, json!({ "mappings": { "subobjects": subobjects, "dynamic": "strict" } })).await;
+        api.ok("PUT", &format!("{index}/_doc/1?refresh"), json!({ "_doc_count": 5 })).await;
+        let body = json!({ "aggs": { "a": { "filters": { "filters": [{ "match_all": {} }] } } } });
+        let answer = api.ok("POST", &format!("{index}/_search"), body).await;
+        assert_eq!(answer["aggregations"]["a"]["buckets"][0]["doc_count"], 5, "{index}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_field_takes_a_column_of_another() {
+    let api = Api::new();
+    let range = json!({ "type": "long_range" });
+    let index = json!({ "mappings": { "subobjects": false, "properties": { "x": range } } });
+    api.ok("PUT", "/c", index).await;
+    let more = json!({ "properties": { "x..to": { "type": "long" } } });
+    let (status, _, reason) = api.refused("PUT", "/c/_mapping", more).await;
+    assert!(status == 400 && reason.contains("beside a field [x..to]"), "{reason}");
+    let (status, _, reason) = api.refused("PUT", "/c/_doc/1", json!({ "x..to": 1 })).await;
+    assert!(status == 400 && reason.contains("beside a field [x..to]"), "{reason}");
+    assert_eq!(api.get("/c/_mapping").await["c"]["mappings"]["properties"], json!({ "x": range }));
+    api.ok("PUT", "/c/_doc/1", json!({ "x": { "gte": 1 }, "x..too": 1 })).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -421,7 +521,7 @@ async fn mappings_are_read_for_what_they_are_added_to() {
     api.ok("PUT", "/_index_template/i", twice).await;
     let beside = json!({ "mappings": { "properties": { "l.e": { "type": "keyword" } } } });
     let (_, _, reason) = api.refused("PUT", "/i3", beside).await;
-    assert_eq!(reason, "Field [l.e] is defined more than once");
+    assert_eq!(reason, "Failed to parse mapping: Field [l.e] is defined more than once");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -728,7 +828,7 @@ async fn runtime_fields_hide_other_names_but_not_from_them() {
             "f": { "type": "flattened" }, "t": { "type": "text" },
             "a": { "type": "alias", "path": "r" }, "b": { "type": "alias", "path": "n" },
             "d": { "type": "alias", "path": "c" }, "k": { "type": "alias", "path": "f.k" },
-            "u": { "type": "alias", "path": "t" }, "o": { "type": "alias", "path": "only" },
+            "u": { "type": "alias", "path": "t" }, "tt": { "type": "alias", "path": "t" }, "o": { "type": "alias", "path": "only" },
             "p": { "type": "passthrough", "priority": 1, "properties": { "q": { "type": "keyword" } } },
         },
     });
@@ -760,6 +860,23 @@ async fn runtime_fields_hide_other_names_but_not_from_them() {
                 "filter": [{ "term": { "f.k": "K" } }, { "term": { "k": "y" } }],
             } }),
             json!([["2", { "c": ["two"], "d": ["one"], "f.k": ["K"], "k": ["y"] }]]),
+        ),
+        // Only the name itself is taken, not those of the keys under it.
+        (
+            json!({ "f": runtime("long", "emit(3)") }),
+            json!({ "bool": { "must": [{ "term": { "f": 3 } }, { "term": { "f.k": "y" } }] } }),
+            json!([["2", { "f": [3], "f.k": ["y"] }]]),
+        ),
+        // One that is taken is not searched by another name that fits, too.
+        (
+            json!({ "t": runtime("keyword", "emit('N')") }),
+            json!({ "multi_match": { "query": "x", "fields": ["t*"] } }),
+            json!([]),
+        ),
+        (
+            json!({ "t": runtime("keyword", "emit('N')") }),
+            json!({ "multi_match": { "query": "x", "fields": ["tt*"] } }),
+            json!([["1", { "t": ["N"], "tt": ["x"] }]]),
         ),
         (
             json!({ "x": runtime("keyword", "emit(doc['c'].value + doc['d'].value + doc['b'].value)") }),

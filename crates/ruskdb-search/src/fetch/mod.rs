@@ -17,7 +17,7 @@ use ruskdb_script::Context;
 use ruskdb_split::{DocMapper, DocNumbers, SplitNumbers, read_error};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
-use tantivy::query::{EnableScoring, Query, Scorer};
+use tantivy::query::{EnableScoring, Query};
 use tantivy::schema::Value as _;
 use tantivy::{DocAddress, DocId, SegmentReader, TantivyDocument};
 
@@ -28,6 +28,7 @@ use crate::profile::{Clock, Step};
 use crate::query::Occasion;
 use crate::query::mishap::Mishap;
 use crate::query::sought::Holds;
+use crate::query::two_steps::Among;
 use crate::request::{SearchRequest, SourceFilter, StoredFields};
 use crate::rescore::{self, Scoring};
 use crate::response::{About, Hit, UNTOLD, single};
@@ -230,6 +231,9 @@ impl Fetcher {
         let count = named.len();
         named.sort_by_key(|(name, _)| place_of_name(name, count));
         let (vectors, filter) = VectorPlan::resolve(request, ctx)?;
+        let fields = FieldPlan::resolve(&request.fields, root, ctx, occasion)?;
+        let takes_apart = fields.reads_source() || vectors.is_asked();
+        let filter = filter.map(|filter| SourceFilter { across: filter.across || takes_apart, ..filter });
         Ok(Self {
             ctx: ctx.clone(),
             objects,
@@ -239,7 +243,7 @@ impl Fetcher {
             with_id: request.stored_fields != Some(StoredFields::None) || !request.script_fields.is_empty(),
             with_source: request.returns_source(),
             filter,
-            fields: FieldPlan::resolve(&request.fields, root, ctx, occasion)?,
+            fields,
             stored: StoredPlan::resolve(request.stored_fields.as_ref(), ctx)?,
             reshapes: request.force_synthetic_source
                 && *builder.mapper().kept_source() != KeptSource::Synthetic,
@@ -715,16 +719,16 @@ impl Fetcher {
         let mut matched: Vec<Vec<(String, Value)>> = vec![Vec::new(); hits.len()];
         for (name, query) in &self.named {
             let weight = query.weight(scoring).map_err(err)?;
-            let mut open: Option<(u32, Box<dyn Scorer>)> = None;
+            let mut open: Option<(u32, Among)> = None;
             for ((candidate, _), matched) in hits.iter().zip(&mut matched) {
                 let DocAddress { segment_ord, doc_id: doc } = candidate.doc;
                 if open.as_ref().is_none_or(|(ord, _)| *ord != segment_ord) {
                     let segment = split.searcher().segment_reader(segment_ord);
-                    open = Some((segment_ord, weight.scorer(segment, 1.0).map_err(err)?));
+                    open = Some((segment_ord, Among::new(weight.scorer(segment, 1.0).map_err(err)?)));
                 }
-                let Some((_, scorer)) = &mut open else { continue };
-                if scorer.doc() == doc || (scorer.doc() < doc && scorer.seek(doc) == doc) {
-                    matched.push((name.clone(), single(scorer.score())));
+                let Some((_, among)) = &mut open else { continue };
+                if among.has(doc) {
+                    matched.push((name.clone(), single(among.score())));
                 }
             }
         }

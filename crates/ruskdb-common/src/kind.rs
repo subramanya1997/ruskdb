@@ -242,6 +242,7 @@ impl Kind {
             "fields",
             "ignore_malformed",
             "index",
+            "index_terms",
             "meta",
             "null_value",
             "on_script_error",
@@ -369,6 +370,18 @@ impl Kind {
             Kind::SparseVector => {
                 &["copy_to", "fields", "index_options", "meta", "store", "synthetic_source_keep"]
             }
+            Kind::Completion => &[
+                "analyzer",
+                "contexts",
+                "copy_to",
+                "fields",
+                "max_input_len",
+                "max_input_length",
+                "meta",
+                "preserve_position_increments",
+                "preserve_separators",
+                "search_analyzer",
+            ],
             Kind::RankFeature => {
                 &["copy_to", "fields", "meta", "null_value", "positive_score_impact", "synthetic_source_keep"]
             }
@@ -452,15 +465,16 @@ impl Kind {
     pub(crate) fn check_option(self, field: &str, option: &str) -> Result<()> {
         let is_checked = self.is_object()
             || self.has_features()
-            || matches!(self, Kind::Alias | Kind::ConstantKeyword | Kind::DenseVector);
+            || matches!(self, Kind::Alias | Kind::Completion | Kind::ConstantKeyword | Kind::DenseVector);
         if self.field_type().is_none() && !is_checked {
             return Ok(());
         }
-        if option == "boost" && self.has_features() {
+        if option == "boost" && (self.has_features() || self == Kind::Completion) {
             return Err(mapping_error(format!("Unknown parameter [boost] on mapper [{field}]")));
         }
         let is_known = match option {
             "scaling_factor" => self == Kind::ScaledFloat,
+            "index_terms" => !matches!(self, Kind::ScaledFloat | Kind::UnsignedLong),
             "time_series_dimension" => self != Kind::ScaledFloat,
             _ => true,
         };

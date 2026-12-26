@@ -1,5 +1,5 @@
-//! What `field('name')` has of fields that are in no column: what the source
-//! gives, as a column would have it.
+//! What scripts have of fields that are in no column. `field('name')` gives
+//! what is in the source, as a column would have it.
 
 use std::rc::Rc;
 
@@ -13,7 +13,7 @@ use crate::fetch::Held;
 /// script has asked for so far.
 #[derive(Default)]
 pub(super) struct Given {
-    names: Vec<Box<str>>,
+    asked: Vec<Box<str>>,
     doc: Option<DocId>,
     values: Vec<Rc<[Scalar]>>,
 }
@@ -21,8 +21,8 @@ pub(super) struct Given {
 impl Given {
     /// One more field to read, and its number.
     pub fn add(&mut self, name: &str) -> usize {
-        self.names.push(name.into());
-        self.names.len() - 1
+        self.asked.push(name.into());
+        self.asked.len() - 1
     }
 
     /// The values of a field, if they have been read.
@@ -32,7 +32,7 @@ impl Given {
 
     pub fn read(&mut self, doc: DocId, held: &Held<'_>, fields: &Fields) {
         let of = |name: &str| fields.mapped(name).map(|field| values(field, held, fields));
-        self.values = self.names.iter().map(|name| of(name).unwrap_or_default().into()).collect();
+        self.values = self.asked.iter().map(|name| of(name).unwrap_or_default().into()).collect();
         self.doc = Some(doc);
     }
 }

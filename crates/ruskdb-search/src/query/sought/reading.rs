@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use ruskdb_common::Kind;
 use tantivy::Term;
-use tantivy::query::{AllQuery, BooleanQuery, EmptyQuery, Occur, PhraseQuery, Query, TermQuery};
+use tantivy::query::{AllQuery, EmptyQuery, Occur, PhraseQuery, Query, TermQuery};
 use tantivy::schema::{Field, Type};
 
 use super::{How, Leaf, Levels, Looks, Node, Numbers, On, Several, Test};
@@ -13,10 +13,10 @@ use crate::fuzzy::{Blended, Near, ScoredFuzzyQuery};
 use crate::phrase::PrunedPhraseQuery;
 use crate::query::NestedQuery;
 use crate::query::compound::DemotingQuery;
-use crate::query::compound::as_asked;
 use crate::query::constant::ConstantQuery;
 use crate::query::covering::CoveringQuery;
 use crate::query::functions::FunctionScoreQuery;
+use crate::query::guarded::{bool_of, clauses_of};
 use crate::query::intervals::Intervals;
 use crate::query::kinds::{ColumnPattern, InColumn};
 use crate::query::pattern::PatternQuery;
@@ -109,9 +109,8 @@ impl<'a> Making<'a> {
         if let Some(scored) = query.downcast_ref::<FunctionScoreQuery>() {
             return self.scored(|making| making.node(scored.inner(), named, weight, known));
         }
-        if let Some(query) = query.downcast_ref::<BooleanQuery>() {
-            let least = query.get_minimum_number_should_match();
-            let clauses = query.clauses().iter().map(as_asked).collect();
+        if let Some((clauses, least)) = clauses_of(query) {
+            let clauses = clauses.iter().map(|(occur, clause)| (*occur, &**clause)).collect();
             return match self.several(clauses, least, false, named, weight, known) {
                 Some(node) => node,
                 None => self.elsewhere(query, known),
@@ -261,19 +260,16 @@ impl<'a> Making<'a> {
         if let Some(constant) = clause.downcast_ref::<ConstantQuery>() {
             return self.beside(constant.inner(), named);
         }
-        if let Some(query) = clause.downcast_ref::<BooleanQuery>() {
+        if let Some((clauses, least)) = clauses_of(clause) {
             let mut others = Vec::new();
-            for (occur, clause) in query.clauses().iter().map(as_asked) {
-                match self.beside(clause, named) {
-                    Some(other) => others.push((occur, other)),
-                    None if occur == Occur::Must => return None,
+            for (occur, clause) in clauses {
+                match self.beside(&**clause, named) {
+                    Some(other) => others.push((*occur, other)),
+                    None if *occur == Occur::Must => return None,
                     None => {}
                 }
             }
-            let least = query.get_minimum_number_should_match();
-            let others =
-                (!others.is_empty()).then(|| BooleanQuery::with_minimum_required_clauses(others, least));
-            return others.map(|others| Box::new(others) as Box<dyn Query>);
+            return (!others.is_empty()).then(|| bool_of(others, least));
         }
         let mut trial = Self::new(self.on, self.levels, self.how, self.is_included);
         trial.level = self.level;

@@ -385,6 +385,8 @@ fn only_what_is_asked_for_is_in_the_schema() {
         (json!({ "type": "binary" }), bytes("f", false)),
         (json!({ "type": "binary", "doc_values": true }), bytes("f", true)),
         (json!({ "type": "long" }), whole_numbers.clone()),
+        // They are terms in any case.
+        (json!({ "type": "long", "index_terms": true }), whole_numbers.clone()),
         (json!({ "type": "token_count", "analyzer": "standard" }), whole_numbers),
     ] {
         let found = schema_of(json!({ "properties": { "f": field } }));
@@ -426,6 +428,26 @@ fn only_what_is_asked_for_is_in_the_schema() {
 }
 
 #[test]
+fn columns_are_not_shared_by_name() {
+    for (kind, column) in [
+        ("long_range", "x..to"),
+        ("geo_point", "x..cells"),
+        ("point", "x..cells"),
+        ("geo_shape", "x..to"),
+        ("shape", "x..shape"),
+        ("flattened", "x..keyed"),
+    ] {
+        let of =
+            |fields: Value| DocMapper::new(&config(json!({ "subobjects": false, "properties": fields })));
+        let long = json!({ "type": "long" });
+        let error = of(json!({ "x": { "type": kind }, column: long })).map(drop).unwrap_err().to_string();
+        assert!(error.contains(&format!("type [{kind}] beside a field [{column}]")), "{error}");
+        of(json!({ "x": { "type": kind }, column: { "type": "alias", "path": "x" }, "y": long })).unwrap();
+        of(json!({ "x": long, column: long })).unwrap();
+    }
+}
+
+#[test]
 fn shapes_have_columns_and_cells() {
     let names = |kind: &str, options: Value| {
         let mut field = json!({ "type": kind });
@@ -437,13 +459,13 @@ fn shapes_have_columns_and_cells() {
         });
         used.map(|field| field["name"].as_str().unwrap().to_owned()).collect::<Vec<_>>().join(" ")
     };
-    let all = "f f..to f..shape f..cells";
+    let all = "f f..to f..shape f..map f..cells";
     for (kind, options, wanted) in [
         ("shape", json!({}), all),
         ("geo_shape", json!({}), all),
         // Those that are found by their cells are compared with the columns.
         ("geo_shape", json!({ "doc_values": false }), all),
-        ("geo_shape", json!({ "index": false }), "f f..to f..shape"),
+        ("geo_shape", json!({ "index": false }), "f f..to f..shape f..map"),
         ("geo_shape", json!({ "index": false, "doc_values": false }), ""),
         ("point", json!({}), "f f..cells"),
     ] {

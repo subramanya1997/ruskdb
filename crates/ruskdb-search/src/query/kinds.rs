@@ -174,6 +174,12 @@ impl Building<'_> {
             (FieldType::Binary, "term") if self.index.mapper.lookup(name).is_some() => {
                 Err(failed_to_create(format!("Cannot search on field [{name}] since it is a lookup field.")))
             }
+            // Its texts are there as a whole, and their words are not.
+            (FieldType::Binary, clause)
+                if clause != "range" && self.index.mapper.completion(name).is_some() =>
+            {
+                Err(not_yet(format!("searching for words in the field [{name}] of type [completion]")))
+            }
             (FieldType::Binary, "term") => Err(failed_to_create("Binary fields do not support searching")),
             (FieldType::Point, "range") if is_computed => Err(failed_to_create(format!(
                 "Runtime field [{name}] of type [geo_point] does not support range queries"

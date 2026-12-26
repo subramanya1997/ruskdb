@@ -58,6 +58,7 @@ use tree::Level;
 use value::Held;
 
 use crate::query::Occasion;
+use crate::query::in_time::InTime;
 use crate::ranking::Ranking;
 use crate::request::SearchRequest;
 
@@ -166,7 +167,10 @@ impl Request {
         }
         collect(&aggs, &mut shapes, &mut levels);
         let everything = match binding.filter {
-            Some(filter) => Some(binding.ctx.builder.build_on(filter, binding.occasion)?.query),
+            Some(filter) => {
+                let query = binding.ctx.builder.build_on(filter, binding.occasion)?.query;
+                Some(InTime::around(query, &binding.occasion.mishap))
+            }
             None => None,
         };
         let mapper = binding.ctx.builder.mapper();
@@ -184,6 +188,7 @@ impl Request {
             scores_values: needs.scores,
             meters: binding.meters.cloned(),
             has_doc_counts: !self.counts_once && mapper.doc_count().is_some(),
+            mishap: binding.occasion.mishap.clone(),
         })
     }
 

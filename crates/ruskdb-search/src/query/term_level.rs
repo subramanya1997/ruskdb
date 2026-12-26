@@ -7,7 +7,7 @@ use ruskdb_common::{DOC_COUNT, Error, FieldType, Kind, Part, Problem, Result, gl
 use ruskdb_split::{ID_FIELD, MappedField, Scalar, ip_text, parse_ip, value_range};
 use serde_json::{Map, Value};
 use tantivy::query::{
-    AllQuery, BooleanQuery, EmptyQuery, ExistsQuery, InvertedIndexRangeQuery, Query, RangeQuery, TermSetQuery,
+    AllQuery, EmptyQuery, ExistsQuery, InvertedIndexRangeQuery, Query, RangeQuery, TermSetQuery,
 };
 use tantivy::schema::{Field, IndexRecordOption};
 use tantivy::{DateTime, Term};
@@ -18,6 +18,7 @@ use super::automaton::{
 use super::constant::ConstantQuery;
 use super::constants::all_if;
 use super::flags::FlagQuery;
+use super::guarded::union;
 use super::kinds::InColumn;
 use super::lookups::TermsLookup;
 use super::options::{
@@ -123,10 +124,12 @@ impl QueryBuilder {
     }
 
     /// Whether finding a value in this field says anything about how good a
-    /// match is. It does for words and flags, not for numbers.
+    /// match is. It does for words and flags, and for numbers only if the
+    /// mapping has them be terms.
     fn is_weighed(&self, name: &str) -> bool {
         let weighed =
             matches!(self.field(name), Ok((_, FieldType::Text | FieldType::Keyword | FieldType::Boolean)));
+        let weighed = weighed || self.mapped(name).is_some_and(|field| field.index_terms);
         self.is_old() || (weighed && name != ID_FIELD && self.is_scored(name))
     }
 
@@ -343,9 +346,11 @@ impl Building<'_> {
             let inside = |field: &str| {
                 field.strip_prefix(name).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
             };
-            let vectors = mapper.vectors().map(|field| (&field.name, Kind::DenseVector));
-            let features = mapper.feature_fields().map(|field| (&field.name, field.options.kind));
-            for (field, kind) in vectors.chain(features).filter(|(field, _)| inside(field)) {
+            let vectors = mapper.vectors().map(|field| (&*field.name, Kind::DenseVector));
+            let features = mapper.feature_fields().map(|field| (&*field.name, field.options.kind));
+            let completions = mapper.completions().map(|field| (&*field.name, Kind::Completion));
+            let named = vectors.chain(features).chain(completions);
+            for (field, kind) in named.filter(|(field, _)| inside(field)) {
                 if kind == Kind::RankFeatures {
                     return Err(refused("[rank_features] fields do not support [exists] queries"));
                 }
@@ -355,8 +360,7 @@ impl Building<'_> {
         }
         Ok(match each.len() {
             0 => Box::new(EmptyQuery),
-            1 => self.index.unweighed(each.pop().expect("length checked")),
-            _ => self.index.unweighed(Box::new(BooleanQuery::union(each))),
+            _ => self.index.unweighed(union(each)),
         })
     }
 
@@ -570,7 +574,8 @@ impl Building<'_> {
             }
             let vectors = mapper.vectors().map(|field| &field.name[..]);
             let features = mapper.feature_fields().map(|field| &field.name[..]);
-            for field in vectors.chain(features).filter(|field| glob(&name, field)) {
+            let completions = mapper.completions().map(|field| &*field.name);
+            for field in vectors.chain(features).chain(completions).filter(|field| glob(&name, field)) {
                 each.push(self.exists(field)?);
             }
             self.index.unweighed(union(each))
@@ -1051,15 +1056,6 @@ pub(super) fn reach_options(options: &Options<'_>) -> Result<(usize, usize, bool
 
 fn set_of(terms: Vec<Term>) -> Box<dyn Query> {
     if terms.is_empty() { Box::new(EmptyQuery) } else { Box::new(TermSetQuery::new(terms)) }
-}
-
-/// Documents that match any of `each`.
-pub(super) fn union(mut each: Vec<Box<dyn Query>>) -> Box<dyn Query> {
-    match each.len() {
-        0 => Box::new(EmptyQuery),
-        1 => each.pop().expect("length checked"),
-        _ => Box::new(BooleanQuery::union(each)),
-    }
 }
 
 /// What is wrong with a `terms` lookup nobody took care of.

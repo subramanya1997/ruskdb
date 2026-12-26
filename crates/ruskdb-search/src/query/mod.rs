@@ -7,6 +7,7 @@
 
 pub(crate) mod automaton;
 mod beginnings;
+pub(crate) mod bitmap;
 pub(crate) mod compound;
 pub(crate) mod constant;
 pub(crate) mod constants;
@@ -19,8 +20,10 @@ mod flat;
 mod full_text;
 pub(crate) mod functions;
 mod geo;
+pub(crate) mod guarded;
+mod handed_down;
+pub(crate) mod in_time;
 mod intervals;
-mod judged;
 mod kinds;
 pub(crate) mod lookups;
 pub(crate) mod mishap;
@@ -46,6 +49,7 @@ mod strings;
 pub(crate) mod sums;
 pub(crate) mod telling;
 mod term_level;
+pub(crate) mod two_steps;
 mod typed_shingles;
 mod vectors;
 mod with_shingles;
@@ -78,6 +82,7 @@ pub(crate) use self::flat::flat_score;
 use self::kinds::{Shingling, is_searched_by_pattern};
 use self::mishap::Mishap;
 pub(crate) use self::nested::shown_twice;
+pub(crate) use self::options::Fuzziness;
 pub(crate) use self::options::{
     ON_SHARDS, Options, illegal, is_not_yet, not_created, not_yet, on_shard, only_why, scalar_text,
     unreadable,
@@ -381,7 +386,9 @@ impl QueryBuilder {
         let features = || self.mapper.feature_field(name).map(|field| (field.field, FieldType::Binary));
         // There is nothing at all of these.
         let lookup = || self.mapper.lookup(name).map(|_| (self.mapper.source_field(), FieldType::Binary));
-        match self.mapper.field(name).or_else(keyed).or_else(features).or_else(lookup) {
+        let completion = || self.mapper.completion(name).map(|field| (field.field, FieldType::Binary));
+        let own = || keyed().or_else(features).or_else(lookup).or_else(completion);
+        match self.mapper.field(name).or_else(own) {
             Some(field) => Ok(field),
             None if self.mapper.vector(name).is_some() => {
                 Err(refused(format!("Field [{name}] of type [dense_vector] doesn't support term queries")))
@@ -669,6 +676,15 @@ impl QueryBuilder {
             "match_bool_prefix" | "rank_feature" | "sparse_vector" | "weighted_tokens" => {
                 CountPlan::Query { separate: Separate::Always }
             }
+            // The best are found by looking at few, unless a script makes the
+            // values.
+            "distance_feature" => {
+                let field = body.get("field").and_then(Value::as_str).and_then(|name| self.mapped(name));
+                match field.is_some_and(|field| field.runtime.is_none()) {
+                    true => CountPlan::Query { separate: Separate::Always },
+                    false => single_pass,
+                }
+            }
             "match_phrase" => {
                 let slop = field_and_body(body, "match_phrase", "query")
                     .ok()
@@ -782,7 +798,8 @@ impl QueryBuilder {
         };
         match kind {
             _ if self.is_old() => true,
-            "match_all" | "match_none" | "constant_score" | "range" | "exists" | "ids" | "terms" => false,
+            "match_all" | "match_none" | "constant_score" | "range" | "exists" | "ids" | "terms"
+            | "bitmap_terms" => false,
             "bool" => any("must") || any("should"),
             "nested" if body.get("score_mode").and_then(Value::as_str) == Some("none") => false,
             "nested" => body
@@ -1029,6 +1046,7 @@ const NOT_YET: &[&str] =
 
 /// For telling what a clause that is misspelt may have meant.
 const CLAUSES: &[&str] = &[
+    "bitmap_terms",
     "bool",
     "boosting",
     "constant_score",
@@ -1187,6 +1205,7 @@ impl Building<'_> {
             "term" => self.term_clause(body),
             "terms" => self.terms(body),
             "terms_set" => self.terms_set(body),
+            "bitmap_terms" => self.bitmap_terms(body),
             "wrapper" => self.wrapper(body),
             "ids" => self.ids(body),
             "range" => self.range(body),

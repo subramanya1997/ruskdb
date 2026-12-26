@@ -9,12 +9,13 @@ use ruskdb_common::{Error, Problem, Result};
 use ruskdb_split::DocNumbers;
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
-use tantivy::query::{EnableScoring, Query, Scorer, Weight};
-use tantivy::{DocAddress, DocId, DocSet, SegmentOrdinal};
+use tantivy::query::{EnableScoring, Query, Weight};
+use tantivy::{DocAddress, DocId, SegmentOrdinal};
 
 use super::levels::{OpenLevel, Way};
 use crate::fetch::{Fetcher, Opened};
 use crate::leaf::{SplitStats, err};
+use crate::query::two_steps::{TwoSteps, steps_of};
 use crate::query::{Occasion, QueryBuilder};
 use crate::ranking::Ranking;
 use crate::request::{MAX_INNER_HITS, SearchRequest};
@@ -208,7 +209,7 @@ struct Finder<'a> {
     stats: &'a SplitStats,
     pool: &'a rayon::ThreadPool,
     weight: Box<dyn Weight>,
-    open: Option<(SegmentOrdinal, Box<dyn Scorer>)>,
+    open: Option<(SegmentOrdinal, Box<dyn TwoSteps>)>,
 }
 
 impl<'a> Finder<'a> {
@@ -241,19 +242,17 @@ impl<'a> Finder<'a> {
         }
         if self.open.as_ref().is_none_or(|(segment, _)| *segment != way.segment) {
             let scorer = self.weight.scorer(self.level.segment(way), 1.0).map_err(err)?;
-            self.open = Some((way.segment, scorer));
+            self.open = Some((way.segment, steps_of(scorer)));
         }
-        let Some((_, scorer)) = &mut self.open else { return Ok(Found::default()) };
-        if scorer.doc() < range.start {
-            scorer.seek(range.start);
-        }
+        let Some((_, matches)) = &mut self.open else { return Ok(Found::default()) };
         let (mut total, mut best) = (0, Vec::new());
-        while scorer.doc() < range.end {
+        let mut next = matches.first_within(range.clone());
+        while let Some(object) = next {
             total += 1;
             if depth > 0 {
-                best.push((scorer.score(), scorer.doc()));
+                best.push((matches.score(), object));
             }
-            scorer.advance();
+            next = matches.first_within(object + 1..range.end);
         }
         best.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
         let max_score = best.first().map(|(score, _)| *score);
@@ -349,6 +348,8 @@ pub(crate) fn each_object<'v>(
         }
     }
     fields.into_iter().try_for_each(|(key, value)| {
+        // Dots at the end mean nothing, unless they are in the name.
+        let key = if key == path { key } else { key.trim_end_matches('.') };
         if let Some(rest) = rest_of(path, key) {
             return within(value, rest, with);
         }
@@ -383,9 +384,11 @@ mod tests {
             "a": [{ "k": 1 }, null, [{ "k": 2 }, { "b.c": [{ "m": 1 }, { "m": 2 }] }], {}],
             "a.k": 5,
             "o": [{ "a": { "x": 1 } }, { "a": [{ "x": 2 }] }, { "a.x": 3 }],
+            "p.": [{ "x.": 1 }, { "x": 2 }],
+            "p.y.": 3,
             "other": "long",
         });
-        let source = Source::read(&raw.to_string(), &["a", "o.a"]).unwrap();
+        let source = Source::read(&raw.to_string(), &["a", "o.a", "p"]).unwrap();
         let at = |place: &[(&str, u32)]| {
             let place: Vec<_> = place.iter().map(|(path, at)| (path.to_string(), *at)).collect();
             source.at(&place).map(Value::Object)
@@ -398,6 +401,8 @@ mod tests {
         assert_eq!(at(&[("a", 5)]), None);
         assert_eq!(at(&[("o.a", 1)]), Some(json!({ "x": 2 })));
         assert_eq!(at(&[("o.a", 2)]), Some(json!({ "x": 3 })));
+        assert_eq!(at(&[("p", 1)]), Some(json!({ "x": 2 })));
+        assert_eq!(at(&[("p", 2)]), Some(json!({ "y": 3 })));
         assert_eq!(at(&[("other", 0)]), None);
         let document = wrapped("o.a", &Map::from_iter([("x".to_string(), json!(1))]));
         assert_eq!(document, json!({ "o": { "a": { "x": 1 } } }));

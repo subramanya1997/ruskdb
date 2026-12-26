@@ -5,11 +5,13 @@
 //! hotcache of the bytes needed to open it, and a footer locating both.
 
 mod bundle;
+pub mod completion;
 mod constant;
 mod deletes;
 mod directory;
 mod document;
 pub mod features;
+mod fielddata;
 mod flattened;
 mod grow;
 mod infer;
@@ -36,18 +38,21 @@ pub use bundle::{
     BuiltSplit, BuiltSplitFile, Unpacked, apply_deletes, build_split, build_split_file, unpack_split,
     unpack_split_file,
 };
+pub use completion::CompletionField;
 pub use constant::ConstantField;
 pub use deletes::DeletedDocs;
 pub use directory::SplitDirectory;
 pub use document::Built;
 pub use features::FeatureField;
+pub use fielddata::Frequencies;
 pub use flattened::{Keyed, column_and_key, value_range, without_keys};
 pub use grow::{check_files, combine_metas, complete_lengths, widest_schema};
 pub use infer::ChosenTemplates;
 pub use left_out::{LeftOut, returns_as_written};
 pub use local::{SplitCache, SplitCacheStats};
 pub use mapper::{
-    DocMapper, ID_FIELD, MappedField, SOURCE_FIELD, SystemFields, shapes_of, upper_ends, without_words,
+    DocMapper, ID_FIELD, MappedField, SOURCE_FIELD, SystemFields, maps_of, shapes_of, upper_ends,
+    without_words,
 };
 pub use marks::SourceVectors;
 pub use nested::{LEVELS_FILE, Level, Links, MergedSegment, NestedParts, Objects, SplitLevel, write_objects};

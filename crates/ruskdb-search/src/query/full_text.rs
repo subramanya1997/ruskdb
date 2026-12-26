@@ -12,8 +12,9 @@ use tantivy::schema::{Field, IndexRecordOption};
 
 use super::automaton::{prefixes, states_of};
 use super::beginnings::Lengths;
-use super::compound::with_beside;
+use super::compound::{combined, with_beside};
 use super::constant::{ConstantQuery, everything_scored};
+use super::guarded::union;
 use super::kinds::Shingling;
 use super::options::{
     Fuzziness, Minimum, Options, conjunction, failed_to_create, field_clause, illegal, not_yet, scalar_text,
@@ -27,7 +28,7 @@ use super::shingles::{ADJACENT_WORDS_BOOST, Made, ShingledPhrase, ShingledQuery,
 use super::similarity::FieldQuery;
 use super::steps::{Finder, side_by_side, steps, written_out};
 use super::telling::{BegunQuery, BestOf};
-use super::term_level::{reach_options, union};
+use super::term_level::reach_options;
 use super::{Building, pieces_by};
 use crate::describe::value_of;
 use crate::fuzzy::{Reach, ScoredFuzzyQuery};
@@ -394,16 +395,12 @@ impl Building<'_> {
                 (true, true) => {}
                 (true, false) => {
                     let all = each.into_iter().map(|q| (Occur::Must, q)).collect();
-                    return Ok(Box::new(BooleanQuery::new(all)));
+                    return Ok(combined(all, 0));
                 }
             }
         }
         let clauses = each.into_iter().map(|query| (occur, query)).collect();
-        Ok(Box::new(match required {
-            _ if matching.conjunction => BooleanQuery::new(clauses),
-            0 | 1 => BooleanQuery::new(clauses),
-            _ => BooleanQuery::with_minimum_required_clauses(clauses, required),
-        }))
+        Ok(combined(clauses, required))
     }
 
     fn match_text(

@@ -18,6 +18,7 @@ use super::bucket::significant::Significant;
 use super::bucket::single::Single;
 use super::bucket::terms::Terms;
 use super::bucket::variable::VariableHistogram;
+use super::metric::bitmap::Bitmap;
 use super::metric::cardinality::Cardinality;
 use super::metric::geo::Points;
 use super::metric::line::GeoLine;
@@ -109,7 +110,6 @@ const MISSING: &[&str] = &[
     "moving_percentiles",
     "parent",
     "rate",
-    "roaring_bitmap",
     "t_test",
 ];
 
@@ -157,6 +157,7 @@ pub(crate) fn parse(kind: &str, name: &str, options: &Options<'_>) -> Result<Opt
         "geo_centroid" => leaf(Points::centroid(options)?),
         "geo_line" => leaf(GeoLine::parse(options)?),
         "histogram" => agg(Histogram::numbers(name, options)?),
+        "roaring_bitmap" => leaf(Bitmap::parse(options)?),
         "date_histogram" => agg(Histogram::dates(name, options)?),
         "auto_date_histogram" => agg(AutoHistogram::parse(name, options)?),
         "variable_width_histogram" => agg(VariableHistogram::parse(name, options)?),

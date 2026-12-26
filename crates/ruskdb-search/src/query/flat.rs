@@ -1,8 +1,9 @@
 //! Scores where nobody asked for any.
 
-use tantivy::query::{BooleanQuery, Occur, Query};
+use tantivy::query::{Occur, Query};
 
 use super::constant::ConstantQuery;
+use super::guarded::clauses_of;
 use super::scripts::ScriptScoreQuery;
 use crate::restrict::Restricted;
 
@@ -16,11 +17,10 @@ pub(crate) fn flat_score(query: &dyn Query) -> Option<f32> {
     if let Some(query) = query.downcast_ref::<ScriptScoreQuery>() {
         return flat_score(query.inner());
     }
-    let Some(query) = query.downcast_ref::<BooleanQuery>() else {
+    let Some((clauses, _)) = clauses_of(query) else {
         return Some(if has_words(query) { 0.0 } else { 1.0 });
     };
-    let counting =
-        query.clauses().iter().filter(|(occur, clause)| *occur != Occur::MustNot && !is_filter(&**clause));
+    let counting = clauses.iter().filter(|(occur, clause)| *occur != Occur::MustNot && !is_filter(&**clause));
     let scores: Vec<(Occur, f32)> =
         counting.map(|(occur, clause)| Some((*occur, flat_score(&**clause)?))).collect::<Option<_>>()?;
     let always = |(occur, score): &(Occur, f32)| *occur == Occur::Must || *score == 0.0;
@@ -47,7 +47,7 @@ fn has_words(query: &dyn Query) -> bool {
 #[cfg(test)]
 mod tests {
     use tantivy::Term;
-    use tantivy::query::{AllQuery, TermQuery};
+    use tantivy::query::{AllQuery, BooleanQuery, TermQuery};
     use tantivy::schema::{Field, IndexRecordOption};
 
     use super::*;

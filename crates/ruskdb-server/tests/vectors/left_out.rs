@@ -125,6 +125,9 @@ async fn vectors_that_are_left_out_are_there_for_the_asking() {
     assert_eq!(read("").await, json!({ "n": 1, "o": { "t": "z" } }));
     assert_eq!(read("?_source=v,s").await, json!({ "v": v, "s": s }));
     assert_eq!(read("?_source=n").await, json!({ "n": 1 }));
+    // Where a pattern finds one, its star reaches into objects.
+    assert_eq!(read("?_source=o*b").await, json!({ "o": { "b": [1, -2] } }));
+    assert_eq!(read("?_source=o*t").await, json!({}));
     let all = read("?_source_exclude_vectors=false").await;
     assert_eq!((&all["v"], &all["s"], &all["o"]["b"]), (&v, &s, &json!([1, -2])));
 

@@ -254,7 +254,7 @@ pub async fn merge_splits(
     .map_err(Error::internal)??;
 
     let split_id = ulid::Ulid::new().to_string().to_lowercase();
-    let output = SplitMeta {
+    let mut output = SplitMeta {
         id: split_id.clone(),
         num_docs: built.num_docs,
         size_bytes: built.size_bytes,
@@ -276,6 +276,8 @@ pub async fn merge_splits(
         first_seq_no: 0,
         versions: None,
         vectors,
+        crc32: None,
+        suggested_bytes: built.suggested_bytes,
     };
     let expected: u64 = inputs.iter().map(|s| s.num_docs).sum();
     if output.num_docs != expected {
@@ -285,7 +287,7 @@ pub async fn merge_splits(
             output.num_docs
         )));
     }
-    storage.put_file(&split_key(index, &split_id), &built.path).await?;
+    output.crc32 = Some(storage.put_file(&split_key(index, &split_id), &built.path).await?.crc32);
     let adopted = split_cache.is_some_and(|c| c.adopt(index, &split_id, &built.path, built.size_bytes));
 
     let publisher = Publisher { index, uuid: "", storage, metastore, lookup };

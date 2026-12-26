@@ -600,7 +600,7 @@ async fn it_is_said_what_is_known_of_itself() {
     let features = api.get("/_features").await["features"].clone();
     assert_eq!(
         features.as_array().map(|all| all.iter().map(|one| &one["name"]).collect()),
-        Some(vec![&json!("tasks")])
+        Some(vec![&json!("synonyms"), &json!("tasks")])
     );
     // Closed indexes are no match, but aliases of open ones are, whatever is
     // said about wildcards.

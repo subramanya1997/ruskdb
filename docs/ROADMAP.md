@@ -80,6 +80,8 @@ From the side-by-side benchmark. The first round took broad queries from 4-20x b
 - [x] Deferred deletion of merged-away split objects after a grace period
 - [ ] Merges restricted to time windows
 - [x] Retention of data streams
+- [x] Snapshots to a folder or another bucket, copying only what is new
+- [ ] Restoring snapshots
 - [ ] Manifest garbage collection, fenced against stalled writers
 - [ ] Manifest as checkpoint plus delta log; metastore behind a trait
 - [x] Quiet indexes consolidate beyond the tiers; `_forcemerge` merges everything that is not mature
@@ -90,6 +92,8 @@ From the side-by-side benchmark. The first round took broad queries from 4-20x b
 - [x] API keys with read, write and admin roles, hashed at rest in the bucket
 - [x] Admin console served at `/_ui`
 - [x] `_suggest`: completions and spelling corrections from an in-memory vocabulary
+- [x] `completion` fields, with weights, contexts and typing errors
+- [x] `fielddata` of texts: sorting, aggregations and scripts by their words
 - [x] Fuzzy `match` (`fuzziness`) and `match_bool_prefix` for search as you type
 - [x] Splits preloaded into the cache and manifests refreshed in the background, so queries make no bucket requests
 - [x] Readers of merged-away splits are closed when the manifest changes
@@ -185,7 +189,7 @@ Goal: filtered approximate nearest-neighbour search with a cold query in single-
 - [x] `_rollover`, `_clone`, `_shrink`, `_split`
 - [x] `ruskdb-script`: Painless, Lucene expressions and Mustache templates, compared with a real server
 - [x] Scripts in `_update`, `_update_by_query`, `_reindex` and `_bulk`, stored scripts
-- [x] Scripts in searches: `script` and `script_score` queries, `script_fields`, `_script` sorts, rescoring; `field('name')` also for texts and fields without doc values
+- [x] Scripts in searches: `script` and `script_score` queries, `script_fields`, `_script` sorts, rescoring; `field('name')` also for texts and fields without doc values, `doc['name']` for texts with `fielddata`
 - [x] Runtime fields, in mappings and in requests, for queries, sorting, `fields` and aggregations; `dynamic: runtime`; `lookup` fields that show documents of another index
 - [x] Fields with a `script`, calculated when a document is indexed
 - [x] Trying a script out on a document that is in no index (`_scripts/painless/_execute`), but not as a `geometry_field`
@@ -219,7 +223,7 @@ Goal: filtered approximate nearest-neighbour search with a cold query in single-
 
 ## Later
 
-- Completion suggester, learned sparse retrieval
+- Learned sparse retrieval
 - Built-in embedding generation
 - Per-tenant isolation, quotas, auth
 - Cloudflare Workers front door for R2-local reads

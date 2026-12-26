@@ -11,11 +11,12 @@ use ruskdb_script::Context;
 use ruskdb_split::{ConstantField, DocMapper, MappedField, ip_text, parse_ip};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tantivy::query::{BooleanQuery, Occur, Query};
+use tantivy::query::{Occur, Query};
 
 use crate::geo::Measure;
 use crate::nested::inside::InsideQuery;
 use crate::nested::sort::Within;
+use crate::query::guarded::bool_of;
 use crate::query::{Occasion, QueryBuilder, on_shard};
 use crate::request::{Missing, Mode, NestedSort, NumericType, ScriptKind, SortDistance, SortKey, SortScript};
 use crate::response::single;
@@ -410,7 +411,7 @@ impl Key {
                 if let Some(reason) = unsorted(mapped).filter(|_| mapped.fast) {
                     return Err(illegal(reason));
                 }
-                let held = Held::of(mapped).filter(|_| mapped.fast);
+                let held = Held::of(mapped).filter(|_| mapped.has_column());
                 let held = held.ok_or_else(|| no_column(mapper, index, field))?;
                 if held == Held::Span {
                     let reason = format!("Sorting by range field [{field}] is not supported");
@@ -765,13 +766,14 @@ impl Within {
                 (Some(outer), None) => Some(Arc::new(outer)),
                 (Some(outer), Some(own)) => {
                     let both = vec![(Occur::Must, own), (Occur::Must, Box::new(outer) as Box<dyn Query>)];
-                    Some(Arc::new(BooleanQuery::new(both)))
+                    Some(bool_of(both, 0).into())
                 }
             };
             (from, found) = (Some(level), Some(level));
         }
         let most = nested.max_children.map_or(usize::MAX, |most| usize::try_from(most).unwrap_or(0));
-        Ok(found.map(|level| Self { around: builder.level(), level, filter, most }))
+        let mishap = occasion.mishap.clone();
+        Ok(found.map(|level| Self { around: builder.level(), level, filter, most, mishap }))
     }
 }
 
@@ -876,11 +878,6 @@ pub(crate) fn no_id_column(mapper: &DocMapper) -> &'static str {
     }
 }
 
-/// What to say of text whose mapping asks for what there is not.
-pub(crate) fn no_fielddata(name: &str) -> String {
-    format!("[fielddata] on the text field [{name}] is not supported yet; use a keyword field instead")
-}
-
 /// Why nobody sorts by where something is.
 fn unsorted(field: &MappedField) -> Option<String> {
     let (kinds, how) = match field.kind {
@@ -898,7 +895,6 @@ pub(crate) fn no_column(mapper: &DocMapper, index: &str, name: &str) -> Error {
     let holder = mapper.holder(name).map(|(field, _)| field);
     let (kind, name) = holder.map_or(("keyword", name), |field| (field.kind.name(), &field.name));
     illegal(match mapper.field(name) {
-        _ if holder.is_some_and(|field| field.fielddata) => no_fielddata(name),
         _ if kind == "match_only_text" => format!("{kind} fields do not support sorting and aggregations"),
         _ if kind == "search_as_you_type" => {
             format!("Fielddata is not supported on field [{name}] of type [{kind}]")
@@ -911,7 +907,8 @@ pub(crate) fn no_column(mapper: &DocMapper, index: &str, name: &str) -> Error {
         }
         Some((_, FieldType::Text)) => format!(
             "Fielddata is disabled on [{name}] in [{index}]. Text fields cannot be sorted or aggregated on; use a \
-             keyword field instead."
+             keyword field instead, or set fielddata=true on [{name}], which keeps the words of all its \
+             documents in memory."
         ),
         _ => format!(
             "Can't load fielddata on [{name}] because fielddata is unsupported on fields of type [{kind}]. Use doc \
