@@ -277,6 +277,46 @@ async fn a_synthetic_source_has_the_form_of_the_columns() {
     assert_eq!(api.ok("GET", "/copy/_doc/1", "").await["_source"], updated);
 }
 
+/// All of these write what is shown of the source once more.
+#[tokio::test(flavor = "multi_thread")]
+async fn nulls_with_a_value_outlive_changes() {
+    let api = Api::new();
+    let place = "POINT (7 8)";
+    let fields = json!({
+        "p": { "type": "point", "null_value": place },
+        "g": { "type": "geo_point", "null_value": place, "doc_values": false },
+        "x": { "type": "long" }
+    });
+    let properties = json!({
+        "p": fields["p"], "g": fields["g"], "x": fields["x"], "o": { "properties": fields }
+    });
+    for index in ["/a", "/b"] {
+        let body = json!({
+            "settings": { "index.mapping.source.mode": "synthetic" }, "mappings": { "properties": properties }
+        });
+        api.ok("PUT", index, body).await;
+    }
+    let nulls = json!({ "p": null, "g": null });
+    api.ok("PUT", "/a/_doc/1?refresh", json!({ "p": null, "g": null, "o": nulls, "x": 1 })).await;
+    let found = async |index: &str| {
+        let mut all = Vec::new();
+        for (clause, field) in [("shape", "p"), ("geo_shape", "g"), ("shape", "o.p"), ("geo_shape", "o.g")] {
+            let query = json!({ "query": { clause: { field: { "shape": place } } } });
+            let answer = api.ok("POST", &format!("{index}/_search"), query).await;
+            all.push(answer["hits"]["total"]["value"].as_u64().unwrap());
+        }
+        all
+    };
+    assert_eq!(found("/a").await, [1; 4]);
+    api.ok("POST", "/a/_update/1?refresh", json!({ "doc": { "x": 2 } })).await;
+    assert_eq!(found("/a").await, [1; 4]);
+    api.ok("POST", "/a/_update_by_query?refresh", "").await;
+    assert_eq!(found("/a").await, [1; 4]);
+    api.ok("POST", "/_reindex?refresh", json!({ "source": { "index": "a" }, "dest": { "index": "b" } }))
+        .await;
+    assert_eq!(found("/b").await, [1; 4]);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn what_a_synthetic_source_cannot_be_is_refused() {
     let api = Api::new();
