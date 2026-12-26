@@ -21,6 +21,7 @@ use super::response::{Failure, Of, Response, Status, Tally};
 use super::throttle::Throttle;
 use super::write::Written;
 use crate::Node;
+use crate::streams::Purpose;
 use crate::tasks::{Progress, Task};
 
 /// Documents in a page once all goes well, unless a page is to have more
@@ -117,10 +118,11 @@ impl Operation {
     }
 
     /// Copies must have somewhere to go, and not end up among what is being
-    /// copied.
+    /// copied. A data stream that is about to roll over counts as what it is
+    /// now: nobody wants all its documents twice, in another index of its own.
     async fn check_target(&self, node: &Node, snapshot: &Snapshot) -> Result<()> {
         let Kind::Copy(target) = &self.request.kind else { return Ok(()) };
-        match node.index_to_write(&target.index, target.goal(), false).await.map(|to| to.index) {
+        match node.index_to_write(&target.index, target.goal(), Purpose::Use).await.map(|to| to.index) {
             Ok(index) if snapshot.indexes().any(|source| source == index) => {
                 let reason = format!("reindex cannot write into an index its reading from [{index}]");
                 Err(request::failed(&[reason]))

@@ -222,13 +222,31 @@ fn in_millis(text: &str, setting: &str) -> Result<i64, DateError> {
     Ok(i64::try_from(duration(text, setting)? / NANOS_PER_MILLI).unwrap_or(i64::MAX))
 }
 
-/// A number and a unit of time in nanoseconds. `setting` is where it stands,
-/// for the error.
-pub fn duration(text: &str, setting: &str) -> Result<i128, DateError> {
-    let error = |reason: &str| {
-        let value = format!("failed to parse setting [{setting}] with value [{text}] as a time value");
-        Err(DateError::new(format!("{value}: {reason}")))
-    };
+/// Why a text is no length of time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotATime {
+    Unit,
+    Negative,
+    /// The number, which would have to be a whole one.
+    Fraction(String),
+    /// What should be a number.
+    Number(String),
+}
+
+/// A number and a unit of time in nanoseconds. Units may be in capitals, but
+/// `M` is not `m`: elsewhere it stands for a month, and whoever wants to keep
+/// something for `6M` does not mean six minutes. `-1`, alone or with a unit,
+/// is let through, since it often stands for no limit.
+pub fn time_in_nanos(text: &str) -> Result<i128, NotATime> {
+    const UNITS: [(&str, i128); 7] = [
+        ("nanos", 1),
+        ("micros", 1000),
+        ("ms", NANOS_PER_MILLI),
+        ("s", 1000 * NANOS_PER_MILLI),
+        ("m", 60_000 * NANOS_PER_MILLI),
+        ("h", 3_600_000 * NANOS_PER_MILLI),
+        ("d", DAY_MILLIS as i128 * NANOS_PER_MILLI),
+    ];
     let blank = |c: char| c <= ' ';
     let lower = text.trim_matches(blank).to_ascii_lowercase();
     if lower == "-1" {
@@ -237,31 +255,45 @@ pub fn duration(text: &str, setting: &str) -> Result<i128, DateError> {
     if !lower.is_empty() && lower.bytes().all(|b| b == b'0') {
         return Ok(0);
     }
-    let units = [
-        ("nanos", 1),
-        ("micros", 1000),
-        ("ms", NANOS_PER_MILLI),
-        ("s", 1000 * NANOS_PER_MILLI),
-        // An `M` would be a month, which is no fixed time.
-        ("m", 60_000 * NANOS_PER_MILLI),
-        ("h", 3_600_000 * NANOS_PER_MILLI),
-        ("d", i128::from(DAY_MILLIS) * NANOS_PER_MILLI),
-    ];
+    // Elasticsearch takes no blank after an `m`, although it does after others.
     let is = |unit: &str| if unit == "m" { text.ends_with('m') } else { lower.ends_with(unit) };
-    let Some((unit, nanos)) = units.iter().find(|(unit, _)| is(unit)) else {
-        return error("unit is missing or unrecognized");
-    };
+    let (unit, nanos) = UNITS.iter().find(|(unit, _)| is(unit)).ok_or(NotATime::Unit)?;
     let number = lower[..lower.len() - unit.len()].trim_matches(blank);
     match number.parse::<i64>() {
-        // Elsewhere -1 stands for no limit, so that is let through.
-        Ok(..-1) => error("negative durations are not supported"),
+        Ok(..-1) => Err(NotATime::Negative),
         Ok(number) => Ok(i128::from(number) * nanos),
-        Err(_) if is_fractional(number) => {
-            let reason = "fractional time values are not supported";
-            Err(DateError::new(format!("failed to parse [{text}], {reason}")))
-        }
-        Err(_) => Err(DateError::new(format!("failed to parse [{text}]"))),
+        Err(_) if is_fractional(number) => Err(NotATime::Fraction(number.into())),
+        Err(_) => Err(NotATime::Number(number.into())),
     }
+}
+
+impl NotATime {
+    /// Says that `text` is wrong, which stands in `setting`.
+    pub fn describe(&self, text: &str, setting: &str) -> String {
+        let of_setting =
+            |why| format!("failed to parse setting [{setting}] with value [{text}] as a time value: {why}");
+        match self {
+            Self::Unit => of_setting("unit is missing or unrecognized"),
+            Self::Negative => of_setting("negative durations are not supported"),
+            Self::Fraction(_) => {
+                format!("failed to parse [{text}], fractional time values are not supported")
+            }
+            Self::Number(_) => format!("failed to parse [{text}]"),
+        }
+    }
+
+    /// What was no number, if that is why.
+    pub fn number(&self) -> Option<&str> {
+        match self {
+            Self::Unit | Self::Negative => None,
+            Self::Fraction(number) | Self::Number(number) => Some(number),
+        }
+    }
+}
+
+/// The same, with an error that says so of `setting`.
+pub fn duration(text: &str, setting: &str) -> Result<i128, DateError> {
+    time_in_nanos(text).map_err(|why| DateError::new(why.describe(text, setting)))
 }
 
 /// Whether Java would read it as a floating point number: `1.5`, `1e3`, `2f`.

@@ -93,7 +93,7 @@ impl Node {
         let mut names: BTreeSet<String> = found.iter().map(|manifest| manifest.config.name.clone()).collect();
 
         let mut around = Surroundings::default();
-        for (name, stream) in streams.select(expression, true).0 {
+        for (name, stream) in streams.select(expression, true).streams {
             if !stream.indexes.iter().any(|backing| names.contains(&backing.index)) {
                 continue;
             }

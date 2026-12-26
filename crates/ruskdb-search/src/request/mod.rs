@@ -23,7 +23,7 @@ pub use options::{
 };
 pub use order::{read, read_template};
 pub use params::Params;
-pub use parse::time_value;
+pub use parse::{nanos, time_value};
 pub use retriever::Retriever;
 pub(crate) use retriever::{Action, Diversify, Fusion, Pin, Source, Step, window};
 pub use ruskdb_common::SourceFilter;

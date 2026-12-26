@@ -57,6 +57,7 @@ struct Owner {
     name: String,
     /// The uuid of the index, or the id of the stream.
     id: String,
+    is_stream: bool,
 }
 
 /// An action with what it is about looked up.
@@ -272,10 +273,13 @@ impl Node {
         action: &AliasAction,
     ) -> Result<(Vec<Owner>, Vec<Arc<Manifest>>)> {
         let streams = self.metastore.streams(Duration::ZERO).await?;
-        let chosen = match action {
+        let mut chosen = match action {
             AliasAction::RemoveIndex { .. } => Vec::new(),
-            _ => streams.select(expression, false).0,
+            _ => streams.select(expression, false).streams,
         };
+        // If all are to have what is written to the alias, the last one named
+        // has it.
+        chosen.sort_by_key(|(name, _)| expression.split(',').position(|part| matches(part, name)));
         let is_stream = |part: &&str| !chosen.iter().any(|(name, _)| name == part);
         let others: Vec<&str> = expression.split(',').filter(is_stream).collect();
         let expand = Expand { allow_no_indices: !chosen.is_empty(), ..Expand::EXACTLY };
@@ -298,25 +302,32 @@ impl Node {
                 "expressions [{expression}] that match with both data streams and regular indices are disallowed"
             )));
         }
-        let of_index =
-            |index: &Arc<Manifest>| Owner { name: index.config.name.clone(), id: index.uuid.clone() };
+        let of_index = |index: &Arc<Manifest>| Owner {
+            name: index.config.name.clone(),
+            id: index.uuid.clone(),
+            is_stream: false,
+        };
         let mut owners: Vec<Owner> = indexes.iter().map(of_index).collect();
         for (name, stream) in chosen {
             if let AliasAction::Add { alias, .. } = action {
                 check_alias_of_stream(alias)?;
                 indexes.push(self.metastore.refresh(&stream.last().index).await?);
             }
-            owners.push(Owner { name: name.to_string(), id: stream.id.clone() });
+            owners.push(Owner { name: name.to_string(), id: stream.id.clone(), is_stream: true });
         }
         Ok((owners, indexes))
     }
 
     /// Undoes what has been added, leaving other changes made since alone.
     async fn take_back(&self, ready: &[Ready], before: &Aliases) -> Result<()> {
-        let mut changes = Vec::new();
+        let (mut changes, mut writers) = (Vec::new(), Vec::new());
         for Ready { action, owners } in ready {
-            let AliasAction::Add { names, .. } = action else { continue };
-            for Owner { name: index, id: uuid } in owners {
+            let AliasAction::Add { names, alias, .. } = action else { continue };
+            // Only these can have taken it from another stream.
+            if alias.is_write_index == Some(true) && owners.iter().any(|owner| owner.is_stream) {
+                writers.extend(before.writers(names));
+            }
+            for Owner { name: index, id: uuid, .. } in owners {
                 for name in names {
                     let old = before.of(index, uuid).find(|(known, _)| known == name);
                     let (index, name) = (index.clone(), name.clone());
@@ -329,7 +340,11 @@ impl Node {
                 }
             }
         }
-        self.metastore.change_names(|all, _| all.change(changes.clone())).await
+        let undo = |all: &mut Aliases, _: &mut Streams| {
+            all.change(changes.clone())?;
+            all.restore_writers(&writers)
+        };
+        self.metastore.change_names(undo).await
     }
 }
 
@@ -341,14 +356,18 @@ fn apply(aliases: &mut Aliases, ready: &[Ready], doomed: &BTreeSet<String>) -> R
             AliasAction::RemoveIndex { .. } => ("remove_index", &[]),
             AliasAction::Add { names, alias, .. } => {
                 for (owner, name) in owners.iter().flat_map(|o| names.iter().map(move |name| (o, name))) {
-                    let (index, uuid) = (owner.name.clone(), owner.id.clone());
-                    changes.push(Change::Add { index, uuid, name: name.clone(), alias: alias.clone() });
+                    let Owner { name: index, id, is_stream } = owner.clone();
+                    let (name, alias) = (name.clone(), alias.clone());
+                    changes.push(match is_stream {
+                        true => Change::AddToStream { stream: index, id, name, alias },
+                        false => Change::Add { index, uuid: id, name, alias },
+                    });
                 }
                 ("add", names)
             }
             AliasAction::Remove { names, must_exist, .. } => {
                 let before = changes.len();
-                for Owner { name: index, id } in owners {
+                for Owner { name: index, id, .. } in owners {
                     let known = aliases.of(index, id).map(|(alias, _)| alias);
                     let those =
                         known.filter(|alias| names.iter().any(|name| name == "_all" || matches(name, alias)));

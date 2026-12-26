@@ -214,7 +214,9 @@ which lets a filtered alias show everything from then on.)
 A data stream is an entry in the registry: its indexes in order, of which the
 last one takes new documents, and the highest number one of them has had. A
 name of a stream is resolved like an alias, into its indexes; aliases of a
-stream belong to the stream and so need no change when it goes on. The first
+stream belong to the stream and so need no change when it goes on. To give a
+stream an alias again leaves the filter that it has there, and of the streams of
+an alias only the last that was given `is_write_index` is written to. The first
 document for a name that a template with `data_stream` matches creates the
 stream, even if it is then refused: only `create` may write to one. An index is
 created before it joins a stream and deleted after it has left, so that a
@@ -405,6 +407,10 @@ not told their names.
 
 A repository in the cluster's own bucket helps against mistakes, not against
 the loss of the bucket. The node says so in its log when it opens one.
+
+Repositories of the type `s3` have not been tried with a real bucket yet: they
+are tested as far as what is refused, and all that happens in a repository with
+folders and with a store in memory.
 
 Left out: `_mount`, as all data is in the bucket anyway; policies that make
 snapshots by the clock, which a cron job can do; `_clone`; the states of
@@ -1857,6 +1863,10 @@ that is not so.
 - **Aliases in templates.** A `filter` or a `routing` of the wrong type is
   refused in every template. Elasticsearch drops it from composable ones, and
   the alias then shows everything.
+- **Aliases of data streams.** One that stands for a single stream takes
+  documents, as that of a single index does, unless `is_write_index` is false.
+  Elasticsearch wants the stream to be marked. A stream that has lost the mark to
+  another is shown with `false`.
 - **`_msearch`.** A search that cannot be read fails by itself, and the others
   are answered. Elasticsearch refuses all of them. What concerns the request as
   a whole is refused as a whole: indexes named next to a point in time, or

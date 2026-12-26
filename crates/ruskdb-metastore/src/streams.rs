@@ -183,6 +183,16 @@ impl Stream {
     }
 }
 
+/// What a list of names and patterns means.
+#[derive(Debug)]
+pub struct Selected<'a> {
+    pub streams: Vec<(&'a str, &'a Stream)>,
+    /// Names there is no stream for.
+    pub missing: Vec<&'a str>,
+    /// Patterns that match none.
+    pub unmatched: Vec<&'a str>,
+}
+
 /// All data streams there are.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "BTreeMap<String, Stream>", into = "BTreeMap<String, Stream>")]
@@ -291,15 +301,10 @@ impl Streams {
         self.by_name.iter().map(|(name, stream)| (name.as_str(), stream))
     }
 
-    /// The streams that a list of names and patterns means, and the names
-    /// among them there is no stream for. Patterns pass over hidden ones
-    /// unless told not to.
-    pub fn select<'a>(
-        &'a self,
-        expression: &'a str,
-        hidden: bool,
-    ) -> (Vec<(&'a str, &'a Stream)>, Vec<&'a str>) {
-        let (mut chosen, mut missing) = (BTreeMap::new(), Vec::new());
+    /// The streams that a list of names and patterns means. Patterns pass over
+    /// hidden ones unless told not to.
+    pub fn select<'a>(&'a self, expression: &'a str, hidden: bool) -> Selected<'a> {
+        let (mut chosen, mut missing, mut unmatched) = (BTreeMap::new(), Vec::new(), Vec::new());
         for part in expression.split(',') {
             let (exclude, part) = part.strip_prefix('-').map_or((false, part), |part| (true, part));
             let part = if part == "_all" || part.is_empty() { "*" } else { part };
@@ -308,19 +313,21 @@ impl Streams {
                 !is_pattern || hidden || !stream.hidden || (part.starts_with('.') && name.starts_with('.'))
             };
             let mut found = false;
-            for (name, stream) in self.iter().filter(|(name, _)| matches(part, name)) {
+            let meant =
+                |(name, stream): &(&str, &Stream)| matches(part, name) && (exclude || shown(name, stream));
+            for (name, stream) in self.iter().filter(meant) {
                 found = true;
                 if exclude {
                     chosen.remove(name);
-                } else if shown(name, stream) {
+                } else {
                     chosen.insert(name, stream);
                 }
             }
-            if !found && !is_pattern && !exclude {
-                missing.push(part);
+            if !found && !exclude {
+                if is_pattern { unmatched.push(part) } else { missing.push(part) }
             }
         }
-        (chosen.into_iter().collect(), missing)
+        Selected { streams: chosen.into_iter().collect(), missing, unmatched }
     }
 
     /// The stream an index belongs to, in either row. If its uuid is not that
@@ -561,14 +568,15 @@ mod tests {
         streams.change("logs", |stream| stream.own = own).unwrap();
         streams.create("metrics", Stream { hidden: true, ..stream(8) }).unwrap();
         for (expression, hidden, found, missing) in [
-            ("logs,metrics,x", false, "logs metrics", "x"),
-            ("*", false, "logs", ""),
-            ("*,x*", true, "logs metrics", ""),
-            ("*,-logs", true, "metrics", ""),
+            ("logs,metrics,x", false, "logs metrics", "x/"),
+            ("*,m*", false, "logs", "/m*"),
+            ("*,x*", true, "logs metrics", "/x*"),
+            ("*,-logs", true, "metrics", "/"),
         ] {
-            let (chosen, none) = streams.select(expression, hidden);
-            let names: Vec<&str> = chosen.iter().map(|(name, _)| *name).collect();
-            assert_eq!((names.join(" ").as_str(), none.join(" ").as_str()), (found, missing), "{expression}");
+            let Selected { streams, missing: none, unmatched } = streams.select(expression, hidden);
+            let names: Vec<&str> = streams.iter().map(|(name, _)| *name).collect();
+            let without = format!("{}/{}", none.join(" "), unmatched.join(" "));
+            assert_eq!((names.join(" ").as_str(), without.as_str()), (found, missing), "{expression}");
         }
         streams.delete("metrics");
 

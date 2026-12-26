@@ -5,7 +5,7 @@
 //! here by its uuid as well: what is said about one that has been deleted
 //! does not apply to the next of that name.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ruskdb_common::{Error, Problem, Result};
 use serde::{Deserialize, Serialize};
@@ -101,16 +101,23 @@ impl Aliases {
     /// Makes several changes. What they lead to is checked as a whole: an
     /// alias may have two write indexes on the way from one to the other.
     pub fn change(&mut self, changes: impl IntoIterator<Item = Change>) -> Result<()> {
-        let mut touched = std::collections::BTreeSet::new();
+        let mut touched = BTreeSet::new();
+        let mut writers = BTreeMap::new();
         for change in changes {
             match change {
-                Change::Add { index, uuid, name, alias } => {
-                    let fresh = || OfIndex { uuid: uuid.clone(), aliases: BTreeMap::new() };
-                    let of_index = self.by_index.entry(index).or_insert_with(fresh);
-                    if of_index.uuid != uuid {
-                        *of_index = fresh();
+                Change::AddToStream { stream, id, name, mut alias } => {
+                    if alias.is_write_index == Some(true) {
+                        writers.insert(name.clone(), stream.clone());
                     }
-                    of_index.aliases.insert(name.clone(), alias);
+                    if let Some(known) = self.get(&stream, &id, &name) {
+                        alias.filter = alias.filter.or_else(|| known.filter.clone());
+                        alias.is_write_index = alias.is_write_index.or(known.is_write_index);
+                    }
+                    self.insert(stream, id, name.clone(), alias);
+                    touched.insert(name);
+                }
+                Change::Add { index, uuid, name, alias } => {
+                    self.insert(index, uuid, name.clone(), alias);
                     touched.insert(name);
                 }
                 Change::Remove { index, name } => {
@@ -125,7 +132,69 @@ impl Aliases {
         }
         self.by_index.retain(|_, of_index| !of_index.aliases.is_empty());
         self.turn_round();
+        if self.release(&writers) {
+            self.turn_round();
+        }
         touched.iter().try_for_each(|name| self.check(name))
+    }
+
+    fn insert(&mut self, index: String, uuid: String, name: String, alias: Alias) {
+        let fresh = || OfIndex { uuid: uuid.clone(), aliases: BTreeMap::new() };
+        let of_index = self.by_index.entry(index).or_insert_with(fresh);
+        if of_index.uuid != uuid {
+            *of_index = fresh();
+        }
+        of_index.aliases.insert(name, alias);
+    }
+
+    fn get(&self, index: &str, uuid: &str, name: &str) -> Option<&Alias> {
+        self.by_index.get(index).filter(|of_index| of_index.uuid == uuid)?.aliases.get(name)
+    }
+
+    /// Takes what is written to these aliases from all but the one that is to
+    /// have it now. They are marked as not to have it: left alone one day,
+    /// such a stream should not get documents that were meant for another.
+    /// Says whether there were any.
+    fn release(&mut self, writers: &BTreeMap<String, String>) -> bool {
+        let mut any = false;
+        for (name, writer) in writers {
+            for member in self.by_name.get(name).into_iter().flatten().filter(|m| m.index != *writer) {
+                let of_index = self.by_index.get_mut(&member.index);
+                let alias = of_index.and_then(|of_index| of_index.aliases.get_mut(name));
+                if let Some(alias) = alias.filter(|alias| alias.is_write_index == Some(true)) {
+                    alias.is_write_index = Some(false);
+                    any = true;
+                }
+            }
+        }
+        any
+    }
+
+    /// The streams or indexes that are marked to have what is written to these
+    /// aliases.
+    pub fn writers<'a>(&self, names: impl IntoIterator<Item = &'a String>) -> Vec<(String, Member)> {
+        let writer = |name: &String| {
+            let found = self.members(name).iter().find(|m| m.alias.is_write_index == Some(true))?;
+            Some((name.clone(), found.clone()))
+        };
+        names.into_iter().filter_map(writer).collect()
+    }
+
+    /// Marks these again after a change that has been taken back, unless
+    /// something else has been said since.
+    pub fn restore_writers(&mut self, writers: &[(String, Member)]) -> Result<()> {
+        let is_left = |(name, member): &&(String, Member)| {
+            let nobody = self.members(name).iter().all(|m| m.alias.is_write_index != Some(true));
+            nobody && self.get(&member.index, &member.uuid, name).is_some()
+        };
+        let again = |(name, Member { index, uuid, .. }): &(String, Member)| Change::AddToStream {
+            stream: index.clone(),
+            id: uuid.clone(),
+            name: name.clone(),
+            alias: Alias { is_write_index: Some(true), ..Alias::default() },
+        };
+        let changes: Vec<Change> = writers.iter().filter(is_left).map(again).collect();
+        self.change(changes)
     }
 
     fn check(&self, name: &str) -> Result<()> {
@@ -157,6 +226,16 @@ pub enum Change {
     Add {
         index: String,
         uuid: String,
+        name: String,
+        alias: Alias,
+    },
+    /// Gives a data stream an alias. If it has it already, what is not said
+    /// stays as it was, or documents that a filter hides would turn up. And
+    /// where one stream is to have what is written to the alias, no other has
+    /// it from then on. Elasticsearch does the same.
+    AddToStream {
+        stream: String,
+        id: String,
         name: String,
         alias: Alias,
     },
@@ -234,6 +313,55 @@ mod tests {
         aliases.change([remove, Change::Forget { index: "b".into() }]).unwrap();
         assert!(aliases.members("logs").is_empty());
         assert_eq!(aliases.iter().map(|(name, _)| name).collect::<Vec<_>>(), ["x"]);
+    }
+
+    /// What happens step by step was seen on Elasticsearch 9.6.
+    #[test]
+    fn streams_share_an_alias() {
+        let add = |stream: &str, options: Value| {
+            let alias = serde_json::from_value(options).unwrap();
+            Change::AddToStream {
+                stream: stream.into(),
+                id: format!("{stream}-1"),
+                name: "all".into(),
+                alias,
+            }
+        };
+        let now = |aliases: &Aliases| {
+            let of = |m: &Member| {
+                let filter = m.alias.filter.as_ref().map_or(String::new(), |filter| format!(" {filter}"));
+                format!("{}{}{filter}", m.index, if m.alias.is_write_index == Some(true) { "!" } else { "" })
+            };
+            aliases.members("all").iter().map(of).collect::<Vec<_>>().join(", ")
+        };
+        let write = |is_it: bool| json!({ "is_write_index": is_it });
+        let mut aliases = Aliases::default();
+        for (changes, expected) in [
+            (vec![add("a", json!({ "is_write_index": true, "filter": 1 }))], "a! 1"),
+            (vec![add("a", json!({})), add("b", json!({}))], "a! 1, b"),
+            (vec![add("b", write(true))], "a 1, b!"),
+            (vec![add("a", write(true)), add("b", json!({ "filter": 2 }))], "a! 1, b 2"),
+            // The last word counts.
+            (vec![add("b", write(true)), add("c", write(true)), add("a", write(true))], "a! 1, b 2, c"),
+            (vec![add("b", write(true)), add("b", write(false))], "a 1, b 2, c"),
+            (
+                vec![Change::Remove { index: "a".into(), name: "all".into() }, add("a", json!({}))],
+                "a, b 2, c",
+            ),
+        ] {
+            aliases.change(changes).unwrap();
+            assert_eq!(now(&aliases), expected);
+        }
+
+        aliases.change([add("a", write(true))]).unwrap();
+        let before = aliases.writers([&"all".to_string()]);
+        aliases.change([add("b", write(true))]).unwrap();
+        let mut taken = aliases.clone();
+        taken.restore_writers(&before).unwrap();
+        assert_eq!(now(&taken), "a, b! 2, c");
+        aliases.change([Change::Forget { index: "b".into() }]).unwrap();
+        aliases.restore_writers(&before).unwrap();
+        assert_eq!(now(&aliases), "a!, c");
     }
 
     #[test]

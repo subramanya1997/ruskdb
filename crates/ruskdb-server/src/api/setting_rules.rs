@@ -3,7 +3,7 @@
 
 use std::num::IntErrorKind;
 
-use crate::units::{parse_time, unit_of_time};
+use crate::units::parse_time;
 use ruskdb_common::{Error, Problem, Result};
 
 use self::Change::{Always, Never, WhenClosed};
@@ -182,10 +182,10 @@ pub fn check(name: &str, text: &str) -> Result<()> {
             Ok(_) => Ok(()),
         },
         Time | TimeWithin(..) => {
-            check_time(text).map_err(|why| {
-                let what = format!("failed to parse setting [index.{name}] with value [{text}]");
-                Error::invalid(format!("{what} as a time value: {why}"))
-            })?;
+            // `-1` stands for never.
+            if text.trim() != "-1" {
+                parse_time(&format!("index.{name}"), text)?;
+            }
             let TimeWithin(least, most) = rule.kind else { return Ok(()) };
             // Of the times without a unit only `-1` is not one.
             let length = |text: &str| parse_time(name, text).unwrap_or(0);
@@ -200,22 +200,6 @@ pub fn check(name: &str, text: &str) -> Result<()> {
             }
         }
     }
-}
-
-/// `-1` for never, `0`, or a number and its unit.
-fn check_time(text: &str) -> Result<(), &'static str> {
-    let text = text.trim();
-    if text == "-1" || text == "0" {
-        return Ok(());
-    }
-    if text.starts_with('-') {
-        return Err("negative durations are not supported");
-    }
-    let digits = text.bytes().take_while(u8::is_ascii_digit).count();
-    if unit_of_time(&text[digits..]).is_none() {
-        return Err("unit is missing or unrecognized");
-    }
-    text[..digits].parse::<i64>().map(|_| ()).map_err(|_| "failed to parse the number")
 }
 
 #[cfg(test)]
@@ -243,11 +227,15 @@ mod tests {
             ("refresh_interval", "-3s"),
             ("refresh_interval", "s"),
             ("refresh_interval", "5é"),
+            ("refresh_interval", "5M"),
             ("translog.durability", "foo"),
         ] {
             assert!(check(name, text).is_err(), "{name} {text}");
         }
-        assert!(check("refresh_interval", "-1").is_ok() && check("merge.x", "any").is_ok());
+        for text in ["-1", " 5 S ", "+5ms", "00"] {
+            assert!(check("refresh_interval", text).is_ok(), "{text}");
+        }
+        assert!(check("merge.x", "any").is_ok());
         for (name, change) in [
             ("priority", Always),
             ("merge.scheduler.max_thread_count", Always),

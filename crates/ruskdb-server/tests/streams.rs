@@ -211,6 +211,25 @@ async fn aliases_of_streams() {
         })
     );
 
+    // To name a stream again takes nothing from it, or hidden documents would
+    // turn up.
+    api.ok("PUT", "/logs-1/_alias/both", Value::Null).await;
+    api.ok("POST", "/_aliases", add("logs-2", json!({}))).await;
+    assert_eq!(api.get("/both/_count").await["count"], 5);
+    // Only one is written to: the last that was said to be.
+    api.ok("POST", "/_aliases", add("logs-1", json!({ "is_write_index": true }))).await;
+    let written = api.ok("POST", "/both/_doc?refresh=true", json!({ "@timestamp": TIME, "k": "a" })).await;
+    assert!(written["_index"].as_str().unwrap().contains("logs-1"));
+    let last = json!({ "indices": ["logs-2", "logs-1"], "alias": "both", "is_write_index": true });
+    api.ok("POST", "/_aliases", json!({ "actions": [{ "add": last }] })).await;
+    assert_eq!(
+        api.get("/_alias/both").await,
+        json!({
+            "logs-1": { "aliases": { "both": { "filter": { "term": { "k": "a" } }, "is_write_index": true } } },
+            "logs-2": { "aliases": { "both": { "is_write_index": false } } },
+        })
+    );
+
     let index = indexes(&api, "logs-1").await.remove(0);
     for (on, options) in [
         ("i", json!({})),
@@ -223,10 +242,99 @@ async fn aliases_of_streams() {
         assert!([400, 500].contains(&status), "{on} {options}: {status}");
     }
     api.ok("DELETE", "/_data_stream/logs-2", Value::Null).await;
-    assert_eq!(api.get("/both/_count").await["count"], 1);
+    assert_eq!(api.get("/both/_count").await["count"], 2);
     // Another stream of the name does not inherit it.
     api.ok("PUT", "/_data_stream/logs-2", Value::Null).await;
     assert_eq!(api.get("/logs-2/_alias").await, json!({}));
+
+    // A template may give every stream the same alias to write to.
+    let template = json!({
+        "index_patterns": ["x*"],
+        "data_stream": {},
+        "template": { "aliases": { "newest": { "is_write_index": true } } },
+    });
+    api.ok("PUT", "/_index_template/x", template).await;
+    let lines = ["x1", "x2"].map(|stream| {
+        format!("{}\n{}\n", json!({ "create": { "_index": stream } }), json!({ "@timestamp": TIME }))
+    });
+    let (_, sent) = api.text("POST", "/_bulk?refresh=true", &lines.concat()).await;
+    assert!(sent.contains(r#""errors":false"#), "{sent}");
+    api.ok("PUT", "/_data_stream/x3", Value::Null).await;
+    let written = api.ok("POST", "/newest/_doc?refresh=true", json!({ "@timestamp": TIME })).await;
+    assert!(written["_index"].as_str().unwrap().contains("x3"), "{written}");
+    assert_eq!(api.get("/newest/_count").await["count"], 3);
+}
+
+/// A stream that is to roll over with the next document does not do so
+/// before there is one.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_documents_make_a_stream_roll_over() {
+    let api = with_template().await;
+    for id in 0..3 {
+        api.ok("PUT", &format!("/logs/_create/{id}?refresh=true"), json!({ "@timestamp": TIME })).await;
+    }
+    api.ok("PUT", "/none", Value::Null).await;
+    api.ok("POST", "/logs/_rollover?lazy=true", Value::Null).await;
+    let first = indexes(&api, "logs").await;
+    let line = |action: Value| format!("{action}\n");
+    let copy = |from: &str| {
+        let to = json!({ "index": "logs", "op_type": "create" });
+        json!({ "source": { "index": from }, "dest": to }).to_string()
+    };
+    let field = json!({ "properties": { "new": { "type": "long" } } }).to_string();
+    for (method, path, body, expected) in [
+        ("DELETE", "/logs/_doc/1", String::new(), 400),
+        ("POST", "/logs/_update/1", json!({ "doc": { "a": 1 } }).to_string(), 400),
+        ("POST", "/_bulk", line(json!({ "delete": { "_index": "logs", "_id": "1" } })), 200),
+        ("PUT", "/logs/_mapping?write_index_only=true", field, 200),
+        ("POST", "/_reindex?refresh=true", copy("none"), 200),
+        // Or it would have all its documents twice.
+        ("POST", "/_reindex?refresh=true", copy("logs"), 400),
+        ("POST", "/_reindex?refresh=true", copy(&first[0]), 400),
+    ] {
+        let (status, answer) = api.text(method, path, &body).await;
+        assert_eq!(status, expected, "{method} {path}: {answer}");
+        let stream = api.get("/_data_stream/logs").await["data_streams"][0].take();
+        assert_eq!(
+            (&stream["generation"], &stream["rollover_on_write"]),
+            (&json!(1), &json!(true)),
+            "{path}"
+        );
+    }
+    let mappings = api.get("/logs/_mapping").await;
+    assert_eq!(mappings[&first[0]]["mappings"]["properties"]["new"]["type"], "long");
+    assert_eq!(api.get("/logs/_count").await["count"], 3);
+
+    // One that is refused counts, too.
+    assert_eq!(api.refused("PUT", "/logs/_doc/1", json!({ "@timestamp": TIME })).await.0, 400);
+    assert_eq!(indexes(&api, "logs").await.len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn names_of_streams_that_are_not_there() {
+    let api = with_template().await;
+    api.ok("PUT", "/_data_stream/logs", Value::Null).await;
+    let names = async |path: &str| {
+        let found = api.get(path).await;
+        let streams = found["data_streams"].as_array().unwrap_or_else(|| panic!("{path}: {found}"));
+        streams.iter().map(|it| it["name"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+    };
+    let retention = json!({ "data_retention": "9 d" });
+    for of in ["", "/_lifecycle", "/_options"] {
+        let path = |names: &str, how: &str| format!("/_data_stream/{names}{of}{how}");
+        assert_eq!(api.refused("GET", &path("logs,none", ""), Value::Null).await.0, 404);
+        assert_eq!(names(&path("logs,none", "?ignore_unavailable=true")).await, ["logs"]);
+        assert!(names(&path("none", "?ignore_unavailable=true")).await.is_empty());
+        assert!(names(&path("none*", "")).await.is_empty());
+        assert_eq!(api.refused("GET", &path("none*", "?allow_no_indices=false"), Value::Null).await.0, 404);
+    }
+    api.ok("PUT", "/_data_stream/logs,none/_lifecycle?ignore_unavailable=true", retention).await;
+    assert_eq!(api.refused("DELETE", "/_data_stream/logs,none", Value::Null).await.0, 404);
+    let path = "/_data_stream/none?ignore_unavailable=true";
+    let (status, kind, _) = api.refused("DELETE", path, Value::Null).await;
+    assert_eq!((status, &*kind), (404, "resource_not_found_exception"));
+    api.ok("DELETE", "/_data_stream/logs,none?ignore_unavailable=true", Value::Null).await;
+    api.ok("DELETE", "/_data_stream/logs*", Value::Null).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
