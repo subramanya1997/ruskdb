@@ -8,6 +8,7 @@
 //! may stand in such a gap.
 
 use std::collections::BTreeMap;
+use std::sync::LazyLock;
 
 use tantivy::fieldnorm::FieldNormReader;
 use tantivy::query::Bm25StatisticsProvider;
@@ -20,11 +21,19 @@ use super::places::{Detail, Words};
 use super::positions::{Pattern, Shape, Wanted, seek_all};
 use super::shingles::{ENOUGH_LOOKED_AT, MOST_ASKED, Made, held_in, lengths_by_shingles, tokens_in};
 use super::similarity::{FieldStats, Similarity, idf, lengths};
+use super::sums::{Known, mark};
 use crate::describe::value_of;
 use crate::together::Segments;
 
 /// Longer shingles add nothing to a score, unless none is shorter.
 const LONGEST: usize = 16;
+
+/// Documents of a segment that are looked at for how common a beginning is.
+const LOOKED_AT: u32 = 4096;
+
+/// How many beginnings a word has together with those after it, or nearly.
+/// It hardly matters to a length of one.
+const BEGINNINGS: Score = 16.0;
 
 /// Ways to write one shingle whose documents are counted.
 const MOST_WAYS: usize = 64;
@@ -102,6 +111,13 @@ impl Start {
             }
             places.join(" ")
         })
+    }
+
+    /// How long the shortest is as it was typed, if its words are known or
+    /// are the beginnings of others.
+    pub fn letters(&self) -> usize {
+        let text = self.texts().next().unwrap_or_default();
+        text.strip_suffix('*').unwrap_or(&text).chars().count()
     }
 
     fn try_map<E>(&self, map: impl Fn(&Wanted) -> Result<Wanted, E>) -> Result<Self, E> {
@@ -236,12 +252,25 @@ pub(super) struct Shingles {
     made: Made,
     places: Vec<Start>,
     slop: u32,
+    /// Whether the last one only begins, and all that it may become counts
+    /// as one word. That is a word of the field which has the beginnings of
+    /// all shingles.
+    begun: bool,
 }
 
 impl Shingles {
     /// `places` are those that have any.
     pub fn new(field: Field, made: Made, places: Vec<Start>, slop: u32) -> Self {
-        Self { field, made, places, slop }
+        Self { field, made, places, slop, begun: false }
+    }
+
+    pub fn begun(self) -> Self {
+        Self { begun: true, ..self }
+    }
+
+    /// Whether all it looks for is such a beginning.
+    fn only_begins(&self) -> bool {
+        self.begun && self.places.len() == 1
     }
 
     /// The runs of words of which any is enough, with how far into a run
@@ -293,6 +322,32 @@ impl Shingles {
     }
 }
 
+/// In how many documents any of some words stands in each of these places.
+/// Where many documents may be such, it is an estimate from the first.
+fn held_together(segments: &Segments<'_>, field: Field, words: &[(usize, Wanted)]) -> tantivy::Result<u64> {
+    static HELD: LazyLock<Known<u32>> = LazyLock::new(|| Known::new(|_| 0));
+    let mark = mark(&words);
+    let count = |segment: &SegmentReader| {
+        let mut all = SideBySide::open(segment, words)?;
+        let (mut found, mut begin, mut doc) = (0, Vec::new(), 0);
+        for _ in 0..LOOKED_AT {
+            doc = all.seek_to(doc);
+            if doc == TERMINATED {
+                return Ok(found);
+            }
+            all.begin(&mut begin);
+            found += u32::from(!begin.is_empty());
+            doc += 1;
+        }
+        Ok((u64::from(found) * u64::from(segment.max_doc()) / u64::from(doc)) as u32)
+    };
+    let held = segments.recall(
+        |segment| HELD.get(segment, field, mark).map(|held| *held),
+        |segment| Ok(*HELD.get_or(segment, field, mark, || count(segment))?),
+    )?;
+    Ok(held.into_iter().map(u64::from).sum())
+}
+
 impl Shape for Shingles {
     fn text(&self, schema: &Schema) -> String {
         let field = schema.get_field_name(self.field);
@@ -323,6 +378,10 @@ impl Shape for Shingles {
     }
 
     fn lengths(&self, segment: &SegmentReader, field: Field) -> tantivy::Result<FieldNormReader> {
+        // That field does not keep any.
+        if self.only_begins() {
+            return Ok(FieldNormReader::constant(segment.max_doc(), 1));
+        }
         match self.made.words {
             true => lengths(segment, field),
             false => lengths_by_shingles(segment, field, self.made.sizes.min),
@@ -331,6 +390,14 @@ impl Shape for Shingles {
 
     fn similarity(&self, segments: &Segments<'_>) -> tantivy::Result<Option<Similarity>> {
         let stats = FieldStats::new(segments.searcher(), segments.statistics(), self.field)?;
+        let last = self.places.last().filter(|_| self.begun);
+        let begun = match last {
+            Some(last) => stats.idf(held_together(segments, self.field, last.shortest())?),
+            None => 0.0,
+        };
+        if self.only_begins() {
+            return Ok(Some(Similarity::new(begun, stats.average() * BEGINNINGS)));
+        }
         let tokens = tokens_in(segments, self.field, self.made.sizes)?;
         let (docs, all) = match self.made.words {
             true => (stats.docs(), stats.tokens() + tokens.shingles),
@@ -341,7 +408,10 @@ impl Shape for Shingles {
         // shortest too.
         let asked: Vec<_> = match &self.places[..] {
             [only] => vec![only.shortest()],
-            places => places.iter().flat_map(Start::shingles).collect(),
+            places => {
+                let whole = places.len() - usize::from(self.begun);
+                places[..whole].iter().flat_map(Start::shingles).collect()
+            }
         };
         let (mut worth, mut counted) = (0.0, 0);
         for shingle in asked.iter().take(MOST_ASKED) {
@@ -359,7 +429,7 @@ impl Shape for Shingles {
             };
         }
         // The rest of a very long phrase is taken to be like its beginning.
-        let worth = worth * asked.len() as Score / counted.max(1) as Score;
+        let worth = worth * asked.len() as Score / counted.max(1) as Score + begun;
         let average = all.max(1) as Score / docs.max(1) as Score;
         let lengths = segments.searcher().schema().get_field_entry(self.field).has_fieldnorms();
         let fewer = if self.made.words || !lengths { 0 } else { self.made.sizes.min as u32 - 1 };

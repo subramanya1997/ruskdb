@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 
-use ruskdb_analysis::MAX_WORD;
+use ruskdb_analysis::{MAX_WORD, TantivyAnalyzer};
 use ruskdb_common::{
     DOC_COUNT, Dynamic, Error, FieldMapping, FieldType, IndexConfig, KeptSource, Kind, METADATA, Mapping,
     NewFields, Problem, Result, TIMESTAMP, is_blank, java_text, only_a_name, path_of, token,
@@ -207,6 +207,9 @@ pub(crate) struct Frame<'a> {
     /// How many words each value has of fields that [count](Shingled) their
     /// shingles, by the number of the field. Only where nothing else tells.
     values: BTreeMap<usize, Vec<u64>>,
+    /// The places that values without any word take up at the end of a text,
+    /// by the number of the field.
+    skipped: BTreeMap<usize, usize>,
     /// By the number of the field.
     features: Vec<(usize, features::Found)>,
     vectors: Vec<DocVector>,
@@ -228,6 +231,7 @@ impl<'a> Frame<'a> {
             words: HashMap::new(),
             worded: HashSet::new(),
             values: BTreeMap::new(),
+            skipped: BTreeMap::new(),
             features: Vec::new(),
             vectors: Vec::new(),
             apart: Map::new(),
@@ -289,6 +293,32 @@ impl<'a> Frame<'a> {
             self.worded.insert(field);
         }
         self.doc.add_text(field, text);
+    }
+
+    /// Adds a text that comes after a value without any word, or is one
+    /// itself. Tantivy does not leave a gap for these. False if there is
+    /// nothing special about the text, which is still to be added then.
+    fn add_after_gap(&mut self, number: usize, mapped: &MappedField, text: &str) -> bool {
+        let no_word = |byte: u8| byte.is_ascii() && !byte.is_ascii_alphanumeric();
+        let (Some(gap), Some(analyzer)) = (mapped.gap, &mapped.index_analyzer) else { return false };
+        let before = self.skipped.get(&number).copied().unwrap_or(0);
+        if self.counts[number] == 0 || (before == 0 && !text.bytes().all(no_word)) {
+            return false;
+        }
+        let analyzer = TantivyAnalyzer { analyzer: analyzer.clone(), gap: Some(gap) };
+        let mut tokens = analyzer.tokens(text);
+        if tokens.is_empty() {
+            let places = before + gap + analyzer.analyzer.dropped_at_end(text);
+            self.skipped.insert(number, places);
+            return true;
+        }
+        if before == 0 {
+            return false;
+        }
+        self.skipped.remove(&number);
+        tokens.iter_mut().for_each(|token| token.position += before);
+        self.add_tokens(mapped.field, tokens, false);
+        true
     }
 
     /// `once` leaves out words that the field has already.
@@ -1667,7 +1697,9 @@ impl DocMapper {
             {
                 draft.here.count_words(number, field, word, shingled);
             }
-            if let Some(inspected) = &mapped.inspected {
+            if draft.here.add_after_gap(number, mapped, word) {
+                // Has been added.
+            } else if let Some(inspected) = &mapped.inspected {
                 draft.here.add_words(field, word, inspected);
             } else if self.tree.exact && mapped.field_type == FieldType::Keyword {
                 draft.here.add_word(number, field, word);

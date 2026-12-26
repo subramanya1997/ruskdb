@@ -103,6 +103,8 @@ pub struct MappedField {
     /// For text: whether all words of a value are in the same place, and
     /// places are left out of the index for that reason alone.
     pub placeless: bool,
+    /// The places between two values of an array, for text that has places.
+    pub(crate) gap: Option<usize>,
     pub(crate) flat: Option<Flat>,
     pub(crate) reading: Reading,
     pub(crate) null_value: Option<Value>,
@@ -189,6 +191,7 @@ impl MappedField {
             splits_queries: false,
             counts_gaps: false,
             placeless: false,
+            gap: None,
             flat: None,
             reading,
             null_value: None,
@@ -236,6 +239,7 @@ impl MappedField {
             fielddata: None,
             counts_gaps: false,
             placeless: false,
+            gap: None,
             flat: None,
             reading: reading(config, name, &FieldMapping::new(Kind::Keyword))?,
             null_value: None,
@@ -677,6 +681,11 @@ impl Fields<'_> {
             }
             _ => None,
         };
+        let in_one_place = index_analyzer.as_ref().is_some_and(Analyzer::single_position);
+        // As far as the mapping goes.
+        let has_places = field_type == FieldType::Text
+            && self.config.can_grow()
+            && !matches!(mapping.text("index_options"), Some("docs" | "freqs"));
         let field = MappedField {
             name: name.clone(),
             source: leaf.source.clone(),
@@ -700,9 +709,8 @@ impl Fields<'_> {
             splits_queries: mapping.flag("split_queries_on_whitespace", false),
             fielddata: Frequencies::of(mapping).filter(|_| indexed && !fast),
             counts_gaps: mapping.flag("enable_position_increments", true),
-            placeless: index_analyzer.as_ref().is_some_and(Analyzer::single_position)
-                && self.config.can_grow()
-                && !matches!(mapping.text("index_options"), Some("docs" | "freqs")),
+            placeless: has_places && in_one_place,
+            gap: (has_places && !in_one_place && indexed && !fast).then(|| value_gap(mapping)),
             flat: Flat::of(mapping),
             reading: reading(self.config, name, mapping)?,
             null_value: mapping.options.get("null_value").cloned(),
@@ -825,7 +833,7 @@ impl Fields<'_> {
                     &registered,
                     TantivyAnalyzer {
                         analyzer: analyzer.clone(),
-                        last_word: if self.config.can_grow() { value_gap(mapping) } else { 1 },
+                        gap: self.config.can_grow().then(|| value_gap(mapping)),
                     },
                 );
                 // A value analyzed whole (a part number and its pieces) has
@@ -975,7 +983,7 @@ impl Inspected {
     fn of(mapping: &FieldMapping, analyzer: &Analyzer) -> Option<Self> {
         let once = mapping.text("index_options") == Some("docs");
         let analyzer_for_index =
-            || TantivyAnalyzer { analyzer: analyzer.clone(), last_word: value_gap(mapping) };
+            || TantivyAnalyzer { analyzer: analyzer.clone(), gap: Some(value_gap(mapping)) };
         (once || !has_lengths(mapping, analyzer)).then(|| Self { analyzer: analyzer_for_index(), once })
     }
 }

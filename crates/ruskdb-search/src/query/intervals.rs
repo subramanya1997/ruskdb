@@ -19,7 +19,7 @@ use tantivy::schema::{Field, Schema};
 use tantivy::{Score, SegmentReader, TantivyError, Term};
 
 use super::automaton::{DEFAULT_STATES, between, prefix, states_of, wildcard};
-use super::constant::no_match;
+use super::constant::{narrowed, no_match};
 use super::full_text::{Typed, Way};
 use super::options::{Fuzziness, Options, failed_to_create, illegal, not_yet, one_field, token, unreadable};
 use super::places::{Detail, Words};
@@ -31,6 +31,7 @@ use super::stretches::{Finder, Found, Needs, Stretch};
 use super::term_level::outside_of_operators;
 use super::term_level::reach_options;
 use super::typed_shingles::{Run, Start, runs};
+use super::with_shingles::WithShingles;
 use super::{Building, MAX_CLAUSES};
 use crate::fuzzy::{Near, Reach};
 use crate::scripts::Ready;
@@ -403,6 +404,62 @@ impl Source {
             Self::Filtered { source, other, .. } => {
                 source.typed(visitor);
                 other.typed(visitor);
+            }
+        }
+    }
+
+    /// How many words a value must have for this, and whether they are among
+    /// those that are looked for.
+    fn side_by_side(&self) -> (u32, bool) {
+        match self {
+            Self::Words(_) => (1, true),
+            Self::Joined(source, joined) => {
+                let size = joined.tokens + joined.beyond;
+                (size, source.least() >= size as i32)
+            }
+            Self::Ordered(sources) | Self::Adjacent(sources) | Self::Unordered(sources) => {
+                sources.iter().map(Self::side_by_side).max().unwrap_or((0, true))
+            }
+            Self::Any(sources) => {
+                let each = || sources.iter().map(Self::side_by_side);
+                // None of nothing is ever found.
+                (each().map(|(size, _)| size).min().unwrap_or(u32::MAX), each().all(|(_, found)| found))
+            }
+            Self::Repeated(source, _)
+            | Self::After(source, _)
+            | Self::Close(source, _)
+            | Self::Filtered { source, .. }
+            | Self::Checked(source, _) => source.side_by_side(),
+        }
+    }
+
+    /// Leaves out words side by side in fields that `is_whole` tells of. All
+    /// words of a value are in one place there.
+    fn without_neighbours(self, is_whole: &dyn Fn(Field) -> bool) -> Self {
+        match self {
+            Self::Adjacent(_) if self.unplaced(is_whole).is_some() => Self::nothing(),
+            Self::Any(sources) => {
+                Self::any(sources.into_iter().map(|source| source.without_neighbours(is_whole)).collect())
+            }
+            source => source,
+        }
+    }
+
+    /// A field without places, of which `is_whole` tells, whose words are to
+    /// be in an order or at a distance here.
+    fn unplaced(&self, is_whole: &dyn Fn(Field) -> bool) -> Option<Field> {
+        match self {
+            Self::Words(_) => None,
+            Self::Unordered(sources) | Self::Any(sources) => {
+                sources.iter().find_map(|source| source.unplaced(is_whole))
+            }
+            Self::After(source, _) | Self::Joined(source, _) => source.unplaced(is_whole),
+            _ => {
+                let mut found = None;
+                self.each_word(true, &mut |words| {
+                    found = found.or(words.field().filter(|field| is_whole(*field)));
+                });
+                found
             }
         }
     }
@@ -783,19 +840,42 @@ impl Building<'_> {
             }
         };
         let source = self.source(name, kind, rule)?;
-        let query = self.lenient_field(name, || {
-            Ok(match source {
-                Some(source) => PositionalQuery::boxed(Intervals { source, field: None }, self.splits()),
-                None => Box::new(EmptyQuery),
-            })
+        let query = self.lenient_field(name, || match source {
+            Some(source) => self.placed_somewhere(source),
+            None => Ok(Box::new(EmptyQuery)),
         })?;
         self.finish(&Options::of("intervals", map), query)
+    }
+
+    fn placed_somewhere(&self, source: Source) -> Result<Box<dyn Query>> {
+        let is_whole = |field| !self.index.has_positions(field);
+        let source = source.without_neighbours(&is_whole);
+        if let Some(field) = source.unplaced(&is_whole) {
+            let name = self.index.mapper.schema().get_field_name(field);
+            return Err(not_yet(format!(
+                "[intervals] that go by the places of the values of [{name}], which are indexed whole,"
+            )));
+        }
+        let mut fields = BTreeSet::new();
+        source.each_word(false, &mut |words| fields.extend(words.field()));
+        let narrowed_to = match (source.side_by_side(), fields.pop_first()) {
+            ((size, false), Some(field)) if fields.is_empty() => {
+                Some(WithShingles { field, size: size as usize })
+            }
+            _ => None,
+        };
+        let found = PositionalQuery::boxed(Intervals { source, field: None }, self.splits());
+        Ok(match narrowed_to {
+            Some(having) => narrowed(found, Box::new(having)),
+            None => found,
+        })
     }
 
     /// A phrase some of whose words can be written as several, scored like
     /// one word.
     pub(super) fn any_spelling(&self, field: Field, typed: Vec<Typed>) -> Result<Box<dyn Query>> {
-        let sources = self.in_places(typed)?;
+        let start = typed.first().map_or(0, |first| first.at);
+        let sources = self.in_places(typed, start)?;
         let shape = Intervals { source: Source::adjacent(sources)?, field: Some(field) };
         Ok(PositionalQuery::boxed(shape, self.splits()))
     }
@@ -916,7 +996,7 @@ impl Building<'_> {
         };
         let single = |made: Option<Made>| made.is_none_or(|made| made.words);
         if (typed.is_none() && single(indexed)) || !steps.iter().all(Typed::is_one_word) {
-            return self.in_places(steps);
+            return self.in_places(steps, 0);
         }
         let runs: Vec<Run> = match (typed, indexed) {
             // An analyzer may leave several words as one.
@@ -926,8 +1006,7 @@ impl Building<'_> {
                 runs(&steps, end, typed.unwrap_or(Made::WORDS), indexed.unwrap_or(Made::WORDS))
             }
         };
-        let mut out = Vec::with_capacity(runs.len());
-        let mut expected = runs.first().map_or(0, |first| first.at);
+        let (mut out, mut expected) = (Vec::with_capacity(runs.len()), 0);
         for run in runs {
             let gap = run.at.saturating_sub(expected) as u32;
             expected = run.at + run.tokens.first().unwrap_or(&1);
@@ -936,9 +1015,9 @@ impl Building<'_> {
         Ok(out)
     }
 
-    fn in_places(&self, typed: Vec<Typed>) -> Result<Vec<Source>> {
+    /// The same from the place `expected` on.
+    fn in_places(&self, typed: Vec<Typed>, mut expected: usize) -> Result<Vec<Source>> {
         let mut out = Vec::with_capacity(typed.len());
-        let mut expected = typed.first().map_or(0, |first| first.at);
         for step in typed {
             let source = Source::any_way(step.ways)?;
             // Several words in one place are looked up together.
@@ -969,7 +1048,7 @@ impl Building<'_> {
         let beginnings = self.index.beginnings(&name);
         let text = if kind == "prefix" { folded(text)? } else { text };
         match self.index.shingles(&name) {
-            Some(made) if kind == "prefix" && text.contains(' ') => {
+            Some(made) if kind == "prefix" && (!made.words || text.contains(' ')) => {
                 return self.begun_run(field, made, &text).map(Some);
             }
             Some(_) if kind != "prefix" => self.whole_words(&name, kind, &text)?,
@@ -1033,7 +1112,9 @@ impl Building<'_> {
         let word = |word: &&str| Wanted::These(vec![Term::from_field_text(field, word)]);
         let mut words: Way = others.iter().map(word).enumerate().collect();
         words.push((words.len(), self.beginning_of(field, &[last], MAX_WORDS)?));
-        Source::run(Run { at: 0, words, tokens: vec![1], fewest: 1 })
+        let size = if made.has(words.len()) { words.len() } else { made.sizes.min };
+        let joined = Joined { lead: 0, tokens: 1, fewest: 1, beyond: size as u32 - 1 };
+        Ok(Source::Joined(Box::new(Source::spelled(words)?), joined))
     }
 
     /// What is left of `source` after the filter of its rule.

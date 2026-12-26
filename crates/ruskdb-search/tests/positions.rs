@@ -312,6 +312,117 @@ async fn words_count_with_their_shingles() {
     }
 }
 
+/// Fields that lose small words, with a gap between values (`far`) or without
+/// one, and one that has each value as a word.
+async fn values(docs: &[Value]) -> TestCluster {
+    let config: IndexConfig = serde_json::from_value(json!({
+        "name": "p",
+        "format": 3,
+        "analysis": {
+            "filter": { "small": { "type": "stop", "stopwords": ["the", "a"] } },
+            "analyzer": {
+                "small": { "tokenizer": "standard", "filter": ["lowercase", "small"] },
+                "whole": { "tokenizer": "keyword", "filter": ["lowercase"] },
+            },
+        },
+        "mapping": { "properties": {
+            "near": { "type": "text", "analyzer": "small", "position_increment_gap": 0 },
+            "far": { "type": "text", "analyzer": "small", "norms": false },
+            "whole": { "type": "text", "analyzer": "whole" },
+        } },
+    }))
+    .unwrap();
+    let cluster = TestCluster::new();
+    cluster.create_index(config).await;
+    let doc = |(n, text): (usize, &Value)| json!({ "_id": n.to_string(), "near": text, "far": text, "whole": text });
+    cluster.ingest_docs("p", &docs.iter().enumerate().map(doc).collect::<Vec<_>>()).await.unwrap();
+    cluster
+}
+
+/// The documents are those of Elasticsearch 9.6.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gap_begins_where_a_value_ends() {
+    let cluster = values(&[
+        json!(["boat", "red"]),
+        json!(["boat the the", "red"]),
+        json!(["boat", "", "red"]),
+        json!(["boat", "-", "red", "boat"]),
+        json!(["", "boat", "red the", " ", "", "boat"]),
+    ])
+    .await;
+    for (field, text, slop, wanted) in [
+        ("near", "boat red", 0, &[0, 2, 3, 4][..]),
+        ("near", "boat red", 2, &[0, 1, 2, 3, 4]),
+        ("near", "red boat", 0, &[3]),
+        ("near", "red boat", 1, &[3, 4]),
+        ("far", "boat red", 99, &[]),
+        ("far", "boat red", 101, &[0, 4]),
+        ("far", "boat red", 199, &[0, 1, 3, 4]),
+        ("far", "boat red", 200, &[0, 1, 2, 3, 4]),
+        ("far", "red boat", 100, &[3]),
+    ] {
+        let query = json!({ "match_phrase": { field: { "query": text, "slop": slop } } });
+        let found: Vec<usize> = scores(&cluster, &query).await.into_iter().map(|(id, _)| id).collect();
+        assert_eq!(found, wanted, "{query}");
+    }
+}
+
+/// The index does not tell one value of an array from the next where each is
+/// a word.
+#[tokio::test(flavor = "multi_thread")]
+async fn whole_values_have_no_order() {
+    let docs = [json!(["big red", "apple"]), json!(["apple", "big red"]), json!("big red"), json!("apple")];
+    let cluster = values(&docs).await;
+    let begun = |text: &str| json!({ "prefix": { "prefix": text } });
+    let both = |more: Value| {
+        let mut rule = json!({ "intervals": [begun("big"), begun("a")] });
+        rule.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        json!({ "all_of": rule })
+    };
+    let filtered =
+        |kind: &str| json!({ "any_of": { "intervals": [begun("big")], "filter": { kind: begun("a") } } });
+    for (rule, wanted) in [
+        (begun("big"), &[0, 1, 2][..]),
+        (json!({ "match": { "query": "big red" } }), &[0, 1, 2]),
+        (json!({ "any_of": { "intervals": [begun("big"), begun("app")] } }), &[0, 1, 2, 3]),
+        (both(json!({})), &[0, 1]),
+    ] {
+        let found = scores(&cluster, &json!({ "intervals": { "whole": rule } })).await;
+        assert_eq!(found.into_iter().map(|(id, _)| id).collect::<Vec<_>>(), wanted, "{rule}");
+    }
+    for rule in [
+        both(json!({ "ordered": true })),
+        both(json!({ "max_gaps": 0 })),
+        json!({ "all_of": { "intervals": [begun("big"), begun("big")] } }),
+        filtered("before"),
+        filtered("not_overlapping"),
+    ] {
+        let request = json!({ "query": { "intervals": { "whole": rule } } });
+        let error = cluster.search("p", request).await.map(|_| ()).unwrap_err();
+        assert!(format!("{error:?}").contains("[whole], which are indexed whole"), "{rule}: {error:?}");
+    }
+}
+
+/// The documents are those of Elasticsearch 9.6.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_word_before_the_first_leaves_its_place() {
+    let docs = [json!("red the boat"), json!("the boat red"), json!("boat the red"), json!("boat red")];
+    let cluster = values(&docs).await;
+    for (text, ordered, wanted) in [
+        ("the boat red", false, &[0, 1, 3][..]),
+        ("the boat red", true, &[1, 3]),
+        ("boat the red", false, &[1, 2, 3]),
+        ("boat the red", true, &[2]),
+    ] {
+        let rule = json!({ "match": { "query": text, "ordered": ordered, "max_gaps": 0 } });
+        let found = scores(&cluster, &json!({ "intervals": { "far": rule } })).await;
+        assert_eq!(found, wanted.iter().map(|id| (*id, 0.5)).collect::<Vec<_>>(), "{rule}");
+    }
+    // To a phrase it makes no difference.
+    let phrase = json!({ "match_phrase": { "far": "the boat red" } });
+    assert_eq!(scores(&cluster, &phrase).await.len(), 2);
+}
+
 /// Values of an array follow one another without a gap in indexes written
 /// before there was one.
 #[tokio::test(flavor = "multi_thread")]

@@ -647,7 +647,7 @@ impl Building<'_> {
         // A phrase in a `search_as_you_type` field is weighed as the shingles
         // of as many words, which are a part of the field.
         let most = self.index.most_side_by_side(name).min(typed.len());
-        if most > 1 && !self.index.is_old() && (slop, begun) == (0, None) && has_no_gap(&typed) {
+        if most > 1 && !self.index.is_old() && slop == 0 && has_no_gap(&typed) {
             let part = format!("{name}._{most}gram");
             return self.words_in_order(&part, field, value, (slop, begun), analyzer, all_if_empty);
         }

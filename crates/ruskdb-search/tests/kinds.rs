@@ -410,7 +410,6 @@ async fn phrases_in_fields_analyzed_whole_find_nothing() {
             (json!({ "match_phrase": { field: "red boat" } }), &[][..]),
             (json!({ "match_phrase": { field: { "query": "red boat", "slop": 2 } } }), &[]),
             (json!({ "match_phrase": { field: "boat" } }), &[0]),
-            (json!({ "intervals": { field: { "match": { "query": "red boat", "ordered": true } } } }), &[]),
             (json!({ "intervals": { field: { "match": { "query": "boat" } } } }), &[0]),
             (json!({ "query_string": { "query": "\"red boat\" big", "fields": ["t", field] } }), &[1, 2]),
             (
@@ -420,6 +419,10 @@ async fn phrases_in_fields_analyzed_whole_find_nothing() {
         ] {
             assert_eq!(ids(&cluster, query.clone()).await, wanted, "{query}");
         }
+        let ordered =
+            json!({ "intervals": { field: { "match": { "query": "red boat", "ordered": true } } } });
+        let refused = refusal(&cluster, json!({ "query": ordered })).await;
+        assert!(refused.contains("which are indexed whole, is not supported yet"), "{field}: {refused}");
     }
     let refused = refusal(&cluster, json!({ "query": { "match_phrase": { "often": "red boat" } } })).await;
     assert_eq!(

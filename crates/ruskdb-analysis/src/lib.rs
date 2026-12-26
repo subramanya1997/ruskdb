@@ -250,7 +250,15 @@ impl Analyzer {
     /// n-gram filter. This is what an index stores. Where they are is told
     /// for the text after the character filters.
     pub fn words(&self, text: &str) -> Vec<Token> {
-        self.kept(self.all_words(&chars::apply(&self.0.parts.char_filters, text), text, false))
+        self.words_and_end(text).0
+    }
+
+    /// The same, and the place after the last word that the text has,
+    /// whether or not it is left.
+    pub fn words_and_end(&self, text: &str) -> (Vec<Token>, usize) {
+        let words = self.all_words(&chars::apply(&self.0.parts.char_filters, text), text, false);
+        let end = words.end;
+        (self.kept(words), end)
     }
 
     /// The same words, with where they are in `text`. A word that an index
