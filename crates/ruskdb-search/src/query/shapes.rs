@@ -154,6 +154,9 @@ impl Building<'_> {
             Err(why) if plane == Plane::Earth => return Err(uncreated_on(name, why)),
             Err(why) => return Err(failed_to_create(why)),
         };
+        if plane == Plane::Flat {
+            geometry.check_boxes().map_err(failed_to_create)?;
+        }
         let figure = geometry.figure(plane);
         // On a flat map that is an error, unless it is asked what contains it.
         if plane == Plane::Flat

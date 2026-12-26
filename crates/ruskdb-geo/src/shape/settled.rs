@@ -177,13 +177,21 @@ impl Geometry {
             // Each of them is looked at by itself.
             Self::Collection(_) => Ok(()),
             Self::Box { west, east, north, south } => {
-                [west, east, north, south].into_iter().try_for_each(number)?;
-                match west > east {
-                    true => Err(format!("minX must be lower than maxX, got {west:?} > {east:?}")),
-                    false => Ok(()),
-                }
+                [west, east, north, south].into_iter().try_for_each(number)
             }
             Self::Circle { centre, radius } => place(centre).and_then(|()| number(radius)),
+        }
+    }
+
+    /// Why a query cannot ask for it on a flat map, if it has a box whose
+    /// sides are the wrong way round. In a document that is the same box.
+    pub fn check_boxes(&self) -> Result<(), String> {
+        match self {
+            Self::Box { west, east, .. } if west > east => {
+                Err(format!("minX must be lower than maxX, got {west:?} > {east:?}"))
+            }
+            Self::Collection(shapes) => shapes.iter().try_for_each(Self::check_boxes),
+            _ => Ok(()),
         }
     }
 
@@ -737,7 +745,17 @@ mod tests {
             assert_eq!(check(wrong).unwrap_err(), why, "{wrong}");
         }
         let flat = |text| read(text).settled(Plane::Flat, false, &mut Free).unwrap_err();
-        assert_eq!(flat("BBOX (2, 1, 1, 0)"), "minX must be lower than maxX, got 2.0 > 1.0");
         assert!(flat("POINT (1e39 0)").starts_with("invalid value 1e39; must be between"));
+    }
+
+    #[test]
+    fn boxes_on_a_flat_map_do_not_go_around() {
+        let both = ["BBOX (2, 1, 4, 3)", "BBOX (1, 2, 4, 3)"].map(read);
+        let held = |shape: &Geometry| shape.figure(Plane::Flat).to_bytes(Plane::Flat);
+        let [turned, straight] = both.each_ref().map(held);
+        assert_eq!(turned, straight);
+        assert_eq!(both[0].check_boxes().unwrap_err(), "minX must be lower than maxX, got 2.0 > 1.0");
+        assert_eq!(both[1].check_boxes(), Ok(()));
+        assert!(read("GEOMETRYCOLLECTION (POINT (1 1), BBOX (2, 1, 4, 3))").check_boxes().is_err());
     }
 }

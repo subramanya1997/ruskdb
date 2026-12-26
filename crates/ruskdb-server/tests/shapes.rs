@@ -291,6 +291,43 @@ async fn polygons_reach_the_poles() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn boxes_on_a_flat_map_may_be_turned_round() {
+    let api = Api::new();
+    let fields = json!({ "s": { "type": "shape" }, "g": { "type": "geo_shape" } });
+    api.ok("PUT", "/s", json!({ "mappings": { "properties": fields } })).await;
+    let turned = json!({ "type": "envelope", "coordinates": [[10, 10], [0, 0]] });
+    for (id, shape) in [
+        ("a", &turned),
+        ("b", &json!("BBOX (170, -170, 10, 0)")),
+        ("c", &json!("GEOMETRYCOLLECTION (BBOX (10, 0, 10, 0), POINT (50 50))")),
+        ("d", &json!("BBOX (0, 10, 10, 0)")),
+    ] {
+        api.ok("PUT", &format!("/s/_doc/{id}?refresh"), json!({ "s": shape, "g": shape })).await;
+    }
+    let asked = |field: &str, asked: Value| {
+        let clause = if field == "s" { "shape" } else { "geo_shape" };
+        json!({ "query": { clause: { field: asked } }, "fields": [{ "field": "s", "format": "wkt" }] })
+    };
+    for (at, on_flat, on_earth) in
+        [("POINT (5 5)", "a b c d", "d"), ("POINT (-100 5)", "b", "a c"), ("POINT (175 5)", "", "a b c")]
+    {
+        for (field, found) in [("s", on_flat), ("g", on_earth)] {
+            let answer = api.ok("POST", "/s/_search", asked(field, json!({ "shape": at }))).await;
+            assert_eq!(ids(&answer), found, "{field} {at}");
+        }
+    }
+    let answer = api.ok("POST", "/s/_search", asked("s", json!({ "shape": "POINT (-100 5)" }))).await;
+    assert_eq!(answer["hits"]["hits"][0]["fields"]["s"], json!(["BBOX (170.0, -170.0, 10.0, 0.0)"]));
+    // To ask for one is an error, wherever it is from.
+    for from in
+        [json!({ "shape": turned }), json!({ "indexed_shape": { "index": "s", "id": "a", "path": "s" } })]
+    {
+        let (status, answer) = api.call("POST", "/s/_search", asked("s", from)).await;
+        assert!(status == 400 && answer.to_string().contains("minX must be lower than maxX"), "{answer}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_first_shapes_of_a_field_may_be_a_list() {
     let api = Api::new();
     let point = json!({ "type": "Point", "coordinates": [1, 2] });
