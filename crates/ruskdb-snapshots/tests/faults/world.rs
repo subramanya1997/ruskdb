@@ -12,7 +12,7 @@ use futures::stream::BoxStream;
 use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore, ObjectStoreExt,
     PutMultipartOptions, PutOptions, PutPayload, PutResult,
 };
 use parking_lot::Mutex;
@@ -22,6 +22,7 @@ use ruskdb_common::{IndexConfig, SynonymRules};
 use ruskdb_metastore::synonyms::Change;
 use ruskdb_metastore::{DeletesMeta, Manifest, Metastore, SplitMeta, split_key};
 use ruskdb_snapshots::{Id, Order, Patience, Repository, State, Surroundings, Terms};
+use ruskdb_split::DeletedDocs;
 use ruskdb_storage::{Contents, Storage, StorageOptions};
 use tokio::sync::Notify;
 
@@ -39,6 +40,8 @@ pub enum Fault {
     Lose,
     /// This one waits until it is told to [go on](Faults::go_on).
     Wait,
+    /// Only this one is done without an answer, and the next one waits.
+    LoseAndWait,
 }
 
 /// Counts requests, for as many stores as share it.
@@ -50,7 +53,8 @@ pub struct Faults {
     /// Longest wait before a request is carried out, and after.
     slowness: Duration,
     seed: AtomicU64,
-    /// How long signs of life take, which nobody can take back.
+    /// How long signs of life, pins and records take, which nobody can take
+    /// back.
     lateness: Duration,
     waits: Notify,
     goes_on: Notify,
@@ -80,12 +84,17 @@ impl Faults {
         Arc::new(Self { slowness, seed: AtomicU64::new(seed), ..Self::default() })
     }
 
-    pub fn late_signs(lateness: Duration) -> Arc<Self> {
+    pub fn late(lateness: Duration) -> Arc<Self> {
         Arc::new(Self { lateness, ..Self::default() })
     }
 
+    /// How many requests there were.
+    pub fn count(&self) -> usize {
+        self.seen.load(Relaxed)
+    }
+
     pub fn was_reached(&self) -> bool {
-        self.seen.load(Relaxed) > self.at
+        self.count() > self.at
     }
 
     /// Until the request that is to wait has come.
@@ -113,10 +122,15 @@ impl Faults {
             Fault::Stop => (number < self.at, number < self.at),
             Fault::StopAfter => (number <= self.at, number < self.at),
             Fault::Fail => (number != self.at, number != self.at),
-            Fault::Lose => (true, number != self.at),
+            Fault::Lose | Fault::LoseAndWait => (true, number != self.at),
             Fault::None | Fault::Wait => (true, true),
         };
-        if self.fault == Fault::Wait && number == self.at {
+        let waiting = match self.fault {
+            Fault::Wait => Some(self.at),
+            Fault::LoseAndWait => Some(self.at + 1),
+            _ => None,
+        };
+        if waiting == Some(number) {
             self.waits.notify_one();
             self.goes_on.notified().await;
         }
@@ -150,7 +164,9 @@ impl ObjectStore for Shaky {
         data: PutPayload,
         options: PutOptions,
     ) -> object_store::Result<PutResult> {
-        if path.as_ref().contains("/alive/") && !self.faults.lateness.is_zero() {
+        let is_late =
+            ["/alive/", "/pins/", "/snapshots/"].iter().any(|folder| path.as_ref().contains(folder));
+        if is_late && !self.faults.lateness.is_zero() {
             // Not a point at which a request can be given up.
             std::thread::sleep(self.faults.lateness);
         }
@@ -217,6 +233,8 @@ pub struct World {
 pub struct Node {
     pub cluster: Storage,
     pub metastore: Metastore,
+    /// Where the repository is.
+    pub place: Storage,
     pub repository: Repository,
 }
 
@@ -241,7 +259,7 @@ impl World {
             Storage::new(Arc::new(store), prefix, options())
         };
         let cluster = open(&self.cluster, "c");
-        let repository = match Arc::ptr_eq(&self.cluster, &self.repository) {
+        let place = match Arc::ptr_eq(&self.cluster, &self.repository) {
             true => cluster.beside("r", options()),
             false => open(&self.repository, "r"),
         };
@@ -249,12 +267,42 @@ impl World {
         Node {
             metastore: Metastore::new(cluster.clone()),
             cluster,
-            repository: Repository::new("repo", repository, terms(patience)),
+            repository: Repository::new("repo", place.clone(), terms(patience)),
+            place,
         }
     }
 
     pub fn healthy(&self) -> Node {
         self.node(&Faults::new(Fault::None, 0), Duration::from_secs(600))
+    }
+
+    /// What somebody does in the repository without RuskDB. Returns what was
+    /// there before.
+    pub async fn overwrite(&self, key: &str, bytes: Option<Bytes>) -> Option<Bytes> {
+        let path = Path::from(format!("r/{key}"));
+        let before = match self.repository.get(&path).await {
+            Ok(found) => Some(found.bytes().await.unwrap()),
+            Err(_) => None,
+        };
+        match bytes {
+            Some(bytes) => drop(self.repository.put(&path, bytes.into()).await.unwrap()),
+            None => self.repository.delete(&path).await.unwrap(),
+        }
+        before
+    }
+
+    /// Removes all that is in the repository, its catalogue as well.
+    pub async fn empty(&self) {
+        for object in self.repository.list(Some(&Path::from("r"))).collect::<Vec<_>>().await {
+            self.repository.delete(&object.unwrap().location).await.unwrap();
+        }
+    }
+
+    /// Cuts something short, and returns what it was.
+    pub async fn truncate(&self, key: &str) -> Bytes {
+        let whole = self.overwrite(key, Some(Bytes::new())).await.unwrap();
+        self.overwrite(key, Some(whole.slice(..whole.len() / 2))).await;
+        whole
     }
 
     /// The keys in the repository, and nothing about those that are looked
@@ -310,7 +358,11 @@ impl Node {
     }
 
     pub async fn delete_from(&self, index: &str, count: u64) {
-        let list = Bytes::from(format!("deleted from {index} {count}"));
+        let mut deleted = DeletedDocs::default();
+        for doc in 0..count {
+            deleted.insert("segment", doc as u32);
+        }
+        let list = deleted.to_bytes().into();
         let DeletesMeta { id, .. } = self.metastore.write_deletes(index, count, list).await.unwrap();
         let change = |m: &mut Manifest| {
             m.splits[0].deletes = Some(DeletesMeta { id: id.clone(), count });
@@ -342,6 +394,11 @@ impl Node {
         }
     }
 
+    pub async fn id_of(&self, name: &str) -> Id {
+        let catalogue = self.repository.catalogue(Duration::ZERO).await.unwrap();
+        catalogue.find(name).unwrap().0.clone()
+    }
+
     pub async fn names(&self) -> Vec<String> {
         let catalogue = self.repository.catalogue(Duration::ZERO).await.unwrap();
         let complete = catalogue.snapshots().filter(|(_, line)| matches!(line.state, State::Complete { .. }));
@@ -365,7 +422,30 @@ impl Node {
         keys
     }
 
-    async fn check_one(&self, id: &Id) -> Result<BTreeSet<String>, String> {
+    /// The keys that have to stay: those of all that are complete, and of
+    /// those that somebody has given up who may have been complete all the
+    /// same.
+    pub async fn needed(&self, about: &str) -> BTreeSet<String> {
+        let mut keys = self.check(about).await;
+        let catalogue = self.repository.catalogue(Duration::ZERO).await.unwrap();
+        for (id, line) in catalogue.snapshots() {
+            let is_written = self.place.get(&format!("snapshots/{id}.json")).await.unwrap().is_some();
+            if is_written && matches!(line.state, State::Failed { .. }) {
+                let found = self.check_one(id).await;
+                keys.extend(found.unwrap_or_else(|why| panic!("{about}: snapshot {id}: {why}")));
+            }
+        }
+        keys
+    }
+
+    /// Deletes all snapshots, in whatever state they are.
+    pub async fn delete_all(&self) {
+        let catalogue = self.repository.catalogue(Duration::ZERO).await.unwrap();
+        let all: Vec<Id> = catalogue.snapshots().map(|(id, _)| id.clone()).collect();
+        self.repository.delete(&all).await.unwrap();
+    }
+
+    pub async fn check_one(&self, id: &Id) -> Result<BTreeSet<String>, String> {
         let mut keys = BTreeSet::from([format!("snapshots/{id}.json")]);
         let record = self.repository.record(id).await.map_err(|e| e.to_string())?;
         for index in record.indexes.iter().chain(&record.synonyms) {

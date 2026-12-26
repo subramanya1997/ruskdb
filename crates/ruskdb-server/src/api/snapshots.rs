@@ -67,7 +67,7 @@ pub(super) async fn put_repository(
         Some(_) => return Err(Error::invalid("[settings] has to be an object").into()),
     };
     let verify = strict_flag(&params, "verify")?.unwrap_or(true);
-    node.put_repository(&name, Definition { kind: kind.to_string(), settings }, verify).await?;
+    node.put_repository(&name, Definition::new(kind.to_string(), settings), verify).await?;
     done()
 }
 

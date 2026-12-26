@@ -6,11 +6,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures::StreamExt;
 use parking_lot::Mutex;
 use ruskdb_common::{Error, IndexConfig, Result};
 use ruskdb_ingest::{Action, DocInput, IngestConfig, IngestService, ItemResult, Terms, Upsert};
 use ruskdb_metastore::streams::{FAILURES_PREFIX, PREFIX};
-use ruskdb_metastore::{Access, Alias, Manifest, Metastore};
+use ruskdb_metastore::{Access, Alias, Manifest, Metastore, WhileCopied};
 use ruskdb_search::{SearchConfig, SearchService};
 use ruskdb_snapshots::Allowed;
 use ruskdb_split::SplitCache;
@@ -25,11 +26,14 @@ use crate::connections::Connections;
 use crate::counters::{AllCounters, Volume};
 use crate::identity::Identity;
 use crate::pipelines::Workshop;
-use crate::snapshots::Opened;
+use crate::snapshots::{Opened, is_copied};
 use crate::synonyms;
 use crate::tasks::Tasks;
 use crate::templates::Content;
 use crate::warnings;
+
+/// Indexes that are looked at at once before they are deleted.
+const CHECKED_AT_ONCE: usize = 32;
 
 #[derive(Debug, Clone)]
 pub struct NodeConfig {
@@ -316,31 +320,70 @@ impl Node {
     /// Deletes an index and its data. Once started this is seen through even
     /// if the caller goes away, which with many files may well happen.
     pub async fn delete_index(&self, index: &str) -> Result<()> {
+        self.delete_index_and(index, WhileCopied::Refuse).await
+    }
+
+    /// The same for whoever cannot go back: neither a block nor a snapshot is
+    /// in the way. What could be was to be [asked](Self::check_deletable)
+    /// before.
+    pub(crate) async fn delete_index_regardless(&self, index: &str) -> Result<()> {
+        self.delete_index_and(index, WhileCopied::GoOn).await
+    }
+
+    async fn delete_index_and(&self, index: &str, while_copied: WhileCopied) -> Result<()> {
         let (node, index) = (self.clone(), index.to_string());
-        let deletion = tokio::spawn(async move { node.delete_index_now(&index).await });
+        let deletion = tokio::spawn(async move { node.delete_index_now(&index, while_copied).await });
         deletion.await.map_err(ruskdb_common::Error::internal)?
     }
 
-    async fn delete_index_now(&self, index: &str) -> Result<()> {
+    async fn delete_index_now(&self, index: &str, mut while_copied: WhileCopied) -> Result<()> {
         // Nothing below should see a name that cannot be an index. One whose
         // manifest is damaged can still be deleted.
         match self.metastore.refresh(index).await {
-            Ok(manifest) => manifest.check(Access::Delete)?,
-            Err(Error::Internal(_)) => {}
+            Ok(manifest) if while_copied == WhileCopied::Refuse => manifest.check(Access::Delete)?,
+            Ok(_) | Err(Error::Internal(_)) => {}
             Err(e) => return Err(e),
         }
-        self.take_out_of_stream(index).await?;
-        self.delete_exactly(index, None).await?;
+        if self.take_out_of_stream(index, while_copied).await? {
+            while_copied = WhileCopied::GoOn;
+        }
+        self.delete_exactly(index, None, while_copied).await?;
         self.forget_given_up(index).await;
         Ok(())
     }
 
+    /// Refuses if one of these indexes may not be deleted now: somebody has
+    /// blocked it, or a snapshot is being made of it. For whoever changes
+    /// something else before.
+    pub(crate) async fn check_deletable(&self, indexes: &[String]) -> Result<()> {
+        let reading: Vec<_> = indexes.iter().map(|index| self.metastore.refresh(index)).collect();
+        let mut reading = futures::stream::iter(reading).buffered(CHECKED_AT_ONCE);
+        while let Some(read) = reading.next().await {
+            match read {
+                Ok(manifest) => manifest.check(Access::Delete)?,
+                Err(Error::Internal(_) | Error::NotFound(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        self.check_not_copied(indexes).await
+    }
+
     /// Deletes an index that is in no stream, if it still is the one that is
     /// meant.
-    pub(crate) async fn delete_exactly(&self, index: &str, uuid: Option<&str>) -> Result<()> {
+    pub(crate) async fn delete_exactly(
+        &self,
+        index: &str,
+        uuid: Option<&str>,
+        while_copied: WhileCopied,
+    ) -> Result<()> {
         // Let writes that have arrived finish, so none of them fails.
         self.ingest.close_index(index).await;
-        self.metastore.delete_exactly(index, uuid).await?;
+        match self.metastore.delete_exactly(index, uuid, while_copied).await {
+            Err(error) if is_copied(&error) && self.let_go(&[index.to_string()]).await? => {
+                self.metastore.delete_exactly(index, uuid, while_copied).await?;
+            }
+            deleted => deleted?,
+        }
         self.search.forget_index(index);
         if let Err(error) = self.forget_aliases(index).await {
             tracing::warn!(index, %error, "could not remove the aliases of a deleted index");

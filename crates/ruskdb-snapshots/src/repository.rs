@@ -21,14 +21,16 @@ use futures::{StreamExt, TryStreamExt};
 use parking_lot::Mutex;
 use ruskdb_common::{Error, Problem, Result};
 use ruskdb_metastore::Registry;
-use ruskdb_storage::{Contents, Pace, Storage};
+use ruskdb_storage::{Contents, ObjectInfo, Pace, Storage};
 use tokio::sync::{OnceCell, Semaphore, watch};
 
 use crate::catalogue::Catalogue;
-use crate::record::{File, IndexRecord, Kept, Plan, Record, Written, damaged, read};
+use crate::neighbours::Place;
+use crate::record::{File, Found, IndexRecord, Kept, Plan, Record, Written, damaged, read};
 use crate::{Id, Progress};
 
-/// Requests that one node has going for a repository at once.
+/// Requests that one node has going for a repository at once, and files that
+/// it reads or copies as a whole.
 pub(crate) const AT_ONCE: usize = 16;
 
 /// Records that are kept in memory, in bytes.
@@ -69,13 +71,17 @@ pub(crate) struct Inner {
     /// What users call it, for messages.
     pub name: String,
     pub storage: Storage,
+    place: Place,
     pub terms: Terms,
     catalogue: Registry,
     is_verified: OnceCell<()>,
     records: moka::sync::Cache<Id, Arc<Record>>,
     /// What this node is making, and how to end that.
     pub making: Mutex<HashMap<Id, watch::Sender<Option<String>>>>,
-    pub requests: Semaphore,
+    requests: Semaphore,
+    /// Of files only, as those may take long: nobody who asks for something
+    /// small is to wait for them.
+    pub transfers: Semaphore,
 }
 
 /// See the [module](self). Cheap to clone.
@@ -102,10 +108,54 @@ pub(crate) fn alive_key(id: &Id) -> String {
     format!("alive/{id}")
 }
 
-/// The id at the end of a key.
-pub(crate) fn id_in(key: &str) -> Option<Id> {
-    let last = key.rsplit('/').next()?;
-    Id::read(last.strip_suffix(".json").unwrap_or(last))
+/// What an attempt has written, by its key. Whatever has any other key is not
+/// of a repository, and stays as it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Key {
+    Record(Id),
+    Kept {
+        index: Id,
+        by: Id,
+    },
+    File {
+        from: Id,
+        file: Id,
+    },
+    Plan(Id),
+    Alive(Id),
+    /// From [trying](Repository::verify) the store.
+    Tried(Id),
+}
+
+impl Key {
+    /// Where they are.
+    pub const FOLDERS: [&str; 6] = ["snapshots", "indexes", "files", "plans", "alive", "verify"];
+
+    pub fn read(key: &str) -> Option<Self> {
+        let id = |text: &str| Id::read(text).filter(Id::is_of_attempt);
+        let named = |text: &str| id(text.strip_suffix(".json")?);
+        let parts: Vec<&str> = key.splitn(4, '/').collect();
+        match parts[..] {
+            ["snapshots", by] => named(by).map(Self::Record),
+            ["indexes", index, by] => {
+                let index = Id::read(index).filter(Id::is_of_index)?;
+                Some(Self::Kept { index, by: named(by)? })
+            }
+            ["files", from, file] => Some(Self::File { from: id(from)?, file: Id::read(file)? }),
+            ["plans", by] => named(by).map(Self::Plan),
+            ["alive", by] => id(by).map(Self::Alive),
+            ["verify", by, "one" | "many"] => id(by).map(Self::Tried),
+            _ => None,
+        }
+    }
+
+    /// The attempt that has written it.
+    pub fn by(&self) -> &Id {
+        match self {
+            Self::Record(by) | Self::Plan(by) | Self::Alive(by) | Self::Tried(by) => by,
+            Self::Kept { by, .. } | Self::File { from: by, .. } => by,
+        }
+    }
 }
 
 pub(crate) type AtOnce<F> = BufferUnordered<Iter<std::vec::IntoIter<F>>>;
@@ -117,20 +167,24 @@ pub(crate) fn at_once<F: Future>(items: impl IntoIterator<Item = F>, most: usize
 }
 
 impl Repository {
-    pub fn new(name: &str, storage: Storage, terms: Terms) -> Self {
+    pub fn new(name: &str, place: impl Into<Place>, terms: Terms) -> Self {
+        let place = place.into();
+        let storage = place.storage.clone();
         let weight = |_: &Id, record: &Arc<Record>| {
             u32::try_from(1000 + 300 * (record.indexes.len() + record.around.streams.len()))
                 .unwrap_or(u32::MAX)
         };
         Self(Arc::new(Inner {
             name: name.to_string(),
-            catalogue: Registry::new(storage.clone()),
+            catalogue: Registry::watchful(storage.clone()),
             storage,
+            place,
             terms,
             is_verified: OnceCell::new(),
             records: moka::sync::Cache::builder().max_capacity(REMEMBERED).weigher(weight).build(),
             making: Mutex::default(),
             requests: Semaphore::new(AT_ONCE),
+            transfers: Semaphore::new(AT_ONCE),
         }))
     }
 
@@ -146,9 +200,15 @@ impl Repository {
         Problem::new(status, kind, format!("[{}] {why}", self.0.name)).into()
     }
 
-    /// Finds out whether snapshots can be kept here. A store that overwrites
-    /// what it was asked not to overwrite could lose any of them.
+    /// Finds out whether snapshots can be kept here. Nothing else may be here
+    /// that this repository and somebody else would take for theirs, and a
+    /// store that overwrites what it was asked not to overwrite could lose
+    /// any snapshot.
     pub async fn verify(&self) -> Result<()> {
+        self.try_out(false).await
+    }
+
+    async fn try_out(&self, may_be_within: bool) -> Result<()> {
         let unusable = |why: &str| {
             self.problem("repository_verification_exception", 500, &format!("cannot be used: {why}"))
         };
@@ -159,6 +219,10 @@ impl Repository {
                 .await
                 .map(|_| ())
                 .map_err(|e| unusable(&e.to_string()));
+        }
+        match self.0.place.check(may_be_within).await {
+            Err(Error::InvalidRequest(why)) => return Err(unusable(&why)),
+            checked => checked.map_err(|e| unusable(&e.to_string()))?,
         }
         let folder = format!("verify/{}", Id::new());
         let (one, many) = (format!("{folder}/one"), format!("{folder}/many"));
@@ -200,10 +264,20 @@ impl Repository {
         self.0.catalogue.read(max_staleness).await
     }
 
+    /// Whether anybody has ever written a catalogue here.
+    pub(crate) async fn has_catalogue(&self) -> Result<bool> {
+        Ok(self.0.catalogue.version(Duration::ZERO).await? > 0)
+    }
+
+    /// Has to come before anything is written or deleted: the repository may
+    /// have been registered without asking for it, or by an older version.
+    pub(crate) async fn verify_once(&self) -> Result<()> {
+        self.0.is_verified.get_or_try_init(|| self.try_out(true)).await.map(|_| ())
+    }
+
     pub(crate) async fn change<T>(&self, edit: impl FnMut(&mut Catalogue) -> Result<T>) -> Result<T> {
         self.check_writable("write to")?;
-        // It may have been registered without asking for that.
-        self.0.is_verified.get_or_try_init(|| self.verify()).await?;
+        self.verify_once().await?;
         self.0.catalogue.update(edit).await
     }
 
@@ -220,27 +294,30 @@ impl Repository {
         self.0.catalogue.cluster_uuid(max_staleness).await
     }
 
-    async fn read<T: Written>(&self, key: &str) -> Result<Option<T>> {
+    async fn read<T: Written>(&self, key: &str) -> Result<Found<T>> {
         let _turn = self.0.requests.acquire().await.map_err(Error::internal)?;
-        self.storage().get(key).await?.map(|bytes| read(&bytes)).transpose()
+        self.storage().get(key).await?.map_or(Ok(Found::Missing), |bytes| read(&bytes))
     }
 
-    pub(crate) async fn find_record(&self, id: &Id) -> Result<Option<Arc<Record>>> {
+    pub(crate) async fn find_record(&self, id: &Id) -> Result<Found<Arc<Record>>> {
         if let Some(record) = self.0.records.get(id) {
-            return Ok(Some(record));
+            return Ok(Found::There(record));
         }
-        let Some(record) = self.read::<Record>(&record_key(id)).await? else { return Ok(None) };
-        let record = Arc::new(record);
+        let record = match self.read::<Record>(&record_key(id)).await? {
+            Found::There(record) => Arc::new(record),
+            Found::Missing => return Ok(Found::Missing),
+            Found::Damaged(why) => return Ok(Found::Damaged(why)),
+        };
         self.0.records.insert(id.clone(), record.clone());
-        Ok(Some(record))
+        Ok(Found::There(record))
     }
 
     /// The record of a snapshot that is complete.
     pub async fn record(&self, id: &Id) -> Result<Arc<Record>> {
-        self.find_record(id).await?.ok_or_else(|| damaged(Record::WHAT, "it is not there"))
+        self.find_record(id).await?.whole()?.ok_or_else(|| damaged(Record::WHAT, "it is not there"))
     }
 
-    pub(crate) async fn find_kept(&self, index: &Id, id: &Id) -> Result<Option<Kept>> {
+    pub(crate) async fn find_kept(&self, index: &Id, id: &Id) -> Result<Found<Kept>> {
         self.read(&kept_key(index, id)).await
     }
 
@@ -248,18 +325,18 @@ impl Repository {
     pub async fn kept(&self, index: &IndexRecord, id: &Id) -> Result<Kept> {
         let missing =
             || damaged(&format!("the files of index [{}]", index.name), "nothing says where they are");
-        self.find_kept(&index.id, id).await?.ok_or_else(missing)
+        self.find_kept(&index.id, id).await?.whole()?.ok_or_else(missing)
     }
 
     /// Reads all of a file, to see what is in it. `None` if it is not there.
     pub async fn contents(&self, file: &File) -> Result<Option<Contents>> {
-        let _turn = self.0.requests.acquire().await.map_err(Error::internal)?;
+        let _turn = self.0.transfers.acquire().await.map_err(Error::internal)?;
         self.storage().contents(&file_key(&file.from, &file.id), &self.terms().reading).await
     }
 
     /// What an attempt that is running, or that has failed, was to take in.
     pub async fn plan(&self, id: &Id) -> Result<Option<Plan>> {
-        self.read(&plan_key(id)).await
+        self.read(&plan_key(id)).await?.whole()
     }
 
     /// How far an attempt has come, as it last said.
@@ -272,13 +349,25 @@ impl Repository {
     pub(crate) async fn attempts_with(&self, index: &Id) -> Result<Vec<Id>> {
         let _turn = self.0.requests.acquire().await.map_err(Error::internal)?;
         let found = self.storage().list(&format!("indexes/{index}"), None).await?;
-        Ok(found.iter().filter_map(|object| id_in(&object.path)).collect())
+        Ok(found.iter().filter_map(|object| Some(Key::read(&object.path)?.by().clone())).collect())
+    }
+
+    /// The files that an attempt has copied and that are there, with their
+    /// sizes.
+    pub(crate) async fn files_of(&self, from: &Id) -> Result<HashMap<Id, u64>> {
+        let _turn = self.0.requests.acquire().await.map_err(Error::internal)?;
+        let found = self.storage().list(&format!("files/{from}"), None).await?;
+        let file = |object: ObjectInfo| match Key::read(&object.path)? {
+            Key::File { file, .. } => Some((file, object.size)),
+            _ => None,
+        };
+        Ok(found.into_iter().filter_map(file).collect())
     }
 
     /// When each of those who work on something last gave a sign.
     pub(crate) async fn signs(&self) -> Result<BTreeMap<Id, u64>> {
         let found = self.storage().list("alive", None).await?;
-        Ok(found.iter().filter_map(|o| Some((id_in(&o.path)?, o.modified_at_ms))).collect())
+        Ok(found.iter().filter_map(|o| Some((Key::read(&o.path)?.by().clone(), o.modified_at_ms))).collect())
     }
 
     /// Does something for each of many, a few at a time.
@@ -287,5 +376,50 @@ impl Repository {
         F: Future<Output = Result<T>>,
     {
         at_once(items, AT_ONCE).try_collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_what_attempts_write_is_theirs() {
+        let (s, index) = (Id::new(), Id::read("AZTZ3mLeHTyeYqOyAgT-_w").unwrap());
+        let own = [
+            record_key(&s),
+            kept_key(&index, &s),
+            kept_key(&Id::of_synonyms(), &s),
+            file_key(&s, &index),
+            plan_key(&s),
+            alive_key(&s),
+            format!("verify/{s}/one"),
+        ];
+        for key in &own {
+            assert_eq!(Key::read(key).unwrap().by(), &s, "{key}");
+            // Nor are those of a repository or a cluster further down.
+            for folder in Key::FOLDERS.iter().map(|folder| folder.to_string()).chain(own.clone()) {
+                assert_eq!(Key::read(&format!("{folder}/{key}")), None, "{folder}/{key}");
+            }
+        }
+        for key in [
+            "snapshots/2026/db-dump",
+            "snapshots/2026-12-01.json",
+            "snapshots/dump.sql",
+            &format!("snapshots/{s}"),
+            &format!("snapshots/{s}.json.bak"),
+            &format!("snapshots/{}.json", s.as_str().to_uppercase()),
+            &format!("alive/{s}.json"),
+            &format!("files/{s}"),
+            &format!("files/2026/{s}"),
+            &format!("verify/{s}/three"),
+            "indexes/logs/manifest/00000000000000000001.json",
+            &format!("indexes/logs/{s}.json"),
+            "system/registry/00000000000000000001.json",
+            "clock",
+            "",
+        ] {
+            assert_eq!(Key::read(key), None, "{key}");
+        }
     }
 }

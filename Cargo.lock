@@ -2415,6 +2415,7 @@ dependencies = [
  "ruskdb-common",
  "ruskdb-ingest",
  "ruskdb-metastore",
+ "ruskdb-split",
  "ruskdb-storage",
  "serde",
  "serde_json",

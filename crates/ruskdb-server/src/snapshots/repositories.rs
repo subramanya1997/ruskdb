@@ -6,7 +6,7 @@
 //! was started with, or not at all. Where repositories may be is up to the
 //! operator, see [`Allowed`](ruskdb_snapshots::Allowed).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,7 +14,7 @@ use parking_lot::Mutex;
 use ruskdb_common::{Error, Problem, Result, flag_text};
 use ruskdb_metastore::Section;
 use ruskdb_metastore::names::matches;
-use ruskdb_snapshots::{Allowed, Patience, Repository, Terms};
+use ruskdb_snapshots::{Allowed, Id, Location, Patience, Repository, Terms};
 use ruskdb_storage::Pace;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -65,6 +65,11 @@ pub(crate) struct Definition {
     pub kind: String,
     /// By their full names, as they were written.
     pub settings: BTreeMap<String, String>,
+    /// Another one whenever a repository is registered that was not there. In
+    /// between somebody may have emptied its place, so what a node remembers
+    /// of one is good for no other.
+    #[serde(default)]
+    registration: String,
 }
 
 /// The repositories of the cluster.
@@ -86,18 +91,27 @@ pub(crate) fn unusable(name: &str, why: &str) -> Problem {
 
 impl Repositories {
     /// Those that a list of names and patterns stands for. A name that is
-    /// not there is an error, a pattern may match nothing.
+    /// not there is an error, a pattern may match nothing. What has a `-`
+    /// before it is taken out of what patterns have matched.
     pub fn select(&self, expression: &str) -> Result<Vec<(&String, &Definition)>> {
-        let wanted: Vec<&str> =
-            expression.split(',').map(str::trim).filter(|name| !name.is_empty()).collect();
-        let is_pattern = |name: &str| name == "_all" || name.contains('*');
-        if let Some(name) = wanted.iter().find(|name| !is_pattern(name) && !self.0.contains_key(**name)) {
-            return Err(missing(name));
+        let mut wanted = expression.split(',').map(str::trim).filter(|name| !name.is_empty()).peekable();
+        if wanted.peek().is_none() {
+            return Ok(self.0.iter().collect());
         }
-        let is_wanted = |name: &str| {
-            wanted.is_empty() || wanted.iter().any(|w| *w == "_all" || *w == name || matches(w, name))
-        };
-        Ok(self.0.iter().filter(|(name, _)| is_wanted(name)).collect())
+        let mut chosen = BTreeSet::new();
+        let mut had_pattern = false;
+        for name in wanted {
+            // After a pattern: before one it can only be a name.
+            if let Some(name) = name.strip_prefix('-').filter(|_| had_pattern) {
+                chosen.retain(|chosen: &&String| !matches(name, chosen));
+            } else if name == "_all" || name.contains('*') {
+                had_pattern = true;
+                chosen.extend(self.0.keys().filter(|there| name == "_all" || matches(name, there)));
+            } else {
+                chosen.insert(self.0.get_key_value(name).ok_or_else(|| missing(name))?.0);
+            }
+        }
+        Ok(self.0.iter().filter(|(name, _)| chosen.contains(name)).collect())
     }
 }
 
@@ -120,6 +134,18 @@ fn check_name(name: &str) -> Result<()> {
 }
 
 impl Definition {
+    pub fn new(kind: String, settings: BTreeMap<String, String>) -> Self {
+        Self { kind, settings, registration: String::new() }
+    }
+
+    /// Where it is, if it may be there.
+    fn location(&self, allowed: &Allowed) -> Result<Location> {
+        match self.kind.as_str() {
+            "fs" => allowed.locate_folder(self.setting("location")),
+            _ => allowed.locate_bucket(self.setting("bucket"), self.setting("base_path")),
+        }
+    }
+
     /// The definition as far as it can be told right or wrong without looking
     /// at the place. If a setting is not one of those that there are, its
     /// value is not repeated: it may be a password.
@@ -234,9 +260,25 @@ impl Node {
         Allowed::new(&self.config.snapshot_folders, &self.config.snapshot_buckets)
     }
 
+    /// Refuses a repository within another one, or around it: each would take
+    /// what the other has for its own.
+    fn check_apart(&self, name: &str, definition: &Definition, all: &Repositories) -> Result<()> {
+        let allowed = self.allowed_places()?;
+        // Why it cannot be there is said when it is opened.
+        let Ok(own) = definition.location(&allowed) else { return Ok(()) };
+        let is_in_the_way = |(other, there): &(&String, &Definition)| {
+            *other != name && there.location(&allowed).is_ok_and(|there| own.overlaps(&there))
+        };
+        let Some((other, _)) = all.0.iter().find(is_in_the_way) else { return Ok(()) };
+        let why =
+            format!("it would be within repository [{other}], or around it: each needs a place of its own");
+        let cause = Problem::bad("illegal_argument_exception", why);
+        Err(unusable(name, "failed to create repository").because(cause).into())
+    }
+
     fn open_as_defined(&self, name: &str, definition: &Definition) -> Result<Repository> {
         let allowed = self.allowed_places()?;
-        let storage = match definition.kind.as_str() {
+        let place = match definition.kind.as_str() {
             "fs" => match definition.setting("location") {
                 "" => return Err(Error::invalid("missing location")),
                 location => allowed.open_folder(location, &self.storage),
@@ -246,14 +288,14 @@ impl Node {
                 bucket => allowed.open_bucket(bucket, definition.setting("base_path"), &self.storage),
             },
         }?;
-        if Allowed::is_beside(&storage, &self.storage) {
+        if Allowed::is_beside(&place, &self.storage) {
             tracing::warn!(
                 repository = name,
                 "this repository is in the bucket that the cluster keeps its data in: snapshots there help against \
                  mistakes, but are lost together with the bucket"
             );
         }
-        Ok(Repository::new(name, storage, definition.terms()?))
+        Ok(Repository::new(name, place, definition.terms()?))
     }
 
     /// A repository, ready to be used. Opening one does not look whether it
@@ -307,7 +349,7 @@ impl Node {
     pub(crate) async fn put_repository(
         &self,
         name: &str,
-        definition: Definition,
+        mut definition: Definition,
         verify: bool,
     ) -> Result<()> {
         check_name(name)?;
@@ -318,11 +360,16 @@ impl Node {
             }
             error => error,
         })?;
-        if let Some(before) = self.repositories(Duration::ZERO).await?.0.get(name)
-            && *before != definition
-        {
-            self.check_nobody_uses(name, before).await?;
+        let known = self.repositories(Duration::ZERO).await?;
+        if let Some(before) = known.0.get(name) {
+            definition.registration = before.registration.clone();
+            if *before != definition {
+                self.check_nobody_uses(name, before).await?;
+            }
+        } else {
+            definition.registration = Id::new().to_string();
         }
+        self.check_apart(name, &definition, &known)?;
         let repository = self.open_repository(name, &definition)?;
         if verify {
             repository.verify().await?;
@@ -333,6 +380,7 @@ impl Node {
                     "there are {MOST} repositories, and no more can be added"
                 )));
             }
+            self.check_apart(name, &definition, all)?;
             all.0.insert(name.to_string(), definition.clone());
             Ok(())
         });
@@ -344,7 +392,14 @@ impl Node {
     /// Forgets repositories. What is in them stays.
     pub(crate) async fn delete_repositories(&self, expression: &str) -> Result<()> {
         let known = self.repositories(Duration::ZERO).await?;
+        // Whoever only looks may leave out the names, and means all.
+        if expression.split(',').all(|name| name.trim().is_empty()) {
+            return Err(missing(expression));
+        }
         let chosen = known.select(expression)?;
+        if chosen.is_empty() && !["_all", "*"].contains(&expression) {
+            return Err(missing(expression));
+        }
         for (name, definition) in &chosen {
             self.check_nobody_uses(name, definition).await?;
         }
@@ -377,7 +432,7 @@ mod tests {
 
     fn check(kind: &str, settings: &[(&str, &str)]) -> Result<()> {
         let settings = settings.iter().map(|(name, value)| (name.to_string(), value.to_string())).collect();
-        Definition { kind: kind.into(), settings }.check("r")
+        Definition::new(kind.into(), settings).check("r")
     }
 
     #[test]
@@ -419,7 +474,7 @@ mod tests {
         for name in ["", "_a", "a b", "a/b", "a*", "a#b", "a,b", "a\nb", &"a".repeat(256)] {
             assert!(check_name(name).is_err(), "{name}");
         }
-        let one = Definition { kind: "fs".into(), settings: BTreeMap::new() };
+        let one = Definition::new("fs".into(), BTreeMap::new());
         let all =
             Repositories([("a", one.clone()), ("b", one)].map(|(name, d)| (name.to_string(), d)).into());
         let select = |expression: &str| {
@@ -429,6 +484,11 @@ mod tests {
         assert_eq!(select("_all").unwrap(), ["a", "b"]);
         assert_eq!(select("b,a*").unwrap(), ["a", "b"]);
         assert!(select("x*").unwrap().is_empty());
-        assert!(select("a,x").is_err());
+        assert_eq!(select("*,-a").unwrap(), ["b"]);
+        assert!(select("a,*,-*").unwrap().is_empty());
+        assert_eq!(select("*,-a*,a").unwrap(), ["a", "b"]);
+        for wrong in ["a,x", "-a", "a,-a", "-a,*"] {
+            assert!(select(wrong).is_err(), "{wrong}");
+        }
     }
 }

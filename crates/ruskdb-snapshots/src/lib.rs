@@ -11,6 +11,7 @@
 pub mod catalogue;
 mod id;
 mod making;
+mod neighbours;
 mod places;
 mod record;
 mod removing;
@@ -21,7 +22,8 @@ use serde::{Deserialize, Serialize};
 pub use catalogue::{Catalogue, Line, State};
 pub use id::Id;
 pub use making::{Attempt, Order};
-pub use places::{Allowed, BUCKET_OPTION, FOLDER_OPTION};
+pub use neighbours::Place;
+pub use places::{Allowed, BUCKET_OPTION, FOLDER_OPTION, Location};
 pub use record::{Failure, File, IndexRecord, Kept, Plan, Record, Surroundings};
 pub use removing::Cleared;
 pub use repository::{Patience, Repository, Terms};

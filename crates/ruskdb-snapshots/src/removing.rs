@@ -7,13 +7,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::StreamExt;
-use ruskdb_common::Result;
+use ruskdb_common::{Error, Result};
 use ruskdb_storage::ObjectInfo;
 
 use crate::catalogue::{Catalogue, State};
-use crate::record::{Plan, damaged};
-use crate::repository::{alive_key, at_once, file_key, id_in, kept_key, plan_key, record_key};
-use crate::{Id, Repository};
+use crate::record::{Found, Written, damaged};
+use crate::repository::{AT_ONCE, Key, alive_key, at_once, file_key, kept_key, plan_key, record_key};
+use crate::{Id, Kept, Record, Repository};
 
 /// How often what is needed may change while it is being looked at.
 const TRIES: usize = 10;
@@ -26,7 +26,17 @@ pub struct Cleared {
 }
 
 /// By where they are: the attempt that has copied them, and their own id.
-type Files = HashMap<(Id, Id), u64>;
+type Files = HashMap<(Id, Id), Unneeded>;
+
+/// A file that may be deleted if nobody needs it.
+struct Unneeded {
+    size: u64,
+    /// That it is of, if it is known.
+    index: Option<Id>,
+}
+
+/// Each by its snapshot and its index.
+type Lists = BTreeSet<(Id, Id)>;
 
 /// An attempt that others have to end.
 const SILENT: &str = "whoever was making this snapshot has given no sign any more";
@@ -37,6 +47,7 @@ impl Repository {
     /// made have been completed.
     pub async fn delete(&self, ids: &[Id]) -> Result<()> {
         self.check_writable("delete snapshot from")?;
+        self.verify_once().await?;
         self.purge_catalogue().await;
         self.bury().await?;
         let mut running = Vec::new();
@@ -59,12 +70,12 @@ impl Repository {
             let catalogue = self.catalogue(Duration::ZERO).await?;
             running.retain(|id| catalogue.line(id).is_some());
         }
-        self.sweep().await
+        self.sweep(ids).await
     }
 
     /// Gives up whatever has been silent for too long: attempts to make a
     /// snapshot, and to restore one.
-    pub(crate) async fn bury(&self) -> Result<()> {
+    pub async fn bury(&self) -> Result<()> {
         let catalogue = self.catalogue(Duration::ZERO).await?;
         let started = catalogue.running().map(|(id, line)| (id, line.started_at_ms));
         let started = started.chain(catalogue.reading().map(|(id, reading)| (id, reading.started_at_ms)));
@@ -91,9 +102,25 @@ impl Repository {
         })
         .await?;
         for id in &dead {
-            self.clear_up(id).await?;
+            self.clear_up_after(id).await?;
         }
         Ok(())
+    }
+
+    /// Removes what somebody has left who has just been given up. An attempt
+    /// that has a record stays as it is until somebody deletes it: that is
+    /// written last of all, so it may have been complete, and there may be
+    /// others that refer to its files.
+    async fn clear_up_after(&self, id: &Id) -> Result<()> {
+        let catalogue = self.catalogue(Duration::ZERO).await?;
+        match catalogue.line(id).map(|line| &line.state) {
+            Some(State::Failed { .. }) if self.storage().get(&record_key(id)).await?.is_none() => {
+                self.delete_files_of(id, false).await
+            }
+            // It was a restore, or somebody else has dealt with it since.
+            None => self.storage().delete(&alive_key(id)).await,
+            _ => Ok(()),
+        }
     }
 
     /// Whether an attempt that is running has been silent for too long, for
@@ -110,8 +137,10 @@ impl Repository {
         Ok(silent >= self.terms().patience.dead_after.as_millis() as u64)
     }
 
-    /// Removes what an attempt has left that can never be completed. Others
-    /// refer only to files of snapshots that were.
+    /// Removes what an attempt has left, for whoever was making it and knows
+    /// that it will not be completed any more. All the same it may have been
+    /// for a while, if the answer to that got lost, and others may refer to its
+    /// files.
     pub(crate) async fn clear_up(&self, id: &Id) -> Result<()> {
         let catalogue = self.catalogue(Duration::ZERO).await?;
         match catalogue.line(id).map(|line| &line.state) {
@@ -120,26 +149,24 @@ impl Repository {
             }
             None | Some(State::Failed { .. } | State::Removed { .. }) => {}
         }
-        let mut keys: Vec<String> = match self.plan(id).await {
-            Ok(plan) => plan.into_iter().flat_map(Plan::into_ids).map(|index| kept_key(&index, id)).collect(),
-            Err(_) => Vec::new(),
-        };
-        let files = self.storage().list(&format!("files/{id}"), None).await?;
-        keys.extend(files.into_iter().map(|file| file.path));
-        self.storage().delete_all(keys).await?;
-        self.storage().delete_all(vec![record_key(id), plan_key(id), alive_key(id)]).await
+        // Or it would be taken for whole.
+        self.storage().delete(&record_key(id)).await?;
+        self.delete_files_of(id, false).await
     }
 
     /// Goes on with all that has been removed and that nobody waits for.
-    pub(crate) async fn sweep(&self) -> Result<()> {
+    /// Returns what went wrong with those that somebody has just named; the
+    /// others are tried again the next time.
+    pub(crate) async fn sweep(&self, named: &[Id]) -> Result<()> {
         let due = self.catalogue(Duration::ZERO).await?.to_delete();
         let mut outcome = Ok(());
         for id in due {
             let cleared = async {
                 let catalogue = self.catalogue(Duration::ZERO).await?;
                 match catalogue.line(&id).map(|line| &line.state) {
-                    Some(State::Removed { was_complete: true, .. }) => self.delete_files_of(&id).await?,
-                    Some(State::Removed { .. }) => self.clear_up(&id).await?,
+                    Some(State::Removed { was_complete, .. }) => {
+                        self.delete_files_of(&id, *was_complete).await?;
+                    }
                     // Somebody else was faster.
                     _ => return Ok(()),
                 }
@@ -149,80 +176,100 @@ impl Repository {
                 })
                 .await
             };
-            // One that is damaged does not keep the others.
-            outcome = outcome.and(cleared.await);
+            match cleared.await {
+                Err(error) if named.contains(&id) => outcome = outcome.and(Err(error)),
+                Err(error) => {
+                    let repository = &self.0.name;
+                    tracing::warn!(repository, snapshot = %id, %error, "files of a deleted snapshot are left");
+                }
+                Ok(()) => {}
+            }
         }
         outcome
     }
 
-    /// Deletes the files of a snapshot that was removed, except for those
-    /// that others need, and what says that it was there.
-    async fn delete_files_of(&self, id: &Id) -> Result<()> {
-        // It goes last, so all else has been done if it is not there.
-        let Some(record) = self.find_record(id).await? else {
-            return self.storage().delete_all(vec![plan_key(id), alive_key(id)]).await;
+    /// Deletes the files of a snapshot that is no longer there, or never was,
+    /// except for those that others need, and what says that it was there.
+    async fn delete_files_of(&self, id: &Id, was_complete: bool) -> Result<()> {
+        let own = self.files_of(id).await?;
+        let (indexes, is_known) = match self.find_record(id).await? {
+            Found::There(record) => (record.ids().cloned().collect::<BTreeSet<Id>>(), true),
+            // It goes last, so all else has been done if it is not there.
+            Found::Missing if was_complete => {
+                return self.storage().delete_all(vec![plan_key(id), alive_key(id)]).await;
+            }
+            Found::Missing => match self.plan(id).await {
+                Ok(Some(plan)) => (plan.into_ids().collect(), true),
+                // It comes before all else that is written.
+                Ok(None) if own.is_empty() => (BTreeSet::new(), true),
+                Ok(None) | Err(_) => (self.indexes_with(id).await?, false),
+            },
+            // What it had shows in the lists that there are.
+            Found::Damaged(why) => {
+                tracing::warn!(repository = self.0.name, snapshot = %id, %why, "deleting a damaged snapshot");
+                (self.indexes_with(id).await?, false)
+            }
         };
-        let indexes: BTreeSet<Id> = record.ids().cloned().collect();
-        let mut files = self.copied_by(Some(id)).await?;
-        let own = indexes.iter().map(|index| self.find_kept(index, id));
-        for kept in Self::for_each(own).await?.into_iter().flatten() {
-            files.extend(kept.files.into_iter().map(|file| ((file.from, file.id), file.size)));
+        let own = own.into_iter().map(|(file, size)| ((id.clone(), file), Unneeded { size, index: None }));
+        let mut files: Files = own.collect();
+        let lists = indexes.iter().map(|index| async move { Ok((index, self.find_kept(index, id).await?)) });
+        for (index, kept) in Self::for_each(lists).await? {
+            match kept {
+                Found::There(kept) => {
+                    // Whatever somebody may have written into it.
+                    let of_attempts = kept.files.into_iter().filter(|file| file.from.is_of_attempt());
+                    files.extend(of_attempts.map(|file| {
+                        let unneeded = Unneeded { size: file.size, index: Some(index.clone()) };
+                        ((file.from, file.id), unneeded)
+                    }));
+                }
+                Found::Missing => {}
+                // Files that it shares with nobody but snapshots that were
+                // deleted before are left to be cleaned up.
+                Found::Damaged(why) => {
+                    tracing::warn!(repository = self.0.name, snapshot = %id, %why, "files may be left");
+                }
+            }
         }
-        self.leave_needed(&mut files, Some(&indexes)).await?;
+        if !files.is_empty() {
+            self.leave_needed(&mut files, is_known.then_some(&indexes)).await?;
+        }
+        let unfinished = self.storage().unfinished(&format!("files/{id}")).await?;
+        self.storage().remove_unfinished(unfinished).await?;
         self.storage().delete_all(files.keys().map(|(from, file)| file_key(from, file)).collect()).await?;
         self.storage().delete_all(indexes.iter().map(|index| kept_key(index, id)).collect()).await?;
         self.storage().delete_all(vec![plan_key(id), alive_key(id), record_key(id)]).await
     }
 
-    /// Files that were copied, by one attempt or by all.
-    async fn copied_by(&self, id: Option<&Id>) -> Result<Files> {
-        let folder = id.map_or("files".to_string(), |id| format!("files/{id}"));
-        let found = self.storage().list(&folder, None).await?;
-        let read = |object: ObjectInfo| {
-            let mut parts = object.path.split('/');
-            let (Some("files"), Some(from), Some(file), None) =
-                (parts.next(), parts.next(), parts.next(), parts.next())
-            else {
-                return None;
-            };
-            Some(((Id::read(from)?, Id::read(file)?), object.size))
+    /// All indexes that a snapshot has a list for, whatever its record says.
+    async fn indexes_with(&self, id: &Id) -> Result<BTreeSet<Id>> {
+        let listed = self.storage().list("indexes", None).await?;
+        let index = |object: ObjectInfo| match Key::read(&object.path)? {
+            Key::Kept { index, by } if by == *id => Some(index),
+            _ => None,
         };
-        Ok(found.into_iter().filter_map(read).collect())
+        Ok(listed.into_iter().filter_map(index).collect())
     }
 
-    /// Takes out what somebody may need of the files of these indexes, or of
-    /// all. Returns the catalogue that this goes by.
-    async fn leave_needed(
-        &self,
-        files: &mut Files,
-        indexes: Option<&BTreeSet<Id>>,
-    ) -> Result<Arc<Catalogue>> {
+    /// Takes out what somebody may need of the files, which are of these
+    /// indexes if that is known. Returns what this goes by.
+    async fn leave_needed(&self, files: &mut Files, indexes: Option<&BTreeSet<Id>>) -> Result<Needs> {
         for _ in 0..TRIES {
-            let catalogue = self.catalogue(Duration::ZERO).await?;
-            let needed = catalogue.needed();
-            let indexes = match indexes {
+            let needs = self.needs().await?;
+            let looked_at = match indexes {
                 Some(indexes) => indexes.clone(),
-                None => self.all_indexes(&needed).await?,
+                None => {
+                    let there = self.storage().list_dirs("indexes").await?;
+                    there.iter().filter_map(|index| Id::read(index)).filter(Id::is_of_index).collect()
+                }
             };
-            let reading = indexes.into_iter().map(|index| {
-                let needed = &needed;
-                async move {
-                    let with = self.attempts_with(&index).await?;
-                    let lists =
-                        with.iter().filter(|id| needed.contains(id)).map(|id| self.find_kept(&index, id));
-                    Self::for_each(lists).await
-                }
-            });
-            // A few at a time, as there may be many and long ones.
-            let mut reading = at_once(reading, 4);
-            while let Some(lists) = reading.next().await {
-                for file in lists?.into_iter().flatten().flat_map(|kept| kept.files) {
-                    files.remove(&(file.from, file.id));
-                }
-            }
-            drop(reading);
-            if self.catalogue(Duration::ZERO).await?.still_needs(&needed) {
-                return Ok(catalogue);
+            let mut doubts = Doubts::default();
+            let listed = self.leave_listed(files, &looked_at, &needs, &mut doubts).await?;
+            self.compare_with_records(&listed, indexes, &needs, &mut doubts).await?;
+            if self.catalogue(Duration::ZERO).await?.still_needs(&needs.complete) {
+                files.retain(|(from, _), _| !needs.unknown.contains(from));
+                doubts.leave(files, &self.0.name);
+                return Ok(needs);
             }
         }
         Err(self.problem(
@@ -232,60 +279,213 @@ impl Repository {
         ))
     }
 
-    /// The indexes that these snapshots have.
-    async fn all_indexes(&self, needed: &BTreeSet<Id>) -> Result<BTreeSet<Id>> {
-        let records = Self::for_each(needed.iter().map(|id| self.find_record(id))).await?;
-        if records.iter().any(Option::is_none) && self.catalogue(Duration::ZERO).await?.still_needs(needed) {
-            return Err(damaged("the record of a snapshot", "it is not there, so nothing can be cleaned up"));
+    /// Takes out what the lists of these indexes mention. Returns the lists
+    /// that are there.
+    async fn leave_listed(
+        &self,
+        files: &mut Files,
+        indexes: &BTreeSet<Id>,
+        needs: &Needs,
+        doubts: &mut Doubts,
+    ) -> Result<Lists> {
+        let reading = indexes.iter().map(|index| async move {
+            let with = self.attempts_with(index).await?;
+            let lists = with
+                .into_iter()
+                .filter(|id| needs.has(id))
+                .map(|id| async move { Ok((self.find_kept(index, &id).await?, id)) });
+            let lists: Vec<(Found<Kept>, Id)> = Self::for_each(lists).await?;
+            Ok::<_, Error>((index, lists))
+        });
+        // A few at a time, as there may be many and long ones.
+        let mut reading = at_once(reading, 4);
+        let mut listed = Lists::new();
+        while let Some(read) = reading.next().await {
+            let (index, lists) = read?;
+            for (kept, id) in lists {
+                match kept {
+                    Found::There(kept) => {
+                        for file in kept.files {
+                            files.remove(&(file.from, file.id));
+                        }
+                    }
+                    Found::Missing => continue,
+                    Found::Damaged(why) => doubts.add(Some(index), &id, &why),
+                }
+                listed.insert((id, index.clone()));
+            }
         }
-        Ok(records.iter().flatten().flat_map(|record| record.ids()).cloned().collect())
+        Ok(listed)
+    }
+
+    /// Finds out whether lists are missing. A snapshot that has one for each
+    /// of a few indexes need not be asked.
+    async fn compare_with_records(
+        &self,
+        listed: &Lists,
+        indexes: Option<&BTreeSet<Id>>,
+        needs: &Needs,
+        doubts: &mut Doubts,
+    ) -> Result<()> {
+        let is_listed = |id: &Id, index: &Id| listed.contains(&(id.clone(), index.clone()));
+        let has_all = |id: &Id| indexes.is_some_and(|all| all.iter().all(|index| is_listed(id, index)));
+        let reading = needs.complete.iter().filter(|id| !has_all(id));
+        let reading = reading.map(|id| async move { Ok::<_, Error>((id, self.find_record(id).await?)) });
+        let mut reading = at_once(reading, AT_ONCE);
+        while let Some(read) = reading.next().await {
+            let (id, record) = read?;
+            match record {
+                Found::There(record) => {
+                    let all = record.indexes.iter().chain(&record.synonyms).map(|index| &index.id);
+                    let looked_at = all.filter(|index| indexes.is_none_or(|all| all.contains(index)));
+                    for index in looked_at.filter(|index| !is_listed(id, index)) {
+                        doubts.add(Some(index), id, &damaged(Kept::WHAT, "it is not there"));
+                    }
+                }
+                Found::Missing => doubts.add(None, id, &damaged(Record::WHAT, "it is not there")),
+                Found::Damaged(why) => doubts.add(None, id, &why),
+            }
+        }
+        Ok(())
+    }
+
+    /// Which snapshots may need files now.
+    async fn needs(&self) -> Result<Needs> {
+        let records = self.storage().list("snapshots", None).await?;
+        let catalogue = self.catalogue(Duration::ZERO).await?;
+        let is_unknown =
+            |id: &Id| matches!(catalogue.line(id).map(|line| &line.state), None | Some(State::Failed { .. }));
+        let unknown = |object: ObjectInfo| match Key::read(&object.path)? {
+            Key::Record(id) => is_unknown(&id).then_some(id),
+            _ => None,
+        };
+        let unknown: BTreeSet<Id> = records.into_iter().filter_map(unknown).collect();
+        if !unknown.is_empty() {
+            tracing::warn!(
+                repository = self.0.name,
+                snapshots = ?unknown.iter().map(Id::as_str).collect::<Vec<_>>(),
+                "there are snapshots that may be whole although the catalogue does not say so: they are left \
+                 as they are"
+            );
+        }
+        Ok(Needs { complete: catalogue.needed(), unknown, catalogue })
     }
 
     /// Removes whatever belongs to no snapshot. There is something only if a
     /// node stopped in the middle, or went on after others had given it up.
+    ///
+    /// Only what has a key like those that are written here is touched, and
+    /// only once nobody has done so for long. Files stay as long as there is
+    /// a snapshot of which it cannot be read what it needs, and so does a
+    /// snapshot that has a record although the catalogue does not know it, or
+    /// says that it failed.
     pub async fn clean_up(&self) -> Result<Cleared> {
         self.check_writable("clean up")?;
+        self.verify_once().await?;
         self.purge_catalogue().await;
         // Whatever these find would have been found later.
         self.bury().await?;
-        self.sweep().await?;
+        self.sweep(&[]).await?;
+        let dead_after = self.terms().patience.dead_after.as_millis() as u64;
+        let since = self.storage().now().await?.saturating_sub(dead_after);
         // Listed before the catalogue is read: whoever has written any of it
         // has a line there by then, unless they were given up.
-        let mut files = self.copied_by(None).await?;
-        let mut others = Vec::new();
-        for folder in ["snapshots", "indexes", "plans", "alive"] {
-            others.extend(self.storage().list(folder, None).await?);
+        let (mut files, mut others, mut unfinished) = (Files::new(), Vec::new(), Vec::new());
+        for folder in Key::FOLDERS {
+            for object in self.storage().list(folder, None).await? {
+                match Key::read(&object.path) {
+                    _ if object.modified_at_ms > since => {}
+                    Some(Key::File { from, file }) => {
+                        files.insert((from, file), Unneeded { size: object.size, index: None });
+                    }
+                    Some(key) => others.push((key, object)),
+                    // Not from here.
+                    None => {}
+                }
+            }
+            let found = self.storage().unfinished(folder).await?;
+            unfinished.extend(found.into_iter().filter(|file| file.modified_at_ms <= since));
         }
-        // From trying the store. Somebody may be doing that right now.
-        let mut tried = self.storage().list("verify", None).await?;
-        if !tried.is_empty() {
-            let since = self
-                .storage()
-                .now()
-                .await?
-                .saturating_sub(self.terms().patience.dead_after.as_millis() as u64);
-            tried.retain(|object| object.modified_at_ms <= since);
+        let is_of_snapshot = |(key, _): &(Key, ObjectInfo)| !matches!(key, Key::Tried(_));
+        let has_some = !files.is_empty() || others.iter().any(is_of_snapshot);
+        if has_some && !self.has_catalogue().await? {
+            let why =
+                "has files of snapshots, but nothing says which of them are complete: nothing was deleted";
+            return Err(self.problem("repository_exception", 500, why));
         }
-        let catalogue = self.leave_needed(&mut files, None).await?;
-        let is_at_work = |id: &Id| {
-            catalogue.line(id).is_some_and(|line| line.state == State::Running)
-                || catalogue.reading().any(|(reader, _)| reader == id)
-        };
-        files.retain(|(from, _), _| !is_at_work(from));
-        let needed = catalogue.needed();
-        let is_passing = |path: &str| path.starts_with("plans/") || path.starts_with("alive/");
-        others.retain(|object| match id_in(&object.path) {
-            Some(id) => !is_at_work(&id) && (is_passing(&object.path) || !needed.contains(&id)),
-            // Not from here.
-            None => false,
+        let needs = self.leave_needed(&mut files, None).await?;
+        files.retain(|(from, _), _| !needs.is_at_work(from));
+        others.retain(|(key, _)| match key {
+            Key::Record(by) | Key::Kept { by, .. } => !needs.is_at_work(by) && !needs.has(by),
+            key => !needs.is_at_work(key.by()),
         });
-        others.extend(tried);
+        unfinished.retain(|file| Key::read(&file.name).is_some_and(|key| !needs.is_at_work(key.by())));
+        let sizes = files.values().map(|file| file.size);
+        let sizes = sizes.chain(others.iter().map(|(_, object)| object.size));
         let cleared = Cleared {
-            files: files.len() + others.len(),
-            bytes: files.values().sum::<u64>() + others.iter().map(|object| object.size).sum::<u64>(),
+            files: files.len() + others.len() + unfinished.len(),
+            bytes: sizes.chain(unfinished.iter().map(|file| file.size)).sum(),
         };
         let keys = files.keys().map(|(from, file)| file_key(from, file));
-        self.storage().delete_all(keys.chain(others.into_iter().map(|object| object.path)).collect()).await?;
+        let keys = keys.chain(others.into_iter().map(|(_, object)| object.path));
+        self.storage().delete_all(keys.collect()).await?;
+        self.storage().remove_unfinished(unfinished).await?;
         Ok(cleared)
+    }
+}
+
+/// Those who may need files, by one version of the catalogue.
+struct Needs {
+    catalogue: Arc<Catalogue>,
+    /// Whoever may restore them needs them, or an attempt that may refer to
+    /// them.
+    complete: BTreeSet<Id>,
+    /// They have a record, which comes last of all, but no line, or one that
+    /// says they failed. The catalogue may have been written over by one from
+    /// before, or by that of a node that knew nothing of them: they can be
+    /// whole.
+    unknown: BTreeSet<Id>,
+}
+
+impl Needs {
+    fn has(&self, id: &Id) -> bool {
+        self.complete.contains(id) || self.unknown.contains(id)
+    }
+
+    fn is_at_work(&self, id: &Id) -> bool {
+        self.catalogue.line(id).is_some_and(|line| line.state == State::Running)
+            || self.catalogue.reading().any(|(reader, _)| reader == id)
+    }
+}
+
+/// Snapshots of which nobody can read what they need, although they are there.
+#[derive(Default)]
+struct Doubts {
+    /// Of these indexes.
+    indexes: BTreeSet<Id>,
+    /// Of any.
+    of_any: bool,
+}
+
+impl Doubts {
+    fn add(&mut self, index: Option<&Id>, snapshot: &Id, why: &Error) {
+        tracing::warn!(%snapshot, %why, "what a snapshot needs cannot be read");
+        match index {
+            Some(index) => drop(self.indexes.insert(index.clone())),
+            None => self.of_any = true,
+        }
+    }
+
+    /// Takes out all that one of them could need.
+    fn leave(&self, files: &mut Files, repository: &str) {
+        let before = files.len();
+        let is_unneeded = |index: &Id| !self.of_any && !self.indexes.contains(index);
+        if self.of_any || !self.indexes.is_empty() {
+            files.retain(|_, file| file.index.as_ref().is_some_and(is_unneeded));
+        }
+        if files.len() < before {
+            let left = before - files.len();
+            tracing::warn!(repository, left, "files are left as long as there are damaged snapshots");
+        }
     }
 }

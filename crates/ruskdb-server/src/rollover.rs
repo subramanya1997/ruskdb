@@ -285,7 +285,7 @@ impl Node {
             all.change([release, take])
         };
         let Err(error) = self.metastore.change_names(pass_on).await else { return Ok(()) };
-        if let Err(undo) = self.delete_index(&new.config.name).await {
+        if let Err(undo) = self.delete_index_regardless(&new.config.name).await {
             tracing::warn!(index = new.config.name, error = %undo, "could not delete an index that was not used");
         }
         Err(error)

@@ -100,13 +100,13 @@ impl Metastore {
         };
         match is_there {
             Some(true) => {
-                self.clear_away(&name, leftovers);
+                self.clear_away(&name, manifest.version - 1, leftovers);
                 let manifest = self.remember(manifest);
                 self.names_changed();
                 return Ok(manifest);
             }
             Some(false) => {
-                self.clear_away(&name, copies.into_iter().map(|(_, to, _)| to).collect());
+                self.clear_away(&name, 0, copies.into_iter().map(|(_, to, _)| to).collect());
             }
             // Left to the sweep.
             None => {}

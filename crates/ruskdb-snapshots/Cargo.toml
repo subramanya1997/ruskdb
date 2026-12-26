@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 ruskdb-common.workspace = true
 ruskdb-metastore.workspace = true
+ruskdb-split.workspace = true
 ruskdb-storage.workspace = true
 bytes.workspace = true
 futures.workspace = true

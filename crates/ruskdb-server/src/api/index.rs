@@ -175,6 +175,11 @@ pub(super) async fn delete_index(
     node.require_names(&index).await?;
     let exactly = Expand { allow_no_indices: true, ..Expand::EXACTLY };
     let targets = node.metastore.resolve(&index, &expand(&params, exactly)?, Duration::ZERO).await?;
+    if targets.len() > 1 {
+        // Because of a block or a snapshot all of them are refused, or none.
+        let all: Vec<String> = targets.iter().map(|target| target.index.clone()).collect();
+        node.check_deletable(&all).await?;
+    }
     for target in targets {
         match node.delete_index(&target.index).await {
             Err(Error::NotFound(_)) if !target.named => {}

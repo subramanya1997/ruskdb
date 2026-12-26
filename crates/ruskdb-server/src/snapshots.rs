@@ -7,13 +7,15 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures::StreamExt;
 use parking_lot::Mutex;
 use ruskdb_common::{Error, Problem, Result};
 use ruskdb_metastore::names::{aliases_of, date_name};
-use ruskdb_metastore::{Aliases, Expand, Streams, now_ms};
+use ruskdb_metastore::{Aliases, Expand, Manifest, Streams, now_ms};
 use ruskdb_snapshots::{Id, Order, Record, Surroundings};
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 pub(crate) use repositories::{Definition, Opened};
@@ -22,11 +24,20 @@ use crate::Node;
 use crate::tasks::{About, Progress};
 
 pub(crate) const CREATE: &str = "cluster:admin/snapshot/create";
+/// How all actions on snapshots begin. Only an admin may take one, or hear
+/// about it.
+pub(crate) const ACTIONS: &str = "cluster:admin/snapshot/";
+
+/// How long a repository has to say whether somebody is making a snapshot.
+const ANSWERS_WITHIN: Duration = Duration::from_secs(10);
 
 /// Sections of the registry that are about the whole cluster. Keys are not
 /// kept there, and repositories say nothing about indexes. Synonyms are copied
 /// with their rules, which are elsewhere.
 const GLOBAL: [&str; 5] = ["cluster_settings", "ingest_pipelines", "log_streams", "scripts", "templates"];
+
+/// Manifests that are read at once.
+const READ_AT_ONCE: usize = 32;
 
 /// Room for what users note about a snapshot.
 const MAX_METADATA: usize = 1024;
@@ -47,6 +58,11 @@ impl Progress for Going {
     fn status(&self) -> Option<Value> {
         serde_json::to_value(*self.0.lock()).ok()
     }
+}
+
+/// Whether an index was not deleted because of a snapshot.
+pub(crate) fn is_copied(error: &Error) -> bool {
+    matches!(error, Error::Problem(why) if why.kind == "snapshot_in_progress_exception")
 }
 
 fn check_name(repository: &str, name: &str) -> Result<()> {
@@ -74,6 +90,87 @@ fn check_name(repository: &str, name: &str) -> Result<()> {
 }
 
 impl Node {
+    /// The indexes that an expression means, and the names of those that are
+    /// damaged.
+    async fn find_for_snapshot(
+        &self,
+        expression: &str,
+        expand: &Expand,
+    ) -> Result<(Vec<Arc<Manifest>>, Vec<String>)> {
+        let targets = self.metastore.resolve(expression, expand, Duration::ZERO).await?;
+        let reading = targets.into_iter().map(|target| async move {
+            let read = self.metastore.manifest_of(&target, expand, Duration::ZERO).await;
+            (target.index, read)
+        });
+        let reading: Vec<_> = reading.collect();
+        let mut reading = futures::stream::iter(reading).buffered(READ_AT_ONCE);
+        let (mut found, mut unreadable) = (Vec::new(), Vec::new());
+        while let Some((index, read)) = reading.next().await {
+            match read {
+                Ok(manifest) => found.extend(manifest),
+                Err(Error::Internal(_)) => unreadable.push(index),
+                Err(error) => return Err(error),
+            }
+        }
+        Ok((found, unreadable))
+    }
+
+    /// Refuses if a snapshot is being made of one of these indexes.
+    pub(crate) async fn check_not_copied(&self, indexes: &[String]) -> Result<()> {
+        match self.metastore.check_not_copied(indexes).await {
+            Err(error) if is_copied(&error) && self.let_go(indexes).await? => {
+                self.metastore.check_not_copied(indexes).await
+            }
+            checked => checked,
+        }
+    }
+
+    /// Takes away what holds indexes for snapshots that nobody is making any
+    /// more: a node that was killed has let go of nothing. Returns whether
+    /// there was something.
+    pub(crate) async fn let_go(&self, indexes: &[String]) -> Result<bool> {
+        let mut held = Vec::new();
+        for index in indexes {
+            held.push((index, self.metastore.copied_for(index).await?));
+        }
+        // Whoever holds one has a line in some repository since before that.
+        let making = match self.snapshots_being_made().await {
+            Ok(making) => making,
+            Err(error) => {
+                tracing::warn!(%error, "cannot tell whether snapshots of indexes are still being made");
+                return Ok(false);
+            }
+        };
+        let mut has_let_go = false;
+        for (index, ids) in held {
+            for id in ids.iter().filter(|id| !making.contains(*id)) {
+                self.metastore.unpin_snapshot(index, id).await?;
+                tracing::info!(index, snapshot = id, "an index was held for a snapshot that nobody makes");
+                has_let_go = true;
+            }
+        }
+        Ok(has_let_go)
+    }
+
+    /// The ids of the snapshots that somebody is making, in any repository.
+    async fn snapshots_being_made(&self) -> Result<BTreeSet<String>> {
+        let known = self.repositories(Duration::ZERO).await?;
+        let asking = known.0.iter().map(|(name, definition)| async move {
+            let repository = self.open_repository(name, definition)?;
+            let running = async {
+                if !repository.terms().readonly {
+                    repository.bury().await?;
+                }
+                let catalogue = repository.catalogue(Duration::ZERO).await?;
+                Ok::<Vec<_>, Error>(catalogue.running().map(|(id, _)| id.to_string()).collect())
+            };
+            let no_answer = |_| Error::Unavailable(format!("repository [{name}] does not answer"));
+            tokio::time::timeout(ANSWERS_WITHIN, running).await.map_err(no_answer)?
+        });
+        let asking: Vec<_> = asking.collect();
+        Ok(futures::future::try_join_all(asking).await?.into_iter().flatten().collect())
+    }
+
     /// What there is of all that was asked for: the indexes, and whatever
     /// belongs to them.
     async fn order(&self, wanted: Wanted) -> Result<Order> {
@@ -82,7 +179,7 @@ impl Node {
         // stream has one that is not there yet.
         let (streams, aliases) = registry.read_both::<Streams, Aliases>(Duration::ZERO).await?;
         let expression = if wanted.indexes.is_empty() { "*" } else { &wanted.indexes };
-        let mut found = self.metastore.find(expression, &wanted.expand, Duration::ZERO).await?;
+        let (mut found, unreadable) = self.find_for_snapshot(expression, &wanted.expand).await?;
         // What a stream has given up is of no use to anybody, and once it is
         // restored it would stay. Whoever names it may still have it.
         let expired = self.metastore.expired(Duration::ZERO).await?;
@@ -91,6 +188,8 @@ impl Node {
             expired.of(name, &manifest.uuid).is_none() || expression.split(',').any(|named| named == name)
         });
         let mut names: BTreeSet<String> = found.iter().map(|manifest| manifest.config.name.clone()).collect();
+        // They fail when they are to be copied, like any other that cannot be.
+        names.extend(unreadable);
 
         let mut around = Surroundings::default();
         for (name, stream) in streams.select(expression, true).streams {
@@ -100,13 +199,17 @@ impl Node {
             // Those with what it could not take are not meant by its name,
             // but it is not whole without.
             for backing in &stream.failures.indexes {
-                if !names.contains(&backing.index)
-                    && let Ok(manifest) = self.metastore.refresh(&backing.index).await
-                    && manifest.uuid == backing.uuid
-                {
-                    names.insert(backing.index.clone());
-                    found.push(manifest);
+                if names.contains(&backing.index) {
+                    continue;
                 }
+                match self.metastore.refresh(&backing.index).await {
+                    Ok(manifest) if manifest.uuid == backing.uuid => found.push(manifest),
+                    Ok(_) | Err(Error::NotFound(_)) => continue,
+                    // As above.
+                    Err(Error::Internal(_)) => {}
+                    Err(error) => return Err(error),
+                }
+                names.insert(backing.index.clone());
             }
             around.streams.insert(name.to_string(), stream.clone());
             let of_stream =
@@ -157,10 +260,20 @@ impl Node {
             opaque_id,
         };
         let task = self.tasks.begin(&self.identity.id, about, Arc::new(Going(progress.clone())))?;
-        let attempt = opened.begin(&name).await?;
-        let (id, node, repository) = (attempt.id.clone(), self.clone(), repository.to_string());
-        let own = id.clone();
+        let (node, repository) = (self.clone(), repository.to_string());
+        let (begun, has_begun) = oneshot::channel();
         let making = tokio::spawn(async move {
+            // As soon as others can see it somebody has to make it, whoever
+            // has gone away meanwhile.
+            let attempt = match opened.begin(&name).await {
+                Ok(attempt) => attempt,
+                Err(error) => {
+                    let _ = begun.send(Err(error.clone()));
+                    return Err(error);
+                }
+            };
+            let own = attempt.id.clone();
+            let _ = begun.send(Ok(own.clone()));
             let making = attempt.make(&node.storage, &node.metastore, order, &progress);
             let stopping = async {
                 task.until_cancelled().await;
@@ -184,7 +297,7 @@ impl Node {
             }
             made
         });
-        Ok((id, making))
+        Ok((has_begun.await.map_err(Error::internal)??, making))
     }
 }
 

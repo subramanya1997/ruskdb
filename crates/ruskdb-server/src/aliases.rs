@@ -183,7 +183,7 @@ impl Node {
             self.check_not_a_stream(index).await
         };
         let Err(error) = settled.await else { return Ok(()) };
-        if let Err(undo) = self.delete_index(index).await {
+        if let Err(undo) = self.delete_index_regardless(index).await {
             tracing::warn!(index, error = %undo, "could not delete an index that failed to get its aliases");
         }
         Err(error)
@@ -239,6 +239,7 @@ impl Node {
                 return Err(same_name(name));
             }
         }
+        self.check_deletable(&doomed.iter().cloned().collect::<Vec<_>>()).await?;
         let mut before = Aliases::default();
         let mut outcomes = Vec::new();
         self.metastore
@@ -257,7 +258,7 @@ impl Node {
             }
         }
         for index in &doomed {
-            match self.delete_index(index).await {
+            match self.delete_index_regardless(index).await {
                 Ok(()) | Err(Error::NotFound(_)) => {}
                 Err(e) => return Err(e),
             }

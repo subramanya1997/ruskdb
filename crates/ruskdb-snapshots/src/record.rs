@@ -243,17 +243,37 @@ pub(crate) fn write<T: Written>(written: &T) -> Result<Bytes> {
     serde_json::to_vec(written).map(Bytes::from).map_err(Error::internal)
 }
 
-pub(crate) fn read<T: Written>(bytes: &[u8]) -> Result<T> {
+/// What was looked for in a repository.
+pub(crate) enum Found<T> {
+    There(T),
+    Missing,
+    /// It will never be read again. Not so if it is from a newer version of
+    /// RuskDB, or the store does not answer: these are errors.
+    Damaged(Error),
+}
+
+impl<T> Found<T> {
+    /// For whoever cannot do without.
+    pub fn whole(self) -> Result<Option<T>> {
+        match self {
+            Self::There(found) => Ok(Some(found)),
+            Self::Missing => Ok(None),
+            Self::Damaged(why) => Err(why),
+        }
+    }
+}
+
+pub(crate) fn read<T: Written>(bytes: &[u8]) -> Result<Found<T>> {
     #[derive(Deserialize)]
     struct Header {
         format: u32,
     }
-    let corrupt = |e: serde_json::Error| damaged(T::WHAT, &e.to_string());
-    let Header { format } = serde_json::from_slice(bytes).map_err(corrupt)?;
-    if format > FORMAT {
-        return Err(Error::invalid(newer(T::WHAT, format, FORMAT)));
+    match serde_json::from_slice(bytes) {
+        Ok(Header { format }) if format > FORMAT => Err(Error::invalid(newer(T::WHAT, format, FORMAT))),
+        header => Ok(header
+            .and_then(|_| serde_json::from_slice(bytes))
+            .map_or_else(|why| Found::Damaged(damaged(T::WHAT, &why.to_string())), Found::There)),
     }
-    serde_json::from_slice(bytes).map_err(corrupt)
 }
 
 /// The id of an index, under which its files are written down. An index from

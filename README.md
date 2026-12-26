@@ -5,7 +5,9 @@ state in an object store (Cloudflare R2, S3, or a local directory). Written
 in Rust on top of [Tantivy](https://github.com/quickwit-oss/tantivy).
 
 Nodes are stateless: memory and local disk are caches. An acknowledged write
-is already in the bucket and already searchable.
+is already in the bucket and already searchable. With a local directory in
+place of a bucket it survives a crash of the node, but not a power cut or a
+crash of the operating system: files are not flushed to the disk there.
 
 **Status: early.** The single-node engine works and is tested. Vector
 search is exact and has no index for large collections yet; multi-node

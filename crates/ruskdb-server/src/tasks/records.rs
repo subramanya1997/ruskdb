@@ -342,9 +342,8 @@ impl Node {
             return Ok(task.map(|task| self.record(&task)));
         }
         let running = self.find_task(id).await?.filter(|record| !record.completed);
-        let Some(mut record) = running.filter(|record| record.task["status"].is_object()) else {
-            return Ok(None);
-        };
+        let has_speed = |record: &Record| !record.task["status"]["requests_per_second"].is_null();
+        let Some(mut record) = running.filter(has_speed) else { return Ok(None) };
         if let Some(name) = id.name() {
             let per_second = per_second.is_finite().then_some(per_second);
             self.leave(SPEED, &name, &Speed { at_ms: now_ms(), per_second }).await?;

@@ -20,6 +20,7 @@ use super::options::{Params, expand, flag, strict_flag};
 use super::snapshots::{Found, find};
 use super::stats::Wanted;
 use super::{ApiResult, settings, shards};
+use crate::auth::Role;
 use crate::counters::{Count, Tally};
 use crate::snapshots::Definition;
 use crate::tasks::Record;
@@ -735,6 +736,7 @@ const TASKS: Columns = &[
 
 pub(super) async fn tasks(
     State(node): State<Node>,
+    role: Role,
     Query(params): Query<Params>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
@@ -765,7 +767,7 @@ pub(super) async fn tasks(
                 text("description"),
             ])
         };
-        super::tasks::listed(&node, &params, &headers).await?.iter().map(row).collect()
+        super::tasks::listed(&node, role, &params, &headers).await?.iter().map(row).collect()
     };
     let mut columns = columns(TASKS);
     if let Some(description) = columns.last_mut().filter(|_| flag(&params, "detailed")) {

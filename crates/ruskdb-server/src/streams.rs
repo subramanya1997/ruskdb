@@ -20,7 +20,9 @@ use ruskdb_ingest::{Action, Condition, DocInput};
 use ruskdb_metastore::aliases::{Aliases, Change};
 use ruskdb_metastore::names::{Destination, Within, date_name};
 use ruskdb_metastore::streams::{index_name, no_such_stream, validate_stream_name};
-use ruskdb_metastore::{Alias, Backing, Expired, Failures, Manifest, Own, Row, Stream, Streams, now_ms};
+use ruskdb_metastore::{
+    Alias, Backing, Expired, Failures, Manifest, Own, Row, Stream, Streams, WhileCopied, now_ms,
+};
 use serde_json::json;
 
 pub(crate) use self::aging::{
@@ -398,7 +400,7 @@ impl Node {
 
     /// Deletes an index that did not become part of a stream after all.
     async fn discard(&self, unused: &Backing) {
-        if let Err(error) = self.delete_index(&unused.index).await {
+        if let Err(error) = self.delete_index_regardless(&unused.index).await {
             tracing::warn!(index = unused.index, %error, "could not delete an index that was not used");
         }
     }
@@ -453,36 +455,38 @@ impl Node {
         if names.is_empty() {
             return Ok(());
         }
-        // Before the streams are gone: their indexes could not be deleted.
+        // Afterwards it is too late to refuse.
         let streams = self.metastore.streams(Duration::ZERO).await?;
         let backing = names.iter().filter_map(|name| streams.get(name)).flat_map(Stream::all);
         let backing: Vec<String> = backing.map(|backing| backing.index.clone()).collect();
-        self.metastore.check_not_copied(&backing).await?;
+        self.check_deletable(&backing).await?;
         let node = self.clone();
         let deletion = tokio::spawn(async move {
             let gone = node.forget_streams(&names).await?;
             tracing::info!(streams = names.join(","), "data streams deleted");
+            let mut outcome = Ok(());
             for backing in gone.iter().flat_map(Stream::all) {
                 match node.metastore.refresh(&backing.index).await {
                     // The name is that of another index by now.
                     Ok(manifest) if manifest.uuid != backing.uuid => continue,
                     _ => {}
                 }
-                match node.delete_index(&backing.index).await {
+                match node.delete_index_regardless(&backing.index).await {
                     Ok(()) | Err(Error::NotFound(_)) => {}
-                    Err(e) => return Err(e),
+                    // Nobody would find the others any more.
+                    Err(e) => outcome = outcome.and(Err(e)),
                 }
             }
-            Ok(())
+            outcome
         });
         deletion.await.map_err(Error::internal)?
     }
 
-    /// Takes an index that is about to be deleted out of its stream, if it
-    /// is part of one.
-    pub(crate) async fn take_out_of_stream(&self, index: &str) -> Result<()> {
+    /// Takes an index that is about to be deleted out of its stream. Returns
+    /// whether it was part of one.
+    pub(crate) async fn take_out_of_stream(&self, index: &str, while_copied: WhileCopied) -> Result<bool> {
         let streams = self.metastore.streams(Duration::ZERO).await?;
-        let Some((name, stream)) = streams.of(index) else { return Ok(()) };
+        let Some((name, stream)) = streams.of(index) else { return Ok(false) };
         if let Some(row) = stream.writes_to(index) {
             let what = if row == Row::Failures { "failure store write index" } else { "write index" };
             return Err(Error::invalid(format!(
@@ -491,7 +495,11 @@ impl Node {
         }
         let is_failure = stream.failures.indexes.iter().any(|backing| backing.index == index);
         let row = if is_failure { Row::Failures } else { Row::Data };
-        self.metastore.registry().update(|streams: &mut Streams| streams.remove_index(name, row, index)).await
+        if while_copied == WhileCopied::Refuse {
+            self.check_not_copied(&[index.to_string()]).await?;
+        }
+        let edit = |streams: &mut Streams| streams.remove_index(name, row, index);
+        self.metastore.registry().update(edit).await.map(|()| true)
     }
 
     /// Adds indexes to streams and takes some out, all at once.
@@ -529,6 +537,8 @@ impl Node {
         let registry = self.metastore.registry();
         let (streams, expired) = registry.read_both::<Streams, Expired>(Duration::ZERO).await?;
         edit(&mut Streams::clone(&streams), &mut Expired::clone(&expired))?;
+        let doomed = actions.iter().filter(|action| action.kind == ActionKind::Delete);
+        self.check_deletable(&doomed.map(|action| action.index.clone()).collect::<Vec<_>>()).await?;
         let added = actions.iter().zip(&indexes).filter(|(action, _)| action.kind == ActionKind::Add);
         let added: Vec<&Manifest> = added.map(|(_, manifest)| &**manifest).collect();
         self.adopting(&added, registry.update_both(edit)).await?;
@@ -540,7 +550,7 @@ impl Node {
                         |config: &mut IndexConfig| settings::apply(config, &json!({ "hidden": false }));
                     self.reconfigure(manifest, show).await?;
                 }
-                ActionKind::Delete => self.delete_index(&action.index).await?,
+                ActionKind::Delete => self.delete_index_regardless(&action.index).await?,
             }
         }
         Ok(())

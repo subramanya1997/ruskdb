@@ -59,6 +59,23 @@ pub const MAX_COMMIT_ATTEMPTS: usize = 32;
 /// than the grace period given to [`Metastore::purge`].
 const KNOWN_FOR: Duration = Duration::from_secs(120);
 
+/// What becomes of an index that is to be deleted while a snapshot is being
+/// made of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WhileCopied {
+    /// It stays, and whoever wants to delete it is told why.
+    Refuse,
+    /// It is gone at once, and its files as soon as the snapshot is done: for
+    /// whoever cannot take back any more what depends on that.
+    GoOn,
+}
+
+/// How often a look is taken whether a snapshot of a deleted index is done, so
+/// that its files can be removed, and for how long. After that the next
+/// [`Metastore::purge`] has to do it.
+const COPIES_LOOKED_AT: Duration = Duration::from_secs(5);
+const COPIED_WITHIN: Duration = Duration::from_secs(3600);
+
 /// The newest manifest format, see [`encode`].
 const FORMAT: u32 = 2;
 
@@ -510,7 +527,7 @@ impl Metastore {
         if !self.write(&manifest).await? {
             return Err(exists());
         }
-        self.clear_away(&name, leftovers);
+        self.clear_away(&name, version - 1, leftovers);
         // What this node knew was an earlier index. Its versions may have
         // reached higher if its folder was removed by other means.
         let mut cache = self.cache.write();
@@ -523,14 +540,25 @@ impl Metastore {
         Ok(manifest)
     }
 
-    /// Removes files nobody refers to, without anybody waiting for it.
-    fn clear_away(&self, index: &str, files: Vec<String>) {
+    /// Removes files that nobody refers to, or that an index did which had this
+    /// name up to a version. Nobody has to wait for it, but it waits for
+    /// snapshots that are being made of that index.
+    fn clear_away(&self, index: &str, until: u64, files: Vec<String>) {
         if files.is_empty() {
             return;
         }
-        let (storage, index) = (self.storage.clone(), index.to_string());
+        let (this, index) = (self.clone(), index.to_string());
         tokio::spawn(async move {
-            if let Err(error) = storage.delete_all(files).await {
+            let began = Instant::now();
+            // If it cannot be told, somebody may still copy them.
+            while this.is_copied(&index, until).await.unwrap_or(true) {
+                if began.elapsed() > COPIED_WITHIN {
+                    tracing::warn!(index, "files of a deleted index are left, as a snapshot is made of them");
+                    return;
+                }
+                tokio::time::sleep(COPIES_LOOKED_AT).await;
+            }
+            if let Err(error) = this.storage.delete_all(files).await {
                 tracing::warn!(index, %error, "could not remove files that belong to no index");
             }
         });
@@ -714,12 +742,17 @@ impl Metastore {
     /// for every node and in the face of a crash; its data is removed after,
     /// here or, should that fail, by [`purge`](Self::purge).
     pub async fn delete_index(&self, index: &str) -> Result<()> {
-        self.delete_exactly(index, None).await
+        self.delete_exactly(index, None, WhileCopied::Refuse).await
     }
 
     /// The same, but not for another index that has taken the name since, nor
     /// if somebody has blocked it, in whatever way.
-    pub async fn delete_exactly(&self, index: &str, uuid: Option<&str>) -> Result<()> {
+    pub async fn delete_exactly(
+        &self,
+        index: &str,
+        uuid: Option<&str>,
+        while_copied: WhileCopied,
+    ) -> Result<()> {
         // Listed first, so nothing of an index created under the name later
         // can be among them.
         known_name(index)?;
@@ -729,7 +762,9 @@ impl Metastore {
         }
         let mut objects: std::collections::BTreeSet<String> =
             self.data_objects(index).await?.into_iter().collect();
-        self.check_files_not_copied(index, &objects).await?;
+        if while_copied == WhileCopied::Refuse {
+            self.check_files_not_copied(index, &objects).await?;
+        }
         // What was live when the deletion took effect.
         let mut last: Option<Manifest> = None;
         let recorded = self.commit(index, |m| {
@@ -748,12 +783,12 @@ impl Metastore {
             m.deleted_at_ms = now_ms();
             Ok(())
         });
-        match recorded.await {
-            Ok(_) => {}
+        let deleted_at = match recorded.await {
+            Ok(tombstone) => tombstone.version,
             // Being unreadable must not keep an index from being deleted.
             Err(Error::Internal(reason)) if uuid.is_none() => self.delete_unreadable(index, reason).await?,
             Err(e) => return Err(e),
-        }
+        };
         self.names_changed();
         // Written since the listing.
         if let Some(last) = last {
@@ -763,7 +798,12 @@ impl Metastore {
             let deletes = deletes.chain(last.retired_deletes.iter().map(|r| &r.id));
             objects.extend(deletes.map(|id| deletes_key(index, id)));
         }
-        if let Err(error) = self.storage.delete_all(objects.into_iter().collect()).await {
+        let objects: Vec<String> = objects.into_iter().collect();
+        // Somebody may have begun to copy it after its pins were listed. Who
+        // pins it from now on finds out that it is gone.
+        if self.is_copied(index, deleted_at).await.unwrap_or(true) {
+            self.clear_away(index, deleted_at, objects);
+        } else if let Err(error) = self.storage.delete_all(objects).await {
             tracing::warn!(index, %error, "deleted, but not all of its files could be removed yet");
         }
         Ok(())
@@ -771,7 +811,7 @@ impl Metastore {
 
     /// Records the deletion of an index whose latest manifest is damaged, or
     /// from a newer version of RuskDB.
-    async fn delete_unreadable(&self, index: &str, reason: String) -> Result<()> {
+    async fn delete_unreadable(&self, index: &str, reason: String) -> Result<u64> {
         let listed = self.storage.list(&manifest_prefix(index), None).await?;
         let Some((newest, _)) = newest_of(&listed) else {
             return Err(Error::Internal(reason));
@@ -781,8 +821,7 @@ impl Metastore {
             return Err(outrun(index));
         }
         tracing::warn!(index, reason, "deleted an index that could not be read");
-        self.remember(tombstone);
-        Ok(())
+        Ok(self.remember(tombstone).version)
     }
 
     /// Removes everything a deleted index has left in the bucket: older
@@ -802,6 +841,11 @@ impl Metastore {
         let Some(newest) = self.newest(index, None).await? else { return Ok(0) };
         let deleted_for = Duration::from_millis(now_ms().saturating_sub(newest.deleted_at_ms));
         if !newest.deleted || deleted_for < grace {
+            return Ok(0);
+        }
+        // Whoever pins it from now on finds out that it is gone.
+        let paths = objects.iter().map(|object| object.path.as_str());
+        if self.are_copied(index, newest.version, paths).await? {
             return Ok(0);
         }
         let recorded = manifest_key(index, newest.version);
@@ -1028,6 +1072,10 @@ mod tests {
         assert_eq!(storage.list("indexes/logs2", None).await.unwrap().len(), 2);
         // Still known to be deleted, and still counted on from there.
         assert!(matches!(store.refresh("logs").await, Err(Error::NotFound(_))));
+        // This is done for every index that there ever was.
+        let before = storage.stats();
+        assert_eq!(store.purge("logs", Duration::ZERO).await.unwrap(), 0);
+        assert!(storage.stats().lists <= before.lists + 2, "{before:?} {:?}", storage.stats());
         assert_eq!(store.create_index(config("logs")).await.unwrap().version, 3);
         assert_eq!(store.purge("logs", Duration::ZERO).await.unwrap(), 0);
     }

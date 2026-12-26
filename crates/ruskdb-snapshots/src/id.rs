@@ -28,6 +28,20 @@ impl Id {
         Self("synonyms".to_string())
     }
 
+    /// Whether it can be that of an attempt.
+    pub(crate) fn is_of_attempt(&self) -> bool {
+        // As ULIDs are written, in small letters.
+        let fine = |c: u8| b"0123456789abcdefghjkmnpqrstvwxyz".contains(&c);
+        self.0.len() == 26 && self.0.as_bytes()[0] <= b'7' && self.0.bytes().all(fine)
+    }
+
+    /// Whether files of an index can be written down under it. One from
+    /// before indexes had ids of their own has got one like an attempt.
+    pub(crate) fn is_of_index(&self) -> bool {
+        // 16 bytes in base64.
+        self.0.len() == 22 || self.is_of_attempt() || *self == Self::of_synonyms()
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -71,5 +85,10 @@ mod tests {
         }
         assert!(Id::read(Id::new().as_str()).is_some());
         assert!(Id::read("0a-Z_").is_some());
+        assert!(Id::new().is_of_attempt() && Id::new().is_of_index());
+        for (text, of_index) in [("2026", false), ("AZTZ3mLeHTyeYqOyAgT-_w", true), ("synonyms", true)] {
+            let id = Id::read(text).unwrap();
+            assert_eq!((id.is_of_attempt(), id.is_of_index()), (false, of_index), "{text}");
+        }
     }
 }

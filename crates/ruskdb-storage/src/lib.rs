@@ -27,6 +27,7 @@ use tokio::runtime::{Builder, Runtime};
 use tokio::task::JoinHandle;
 
 use folder::Folder;
+pub use folder::Unfinished;
 pub use pace::Pace;
 
 /// Objects larger than this cannot be copied with one request.
@@ -88,6 +89,9 @@ pub struct ObjectInfo {
     pub size: u64,
     /// When it was written, by the clock of the store.
     pub modified_at_ms: u64,
+    /// Another one whenever something else is written under the key. Not all
+    /// stores have such.
+    pub tag: Option<String>,
 }
 
 /// What an object consists of, to tell later whether it still does.
@@ -127,9 +131,11 @@ impl Service {
 }
 
 /// Where objects are.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 enum Place {
     Folder(PathBuf),
+    /// One that others may write to as well.
+    Shared(Folder),
     Bucket {
         service: Service,
         name: String,
@@ -245,11 +251,16 @@ impl Storage {
         Self { place: place.into(), ..self }
     }
 
-    /// Opens a folder that has to be there. Links in it are not followed.
-    pub fn in_folder(dir: &std::path::Path, options: StorageOptions) -> Result<Self> {
-        let folder = Folder::open(dir).map_err(storage_err)?;
-        let place = Place::Folder(dir.canonicalize().map_err(storage_err)?);
-        Ok(Self::new(Arc::new(folder), "", options).at(place))
+    /// Opens a folder that has to be there, in another one or the same, that
+    /// has to stay there. Links are not followed, and what is written is on
+    /// the disk once a request returns.
+    pub fn in_folder(
+        dir: &std::path::Path,
+        within: &std::path::Path,
+        options: StorageOptions,
+    ) -> Result<Self> {
+        let folder = Folder::open(dir, within).map_err(storage_err)?;
+        Ok(Self::new(Arc::new(folder.clone()), "", options).at(Place::Shared(folder)))
     }
 
     /// Opens a bucket of whoever has this one, with the credentials that
@@ -273,6 +284,7 @@ impl Storage {
     pub fn folder(&self) -> Option<&std::path::Path> {
         match &*self.place {
             Place::Folder(path) => Some(path),
+            Place::Shared(folder) => Some(folder.root()),
             _ => None,
         }
     }
@@ -656,6 +668,7 @@ impl Storage {
                 path: storage.relative(&m.location),
                 size: m.size,
                 modified_at_ms: modified_at(&m),
+                tag: m.e_tag,
             });
             found.try_collect::<Vec<_>>().await.map_err(storage_err)
         });
@@ -672,6 +685,45 @@ impl Storage {
         let result =
             apart(async move { store.list_with_delimiter(Some(&prefix)).await.map_err(storage_err) }).await?;
         Ok(result.common_prefixes.iter().filter_map(|p| p.filename().map(str::to_string)).collect())
+    }
+
+    /// The keys of some objects, for whoever only wants to know what kind of
+    /// thing is here. No more than `most` are looked at, and in a folder what
+    /// cannot be looked into is left out: a disk often has such in its root.
+    pub async fn sample(&self, most: usize) -> Result<Vec<String>> {
+        if matches!(&*self.place, Place::Shared(_)) {
+            return self.in_own_folder(move |folder| folder.sample(most)).await;
+        }
+        self.simulate(1.0).await;
+        self.counters.lists.fetch_add(1, Relaxed);
+        let (storage, prefix) = (self.clone(), self.full(""));
+        apart(async move {
+            let found = storage.store.list(Some(&prefix)).take(most);
+            found.map_ok(|m| storage.relative(&m.location)).try_collect().await.map_err(storage_err)
+        })
+        .await
+    }
+
+    /// Files under a prefix that somebody has begun to write, and is still at
+    /// or was stopped. Only a folder has them: a bucket keeps the parts of an
+    /// upload to itself.
+    pub async fn unfinished(&self, prefix: &str) -> Result<Vec<Unfinished>> {
+        let prefix = prefix.to_string();
+        self.in_own_folder(move |folder| folder.unfinished(&prefix)).await
+    }
+
+    pub async fn remove_unfinished(&self, files: Vec<Unfinished>) -> Result<()> {
+        let remove = move |folder: &Folder| files.iter().try_for_each(|file| folder.remove_unfinished(file));
+        self.in_own_folder(remove).await
+    }
+
+    async fn in_own_folder<T: Default + Send + 'static>(
+        &self,
+        work: impl FnOnce(&Folder) -> object_store::Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let Place::Shared(folder) = Place::clone(&self.place) else { return Ok(T::default()) };
+        let work = requests().spawn_blocking(move || work(&folder));
+        work.await.map_err(storage_err)?.map_err(storage_err)
     }
 
     /// Has the store copy an object of `size` bytes.
@@ -709,15 +761,7 @@ impl Storage {
         self.carry_from(source, from, to, pace).await.map(Some)
     }
 
-    /// Copies an object from another storage through here, however near the
-    /// two are, to know what is in there.
-    pub async fn carry_from(
-        &self,
-        source: &Self,
-        from: &str,
-        to: &str,
-        pace: &Arc<Pace>,
-    ) -> Result<Contents> {
+    async fn carry_from(&self, source: &Self, from: &str, to: &str, pace: &Arc<Pace>) -> Result<Contents> {
         self.simulate(2.6).await;
         source.counters.gets.fetch_add(1, Relaxed);
         self.counters.puts.fetch_add(1, Relaxed);

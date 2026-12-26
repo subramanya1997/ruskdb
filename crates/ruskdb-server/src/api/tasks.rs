@@ -18,7 +18,9 @@ use super::nodes::{has_node, is_selected, outline};
 use super::options::{Params, flag, strict_flag};
 use super::settings::date_text;
 use crate::Node;
+use crate::auth::Role;
 use crate::by_query::{COPY, per_second};
+use crate::snapshots::ACTIONS;
 use crate::tasks::{About, Id, Record, Silent};
 use crate::units::{add_readable, time_text};
 
@@ -45,7 +47,12 @@ pub(crate) fn who(node: &Node) -> Value {
 
 /// The tasks a request is about, those of other nodes included. The one that
 /// asks is among them.
-pub(super) async fn listed(node: &Node, params: &Params, headers: &HeaderMap) -> Result<Vec<Record>> {
+pub(super) async fn listed(
+    node: &Node,
+    role: Role,
+    params: &Params,
+    headers: &HeaderMap,
+) -> Result<Vec<Record>> {
     let actions = params.get("actions").map_or("*", String::as_str);
     let nodes = params.get("nodes").or_else(|| params.get("node_id")).map_or("_all", String::as_str);
     // None is part of another.
@@ -70,7 +77,7 @@ pub(super) async fn listed(node: &Node, params: &Params, headers: &HeaderMap) ->
     found.retain(|record| {
         actions.split(',').any(|action| action.is_empty() || matches(action, record.action()))
     });
-    Ok(found)
+    Ok(found.into_iter().map(|record| told_to(role, record)).collect())
 }
 
 /// Adds times as people read them.
@@ -101,6 +108,26 @@ fn shown(record: &Record, detailed: bool, human: bool) -> Value {
     task
 }
 
+fn is_for_admins(record: &Record) -> bool {
+    record.action().starts_with(ACTIONS)
+}
+
+/// What a key may know of a task. Those about snapshots name repositories and
+/// indexes of the past, which are for an admin only.
+fn told_to(role: Role, mut record: Record) -> Record {
+    if role != Role::Admin && is_for_admins(&record) {
+        if let Some(task) = record.task.as_object_mut() {
+            task.retain(|member, _| !["description", "status"].contains(&member.as_str()));
+            // What the client calls its request.
+            task.insert("headers".into(), json!({}));
+        }
+        record.response = None;
+        let reason = "only a key for administration is told the reason";
+        record.error = record.error.map(|error| json!({ "type": error["type"], "reason": reason }));
+    }
+    record
+}
+
 /// Tasks by the node that runs them.
 fn by_node(records: &[Record], detailed: bool, human: bool) -> Value {
     let mut nodes = Map::new();
@@ -118,10 +145,11 @@ fn by_node(records: &[Record], detailed: bool, human: bool) -> Value {
 /// `GET /_tasks`.
 pub(super) async fn list(
     State(node): State<Node>,
+    role: Role,
     Query(params): Query<Params>,
     headers: HeaderMap,
 ) -> ApiResult {
-    let records = listed(&node, &params, &headers).await?;
+    let records = listed(&node, role, &params, &headers).await?;
     let (detailed, human) = (flag(&params, "detailed"), flag(&params, "human"));
     let tasks = || records.iter().map(|record| (record.id(), shown(record, detailed, human)));
     Ok(Json(match params.get("group_by").map(String::as_str) {
@@ -168,11 +196,13 @@ async fn find(node: &Node, id: &Id, params: &Params) -> Result<Option<Record>> {
 /// `GET /_tasks/{id}`.
 pub(super) async fn get(
     State(node): State<Node>,
+    role: Role,
     Path(id): Path<String>,
     Query(params): Query<Params>,
 ) -> ApiResult {
     let id = Id::read(&id)?;
     let record = find(&node, &id, &params).await?.ok_or_else(|| no_task(&node, &id))?;
+    let record = told_to(role, record);
     let mut out = json!({
         "completed": record.completed,
         "task": shown(&record, true, flag(&params, "human")),
@@ -198,19 +228,24 @@ fn node_failure(node: &str, cause: Problem) -> Value {
 /// `POST /_tasks/{id}/_cancel`.
 pub(super) async fn cancel(
     State(node): State<Node>,
+    role: Role,
     Path(id): Path<String>,
     Query(params): Query<Params>,
 ) -> ApiResult {
     let id = Id::read(&id)?;
     let waits = strict_flag(&params, "wait_for_completion")?.unwrap_or(false);
-    let is_stubborn = |record: &Record| !record.completed && record.task["cancellable"] == false;
-    if node.find_task(&id).await?.as_ref().is_some_and(is_stubborn) {
+    let not_there = || node_failure(&id.node, not_found(format!("task [{id}] is not found")));
+    // What is not there yet may be about snapshots once it is.
+    let Some(found) = node.find_task(&id).await? else { return Ok(Json(not_there())) };
+    if role != Role::Admin && is_for_admins(&found) {
+        let reason = format!("task [{id}] is about snapshots, which takes a key for administration");
+        return Err(Error::Forbidden(reason).into());
+    }
+    if !found.completed && found.task["cancellable"] == false {
         let reason = format!("task [{id}] doesn't support cancellation");
         return Ok(Json(node_failure(&id.node, Problem::bad("illegal_argument_exception", reason))));
     }
-    let Some(record) = node.cancel_task(&id).await? else {
-        return Ok(Json(node_failure(&id.node, not_found(format!("task [{id}] is not found")))));
-    };
+    let Some(record) = node.cancel_task(&id).await? else { return Ok(Json(not_there())) };
     if waits {
         node.await_task(&id, LAST_WAIT).await?;
     }
@@ -220,12 +255,13 @@ pub(super) async fn cancel(
 /// `POST /_tasks/_cancel`.
 pub(super) async fn cancel_all(
     State(node): State<Node>,
+    role: Role,
     Query(params): Query<Params>,
     headers: HeaderMap,
 ) -> ApiResult {
     let waits = strict_flag(&params, "wait_for_completion")?.unwrap_or(false);
     let mut cancelled = Vec::new();
-    for record in listed(&node, &params, &headers).await? {
+    for record in listed(&node, role, &params, &headers).await? {
         if record.task["cancellable"] == true {
             cancelled.extend(node.cancel_task(&Id::read(&record.id())?).await?);
         }
@@ -274,6 +310,7 @@ fn copying(record: &Record, detailed: bool, human: bool) -> Value {
 /// `GET /_reindex`.
 pub(super) async fn list_copying(
     State(node): State<Node>,
+    role: Role,
     Query(params): Query<Params>,
     headers: HeaderMap,
     body: Bytes,
@@ -283,7 +320,7 @@ pub(super) async fn list_copying(
     }
     let (detailed, human) = (flag(&params, "detailed"), flag(&params, "human"));
     let actions = Params::from([("actions".to_string(), COPY.to_string())]);
-    let records = listed(&node, &actions, &headers).await?;
+    let records = listed(&node, role, &actions, &headers).await?;
     let copying: Vec<Value> = records.iter().map(|record| copying(record, detailed, human)).collect();
     Ok(Json(json!({ "reindex": copying })))
 }

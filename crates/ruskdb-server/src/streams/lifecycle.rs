@@ -16,7 +16,9 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use ruskdb_common::{Error, Problem, Result};
-use ruskdb_metastore::{Backing, Expired, Expiry, Manifest, Row, SKEW_MS, Stream, Streams, now_ms};
+use ruskdb_metastore::{
+    Backing, Expired, Expiry, Manifest, Row, SKEW_MS, Stream, Streams, WhileCopied, now_ms,
+};
 
 use super::aging::{Aging, Limits, lifecycle_of, origin, policy_of, takes_late_ones, thins_out};
 use crate::Node;
@@ -515,7 +517,7 @@ impl Node {
         {
             return Ok(false);
         }
-        self.delete_exactly(index, Some(&expiry.uuid)).await?;
+        self.delete_exactly(index, Some(&expiry.uuid), WhileCopied::Refuse).await?;
         Ok(true)
     }
 

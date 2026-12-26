@@ -133,19 +133,22 @@ impl Default for Shared {
     }
 }
 
-async fn read_rules(storage: &Storage, object: &str) -> Result<Arc<SynonymRules>> {
+/// The rules in what is found under a key.
+pub fn read_rules(key: &str, bytes: &[u8]) -> Result<SynonymRules> {
+    let corrupt = |e| Error::Internal(format!("corrupt synonyms {key}: {e}"));
+    let Header { format } = serde_json::from_slice(bytes).map_err(corrupt)?;
+    if format > FORMAT {
+        return Err(Error::Internal(format!("[{key}] was written by a newer version of RuskDB")));
+    }
+    serde_json::from_slice::<Read>(bytes).map(|read| read.rules).map_err(corrupt)
+}
+
+async fn find_rules(storage: &Storage, object: &str) -> Result<Arc<SynonymRules>> {
     let key = rules_key(object);
     let Some(bytes) = storage.get(&key).await? else {
         return Err(Error::Storage(format!("[{key}] is gone")));
     };
-    let decode = move || {
-        let corrupt = |e| Error::Internal(format!("corrupt synonyms {key}: {e}"));
-        let Header { format } = serde_json::from_slice(&bytes).map_err(corrupt)?;
-        if format > FORMAT {
-            return Err(Error::Internal(format!("[{key}] was written by a newer version of RuskDB")));
-        }
-        serde_json::from_slice::<Read>(&bytes).map(|read| Arc::new(read.rules)).map_err(corrupt)
-    };
+    let decode = move || read_rules(&key, &bytes).map(Arc::new);
     tokio::task::spawn_blocking(decode).await.map_err(Error::internal)?
 }
 
@@ -170,7 +173,7 @@ impl Metastore {
     }
 
     pub async fn synonym_rules(&self, version: &SynonymVersion) -> Result<Arc<SynonymRules>> {
-        let read = read_rules(&self.storage, &version.object);
+        let read = find_rules(&self.storage, &version.object);
         let read = self.synonyms.rules.try_get_with_by_ref(&version.object, read);
         read.await.map_err(|error: Arc<Error>| (*error).clone())
     }

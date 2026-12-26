@@ -374,16 +374,29 @@ of a snapshot or something that is seen to be nothing.
 
 - **Making one.** A line `running` takes the name. The current manifest of each
   index is read and pinned, so merges and lifecycles leave alone what it refers
-  to, and the index cannot be deleted while it is copied. Files that an earlier
-  snapshot has are referred to where they are; only snapshots that were complete
-  when the line was added count for that. The others are copied, by the store
-  itself within one bucket and else through the node, in parts. Then come the
-  lists and the record, and with the last step the line becomes `complete`, if it
-  is still there.
+  to, and the index cannot be deleted while it is copied. That is asked before
+  anything is changed, such as the stream that the index is in. Whoever has gone
+  further than that sees it through: the index is gone, and its files stay until
+  the pins are. An index that somebody has deleted before the pin was there is
+  left out, of its stream as well, and whoever deletes one looks for pins again
+  before any file goes. Files that an earlier snapshot has are
+  referred to where they are, once a listing has shown that they are there and
+  as long as they should be; only snapshots that were complete when the line was
+  added count for that. The others are copied, by the store itself within one
+  bucket and else through the node, in parts. Then come the lists and the
+  record, and with the last step the line becomes `complete`, if it is still
+  there. In a folder every file is flushed to the disk, and the folder that
+  names it, before the next step relies on it.
 - **Signs of life.** Whoever makes a snapshot writes `alive/<S>` every 30
   seconds. After ten minutes without that, by the clock of the store, any node
   that begins or deletes a snapshot calls it failed and removes its files. If it
-  comes back after all, its last step fails.
+  comes back after all, its last step fails. Its pins would keep indexes from
+  being deleted for some minutes more, so whoever is refused that asks all
+  repositories whether the snapshot is still being made, and removes the pins if
+  each has answered and none knows of it. A snapshot that has a record keeps its
+  files when it is given up, and is listed as `FAILED` until somebody deletes it:
+  it may have been complete before somebody put an older catalogue back, and
+  others may refer to its files.
 - **Deleting one.** The line becomes `removed` and notes which snapshots are
   running at that moment, as they may refer to its files. Once these have ended, a
   file goes if no list of a snapshot that is complete, or that still waits like
@@ -391,6 +404,17 @@ of a snapshot or something that is seen to be nothing.
   if anything that is needed has gone in between: whoever deletes that could have
   relied on lists that were on their way out. Only lists of the same indexes
   are read.
+- **What is damaged.** A snapshot whose record or lists cannot be read, or are
+  gone, can be deleted like any other. As long as it is there, what it could need
+  stays: files of the same index, or all if it is the record. The next snapshot
+  goes by the newest list that can be read, and copies again what it does not
+  find there.
+- **What the catalogue does not know.** A snapshot may have a record, which is
+  written last of all, and yet no line: somebody has put an older catalogue
+  back, or a node was given up, went on, and was killed before its last step. It
+  can be whole, so neither its files nor those it refers to are ever deleted, and
+  the log names it. Whoever knows that it is of no use can remove
+  `snapshots/<S>.json`, and `_cleanup` takes the rest.
 - **Sets of synonyms** go with the state of the cluster, as Elasticsearch has
   them in the state of a feature: `feature_states` takes `synonyms` and `none`. A
   snapshot has the newest rules of each set and not those that an index searched
@@ -398,11 +422,40 @@ of a snapshot or something that is seen to be nothing.
   Nothing pins them, so if one changes while it is being copied they are read
   again.
 - **`_cleanup`** removes what belongs to no snapshot. It lists the files first and
-  reads the catalogue after, and leaves alone whoever is still at work.
-- **What is copied is what was written.** Splits have a CRC-32 in the manifest.
+  reads the catalogue after, and leaves alone whoever is still at work. Only
+  objects are touched whose whole key is one that a snapshot could have written,
+  with an id in each place where one belongs, and that are older than the ten
+  minutes after which an attempt is given up. Without a catalogue it refuses.
+  Files that a killed node has left half written in a folder go, too. A bucket
+  does not show parts of uploads that were never completed: it needs a rule of
+  its own that removes them after some days.
+- **What is copied is what was written.** Lists of deleted documents and of
+  versions, and rules of synonyms, are small: each is read as a whole and has to
+  make sense before it is written. Splits have a CRC-32 in the manifest.
   Whatever passes through the node is compared with it. What the store copies by
   itself is not looked at then, but when it is restored. Splits from before the
   checksum was recorded are only known by their size.
+
+Unlike with the cluster's registry, somebody may empty a repository, or put
+another in its place. So a node never goes by the version of the catalogue that
+it remembers without a look at which versions there are. The first version of a
+catalogue is 1, and the second has the time of the first as its number, so that
+a node which stood still while somebody began anew cannot write over a version
+of the new catalogue, nor take it for an old one and remove it. Nodes from before
+that was so take 2 for the second one. As long as one of them is running, no
+repository should be used for the first time: a snapshot that it makes could get
+lost. Repositories with a snapshot in them are not concerned. A repository that
+is registered anew is another one to every node, even with the same settings.
+
+Each repository has a place of its own. One within another, around it, or in the
+place of a cluster's data is refused when it is registered and once more before
+a node first writes to it, whether or not this cluster knows of the other. Two
+names for one place are fine. Beside the data of a cluster in a bucket there is
+room for a repository, not in a folder. Repositories within each other that an
+older version has allowed can still be used, as none touches the keys of
+another, but not registered again. Of what is below a new place only 1,000 files
+or objects are looked at, in a folder the nearest ones, so an operator should not
+rely on that alone.
 
 A store has to refuse to create a key twice, or two nodes could overwrite each
 other's catalogue. This is tried when a repository is made, and once more by
@@ -413,12 +466,16 @@ with `--snapshot-folder` and in the buckets, or below the prefixes, given with
 `--snapshot-bucket`. Otherwise an admin key could have a node send all data to
 any place it can write to. That holds for prefixes of the cluster's own bucket,
 too. Locations with `..` or links in them are refused, and links that somebody
-puts into a repository later are not followed. Credentials are those the node
-was started with; settings that would carry some are refused without repeating
-their values. All routes take the admin role, reading included, since a
+puts into a repository later, or in its place, are not followed. If the folder
+of a repository is gone it is made again, but the folder that the operator has
+named has to be there. So on a disk that may not be mounted that should be a
+folder of the disk, and not the one it is mounted at. Credentials are those the
+node was started with; settings that would carry some are refused without
+repeating their values. All routes take the admin role, reading included, since a
 repository tells names of buckets, folders and indexes of the past. Where
-repositories turn up elsewhere (`_nodes/stats`, `_health_report`), other keys are
-not told their names.
+repositories turn up elsewhere (`_nodes/stats`, `_health_report`, `_tasks`), other
+keys are not told their names, and tasks that make snapshots cannot be cancelled
+with them.
 
 A repository in the cluster's own bucket helps against mistakes, not against
 the loss of the bucket. The node says so in its log when it opens one.
@@ -670,6 +727,12 @@ split is published, so an acknowledged write is durable and already
 searchable. Commits are pipelined (the indexer fills the next batch while
 earlier ones upload) with a bound on how many are in flight, which is the
 backpressure. The cost is ack latency of about one commit interval.
+
+How durable that is depends on the storage. A bucket has stored an object once
+it says so. If the storage is a local folder, files are written and renamed but
+not flushed to the disk: an acknowledged write survives a crash of the node, and
+not a power cut or a crash of the operating system. Repositories of snapshots in
+folders are flushed.
 
 Nothing of a split has to survive a crash before it is uploaded. Its files
 are therefore held in memory while they are small, together up to 8 MB, and

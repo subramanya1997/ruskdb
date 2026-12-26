@@ -49,7 +49,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
-use crate::{KNOWN_FOR, MAX_COMMIT_ATTEMPTS, newest_of, now_ms};
+use crate::{KNOWN_FOR, MAX_COMMIT_ATTEMPTS, newest_of, now_ms, version_of};
 
 const FOLDER: &str = "system/registry";
 
@@ -113,10 +113,19 @@ impl Held {
     }
 }
 
+/// What a store says about the object of a version.
+#[derive(Clone, PartialEq)]
+struct Found {
+    tag: Option<String>,
+    written_at_ms: u64,
+}
+
 #[derive(Default)]
 struct State {
     /// Zero as long as nothing has been registered.
     version: u64,
+    /// `None` if this was not read, but written here.
+    found: Option<Found>,
     cluster_uuid: String,
     changed_at_ms: u64,
     sections: BTreeMap<String, Arc<Held>>,
@@ -145,6 +154,7 @@ impl State {
         let sections = stored.sections.into_iter().map(|(name, json)| (name.clone(), held(&name, json)));
         Ok(Self {
             version,
+            found: None,
             cluster_uuid: stored.cluster_uuid,
             changed_at_ms: stored.changed_at_ms,
             sections: sections.collect(),
@@ -161,6 +171,24 @@ impl State {
             sections: sections.collect(),
         };
         serde_json::to_vec(&stored).map(Bytes::from).map_err(Error::internal)
+    }
+
+    /// Whether this is what a store has listed.
+    fn is(&self, version: u64, found: &Found) -> bool {
+        self.version == version && found.tag.is_some() && self.found.as_ref() == Some(found)
+    }
+
+    /// The number of the version that is made of this one. Nobody else can
+    /// make another of the same number.
+    ///
+    /// In a place that is begun anew, the numbers go on from the time of the
+    /// first one, by the clock of the store. So they are higher than all there
+    /// were before, and whoever still goes by those can neither write over a
+    /// new version nor take it for an old one and remove it. The first one is
+    /// always 1, for only one of many who begin at once to succeed.
+    fn next(&self, is_watchful: bool) -> u64 {
+        let begun_at = self.found.as_ref().filter(|_| is_watchful && self.version == 1);
+        begun_at.map_or(0, |found| found.written_at_ms).max(self.version + 1)
     }
 
     fn get<S: Section>(&self) -> Result<Arc<S>> {
@@ -205,6 +233,8 @@ fn encode<S: Section>(section: &S) -> Result<Arc<Held>> {
 struct Known {
     state: Arc<State>,
     checked_at: Instant,
+    /// When it was written here, or somebody began to look for it.
+    since: Instant,
 }
 
 struct Inner {
@@ -212,6 +242,7 @@ struct Inner {
     known: RwLock<Option<Known>>,
     /// Changes made through one node wait for each other instead of racing.
     turn: tokio::sync::Mutex<()>,
+    is_watchful: bool,
 }
 
 /// See the [module](self).
@@ -224,9 +255,30 @@ fn key(version: u64) -> String {
     format!("{FOLDER}/{version:020}.json")
 }
 
+fn gone() -> Error {
+    Error::Storage("versions of the registry are listed but cannot be found".into())
+}
+
 impl Registry {
     pub fn new(storage: Storage) -> Self {
-        Self { inner: Arc::new(Inner { storage, known: RwLock::default(), turn: Default::default() }) }
+        Self::open(storage, false)
+    }
+
+    /// One in a place that others may empty and begin anew. What is known is
+    /// not trusted to be still there then: whoever asks for the newest version
+    /// gets the newest that is there, even if a higher one was known.
+    pub fn watchful(storage: Storage) -> Self {
+        Self::open(storage, true)
+    }
+
+    fn open(storage: Storage, is_watchful: bool) -> Self {
+        let (known, turn) = (RwLock::default(), Default::default());
+        Self { inner: Arc::new(Inner { storage, known, turn, is_watchful }) }
+    }
+
+    /// The sections that something has been put into.
+    pub async fn sections(&self, max_staleness: Duration) -> Result<Vec<String>> {
+        Ok(self.state(max_staleness).await?.sections.keys().cloned().collect())
     }
 
     /// A section as it was at most `max_staleness` ago. One that nothing has
@@ -313,7 +365,8 @@ impl Registry {
             true => ulid::Ulid::new().to_string().to_lowercase(),
             false => base.cluster_uuid.clone(),
         };
-        let next = State { version: base.version + 1, cluster_uuid, changed_at_ms: now_ms(), sections };
+        let version = base.next(self.inner.is_watchful);
+        let next = State { version, found: None, cluster_uuid, changed_at_ms: now_ms(), sections };
         let (key, body) = (key(next.version), next.encode()?);
         if body.len() > MAX_BYTES {
             return Err(Error::invalid(format!(
@@ -333,11 +386,12 @@ impl Registry {
 
     async fn state(&self, max_staleness: Duration) -> Result<Arc<State>> {
         let known = self.inner.known.read().as_ref().map(|known| (known.state.clone(), known.checked_at));
-        let Some((state, checked_at)) = known else { return self.look_up(None).await };
+        let Some((state, checked_at)) = known else { return self.look().await };
         // As for manifests: asking for the next version is cheap, and right
         // as long as it cannot have been purged.
         match checked_at.elapsed() {
             age if age <= max_staleness && !max_staleness.is_zero() => Ok(state),
+            _ if self.inner.is_watchful => self.look().await,
             age if age < KNOWN_FOR => {
                 let asked_at = Instant::now();
                 if self.inner.storage.get(&key(state.version + 1)).await?.is_some() {
@@ -350,7 +404,47 @@ impl Registry {
                 }
                 Ok(state)
             }
-            _ => self.look_up(None).await,
+            _ => self.look().await,
+        }
+    }
+
+    /// Finds the newest version, whatever is known.
+    async fn look(&self) -> Result<Arc<State>> {
+        if !self.inner.is_watchful {
+            return self.look_up(None).await;
+        }
+        let storage = &self.inner.storage;
+        for _ in 0..MAX_COMMIT_ATTEMPTS {
+            let began = Instant::now();
+            let listed = storage.list(FOLDER, None).await?;
+            let newest = listed.iter().rev().find_map(|object| Some((version_of(&object.path)?, object)));
+            let Some((version, object)) = newest else {
+                return Ok(self.replace(State::default(), began));
+            };
+            let found = Found { tag: object.tag.clone(), written_at_ms: object.modified_at_ms };
+            let before = self.inner.known.read().as_ref().map(|known| known.state.clone());
+            if let Some(state) = before.as_ref().filter(|state| state.is(version, &found)) {
+                return Ok(self.replace(state.clone(), began));
+            }
+            // Purged between the two requests: look again.
+            let Some(bytes) = storage.get(&object.path).await? else { continue };
+            let state = State::decode(version, &bytes, before.as_deref())?;
+            return Ok(self.replace(State { found: Some(found), ..state }, began));
+        }
+        Err(gone())
+    }
+
+    /// Goes by what somebody has found who began to look at that moment,
+    /// unless something was found or written since.
+    fn replace(&self, state: impl Into<Arc<State>>, began: Instant) -> Arc<State> {
+        let mut known = self.inner.known.write();
+        match &*known {
+            Some(known) if known.since > began => known.state.clone(),
+            _ => {
+                let state = state.into();
+                *known = Some(Known { state: state.clone(), checked_at: began, since: began });
+                state
+            }
         }
     }
 
@@ -367,7 +461,7 @@ impl Registry {
             let Some(bytes) = storage.get(newest).await? else { continue };
             return Ok(self.remember(State::decode(version, &bytes, known)?));
         }
-        Err(Error::Storage("versions of the registry are listed but cannot be found".into()))
+        Err(gone())
     }
 
     fn remember(&self, state: State) -> Arc<State> {
@@ -377,7 +471,8 @@ impl Registry {
             Some(known) if known.state.version > state.version => known.state.clone(),
             _ => {
                 let state = Arc::new(state);
-                *known = Some(Known { state: state.clone(), checked_at: Instant::now() });
+                let now = Instant::now();
+                *known = Some(Known { state: state.clone(), checked_at: now, since: now });
                 state
             }
         }
@@ -402,13 +497,13 @@ impl Registry {
     /// Removes versions that have been superseded for `grace`, which must be
     /// longer than a node goes without listing them. Returns how many.
     pub async fn purge(&self, grace: Duration) -> Result<usize> {
-        let newest = self.look_up(None).await?;
+        let newest = self.look().await?;
         if Duration::from_millis(now_ms().saturating_sub(newest.changed_at_ms)) < grace {
             return Ok(0);
         }
-        let current = key(newest.version);
+        let is_old = |path: &String| version_of(path).is_some_and(|version| version < newest.version);
         let listed = self.inner.storage.list(FOLDER, None).await?;
-        let old: Vec<String> = listed.into_iter().map(|o| o.path).filter(|path| *path < current).collect();
+        let old: Vec<String> = listed.into_iter().map(|o| o.path).filter(is_old).collect();
         let removed = old.len();
         self.inner.storage.delete_all(old).await?;
         Ok(removed)
@@ -556,6 +651,44 @@ mod tests {
         };
         let refused = registry.update(clear).await;
         assert!(refused.unwrap_err().to_string().contains("newer version"));
+    }
+
+    #[tokio::test]
+    async fn a_place_that_was_emptied_is_noticed() {
+        let storage = storage();
+        let nodes = [(); 2].map(|()| Registry::watchful(storage.clone()));
+        let [a, b] = &nodes;
+        for n in 0..5 {
+            put(a, "old", n).await;
+        }
+        assert_eq!(b.read::<Words>(Duration::ZERO).await.unwrap().0["old"], 4);
+        let uuid = b.cluster_uuid(LONG).await.unwrap();
+        let mut highest = b.version(LONG).await.unwrap();
+        // The second time to as many versions as there were before.
+        for times in [2, 2, 1] {
+            let there = storage.list("", None).await.unwrap().into_iter().map(|object| object.path);
+            storage.delete_all(there.collect()).await.unwrap();
+            assert!(a.read::<Words>(Duration::ZERO).await.unwrap().0.is_empty());
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            for n in 0..times {
+                put(a, "new", n).await;
+            }
+            // The other one has seen nothing of that.
+            b.purge(Duration::ZERO).await.unwrap();
+            let found = b.read::<Words>(LONG).await.unwrap();
+            assert_eq!(found.0, BTreeMap::from([("new".to_string(), times - 1)]));
+            assert_ne!(b.cluster_uuid(LONG).await.unwrap(), uuid);
+            // The first is 1, and what follows is higher than all from before.
+            let version = b.version(Duration::ZERO).await.unwrap();
+            assert!(if times == 1 { version == 1 } else { version > highest }, "{version}");
+            highest = highest.max(version);
+        }
+        // Whoever asks again and nothing has changed reads nothing.
+        let before = storage.stats();
+        b.refresh().await.unwrap();
+        assert_eq!(storage.stats().gets, before.gets);
+        put(b, "more", 1).await;
+        assert_eq!(a.read::<Words>(Duration::ZERO).await.unwrap().0.len(), 2);
     }
 
     #[tokio::test]

@@ -1,27 +1,28 @@
 //! Making a snapshot.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
 use futures::StreamExt;
 use parking_lot::Mutex;
-use ruskdb_common::{Error, Problem, Result};
+use ruskdb_common::{Error, Problem, Result, SynonymVersion};
 use ruskdb_metastore::{
-    Manifest, Metastore, Pin, SplitMeta, deletes_key, end_of_pin, holder_for_snapshot, now_ms, split_key,
-    synonyms,
+    Manifest, Metastore, Pin, SplitMeta, Streams, deletes_key, end_of_pin, holder_for_snapshot, now_ms,
+    split_key, synonyms,
 };
+use ruskdb_split::{DeletedDocs, Versions};
 use ruskdb_storage::{Contents, Storage};
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Notify, OnceCell, RwLock, watch};
 use tokio::time::Instant;
 
 use crate::catalogue::{Catalogue, Settled, State};
-use crate::record::{File, Kept, Plan, id_of, write};
+use crate::record::{File, Found, Kept, Plan, id_of, write};
 use crate::repository::{AT_ONCE, Inner, alive_key, at_once, file_key, kept_key, plan_key, record_key};
 use crate::{Failure, Id, IndexRecord, Progress, Record, Repository, Surroundings};
 
-/// Indexes that are looked at at once. Their files share the requests that a
+/// Indexes that are looked at at once. Their files share the transfers that a
 /// repository may have.
 const INDEXES_AT_ONCE: usize = 8;
 
@@ -42,6 +43,9 @@ pub struct Order {
     pub around: Surroundings,
 }
 
+/// Files by their ids.
+type Sizes = HashMap<Id, u64>;
+
 /// Somebody is making this snapshot.
 pub struct Attempt {
     repository: Repository,
@@ -50,45 +54,124 @@ pub struct Attempt {
     pub started_at_ms: u64,
     /// Snapshots whose files it may refer to, newest first.
     bases: Vec<Id>,
+    /// The files that earlier attempts have copied and that are there, with
+    /// their sizes. Each is looked at once.
+    there: Mutex<HashMap<Id, Arc<OnceCell<Sizes>>>>,
     stop: watch::Receiver<Option<String>>,
 }
 
-/// What is to be copied: the file, where it is, and what is known about it if
-/// it is a split.
+/// What is to be copied: the file, where it is, and what it is.
 struct Source<'a> {
     id: Id,
     from: String,
-    split: Option<&'a SplitMeta>,
+    what: What<'a>,
+}
+
+#[derive(Clone, Copy)]
+enum What<'a> {
+    Split(&'a SplitMeta),
+    List(List),
+}
+
+/// What is small and has no checksum written down, so that it shows only when
+/// it is read whether it is whole.
+#[derive(Clone, Copy)]
+enum List {
+    /// So many documents that were deleted.
+    Deletes(u64),
+    Versions,
+    /// So many rules of synonyms.
+    Rules(u64),
 }
 
 impl<'a> Source<'a> {
-    fn new(id: &str, from: String, split: Option<&'a SplitMeta>) -> Result<Self> {
+    fn new(id: &str, from: String, what: What<'a>) -> Result<Self> {
         let id = Id::read(id).ok_or_else(|| Error::internal(format!("[{id}] is not an id")))?;
-        Ok(Self { id, from, split })
+        Ok(Self { id, from, what })
+    }
+
+    fn split(&self) -> Option<&'a SplitMeta> {
+        match self.what {
+            What::Split(split) => Some(split),
+            What::List(_) => None,
+        }
     }
 }
 
-/// Versions of indexes that nothing may be removed from.
-struct Held<'a> {
-    metastore: &'a Metastore,
-    holder: String,
-    lasting: Duration,
-    /// By index: the version, and until when.
-    pins: Mutex<BTreeMap<String, (u64, u64)>>,
+impl List {
+    fn check(self, from: &str, bytes: &[u8]) -> Result<()> {
+        let checked = match self {
+            Self::Deletes(count) => DeletedDocs::read(bytes, count).map(|_| ()),
+            Self::Versions => Versions::from_bytes(bytes).map(|_| ()),
+            Self::Rules(count) => synonyms::read_rules(from, bytes).and_then(|rules| {
+                let found = rules.len() as u64;
+                match found == count {
+                    true => Ok(()),
+                    false => Err(Error::internal(format!("{found} rules in place of {count}"))),
+                }
+            }),
+        };
+        checked.map_err(|why| Error::Storage(format!("[{from}] is damaged: {why}")))
+    }
 }
 
-impl Held<'_> {
+/// A version of an index, and until when it is held.
+type Hold = (u64, u64);
+
+/// Versions of indexes that nothing may be removed from.
+struct Held {
+    metastore: Metastore,
+    holder: String,
+    lasting: Duration,
+    /// By index, all pins that there may be, and whether they are known to be
+    /// there.
+    pins: Arc<Mutex<BTreeMap<String, BTreeMap<Hold, bool>>>>,
+    /// Shared by all who are writing one.
+    writing: Arc<RwLock<()>>,
+}
+
+impl Held {
+    fn new(metastore: &Metastore, holder: String, lasting: Duration) -> Self {
+        let (pins, writing) = Default::default();
+        Self { metastore: metastore.clone(), holder, lasting, pins, writing }
+    }
+
     fn end(&self) -> u64 {
         end_of_pin(now_ms(), now_ms() + self.lasting.as_millis() as u64)
     }
 
     async fn hold(&self, index: &str, version: u64) -> Result<()> {
-        let until = self.end();
-        self.pins.lock().insert(index.to_string(), (version, until));
-        self.metastore.pin(index, &Pin { version, until, holder: &self.holder }).await
+        let pin = (version, self.end());
+        self.pins.lock().entry(index.to_string()).or_default().insert(pin, false);
+        self.write(index, pin).await
     }
 
-    async fn let_go(&self, index: &str, (version, until): (u64, u64)) -> Result<()> {
+    /// Writes a pin that is among those there may be. This is seen through
+    /// even if nobody waits for it any more: a request that is on its way
+    /// cannot be taken back, and the pin would stay.
+    async fn write(&self, index: &str, pin: Hold) -> Result<()> {
+        let turn = self.writing.clone().read_owned().await;
+        let (metastore, holder, pins) = (self.metastore.clone(), self.holder.clone(), self.pins.clone());
+        let index = index.to_string();
+        let writing = tokio::spawn(async move {
+            let _turn = turn;
+            let (version, until) = pin;
+            let written = Pin { version, until, holder: &holder };
+            metastore.pin(&index, &written).await?;
+            // It may have been let go of while this was on its way.
+            let is_held = match pins.lock().get_mut(&index).and_then(|held| held.get_mut(&pin)) {
+                Some(is_there) => {
+                    *is_there = true;
+                    true
+                }
+                None => false,
+            };
+            if is_held { Ok(()) } else { metastore.unpin(&index, &written).await }
+        });
+        writing.await.map_err(Error::internal)?
+    }
+
+    async fn let_go(&self, index: &str, (version, until): Hold) -> Result<()> {
         self.metastore.unpin(index, &Pin { version, until, holder: &self.holder }).await
     }
 
@@ -96,24 +179,32 @@ impl Held<'_> {
     async fn hold_on(&self, index: &str) -> Result<()> {
         let (before, after) = {
             let mut pins = self.pins.lock();
-            let Some(pin) = pins.get_mut(index) else { return Ok(()) };
-            let before = std::mem::replace(pin, (pin.0, self.end()));
-            (before, *pin)
+            let Some(held) = pins.get_mut(index) else { return Ok(()) };
+            let Some((version, _)) = held.keys().last().copied() else { return Ok(()) };
+            let after = (version, self.end());
+            let before: Vec<Hold> = held.keys().filter(|pin| **pin != after).copied().collect();
+            held.entry(after).or_insert(false);
+            (before, after)
         };
-        let (version, until) = after;
-        self.metastore.pin(index, &Pin { version, until, holder: &self.holder }).await?;
-        if before != after {
-            self.let_go(index, before).await?;
+        self.write(index, after).await?;
+        for pin in before {
+            self.let_go(index, pin).await?;
+            if let Some(held) = self.pins.lock().get_mut(index) {
+                held.remove(&pin);
+            }
         }
-        // It may have been released while the new one was on its way.
-        let is_held = self.pins.lock().contains_key(index);
-        if is_held { Ok(()) } else { self.let_go(index, after).await }
+        Ok(())
     }
 
-    /// Has them last on.
+    /// Has them last on. What could not be written is tried again the next
+    /// time.
     async fn renew(&self) -> Result<()> {
         let soon = now_ms() + (self.lasting / 2).as_millis() as u64;
-        let ending = |(index, pin): (&String, &(u64, u64))| (pin.1 < soon).then(|| index.clone());
+        let is_ending = |held: &BTreeMap<Hold, bool>| {
+            let last = held.iter().rfind(|(_, is_there)| **is_there);
+            last.is_some_and(|((_, until), _)| *until < soon)
+        };
+        let ending = |(index, held): (&String, &_)| is_ending(held).then(|| index.clone());
         let ending: Vec<String> = self.pins.lock().iter().filter_map(ending).collect();
         let renewing = ending.iter().map(|index| self.hold_on(index));
         Repository::for_each(renewing).await.map(|_: Vec<()>| ())
@@ -121,15 +212,17 @@ impl Held<'_> {
 
     /// A pin that stays because of an error ends by itself.
     async fn release(&self, index: &str) {
-        let pin = self.pins.lock().remove(index);
-        if let Some(pin) = pin
-            && let Err(error) = self.let_go(index, pin).await
-        {
-            tracing::debug!(index, %error, "a pin was not removed and will end by itself");
+        let held = self.pins.lock().remove(index);
+        for pin in held.into_iter().flat_map(BTreeMap::into_keys) {
+            if let Err(error) = self.let_go(index, pin).await {
+                tracing::debug!(index, %error, "a pin was not removed and will end by itself");
+            }
         }
     }
 
+    /// Lets go of all, once those that are on their way have arrived.
     async fn release_all(&self) {
+        let _nobody_writes = self.writing.write().await;
         let all: Vec<String> = self.pins.lock().keys().cloned().collect();
         futures::stream::iter(all)
             .for_each_concurrent(INDEXES_AT_ONCE, |index| async move { self.release(&index).await })
@@ -143,6 +236,7 @@ impl Repository {
     /// sign is given up by others.
     pub async fn begin(&self, name: &str) -> Result<Attempt> {
         self.check_writable("create snapshot in")?;
+        self.verify_once().await?;
         self.purge_catalogue().await;
         self.bury().await?;
         let id = Id::new();
@@ -171,7 +265,15 @@ impl Repository {
         let bases = begun?;
         let (ending, stop) = watch::channel(None);
         self.0.making.lock().insert(id.clone(), ending);
-        Ok(Attempt { repository: self.clone(), id, name: name.to_string(), started_at_ms, bases, stop })
+        Ok(Attempt {
+            repository: self.clone(),
+            id,
+            name: name.to_string(),
+            started_at_ms,
+            bases,
+            there: Mutex::default(),
+            stop,
+        })
     }
 
     /// Has an attempt end early, if this node is making it.
@@ -179,6 +281,30 @@ impl Repository {
         let making = self.0.making.lock();
         making.get(id).is_some_and(|ending| ending.send(Some(why.to_string())).is_ok())
     }
+}
+
+/// Takes out what belongs to indexes that have been deleted since a snapshot
+/// was ordered. A stream that has been deleted as well is left out with all its
+/// indexes, which are added to those that are gone: some may be there only until
+/// it is their turn.
+fn leave_out(gone: &mut BTreeSet<String>, around: &mut Surroundings, now: &Streams) {
+    around.streams.retain(|name, stream| {
+        if !stream.all().any(|backing| gone.contains(&backing.index)) {
+            return true;
+        }
+        let all: Vec<String> = stream.all().map(|backing| backing.index.clone()).collect();
+        for row in [&mut stream.indexes, &mut stream.failures.indexes] {
+            row.retain(|backing| !gone.contains(&backing.index));
+        }
+        let is_there = now.get(name).is_some_and(|now| now.id == stream.id);
+        if is_there && !stream.indexes.is_empty() {
+            return true;
+        }
+        gone.extend(all);
+        around.aliases.remove(name);
+        false
+    });
+    around.aliases.retain(|owner, _| !gone.contains(owner));
 }
 
 impl Drop for Attempt {
@@ -202,12 +328,8 @@ impl Attempt {
         progress: &Mutex<Progress>,
     ) -> Result<Arc<Record>> {
         let patience = self.repository.terms().patience;
-        let held = Held {
-            metastore,
-            holder: holder_for_snapshot(self.id.as_str()),
-            lasting: patience.dead_after + patience.dead_after / 2,
-            pins: Mutex::default(),
-        };
+        let lasting = patience.dead_after + patience.dead_after / 2;
+        let held = Held::new(metastore, holder_for_snapshot(self.id.as_str()), lasting);
         let mut stop = self.stop.clone();
         let copied = Notify::new();
         let copying = async {
@@ -235,10 +357,19 @@ impl Attempt {
     }
 
     /// Says how it has ended, and leaves nothing behind that is not needed.
+    ///
+    /// The record is written here, where nobody can stop it any more: a request
+    /// that is on its way cannot be taken back, and a record that comes after
+    /// all else has been cleared up would stay for good.
     async fn settle(&self, made: Result<Record>) -> Result<Arc<Record>> {
         let repository = self.repository.clone();
         let id = &self.id;
-        let outcome = match made {
+        let recorded = async {
+            let record = made?;
+            self.storage().put(&record_key(id), write(&record)?).await?;
+            Ok(record)
+        };
+        let outcome = match recorded.await {
             Ok(record) => {
                 let (partial, now) = (record.is_partial(), record.ended_at_ms);
                 match repository.change(|c| Ok(c.completed(id, partial, now))).await {
@@ -261,7 +392,7 @@ impl Attempt {
         let now = now.unwrap_or_else(|_| now_ms());
         match (repository.change(|c| Ok(c.fail(id, &reason, now))).await, record) {
             (Ok(Settled::Complete), Some(record)) => return Ok(self.finish(record).await),
-            // Nobody can complete it now, so nobody will refer to its files.
+            // Nobody can complete it now.
             (Ok(_), _) => repository.clear_up(id).await,
             // Others find out, and do that.
             (Err(_), _) => return Err(error),
@@ -270,7 +401,7 @@ impl Attempt {
             tracing::warn!(repository = repository.0.name, %error, "files of a snapshot that failed are left");
         });
         // Somebody may wait for this one to end.
-        let _ = repository.sweep().await;
+        let _ = repository.sweep(&[]).await;
         Err(error)
     }
 
@@ -279,7 +410,7 @@ impl Attempt {
         let passing = vec![plan_key(&self.id), alive_key(&self.id)];
         let cleared = async {
             self.storage().delete_all(passing).await?;
-            repository.sweep().await
+            repository.sweep(&[]).await
         };
         if let Err(error) = cleared.await {
             tracing::warn!(repository = repository.0.name, %error, "what is no longer needed was not all removed");
@@ -289,7 +420,7 @@ impl Attempt {
 
     /// Shows others that it goes on, until all has been copied. Returns why
     /// it may not go on.
-    async fn stay_alive(&self, held: &Held<'_>, progress: &Mutex<Progress>, copied: &Notify) -> Result<()> {
+    async fn stay_alive(&self, held: &Held, progress: &Mutex<Progress>, copied: &Notify) -> Result<()> {
         let patience = self.repository.terms().patience;
         let mut heard = Instant::now();
         loop {
@@ -311,7 +442,7 @@ impl Attempt {
     }
 
     /// Gives a sign. `false` if others have given it up, or deleted it.
-    async fn beat(&self, held: &Held<'_>, progress: Progress) -> Result<bool> {
+    async fn beat(&self, held: &Held, progress: Progress) -> Result<bool> {
         let said = Bytes::from(serde_json::to_vec(&progress).map_err(Error::internal)?);
         self.storage().put(&alive_key(&self.id), said).await?;
         held.renew().await?;
@@ -322,7 +453,7 @@ impl Attempt {
     async fn copy_all(
         &self,
         cluster: &Storage,
-        held: &Held<'_>,
+        held: &Held,
         order: Order,
         progress: &Mutex<Progress>,
     ) -> Result<Record> {
@@ -330,20 +461,47 @@ impl Attempt {
         let read = order.indexes.iter().map(|index| self.read_index(held, index));
         // All of them at first, for them to be from about the same moment.
         let read = at_once(read, AT_ONCE);
-        let mut found = Vec::new();
+        let (mut found, mut gone) = (Vec::new(), BTreeSet::new());
         for (index, read) in read.collect::<Vec<_>>().await {
             match read {
                 Ok(Some(manifest)) => found.push((id_of(&manifest), manifest)),
-                Ok(None) => {}
+                Ok(None) => drop(gone.insert(index)),
                 Err(error) => self.without(&mut record, &index, None, error, order.partial)?,
             }
         }
-        // They are pinned now. Of one that is being deleted for its age nobody
-        // looks at the pins any more.
+        // They are pinned now, and whoever deletes one from now on sees that.
+        // Those that somebody was deleting at that moment are gone.
+        let looks = found.iter().map(|(_, manifest)| async move {
+            let name = &manifest.config.name;
+            let is_there = match held.metastore.manifest(name, Duration::ZERO).await {
+                Ok(newest) => Ok(newest.uuid == manifest.uuid),
+                Err(Error::NotFound(_)) => Ok(false),
+                Err(error) => Err(error),
+            };
+            (name.clone(), is_there)
+        });
+        for (index, is_there) in at_once(looks, AT_ONCE).collect::<Vec<_>>().await {
+            match is_there {
+                Ok(true) => {}
+                Ok(false) => drop(gone.insert(index)),
+                Err(error) => {
+                    self.without(&mut record, &index, None, error, order.partial)?;
+                    found.retain(|(_, manifest)| manifest.config.name != index);
+                    held.release(&index).await;
+                }
+            }
+        }
+        // Of one that is being deleted for its age nobody looks at the pins
+        // any more.
         let expired = held.metastore.expired(Duration::ZERO).await?;
         let is_going = |it: &Manifest| expired.of(&it.config.name, &it.uuid).is_some_and(|it| it.sealed);
-        for (_, manifest) in found.extract_if(.., |(_, manifest)| is_going(manifest)) {
-            held.release(&manifest.config.name).await;
+        let going = found.iter().filter(|(_, manifest)| is_going(manifest));
+        gone.extend(going.map(|(_, manifest)| manifest.config.name.clone()));
+        if !gone.is_empty() {
+            leave_out(&mut gone, &mut record.around, &*held.metastore.streams(Duration::ZERO).await?);
+            for (_, manifest) in found.extract_if(.., |(_, manifest)| gone.contains(&manifest.config.name)) {
+                held.release(&manifest.config.name).await;
+            }
         }
         found.sort_by(|(_, a), (_, b)| a.config.name.cmp(&b.config.name));
         let plan = found.iter().map(|(id, manifest)| (manifest.config.name.clone(), id.clone())).collect();
@@ -353,7 +511,12 @@ impl Attempt {
         self.beat(held, said).await?;
 
         if order.synonyms {
-            record.synonyms = self.copy_synonyms(cluster, held.metastore, progress).await?;
+            let (what, id) = ("synonyms", Id::of_synonyms());
+            match self.copy_synonyms(cluster, &held.metastore, progress).await {
+                Ok(copied) => record.synonyms = copied,
+                Err(error) if order.partial => self.without(&mut record, what, Some(&id), error, true)?,
+                Err(error) => return Err(error),
+            }
         }
         let copying = found.iter().map(|(id, manifest)| async move {
             let index = &manifest.config.name;
@@ -372,7 +535,6 @@ impl Attempt {
         record.indexes.sort_by(|a, b| a.name.cmp(&b.name));
         record.failures.sort_by(|a, b| a.index.cmp(&b.index));
         record.ended_at_ms = self.storage().now().await?.max(record.started_at_ms);
-        self.storage().put(&record_key(&self.id), write(&record)?).await?;
         Ok(record)
     }
 
@@ -394,7 +556,7 @@ impl Attempt {
 
     /// An index as it is now, which it is kept at. `None` if it has been
     /// deleted since the snapshot was ordered.
-    async fn read_index(&self, held: &Held<'_>, index: &str) -> (String, Result<Option<Arc<Manifest>>>) {
+    async fn read_index(&self, held: &Held, index: &str) -> (String, Result<Option<Arc<Manifest>>>) {
         let read = async {
             let began = Instant::now();
             let manifest = match held.metastore.manifest(index, Duration::ZERO).await {
@@ -411,18 +573,46 @@ impl Attempt {
         (index.to_string(), read.await)
     }
 
-    /// The files of an index in the newest snapshot that has some.
+    /// The files of an index in the newest snapshot that has some, and that
+    /// says which.
     async fn earlier_files(&self, index: &Id) -> Result<HashMap<Id, File>> {
         if self.bases.is_empty() {
             return Ok(HashMap::new());
         }
         let with = self.repository.attempts_with(index).await?;
-        let Some(base) = self.bases.iter().find(|base| with.contains(base)) else {
-            return Ok(HashMap::new());
-        };
-        let kept = self.repository.find_kept(index, base).await?;
-        let files = kept.map(|kept| kept.files).unwrap_or_default();
-        Ok(files.into_iter().map(|file| (file.id.clone(), file)).collect())
+        for base in self.bases.iter().filter(|base| with.contains(base)) {
+            match self.repository.find_kept(index, base).await? {
+                Found::There(kept) => {
+                    return Ok(kept.files.into_iter().map(|file| (file.id.clone(), file)).collect());
+                }
+                Found::Missing => {}
+                Found::Damaged(why) => {
+                    let repository = &self.repository.0.name;
+                    tracing::warn!(repository, snapshot = %base, %why, "going without an earlier snapshot");
+                }
+            }
+        }
+        Ok(HashMap::new())
+    }
+
+    /// Those of the files that are still there as they were written down. One
+    /// that has got lost must not be missing in all snapshots from then on.
+    async fn still_there(&self, files: Vec<File>) -> Result<HashMap<Id, File>> {
+        let from: BTreeSet<Id> = files.iter().map(|file| file.from.clone()).collect();
+        let looks = from.into_iter().map(|from| async move {
+            let look = self.there.lock().entry(from.clone()).or_default().clone();
+            look.get_or_try_init(|| self.repository.files_of(&from)).await?;
+            Ok((from, look))
+        });
+        let there: HashMap<Id, _> = Repository::for_each(looks).await?.into_iter().collect();
+        let size = |file: &File| there.get(&file.from)?.get()?.get(&file.id).copied();
+        let (there, lost): (Vec<File>, Vec<File>) =
+            files.into_iter().partition(|file| size(file) == Some(file.size));
+        for File { id, from, .. } in &lost {
+            let repository = &self.repository.0.name;
+            tracing::warn!(repository, snapshot = %from, file = %id, "a file is missing or cut short: copying it again");
+        }
+        Ok(there.into_iter().map(|file| (file.id.clone(), file)).collect())
     }
 
     async fn copy_index(
@@ -436,9 +626,11 @@ impl Attempt {
         let name = &manifest.config.name;
         let mut sources = Vec::new();
         for split in &manifest.splits {
-            sources.push(Source::new(&split.id, split_key(name, &split.id), Some(split))?);
-            for list in split.lists() {
-                sources.push(Source::new(list, deletes_key(name, list), None)?);
+            sources.push(Source::new(&split.id, split_key(name, &split.id), What::Split(split))?);
+            for id in split.lists() {
+                let deletes = split.deletes.as_ref().filter(|deletes| deletes.id == *id);
+                let list = deletes.map_or(List::Versions, |deletes| List::Deletes(deletes.count));
+                sources.push(Source::new(id, deletes_key(name, id), What::List(list))?);
             }
         }
         let kept = |files| Kept::new(manifest, files);
@@ -469,8 +661,8 @@ impl Attempt {
                 return Ok(None);
             }
             let sources = sets.sets.values().map(|set| {
-                let object = &set.newest.object;
-                Source::new(object, synonyms::rules_key(object), None)
+                let SynonymVersion { object, rules, .. } = &set.newest;
+                Source::new(object, synonyms::rules_key(object), What::List(List::Rules(*rules)))
             });
             let sources = sources.collect::<Result<_>>()?;
             let kept = |files| Kept::of_synonyms(&sets, files);
@@ -508,17 +700,18 @@ impl Attempt {
         kept: impl FnOnce(Vec<File>) -> Result<Kept>,
         progress: &Mutex<Progress>,
     ) -> Result<IndexRecord> {
-        let earlier = self.earlier_files(id).await?;
+        let mut earlier = self.earlier_files(id).await?;
+        let known = sources.iter().filter_map(|source| earlier.remove(&source.id)).collect();
+        let mut earlier = self.still_there(known).await?;
         let (mut files, mut wanted) = (Vec::new(), Vec::new());
         for source in sources {
-            match earlier.get(&source.id) {
-                Some(known) => files.push(known.clone()),
+            match earlier.remove(&source.id) {
+                Some(known) => files.push(known),
                 None => wanted.push(source),
             }
         }
         let known_bytes: u64 = files.iter().map(|file| file.size).sum();
-        let new_bytes: u64 =
-            wanted.iter().filter_map(|source| source.split).map(|split| split.size_bytes).sum();
+        let new_bytes: u64 = wanted.iter().filter_map(Source::split).map(|split| split.size_bytes).sum();
         {
             let mut progress = progress.lock();
             progress.files += files.len() + wanted.len();
@@ -547,20 +740,20 @@ impl Attempt {
         })
     }
 
-    /// Copies a file. One that is not a split is small and nothing is written
-    /// down about it, so it is always looked at.
+    /// Copies a file. A list is looked at on the way: whoever restores it could
+    /// not use one that is damaged, nor could later snapshots tell.
     async fn copy_file(
         &self,
         cluster: &Storage,
-        Source { id, from, split }: Source<'_>,
+        Source { id, from, what }: Source<'_>,
         progress: &Mutex<Progress>,
     ) -> Result<File> {
-        let Inner { requests, terms, storage, .. } = &*self.repository.0;
-        let _turn = requests.acquire().await.map_err(Error::internal)?;
+        let Inner { transfers, terms, storage, .. } = &*self.repository.0;
+        let _turn = transfers.acquire().await.map_err(Error::internal)?;
         let to = file_key(&self.id, &id);
         let file = |size, crc32| File { id: id.clone(), from: self.id.clone(), size, crc32 };
-        let file = match split {
-            Some(split) => {
+        let file = match what {
+            What::Split(split) => {
                 let seen = storage.copy_from(cluster, &from, &to, split.size_bytes, &terms.writing).await?;
                 let expected = file(split.size_bytes, split.crc32);
                 match seen {
@@ -573,9 +766,15 @@ impl Attempt {
                     None => expected,
                 }
             }
-            None => {
-                let Contents { size, crc32 } =
-                    storage.carry_from(cluster, &from, &to, &terms.writing).await?;
+            What::List(list) => {
+                let missing = || Error::Storage(format!("[{from}] is not there"));
+                let bytes = cluster.get(&from).await?.ok_or_else(missing)?;
+                let (looked_at, name) = (bytes.clone(), from.clone());
+                let check = move || list.check(&name, &looked_at);
+                tokio::task::spawn_blocking(check).await.map_err(Error::internal)??;
+                let Contents { size, crc32 } = Contents::of(&bytes);
+                terms.writing.take(size).await;
+                storage.put(&to, bytes).await?;
                 file(size, Some(crc32))
             }
         };
@@ -583,5 +782,34 @@ impl Attempt {
         progress.copied_files += 1;
         progress.copied_bytes += file.size;
         Ok(file)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ruskdb_storage::StorageOptions;
+
+    use super::*;
+
+    /// Or what is being copied could be removed before its time.
+    #[tokio::test]
+    async fn a_pin_that_was_not_written_is_tried_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::from_uri(dir.path().to_str().unwrap(), StorageOptions::default()).unwrap();
+        let mut held = Held::new(&Metastore::new(storage.clone()), "0a".into(), Duration::from_secs(1));
+        held.hold("a", 1).await.unwrap();
+        let first = storage.list("", None).await.unwrap().remove(0).path;
+        held.lasting = Duration::from_secs(7200);
+        let (pins, away) = (dir.path().join("indexes/a/pins"), dir.path().join("away"));
+        std::fs::rename(&pins, &away).unwrap();
+        std::fs::write(&pins, "").unwrap();
+        assert!(held.renew().await.is_err());
+        std::fs::remove_file(&pins).unwrap();
+        std::fs::rename(&away, &pins).unwrap();
+        held.renew().await.unwrap();
+        let there = storage.list("", None).await.unwrap();
+        assert!(there.len() == 1 && there[0].path > first, "{there:?}");
+        held.release_all().await;
+        assert!(storage.list("", None).await.unwrap().is_empty());
     }
 }

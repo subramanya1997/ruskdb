@@ -86,13 +86,19 @@ impl Found {
         Some(Self { path, until, version })
     }
 
-    fn is_of_snapshot(&self) -> bool {
-        self.path.rsplit('-').next().is_some_and(|holder| holder.starts_with(SNAPSHOT))
+    /// The id of the snapshot that it is held for.
+    fn snapshot(&self) -> Option<&str> {
+        self.path.rsplit('-').next()?.strip_prefix(SNAPSHOT)
     }
 
     fn has_ended(&self, now: u64) -> bool {
         self.until.saturating_add(SKEW_MS) < now
     }
+}
+
+fn pins_among<'a>(index: &str, files: impl Iterator<Item = &'a str>) -> Vec<Found> {
+    let folder = format!("{}/", prefix(index));
+    files.filter(|path| path.starts_with(&folder)).map(String::from).filter_map(Found::parse).collect()
 }
 
 impl Metastore {
@@ -162,15 +168,54 @@ impl Metastore {
 
     /// Refuses to delete an index that a snapshot is made of, to go by its files.
     pub(crate) async fn check_files_not_copied(&self, index: &str, files: &BTreeSet<String>) -> Result<()> {
-        let folder = format!("{}/", prefix(index));
-        let pins = files.iter().filter(|path| path.starts_with(&folder)).cloned();
-        self.check_no_snapshot(index, pins.filter_map(Found::parse).collect()).await
+        self.check_no_snapshot(index, pins_among(index, files.iter().map(String::as_str))).await
     }
 
-    async fn check_no_snapshot(&self, index: &str, mut pins: Vec<Found>) -> Result<()> {
-        pins.retain(Found::is_of_snapshot);
-        let (_, live) = self.sort_out(pins, now_ms()).await?;
-        if live.is_empty() {
+    /// The same as [`is_copied`](Self::is_copied), to go by its files.
+    pub(crate) async fn are_copied(
+        &self,
+        index: &str,
+        until: u64,
+        files: impl Iterator<Item = &str>,
+    ) -> Result<bool> {
+        self.has_snapshot(pins_among(index, files), until).await
+    }
+
+    /// The pins that snapshots hold.
+    async fn of_snapshots(&self, mut pins: Vec<Found>) -> Result<Vec<Found>> {
+        pins.retain(|pin| pin.snapshot().is_some());
+        Ok(self.sort_out(pins, now_ms()).await?.1)
+    }
+
+    /// The ids of the snapshots that an index is held for. Somebody who was
+    /// making one may have stopped without letting go of it.
+    pub async fn copied_for(&self, index: &str) -> Result<BTreeSet<String>> {
+        known_name(index)?;
+        let live = self.of_snapshots(self.pins(index).await?).await?;
+        Ok(live.iter().filter_map(Found::snapshot).map(String::from).collect())
+    }
+
+    /// Lets go of an index for a snapshot that nobody is making any more.
+    pub async fn unpin_snapshot(&self, index: &str, id: &str) -> Result<()> {
+        known_name(index)?;
+        let mut pins = self.pins(index).await?;
+        pins.retain(|pin| pin.snapshot() == Some(id));
+        self.remove(pins).await
+    }
+
+    /// Whether a snapshot is being made of an index that had this name up to
+    /// a version.
+    pub(crate) async fn is_copied(&self, index: &str, until: u64) -> Result<bool> {
+        self.has_snapshot(self.pins(index).await?, until).await
+    }
+
+    async fn has_snapshot(&self, mut pins: Vec<Found>, until: u64) -> Result<bool> {
+        pins.retain(|pin| pin.version <= until);
+        Ok(!self.of_snapshots(pins).await?.is_empty())
+    }
+
+    async fn check_no_snapshot(&self, index: &str, pins: Vec<Found>) -> Result<()> {
+        if self.of_snapshots(pins).await?.is_empty() {
             return Ok(());
         }
         let reason = format!(
@@ -270,15 +315,18 @@ impl Metastore {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use ruskdb_common::IndexConfig;
     use ruskdb_storage::{Storage, StorageOptions};
 
     use super::*;
+    use crate::{WhileCopied, split_key};
 
     #[test]
     fn names_of_pins() {
         let read = |path: String| {
-            Found::read(ObjectInfo { path, size: 0, modified_at_ms: 0 })
+            Found::read(ObjectInfo { path, size: 0, modified_at_ms: 0, tag: None })
                 .map(|found| (found.until, found.version))
         };
         let pin = Pin { version: 7, until: 600_000, holder: "0a" };
@@ -390,6 +438,29 @@ mod tests {
         metastore.pin("a", &ended).await.unwrap();
         metastore.check_not_copied(&["a".into()]).await.unwrap();
         metastore.delete_index("a").await.unwrap();
+    }
+
+    /// Whoever cannot go back any more deletes it all the same. Those who copy
+    /// it do not notice.
+    #[tokio::test]
+    async fn what_a_snapshot_is_made_of_is_gone_before_its_files() {
+        let storage = Storage::from_uri("memory://", StorageOptions::default()).unwrap();
+        let metastore = Metastore::new(storage.clone());
+        let config = IndexConfig { name: "a".into(), ..IndexConfig::default() };
+        metastore.create_index(config).await.unwrap();
+        let split = split_key("a", "s1");
+        storage.put(&split, Bytes::from_static(b"split")).await.unwrap();
+        let holder = holder_for_snapshot("0z");
+        let pin = Pin { version: 1, until: now_ms() + 1000, holder: &holder };
+        metastore.pin("a", &pin).await.unwrap();
+        metastore.delete_exactly("a", None, WhileCopied::GoOn).await.unwrap();
+        assert!(matches!(metastore.refresh("a").await, Err(Error::NotFound(_))));
+        assert_eq!(metastore.purge("a", Duration::ZERO).await.unwrap(), 0);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(storage.get(&split).await.unwrap().is_some());
+        metastore.unpin("a", &pin).await.unwrap();
+        metastore.purge("a", Duration::ZERO).await.unwrap();
+        assert!(storage.get(&split).await.unwrap().is_none());
     }
 
     #[tokio::test]
