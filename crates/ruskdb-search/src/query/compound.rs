@@ -194,8 +194,8 @@ fn in_field(key: &str, error: Error) -> Error {
 #[derive(Debug, Clone)]
 pub(super) struct DemotingQuery {
     pub positive: Arc<dyn Query>,
-    pub negative: Arc<dyn Query>,
-    pub factor: Score,
+    negative: Arc<dyn Query>,
+    factor: Score,
 }
 
 impl Query for DemotingQuery {
@@ -227,6 +227,7 @@ struct DemotingSteps<C> {
     positive: C,
     negative: Among,
     factor: Score,
+    boost: Score,
     at: DocId,
 }
 
@@ -239,9 +240,11 @@ impl Stepping for DemotingWeight {
 
     fn on<C: Clause>(&self, segment: &SegmentReader, boost: Score) -> tantivy::Result<DemotingSteps<C>> {
         Ok(DemotingSteps {
-            positive: C::of(self.positive.scorer(segment, boost)?),
+            // What functions in it add to a score is boosted as well.
+            positive: C::of(self.positive.scorer(segment, 1.0)?),
             negative: Among::most(self.negative.scorer(segment, 1.0)?),
             factor: self.factor,
+            boost,
             at: 0,
         })
     }
@@ -279,7 +282,7 @@ impl<C: TwoSteps> TwoSteps for DemotingSteps<C> {
 
     fn score(&mut self) -> Score {
         let score = self.positive.score();
-        if self.negative.has(self.at) { score * self.factor } else { score }
+        self.boost * if self.negative.has(self.at) { score * self.factor } else { score }
     }
 
     fn size_hint(&self) -> u32 {

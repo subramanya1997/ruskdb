@@ -3,12 +3,12 @@
 //! Whoever scores hands a boost down to the last clause, and for most of them
 //! an explanation can as well multiply what comes out in the end. Not where a
 //! function or a script has made something of the score: what it adds is not
-//! boosted, and a least score is one of the score with its boost.
+//! boosted, and a least score is one of the score with its boost. In a clause
+//! that demotes, the boost is for what comes out of it.
 
 use tantivy::Score;
 use tantivy::query::{Occur, Query};
 
-use super::compound::DemotingQuery;
 use super::functions::FunctionScoreQuery;
 use super::guarded::{bool_of, clauses_of};
 use super::pattern::boosted;
@@ -21,7 +21,6 @@ pub(super) fn handed_down(query: &dyn Query, boost: Score) -> Option<Box<dyn Que
     if query.is::<FunctionScoreQuery>() || query.is::<ScriptScoreQuery>() {
         return Some(boosted(query.box_clone(), boost));
     }
-    let one = |query: &dyn Query| handed_down(query, boost);
     if let Some((clauses, needed)) = clauses_of(query) {
         let (counting, others): (Vec<_>, Vec<_>) =
             clauses.iter().partition(|(occur, _)| *occur != Occur::MustNot);
@@ -33,10 +32,8 @@ pub(super) fn handed_down(query: &dyn Query, boost: Score) -> Option<Box<dyn Que
         Some(BestOf::boxed(to_each(query.each(), boost)?, query.share()))
     } else if let Some(query) = query.downcast_ref::<Boosted>() {
         handed_down(query.inner(), boost * query.boost())
-    } else if let Some(query) = query.downcast_ref::<DemotingQuery>() {
-        Some(Box::new(DemotingQuery { positive: one(&*query.positive)?.into(), ..query.clone() }))
     } else if let Some(query) = query.downcast_ref::<NestedQuery>() {
-        Some(Box::new(NestedQuery { objects: one(&*query.objects)?.into(), ..query.clone() }))
+        Some(Box::new(NestedQuery { objects: handed_down(&*query.objects, boost)?.into(), ..query.clone() }))
     } else {
         None
     }

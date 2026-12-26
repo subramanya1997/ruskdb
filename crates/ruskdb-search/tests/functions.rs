@@ -220,6 +220,14 @@ async fn a_boost_around_functions_goes_to_their_queries() {
             json!({ "boosting": { "positive": by("min"), "negative": boat, "negative_boost": 0.5, "boost": 2.5 } }),
             vec![(0, 0.4855723), (1, 1.299147), (3, 0.3164052)],
         ),
+        // Of these alone it is for all that comes out.
+        (
+            json!({ "bool": {
+                "must": { "boosting": { "positive": by("sum"), "negative": boat, "negative_boost": 0.5 } },
+                "boost": 2.5,
+            } }),
+            vec![(0, 1.735572), (1, 13.799147), (3, 1.566405)],
+        ),
         (json!({ "bool": { "must": large, "boost": 2.5 } }), vec![(0, 1.971144), (1, 6.299147)]),
         (
             json!({ "bool": { "must": { "function_score": squared }, "boost": 2.5 } }),
