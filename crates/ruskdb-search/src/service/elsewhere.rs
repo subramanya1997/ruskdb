@@ -60,6 +60,7 @@ impl SearchService {
         if behind.depth == MAX_DEPTH {
             return Err(refused(format!("lookup fields may show each other only [{MAX_DEPTH}] deep")));
         }
+        #[allow(deprecated)] // Later versions of Rust call it `try_update`.
         if behind.left.fetch_update(Relaxed, Relaxed, |left| left.checked_sub(wanted.len())).is_err() {
             return Err(refused(format!(
                 "the lookup fields of a search may have no more than [{MAX_SEARCHES}] different values"

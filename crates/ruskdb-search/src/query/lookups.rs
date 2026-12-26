@@ -30,7 +30,7 @@ impl TermsLookup {
             _ => false,
         };
         let is_right = lookup.iter().all(is_known);
-        Some(Self { index: text("index")?, id: text("id")?, path: text("path")? }).filter(|_| is_right)
+        is_right.then_some(Self { index: text("index")?, id: text("id")?, path: text("path")? })
     }
 }
 

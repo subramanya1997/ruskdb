@@ -788,7 +788,7 @@ impl Within {
                     Some(bool_of(both, 0).into())
                 }
             };
-            (from, found) = (Some(level), Some(level).filter(|_| Some(level) != builder.level()));
+            (from, found) = (Some(level), (Some(level) != builder.level()).then_some(level));
         }
         let most = nested.max_children.map_or(usize::MAX, |most| usize::try_from(most).unwrap_or(0));
         let mishap = occasion.mishap.clone();

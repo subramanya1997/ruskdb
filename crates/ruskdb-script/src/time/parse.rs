@@ -388,12 +388,7 @@ impl Reader<'_> {
     /// `2024-02-29T10:15:30.123Z`, or with an offset.
     fn instant(&mut self) -> bool {
         let Some(local) = Formatter::constant("ISO_LOCAL_DATE_TIME") else { return false };
-        if !self.all(&local.items)
-            || !self.offset(OffsetStyle { colon: true, short: true, seconds: true }, "Z")
-        {
-            return false;
-        }
-        true
+        self.all(&local.items) && self.offset(OffsetStyle { colon: true, short: true, seconds: true }, "Z")
     }
 }
 

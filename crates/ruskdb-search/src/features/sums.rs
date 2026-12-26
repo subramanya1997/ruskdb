@@ -32,7 +32,7 @@ impl Window {
     }
 
     fn clear(&mut self, base: DocId) {
-        for (word, sums) in self.marks.iter_mut().zip(self.sums.chunks_exact_mut(64)) {
+        for (word, sums) in self.marks.iter_mut().zip(self.sums.as_chunks_mut::<64>().0) {
             if std::mem::take(word) != 0 {
                 sums.fill(0.0);
             }

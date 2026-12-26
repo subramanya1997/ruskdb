@@ -481,7 +481,7 @@ impl TwoSteps for AskedParents {
             return score;
         }
         let mut scores = Scores::new(self.mode);
-        let mut next = Some(self.object).filter(|_| self.mode != Mode::None);
+        let mut next = (self.mode != Mode::None).then_some(self.object);
         while let Some(object) = next {
             scores.add(self.objects.score());
             next = self.objects.first_within(object + 1..self.end);

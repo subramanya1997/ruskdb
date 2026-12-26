@@ -420,6 +420,7 @@ fn held_words(
             all.push(Held { docs, times: docs });
             continue;
         }
+        #[allow(deprecated)] // Later versions of Rust call it `try_update`.
         if left.fetch_update(Relaxed, Relaxed, |left| left.checked_sub(docs)).is_err() {
             return Err(refused(
                 "the words are too common to count how often they occur, name fewer [fields] or ask without \

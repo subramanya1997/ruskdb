@@ -642,7 +642,7 @@ impl Porter {
             && self.consonant(length - 1)
             && !self.consonant(length - 2)
             && self.consonant(length - 3)
-            && !matches!(self.word[length - 1], 'w' | 'x' | 'y')
+            && !matches!(self.word[length - 1], 'w'..='y')
     }
 
     fn ends(&mut self, ending: &str) -> bool {

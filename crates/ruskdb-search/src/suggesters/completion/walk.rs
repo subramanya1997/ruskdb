@@ -32,6 +32,7 @@ impl Default for Effort {
 }
 
 impl Effort {
+    #[allow(deprecated)] // Later versions of Rust call it `try_update`.
     pub fn spend(&self, terms: u64) -> Result<()> {
         let less = |left: u64| left.checked_sub(terms);
         match self.0.fetch_update(Ordering::Relaxed, Ordering::Relaxed, less) {

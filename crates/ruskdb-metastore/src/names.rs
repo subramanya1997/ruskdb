@@ -697,7 +697,7 @@ impl Names {
             // What the alias asks of documents says nothing about failures:
             // in those the document is only a part.
             Some(stream) if expand.streams => {
-                let via = Some(&member.alias).filter(|_| row == Row::Data);
+                let via = (row == Row::Data).then_some(&member.alias);
                 reaches.extend(Reach::of(stream, row, via));
             }
             Some(_) => {}

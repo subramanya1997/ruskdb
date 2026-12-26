@@ -92,6 +92,7 @@ impl Budget {
         Self(AtomicU64::new(units))
     }
 
+    #[allow(deprecated)] // Later versions of Rust call it `try_update`.
     pub fn charge(&self, units: u64) -> Result<()> {
         let less = |left: u64| left.checked_sub(units);
         match self.0.fetch_update(Ordering::Relaxed, Ordering::Relaxed, less) {

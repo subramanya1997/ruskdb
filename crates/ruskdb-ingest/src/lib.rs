@@ -325,6 +325,7 @@ impl Together {
     }
 
     /// Called by the indexer for each as it arrives.
+    #[allow(deprecated)] // Later versions of Rust call it `try_update`.
     fn is_complete_with_this(&self) -> bool {
         // One that has to start over is counted again.
         let left = self.0.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| left.checked_sub(1));
