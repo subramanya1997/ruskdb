@@ -126,14 +126,14 @@ impl Roaring {
             };
             let start = self.pieces.len();
             let bytes = from.skip(2 * length)?;
-            self.pieces.extend(bytes.chunks_exact(2).map(|two| u16::from_le_bytes([two[0], two[1]])));
+            self.pieces.extend(bytes.as_chunks().0.iter().map(|two| u16::from_le_bytes(*two)));
             let own = &self.pieces[start..];
             let there = match kind {
                 Kind::List => own.is_sorted_by(|a, b| a < b).then_some(own.len() as u64)?,
                 Kind::Bits => own.iter().map(|piece| u64::from(piece.count_ones())).sum(),
                 Kind::Runs => {
-                    let ends = |run: &[u16]| Some((run[0], run[0].checked_add(run[1])?));
-                    let ends: Vec<(u16, u16)> = own.chunks_exact(2).map(ends).collect::<Option<_>>()?;
+                    let ends = |[first, more]: &[u16; 2]| Some((*first, first.checked_add(*more)?));
+                    let ends: Vec<(u16, u16)> = own.as_chunks().0.iter().map(ends).collect::<Option<_>>()?;
                     let in_order = ends.is_sorted_by(|a, b| a.1 < b.0);
                     in_order.then(|| ends.iter().map(|(first, last)| u64::from(last - first) + 1).sum())?
                 }

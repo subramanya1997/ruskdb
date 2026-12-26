@@ -477,8 +477,8 @@ fn cut_at<T: Toll>(
     let mut order: Vec<usize> = (0..cuts.len()).collect();
     order.sort_by(|a, b| cuts[*a].y.total_cmp(&cuts[*b].y));
     let mut partner = vec![0; cuts.len()];
-    for pair in order.chunks_exact(2) {
-        (partner[pair[0]], partner[pair[1]]) = (pair[1], pair[0]);
+    for &[one, other] in order.as_chunks::<2>().0 {
+        (partner[one], partner[other]) = (other, one);
     }
     for ((side, chains), holes) in [left, right].into_iter().zip(chains).zip(holes) {
         let mut outers = joined(chains, &order, &partner);

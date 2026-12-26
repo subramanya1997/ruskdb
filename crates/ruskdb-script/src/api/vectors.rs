@@ -76,9 +76,9 @@ pub(crate) enum Measure {
 fn sum(a: &[f32], b: &[f32], add: impl Fn(f32, f32) -> f32) -> f32 {
     const LANES: usize = 16;
     let mut lanes = [0f32; LANES];
-    let (a, b) = (a.chunks_exact(LANES), b.chunks_exact(LANES));
-    let rest: f32 = a.remainder().iter().zip(b.remainder()).map(|(x, y)| add(*x, *y)).sum();
-    for (a, b) in a.zip(b) {
+    let ((a, left), (b, right)) = (a.as_chunks::<LANES>(), b.as_chunks::<LANES>());
+    let rest: f32 = left.iter().zip(right).map(|(x, y)| add(*x, *y)).sum();
+    for (a, b) in a.iter().zip(b) {
         for lane in 0..LANES {
             lanes[lane] += add(a[lane], b[lane]);
         }
@@ -91,9 +91,9 @@ fn sum(a: &[f32], b: &[f32], add: impl Fn(f32, f32) -> f32) -> f32 {
 fn exact(a: &[f32], b: &[f32], add: impl Fn(f64, f64) -> f64) -> f64 {
     const LANES: usize = 8;
     let mut lanes = [0f64; LANES];
-    let (a, b) = (a.chunks_exact(LANES), b.chunks_exact(LANES));
-    let rest: f64 = a.remainder().iter().zip(b.remainder()).map(|(x, y)| add(*x as f64, *y as f64)).sum();
-    for (a, b) in a.zip(b) {
+    let ((a, left), (b, right)) = (a.as_chunks::<LANES>(), b.as_chunks::<LANES>());
+    let rest: f64 = left.iter().zip(right).map(|(x, y)| add(*x as f64, *y as f64)).sum();
+    for (a, b) in a.iter().zip(b) {
         for lane in 0..LANES {
             lanes[lane] += add(a[lane] as f64, b[lane] as f64);
         }
@@ -116,12 +116,12 @@ fn ones(bytes: impl Iterator<Item = u8>) -> f64 {
 
 /// The sum of the numbers whose bit is set, the highest bit of a byte first.
 fn where_set(numbers: &[f32], bits: &[f32]) -> f64 {
-    let of_byte = |(numbers, bits): (&[f32], &f32)| -> f64 {
+    let of_byte = |(numbers, bits): (&[f32; 8], &f32)| -> f64 {
         let bits = byte(*bits);
         let set = numbers.iter().enumerate().filter(|(at, _)| bits & (0x80 >> at) != 0);
         set.map(|(_, number)| *number as f64).sum()
     };
-    numbers.chunks_exact(8).zip(bits).map(of_byte).sum()
+    numbers.as_chunks::<8>().0.iter().zip(bits).map(of_byte).sum()
 }
 
 /// The vector of a script, ready to be compared with others.

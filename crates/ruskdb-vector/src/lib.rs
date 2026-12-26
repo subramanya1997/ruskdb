@@ -297,12 +297,12 @@ pub fn bfloat16(number: f32) -> u16 {
 
 /// Stored numbers of 32 bits.
 pub(crate) fn floats(bytes: &[u8]) -> impl ExactSizeIterator<Item = f32> + '_ {
-    bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    bytes.as_chunks().0.iter().map(|b| f32::from_le_bytes(*b))
 }
 
 /// Stored numbers of 16 bits.
 pub(crate) fn bfloats(bytes: &[u8]) -> impl ExactSizeIterator<Item = f32> + '_ {
-    bytes.chunks_exact(2).map(|b| f32::from_bits(u32::from(u16::from_le_bytes([b[0], b[1]])) << 16))
+    bytes.as_chunks().0.iter().map(|b| f32::from_bits(u32::from(u16::from_le_bytes(*b)) << 16))
 }
 
 #[cfg(test)]

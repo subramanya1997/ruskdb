@@ -103,8 +103,7 @@ fn murmur(bytes: &[u8]) -> Hash {
     let first = |k: u64| k.wrapping_mul(C1).rotate_left(31).wrapping_mul(C2);
     let second = |k: u64| k.wrapping_mul(C2).rotate_left(33).wrapping_mul(C1);
     let (mut a, mut b) = (0u64, 0u64);
-    let blocks = bytes.chunks_exact(16);
-    let rest = blocks.remainder();
+    let (blocks, rest) = bytes.as_chunks::<16>();
     for block in blocks {
         a = (a ^ first(word(&block[..8]))).rotate_left(27).wrapping_add(b);
         a = a.wrapping_mul(5).wrapping_add(0x52dc_e729);

@@ -57,7 +57,7 @@ fn read(text: &str, element: Element, dims: Option<usize>, takes_digits: bool) -
         (_, Some(bytes)) if !element.is_float() && bytes.len() * each == dims => Ok(signed(bytes)),
         (_, Some(bytes)) if element.is_float() && bytes.len() == dims * 4 => Ok(floats(&bytes)),
         (_, Some(bytes)) if element.is_float() && bytes.len() == dims * 2 => {
-            let turned: Vec<u8> = bytes.chunks_exact(2).flat_map(|b| [b[1], b[0]]).collect();
+            let turned: Vec<u8> = bytes.as_chunks::<2>().0.iter().flat_map(|[a, b]| [*b, *a]).collect();
             Ok(Numbers::Floats(bfloats(&turned).collect()))
         }
         (Some(digits), _) => Err(format!(
@@ -90,7 +90,7 @@ fn signed(bytes: Vec<u8>) -> Numbers {
 }
 
 fn floats(bytes: &[u8]) -> Numbers {
-    let floats = bytes.chunks_exact(4).map(|b| f32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+    let floats = bytes.as_chunks().0.iter().map(|b| f32::from_be_bytes(*b));
     Numbers::Floats(floats.collect())
 }
 

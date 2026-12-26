@@ -246,9 +246,9 @@ fn mix(mut h: u32) -> u32 {
 fn murmur(bytes: &[u8], seed: u32) -> u32 {
     let scramble = |k: u32| k.wrapping_mul(0xcc9e_2d51).rotate_left(15).wrapping_mul(0x1b87_3593);
     let mut h = seed;
-    let chunks = bytes.chunks_exact(4);
+    let (chunks, rest) = bytes.as_chunks::<4>();
     let mut last = 0;
-    for (at, byte) in chunks.remainder().iter().enumerate() {
+    for (at, byte) in rest.iter().enumerate() {
         last |= (*byte as u32) << (8 * at);
     }
     for chunk in chunks {

@@ -142,9 +142,9 @@ fn rank(told: &[Key]) -> (usize, Vec<(usize, &Key)>) {
 /// Names and values that take turns, as JSON and as text.
 fn shown(told: &[Key]) -> (Map<String, Value>, String) {
     let (mut json, mut text) = (Map::new(), String::from("{"));
-    for pair in told.chunks_exact(2) {
-        let Key::Text(name) = &pair[0] else { continue };
-        let value = pair[1].to_json();
+    for [name, value] in told.as_chunks::<2>().0 {
+        let Key::Text(name) = name else { continue };
+        let value = value.to_json();
         if text.len() > 1 {
             text.push_str(", ");
         }

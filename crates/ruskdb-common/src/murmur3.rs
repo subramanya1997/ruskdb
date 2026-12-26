@@ -4,13 +4,13 @@
 /// Of 32 bits.
 pub fn hash32(bytes: &[u8]) -> u32 {
     let mix = |k: u32| k.wrapping_mul(0xcc9e_2d51).rotate_left(15).wrapping_mul(0x1b87_3593);
-    let mut blocks = bytes.chunks_exact(4);
+    let (blocks, rest) = bytes.as_chunks::<4>();
     let mut hash = 0u32;
-    for block in &mut blocks {
-        hash ^= mix(u32::from_le_bytes([block[0], block[1], block[2], block[3]]));
+    for block in blocks {
+        hash ^= mix(u32::from_le_bytes(*block));
         hash = hash.rotate_left(13).wrapping_mul(5).wrapping_add(0xe654_6b64);
     }
-    let rest = blocks.remainder().iter().rev().fold(0, |rest, byte| rest << 8 | u32::from(*byte));
+    let rest = rest.iter().rev().fold(0, |rest, byte| rest << 8 | u32::from(*byte));
     hash ^= mix(rest);
     hash ^= bytes.len() as u32;
     hash = (hash ^ hash >> 16).wrapping_mul(0x85eb_ca6b);
@@ -31,14 +31,13 @@ pub fn hash128(bytes: &[u8]) -> (u64, u64) {
         hash ^ hash >> 33
     };
     let (mut low, mut high) = (0u64, 0u64);
-    let mut blocks = bytes.chunks_exact(16);
-    for block in &mut blocks {
+    let (blocks, rest) = bytes.as_chunks::<16>();
+    for block in blocks {
         low ^= mix_low(word(&block[..8]));
         low = low.rotate_left(27).wrapping_add(high).wrapping_mul(5).wrapping_add(0x52dc_e729);
         high ^= mix_high(word(&block[8..]));
         high = high.rotate_left(31).wrapping_add(low).wrapping_mul(5).wrapping_add(0x3849_5ab5);
     }
-    let rest = blocks.remainder();
     low ^= mix_low(word(&rest[..rest.len().min(8)])) ^ bytes.len() as u64;
     high ^= mix_high(word(rest.get(8..).unwrap_or_default())) ^ bytes.len() as u64;
     low = low.wrapping_add(high);

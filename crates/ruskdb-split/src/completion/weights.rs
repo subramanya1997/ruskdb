@@ -153,7 +153,7 @@ impl Weights {
         let (first, last) = (terms.start / CHUNK, (terms.end - 1) / CHUNK);
         let at = |chunk: u64| self.chunks as usize + chunk as usize * ENTRY;
         let table = read(&self.file, at(first)..at(last + 1))?;
-        let chunk = |(entry, number): (&[u8], u64)| {
+        let chunk = |(entry, number): (&[u8; ENTRY], u64)| {
             let start = number * CHUNK;
             Chunk {
                 terms: start..(start + CHUNK).min(self.terms),
@@ -162,7 +162,7 @@ impl Weights {
                 start: u64::from_le_bytes(std::array::from_fn(|n| entry[5 + n])),
             }
         };
-        Ok(table.chunks_exact(ENTRY).zip(first..).map(chunk).collect())
+        Ok(table.as_chunks().0.iter().zip(first..).map(chunk).collect())
     }
 
     /// The weights of the terms of a chunk.

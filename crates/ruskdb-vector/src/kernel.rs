@@ -48,20 +48,20 @@ fn sum<const SIZE: usize>(
     term: impl Fn(f32, f32) -> f32,
 ) -> f32 {
     let mut sums = [0.0f32; LANES];
-    let mut queries = query.chunks_exact(LANES);
+    let (queries, last) = query.as_chunks::<LANES>();
     let mut storeds = stored.chunks_exact(LANES * SIZE);
     let number = |bytes: &[u8], at: usize| {
         let mut own = [0; SIZE];
         own.copy_from_slice(&bytes[at * SIZE..(at + 1) * SIZE]);
         read(own)
     };
-    for (query, stored) in (&mut queries).zip(&mut storeds) {
+    for (query, stored) in queries.iter().zip(&mut storeds) {
         for lane in 0..LANES {
             sums[lane] += term(query[lane], number(stored, lane));
         }
     }
     let rest = storeds.remainder();
-    for (lane, query) in queries.remainder().iter().enumerate().take(rest.len() / SIZE) {
+    for (lane, query) in last.iter().enumerate().take(rest.len() / SIZE) {
         sums[lane] += term(*query, number(rest, lane));
     }
     together(sums)
@@ -103,13 +103,13 @@ fn square(a: f32, b: f32) -> f32 {
 #[inline(always)]
 fn sum_plain(a: &[f32], b: &[f32], term: impl Fn(f32, f32) -> f32) -> f32 {
     let mut sums = [0.0f32; LANES];
-    let (mut left, mut right) = (a.chunks_exact(LANES), b.chunks_exact(LANES));
-    for (a, b) in (&mut left).zip(&mut right) {
+    let ((left, last), (right, other_last)) = (a.as_chunks::<LANES>(), b.as_chunks::<LANES>());
+    for (a, b) in left.iter().zip(right) {
         for lane in 0..LANES {
             sums[lane] += term(a[lane], b[lane]);
         }
     }
-    for (lane, (a, b)) in left.remainder().iter().zip(right.remainder()).enumerate() {
+    for (lane, (a, b)) in last.iter().zip(other_last).enumerate() {
         sums[lane] += term(*a, *b);
     }
     together(sums)
@@ -175,21 +175,13 @@ dispatched! {
 dispatched! {
     /// How many bits differ.
     pub fn hamming(query: &[i8], stored: &[u8]) -> u32 {
-        let (queries, storeds) = (query.chunks_exact(8), stored.chunks_exact(8));
-        let rest: u32 = queries
-            .remainder()
-            .iter()
-            .zip(storeds.remainder())
-            .map(|(a, b)| (*a as u8 ^ *b).count_ones())
-            .sum();
-        let word = |bytes: &[u8]| u64::from_le_bytes([
-            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-        ]);
+        let ((queries, last), (storeds, last_stored)) = (query.as_chunks::<8>(), stored.as_chunks::<8>());
+        let rest: u32 = last.iter().zip(last_stored).map(|(a, b)| (*a as u8 ^ *b).count_ones()).sum();
         let whole: u32 = queries
+            .iter()
             .zip(storeds)
             .map(|(a, b)| {
-                let a = [a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]].map(|n| n as u8);
-                (word(&a) ^ word(b)).count_ones()
+                (u64::from_le_bytes(a.map(|n| n as u8)) ^ u64::from_le_bytes(*b)).count_ones()
             })
             .sum();
         whole + rest

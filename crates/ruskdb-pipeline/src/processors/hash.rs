@@ -130,14 +130,13 @@ fn murmur(bytes: &[u8]) -> [u8; 16] {
         h ^ (h >> 33)
     };
     let (mut h1, mut h2) = (0u64, 0u64);
-    let mut blocks = bytes.chunks_exact(16);
-    for block in &mut blocks {
+    let (blocks, rest) = bytes.as_chunks::<16>();
+    for block in blocks {
         h1 ^= first(number(&block[..8]));
         h1 = h1.rotate_left(27).wrapping_add(h2).wrapping_mul(5).wrapping_add(0x52dc_e729);
         h2 ^= second(number(&block[8..]));
         h2 = h2.rotate_left(31).wrapping_add(h1).wrapping_mul(5).wrapping_add(0x3849_5ab5);
     }
-    let rest = blocks.remainder();
     h2 ^= second(number(&rest[rest.len().min(8)..]));
     h1 ^= first(number(&rest[..rest.len().min(8)]));
     h1 ^= bytes.len() as u64;
