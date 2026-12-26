@@ -3,11 +3,11 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use ruskdb_common::{Problem, Result};
+use ruskdb_common::{Part, Problem, Result};
 
 use crate::chars::{self, CharFilter, Offsets};
 use crate::tokenizers::Tokenizer;
-use crate::{Analyzer, Named, Token, Tokens, bad, unicode};
+use crate::{Analyzer, Named, Token, Tokens, bad, side_by_side, unicode};
 
 /// The gap between the values of an array, unless an analyzer sets another.
 pub(crate) const VALUE_GAP: usize = 100;
@@ -98,6 +98,11 @@ struct Place {
 impl Analyzer {
     /// The tokens of the texts, which are treated as the values of one field.
     pub fn analyze(&self, texts: &[String], limits: &Limits) -> Result<Stage> {
+        self.analyze_for(None, texts, limits)
+    }
+
+    /// The same for a sub-field of the field, if there is one to ask for.
+    pub fn analyze_for(&self, part: Option<Part>, texts: &[String], limits: &Limits) -> Result<Stage> {
         let parts = &self.0.parts;
         let mut stage = Stage {
             shows_keyword: parts.filters.iter().any(|filter| filter.part.shows_keyword),
@@ -112,6 +117,10 @@ impl Analyzer {
             for filter in &parts.filters {
                 may_make(filter.part.makes(&tokens))?;
                 tokens = filter.part.apply(tokens);
+                check(&tokens)?;
+            }
+            if let Some(part) = part {
+                tokens = side_by_side::of(part, tokens, limits.tokens);
                 check(&tokens)?;
             }
             limits.check_tokens(stage.tokens.len() + tokens.list.len())?;

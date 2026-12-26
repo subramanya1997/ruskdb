@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use ruskdb_analysis::Analyzer;
+use ruskdb_analysis::{Analyzer, LONGEST_BEGINNING};
 use ruskdb_common::{FieldType, Kind, Part, Result};
 use ruskdb_split::MappedField;
 use serde_json::Value;
@@ -32,9 +32,6 @@ use crate::texts::accepts;
 /// Words that may stand where one was only begun, among others whose places
 /// count.
 const MOST_BEGUN: usize = 4096;
-
-/// The longest beginning that `_index_prefix` has.
-const LONGEST_BEGINNING: usize = 20;
 
 /// Words side by side as the one word that a field of shingles has for them.
 pub(super) fn shingled<T>(

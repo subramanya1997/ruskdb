@@ -28,6 +28,7 @@ mod patterns;
 mod readings;
 mod registry;
 mod script;
+mod side_by_side;
 mod stem;
 mod stopwords;
 mod synonyms;
@@ -45,6 +46,7 @@ use crate::filters::Filter;
 pub use crate::readings::Row;
 use crate::registry::Parts;
 pub use crate::registry::{Custom, GramLimits, Registry};
+pub use crate::side_by_side::LONGEST_BEGINNING;
 pub use crate::synonyms::{
     Phrase, Piece, Shelf, SynonymMap, SynonymSets, SynonymSources, for_searches_only, mistake_in_rule,
     needs_all_of_sets, sets_in, sets_of_filters,

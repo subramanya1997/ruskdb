@@ -2209,6 +2209,7 @@ async fn texts_are_analyzed() {
                 "mappings": { "properties": {
                     "code": { "type": "text", "analyzer": "codes", "fields": { "raw": { "type": "keyword", "normalizer": "plain" } } },
                     "count": { "type": "long" },
+                    "typed": { "type": "search_as_you_type", "analyzer": "codes" },
                 } },
             }),
         )
@@ -2216,6 +2217,11 @@ async fn texts_are_analyzed() {
     assert_eq!(status, StatusCode::OK, "{body}");
     for (request, expected) in [
         (json!({ "analyzer": "codes", "text": "a-1 b" }), vec!["A-1", "B"]),
+        (json!({ "field": "typed", "text": "a-1 b" }), vec!["A-1", "B"]),
+        (json!({ "field": "typed._2gram", "text": "a-1 b c" }), vec!["A-1 B", "B C"]),
+        (json!({ "field": "typed._3gram", "text": "a-1 b c" }), vec!["A-1 B C"]),
+        (json!({ "field": "typed._index_prefix", "text": "a" }), vec!["A", "A ", "A  "]),
+        (json!({ "field": "typed._4gram", "text": "a-1" }), vec!["a", "1"]),
         (json!({ "field": "code", "text": "a-1 b" }), vec!["A-1", "B"]),
         (json!({ "field": "code.raw", "text": "A-1 B" }), vec!["a-1 b"]),
         (json!({ "normalizer": "plain", "text": "A-1 B" }), vec!["a-1 b"]),
