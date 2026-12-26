@@ -484,9 +484,20 @@ async fn retrievers_show_the_objects_that_matched() {
     let standard = json!({ "standard": { "query": red } });
     let again = json!({ "window_size": 5, "query": { "rescore_query": { "match_all": {} } } });
     let rescored = json!({ "rescorer": { "retriever": standard, "rescore": again } });
-    for retriever in [standard, rescored] {
+    for retriever in [&standard, &rescored] {
         assert_eq!(shown(json!({ "retriever": retriever })).await, expected, "{retriever}");
     }
+    let everything = json!({ "standard": { "query": { "match_all": {} }, "_name": "all" } });
+    let merged = json!({ "rrf": { "retrievers": [standard, everything] } });
+    let (with, without): (Vec<_>, Vec<_>) = shown(json!({ "retriever": merged }))
+        .await
+        .into_iter()
+        .partition(|(_, sections)| sections["items"]["hits"]["hits"] != json!([]));
+    assert!(with.len() == 2 && with.iter().all(|hit| expected.contains(hit)), "{with:?}");
+    assert!(!without.is_empty());
+    let twice = json!({ "retriever": { "rrf": { "retrievers": [standard, standard] } } });
+    let (status, answer) = api.call("POST", "/s/_search", twice).await;
+    assert!(status == 400 && answer.to_string().contains("already contains an entry"), "{answer}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -557,10 +568,14 @@ async fn what_cannot_be_asked_is_refused() {
         assert!(answer.to_string().contains(reason), "{nested}: {answer}");
     }
     let twice = json!({ "nested": { "path": "items", "query": all(), "inner_hits": {} } });
-    let body = json!({ "query": { "bool": { "must": [twice, twice] } } });
-    let (status, answer) = api.call("POST", "/s/_search", body).await;
-    assert_eq!(status, 400);
-    assert!(answer.to_string().contains("already contains an entry for key [items]"), "{answer}");
+    for body in [
+        json!({ "query": { "bool": { "must": [twice, twice] } } }),
+        json!({ "query": twice, "post_filter": twice }),
+    ] {
+        let (status, answer) = api.call("POST", "/s/_search", body).await;
+        assert_eq!(status, 400, "{answer}");
+        assert!(answer.to_string().contains("already contains an entry for key [items]"), "{answer}");
+    }
     let unmapped = json!({ "nested": { "path": "none", "query": all(), "ignore_unmapped": true } });
     let answer = api.ok("POST", "/s/_search", json!({ "query": unmapped })).await;
     assert_eq!(answer["hits"]["total"]["value"], 0);
@@ -807,6 +822,11 @@ async fn features_and_distances_count_as_in_documents() {
         let nested = json!({ "nested": { "path": "o", "query": of_object, "score_mode": "max" } });
         assert_eq!(found(ranked(&nested)).await, expected, "{own}");
     }
+    // Fields of others have no values here, but are not unknown.
+    assert!(found(json!({ "query": near("o.g") })).await.is_empty());
+    let body = json!({ "query": { "nested": { "path": "o", "query": near("n") } } });
+    let (status, answer) = api.call("POST", "/f/_search", body).await;
+    assert!(status == 400 && answer.to_string().contains("Illegal data type of [long]"), "{answer}");
     for (order, mode) in [("asc", "min"), ("desc", "max"), ("asc", "avg")] {
         let by = |field: &str, nested: Value| {
             let mut sort = json!({ field: [10, 10], "order": order, "mode": mode, "unit": "km" });

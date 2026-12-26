@@ -107,6 +107,10 @@ impl Computed {
         &self.name
     }
 
+    pub fn mishap(&self) -> &Mishap {
+        &self.mishap
+    }
+
     pub fn field(&self) -> &MappedField {
         self.fields.mapper.mapped(&self.name).expect("looked up when this was made")
     }

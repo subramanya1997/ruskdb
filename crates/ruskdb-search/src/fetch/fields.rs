@@ -12,6 +12,7 @@ use serde_json::{Map, Value};
 use super::columns::{ColumnAsked, Format, date_format, not_fetched, parse_date_format, show_date};
 use super::document::{Held, Part};
 use super::features::FeaturePlan;
+use super::vectors::InObjects;
 use crate::nested::inner::{each_object, rest_of};
 use crate::query::Occasion;
 use crate::request::{FieldAsked, StoredFields};
@@ -29,8 +30,8 @@ pub(crate) struct FieldPlan {
     pub placed: Vec<ColumnAsked>,
     /// The names of those that are shown right in here.
     here: Vec<String>,
-    /// Metadata, by name.
-    pub system: Vec<String>,
+    /// Metadata by its name, after the name it was asked for by.
+    pub system: Vec<(String, String)>,
     /// What says which series a document belongs to.
     pub series: Vec<ColumnAsked>,
     /// What the mapping has the values of, with these.
@@ -38,6 +39,9 @@ pub(crate) struct FieldPlan {
     /// Patterns for what is not mapped.
     unmapped: Vec<String>,
     features: FeaturePlan,
+    /// Of vectors in nested objects. Those of documents are read from the
+    /// index.
+    vectors: InObjects,
     /// For the nested objects right in here.
     inside: Vec<Inside>,
 }
@@ -76,6 +80,9 @@ impl FieldPlan {
     ) -> Result<Self> {
         let mut plan = Self { features: FeaturePlan::resolve(asked, ctx)?, ..Self::default() };
         let (builder, mapper) = (&ctx.builder, ctx.builder.mapper());
+        if builder.level().is_some() {
+            plan.vectors = InObjects::resolve(asked, mapper)?;
+        }
         for asked in asked {
             let name = asked.name.as_str();
             if INTERNAL.contains(&name) {
@@ -83,8 +90,14 @@ impl FieldPlan {
                 return Err(not_fetched(name, name, why).into());
             }
             if READABLE.contains(&name) {
-                plan.system.push(name.to_string());
+                plan.system.push((name.to_string(), name.to_string()));
                 continue;
+            }
+            let aliases = mapper.other_names();
+            for (alias, whole) in
+                aliases.filter(|(alias, whole)| READABLE.contains(whole) && glob(name, alias))
+            {
+                plan.system.push((alias.to_string(), whole.to_string()));
             }
             // Not in the source, but in a column.
             if mapper.series_column(name).is_some() {
@@ -114,10 +127,9 @@ impl FieldPlan {
                     continue;
                 }
                 let is_date = matches!(field.kind, Kind::Date | Kind::DateNanos | Kind::DateRange);
-                let is_point = field.kind == Kind::GeoPoint;
                 let format = match &asked.format {
-                    form if is_point => {
-                        let format = Format::of_points(form.as_deref(), name);
+                    form if field.field_type.is_geometry() => {
+                        let format = Format::of_shapes(form.as_deref(), name);
                         format.map_err(|why| not_fetched(name, &asked.name, why))?
                     }
                     None if is_date => Format::Date(date_format(ctx, name, field.kind)?),
@@ -160,7 +172,8 @@ impl FieldPlan {
     /// Whether the source has to be read.
     pub fn reads_source(&self) -> bool {
         let has_fields = !self.mapped.is_empty() || !self.unmapped.is_empty();
-        has_fields || !self.features.is_empty() || !self.inside.is_empty()
+        let has_long = !self.features.is_empty() || !self.vectors.is_empty();
+        has_fields || has_long || !self.inside.is_empty()
     }
 
     /// The fields that have the same value whatever the source says.
@@ -217,16 +230,17 @@ impl FieldPlan {
                     }
                     continue;
                 }
-                let is_point = field.kind == Kind::GeoPoint;
-                // Sub-fields of a point have its geohash, but show what was given.
-                let of_point =
-                    || mapper.mapped(&field.source).is_some_and(|from| from.kind == Kind::GeoPoint);
-                let text = (field.sub_field && !is_point && value.is_object() && of_point())
+                let is_shape = field.field_type.is_geometry();
+                // Sub-fields of a point have its geohash, but show what was
+                // given, as do those of other shapes, which have nothing.
+                let of_shape =
+                    || mapper.mapped(&field.source).is_some_and(|from| from.field_type.is_geometry());
+                let text = (field.sub_field && !is_shape && value.is_object() && of_shape())
                     .then(|| Value::String(java_text(value)));
                 match field.taken(text.as_ref().unwrap_or(value)) {
-                    // Of points nothing is told but what was given and read.
-                    _ if is_point && value.is_null() => {}
-                    Err(_) if is_point => {}
+                    // Of shapes nothing is told but what was given and read.
+                    _ if is_shape && value.is_null() => {}
+                    Err(_) if is_shape => {}
                     // Its values are those of fields with longer names.
                     Err(_) if value.is_object() && mapper.has_within(&field.name) => {}
                     Ok(Some(scalar)) => values.push(shown(field, scalar, format)),
@@ -250,6 +264,7 @@ impl FieldPlan {
             found.extend(self.constants());
         }
         self.features.read(part, ctx, &mut found);
+        self.vectors.read(part, &mut found);
         if !self.unmapped.is_empty() {
             match part {
                 Part::Whole(held) => {
@@ -453,5 +468,7 @@ fn shown(field: &MappedField, scalar: Scalar, format: &Format) -> Value {
         Scalar::Binary(bytes) => base64_text(&bytes).into(),
         Scalar::Range(span) => format.show_span(span),
         Scalar::Point(point) => format.show_point(point),
+        Scalar::Place(place) => format.show_place(place),
+        Scalar::Shape(shape) => format.show_shape(&shape),
     }
 }

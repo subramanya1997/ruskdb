@@ -45,8 +45,8 @@ pub use query::{Built, QueryBuilder, changes_with_time};
 pub use request::{Params, SearchRequest, SourceFilter, TrackTotal};
 pub use response::{About, Hit, Responses, SearchResponse, SearchStats, View};
 pub use service::{
-    DiskUsage, FieldUsage, Fielddata, FielddataSizes, FieldsAsked, Given, Returned, Rule, Scope,
-    SearchConfig, SearchService, Snapshot, SuggestResponse, Trial, Validated, Validation, VectorsAsked,
-    WordFilter,
+    DiskUsage, FieldUsage, Fielddata, FielddataSizes, FieldsAsked, Given, KeepAlive, LONGEST_KEPT, Returned,
+    Rule, Scope, SearchConfig, SearchService, Snapshot, SuggestResponse, Trial, Validated, Validation,
+    VectorsAsked, WordFilter,
 };
 pub use turn::Load;

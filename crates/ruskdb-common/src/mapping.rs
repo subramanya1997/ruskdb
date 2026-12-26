@@ -5,12 +5,13 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 
-use ruskdb_geo::{Rules, read_point};
+use ruskdb_geo::{Rules, read_place, read_point, turns_left};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::kind::mapping_error;
 use crate::names::priority;
+use crate::routing::settle_routing;
 use crate::runtime::{script_text, settle_calculated};
 use crate::source::{merge_source, settle_source};
 use crate::{Error, FieldType, Kind, Problem, Result, completion, features, vectors};
@@ -208,6 +209,17 @@ impl FieldMapping {
         if self.options.get("script").is_some_and(Value::is_null) && !self.kind.is_object() {
             self.options.remove("script");
         }
+        if self.kind == Kind::GeoShape {
+            let old = self.options.keys().filter(|option| OF_OLD_SHAPES.contains(&option.as_str()));
+            let old: Vec<&str> = old.map(String::as_str).collect();
+            if !old.is_empty() {
+                return Err(illegal(format!(
+                    "using deprecated parameters [{}] in mapper [{path}] of type [geo_shape] is no longer allowed",
+                    old.join(", ")
+                ))
+                .into());
+            }
+        }
         for (option, value) in &self.options {
             let is_no_field = self.kind.is_object() || self.is_alias();
             if is_no_field && self.kind.check_option(path, option).is_err() {
@@ -282,14 +294,14 @@ impl FieldMapping {
         }
         self.settle_text(path)?;
         settle_calculated(self, path)?;
-        self.settle_point()?;
+        self.settle_geometry()?;
         for (name, field) in &mut self.fields {
             if name.is_empty() || name.contains('.') {
                 return Err(mapping_error(format!(
                     "Field name [{name}] which is a multi field of [{path}] cannot contain '.'"
                 )));
             }
-            if field.kind.is_object() || field.is_alias() {
+            if field.kind.is_object() || field.is_alias() || field.kind == Kind::GeoShape {
                 return Err(mapping_error(format!(
                     "Type [{}] cannot be used in multi field",
                     field.kind.name()
@@ -493,23 +505,35 @@ impl FieldMapping {
         }
     }
 
-    /// What only makes sense for points.
-    fn settle_point(&mut self) -> Result<()> {
-        if self.kind != Kind::GeoPoint {
-            return Ok(());
+    /// What only makes sense for points and shapes.
+    fn settle_geometry(&mut self) -> Result<()> {
+        if self.kind == Kind::GeoPoint {
+            if self.options.contains_key("time_series_dimension") {
+                return Err(mapping_error("Parameter [time_series_dimension] cannot be set to geo_point"));
+            }
+            if let Some(metric) = self.text("time_series_metric").filter(|metric| *metric != "position") {
+                return Err(mapping_error(format!(
+                    "Unknown value [{metric}] for field [time_series_metric] - accepted values are [position]"
+                )));
+            }
         }
-        if self.options.contains_key("time_series_dimension") {
-            return Err(mapping_error("Parameter [time_series_dimension] cannot be set to geo_point"));
-        }
-        if let Some(metric) = self.text("time_series_metric").filter(|metric| *metric != "position") {
-            return Err(mapping_error(format!(
-                "Unknown value [{metric}] for field [time_series_metric] - accepted values are [position]"
-            )));
-        }
-        // It may be given in any form, and is shown in one.
+        // They may be given in many forms, and are shown in one.
         if let Some(value) = self.options.get_mut("null_value") {
-            let point = read_point(value, Rules::default()).map_err(mapping_error)?;
-            *value = json!({ "lat": point.lat, "lon": point.lon });
+            match self.kind {
+                Kind::GeoPoint => {
+                    let point = read_point(value, Rules::default()).map_err(mapping_error)?;
+                    *value = json!({ "lat": point.lat, "lon": point.lon });
+                }
+                Kind::Point => {
+                    let place = read_place(value, true).map_err(mapping_error)?;
+                    *value = json!({ "x": place.x, "y": place.y });
+                }
+                _ => {}
+            }
+        }
+        if let Some(value) = self.options.get_mut("orientation") {
+            let is_left = turns_left(&java_text(value)).map_err(illegal)?;
+            *value = if is_left { "LEFT" } else { "RIGHT" }.into();
         }
         Ok(())
     }
@@ -555,6 +579,15 @@ impl FieldMapping {
             }
         }
         if self.kind.is_object() {
+            // What is not said is not so, and that cannot come about later.
+            let mut included = ["include_in_parent", "include_in_root"].into_iter();
+            if let Some(option) = included.find(|name| self.flag(name, false) && !new.flag(name, false))
+                && new.kind == Kind::Nested
+            {
+                return Err(conflict(format!(
+                    "the [{option}] parameter can't be updated on a nested object mapping"
+                )));
+            }
             let is_open = self.kind == Kind::Passthrough;
             for (option, value) in &new.options {
                 let changeable = match option.as_str() {
@@ -590,7 +623,7 @@ impl FieldMapping {
         let is_completed = self.is_completed_by(new);
         let mut fixed = self.options.keys().chain(new.options.keys());
         let changeable = |option: &str| match (self.kind, option) {
-            (Kind::Flattened | Kind::GeoPoint | Kind::RankFeature, "null_value") => false,
+            (Kind::Flattened | Kind::GeoPoint | Kind::Point | Kind::RankFeature, "null_value") => false,
             (Kind::Flattened, "depth_limit" | "passthrough") | (Kind::Alias, "path") => true,
             (Kind::ConstantKeyword, "value") => is_completed,
             (Kind::Completion, "max_input_length") => true,
@@ -600,7 +633,7 @@ impl FieldMapping {
         let changed =
             fixed.find(|option| !changeable(option) && self.options.get(*option) != new.options.get(*option));
         if let Some(option) = changed {
-            let is_point = (self.kind, option.as_str()) == (Kind::GeoPoint, "null_value");
+            let is_point = matches!(self.kind, Kind::GeoPoint | Kind::Point) && option == "null_value";
             let unsaid = match option.as_str() {
                 "time_series_dimension" => "false",
                 "time_series_metric" | "value" => "null",
@@ -611,6 +644,9 @@ impl FieldMapping {
                 script if option == "script" => script_text(script),
                 value if self.kind.has_features() => features::said(option, value),
                 value if self.kind == Kind::Completion => completion::said(option, value),
+                Some(point) if is_point && self.kind == Kind::Point => {
+                    format!("{}, {}", point["x"], point["y"])
+                }
                 Some(point) if is_point => format!("{}, {}", point["lat"], point["lon"]),
                 value => value.map_or(unsaid.into(), java_text),
             };
@@ -641,11 +677,16 @@ const CHANGEABLE: &[&str] = &[
     "normalizer_skip_store_original_value",
     "null_value",
     "on_script_error",
+    "orientation",
     "search_analyzer",
     "search_quote_analyzer",
     "split_queries_on_whitespace",
     "synthetic_source_keep",
 ];
+
+/// What a shape on the earth took when it was still held as words.
+const OF_OLD_SHAPES: &[&str] =
+    &["distance_error_pct", "points_only", "precision", "strategy", "tree", "tree_levels"];
 
 /// Options that are either on or off.
 const FLAGS: &[&str] = &[
@@ -728,7 +769,7 @@ fn illegal(reason: String) -> Problem {
 }
 
 /// Makes `"true"` out of a text, too.
-fn settle_flag(value: &mut Value) -> Result<(), Problem> {
+pub(crate) fn settle_flag(value: &mut Value) -> Result<(), Problem> {
     *value = match value {
         Value::Bool(flag) => *flag,
         Value::String(text) if text == "true" => true,
@@ -984,6 +1025,18 @@ fn settle_fields(
     Ok(())
 }
 
+/// Refuses a part of a name that no field can have.
+fn check_name(part: &str, name: &str) -> Result<()> {
+    let why = match part {
+        "" => "field name cannot be an empty string",
+        _ if part.trim().is_empty() => "field name cannot contain only whitespaces",
+        _ if part.trim_matches('.').is_empty() => "field name cannot contain only dots",
+        _ => return Ok(()),
+    };
+    let of = if part == name { String::new() } else { format!(": [{name}]") };
+    Err(Problem::bad("illegal_argument_exception", format!("{why}{of}")).into())
+}
+
 /// Puts fields named `a.b` into an object `a`, unless the names are to have
 /// dots: then those in an object `a` get the name `a.b`. `dynamic` is what
 /// holds in the object at `path`, which has these fields.
@@ -999,9 +1052,7 @@ pub fn arrange(
         return Err(too_deep(DEEPEST as u64));
     }
     if dotted {
-        if let Some(name) = fields.keys().find(|name| name.trim().is_empty()) {
-            return Err(blank_name(name, name));
-        }
+        fields.keys().try_for_each(|name| check_name(name, name))?;
         if let Cow::Owned(joined) = joined(fields, path, dynamic, true)? {
             *fields = joined;
         }
@@ -1010,25 +1061,14 @@ pub fn arrange(
         }
     } else {
         for (name, field) in std::mem::take(fields) {
-            if let Some(blank) = name.split('.').find(|part| part.trim().is_empty()) {
-                return Err(blank_name(&name, blank));
-            }
-            insert(fields, &name, field, path, dynamic)?;
+            check_name(&name, &name)?;
+            // Dots at the end say nothing.
+            let trimmed = name.trim_end_matches('.');
+            trimmed.split('.').try_for_each(|part| check_name(part, &name))?;
+            insert(fields, trimmed, field, path, dynamic)?;
         }
     }
     Ok(())
-}
-
-/// The error of a name that is `blank` or has such a part.
-fn blank_name(name: &str, blank: &str) -> Error {
-    let mut why = match blank.is_empty() {
-        true => "field name cannot be an empty string".to_string(),
-        false => "field name cannot contain only whitespaces".to_string(),
-    };
-    if name != blank {
-        why.push_str(&format!(": [{name}]"));
-    }
-    Problem::bad("illegal_argument_exception", why).into()
 }
 
 fn insert(
@@ -1205,6 +1245,9 @@ impl Mapping {
                 self.options.remove("_source");
             }
         }
+        if let Some(routing) = self.options.get_mut("_routing") {
+            settle_routing(routing)?;
+        }
         for name in self.properties.keys().filter(|name| name.starts_with('_')) {
             if METADATA.contains(&name.as_str()) {
                 return Err(mapping_error(format!(
@@ -1356,6 +1399,8 @@ impl Mapping {
                     self.options.insert(option.clone(), Value::Object(fields));
                 }
                 ("_source", known, new) => merge_source(known.as_deref(), new)?,
+                // An empty one takes nothing back.
+                ("_routing", Some(_), Value::Object(new)) if new.is_empty() => {}
                 _ => {
                     self.options.insert(option.clone(), value.clone());
                 }
@@ -1648,6 +1693,57 @@ mod tests {
         assert!(reason(put(json!({ "o": { "type": "long" } }))).contains("object mapping"));
         let paths: Vec<String> = known.leaves().into_iter().map(|leaf| leaf.path).collect();
         assert_eq!(paths, ["a", "a.t", "b", "o.x", "o.y"]);
+    }
+
+    #[test]
+    fn shapes_have_options_of_their_own() {
+        let of = |kind: &str, options: Value| {
+            let mut field = json!({ "type": kind });
+            field.as_object_mut().unwrap().extend(options.as_object().unwrap().clone());
+            Mapping::from_request(&json!({ "properties": { "g": field } }))
+        };
+        let shown = |mapping: &Mapping| serde_json::to_value(mapping).unwrap()["properties"]["g"].clone();
+        for (given, name) in
+            [("left", "LEFT"), ("cw", "LEFT"), ("counterclockwise", "RIGHT"), ("RIGHT", "RIGHT")]
+        {
+            for kind in ["shape", "geo_shape"] {
+                let mapping = of(kind, json!({ "orientation": given })).unwrap();
+                assert_eq!(shown(&mapping), json!({ "type": kind, "orientation": name }));
+            }
+        }
+        for form in [json!("3,4"), json!([3, 4, 5]), json!("POINT (3 4)"), json!({ "x": 3, "y": 4 })] {
+            let mapping = of("point", json!({ "null_value": form })).unwrap();
+            assert_eq!(shown(&mapping)["null_value"], json!({ "x": 3.0, "y": 4.0 }), "{form}");
+        }
+        for (kind, options, why) in [
+            ("geo_shape", json!({ "orientation": "up" }), "up"),
+            ("geo_shape", json!({ "null_value": "POINT (1 2)" }), "unknown parameter [null_value]"),
+            ("geo_shape", json!({ "tree_levels": 3 }), "deprecated parameters [tree_levels]"),
+            (
+                "geo_shape",
+                json!({ "fields": { "g": { "type": "geo_shape" } } }),
+                "cannot be used in multi field",
+            ),
+            ("shape", json!({ "store": true }), "unknown parameter [store]"),
+            ("point", json!({ "coerce": true }), "unknown parameter [coerce]"),
+            ("point", json!({ "null_value": "north" }), "unsupported symbol [n]"),
+        ] {
+            let told = reason(of(kind, options.clone()));
+            assert!(told.contains(why), "{kind} {options}: {told}");
+        }
+
+        // How shapes are read may change, but not what is held of them.
+        let mut known = of("geo_shape", json!({ "orientation": "left" })).unwrap();
+        known.merge(&of("geo_shape", json!({ "coerce": true })).unwrap()).unwrap();
+        assert_eq!(shown(&known), json!({ "type": "geo_shape", "coerce": true }));
+        for option in ["index", "doc_values"] {
+            let told = reason(known.merge(&of("geo_shape", json!({ option: false })).unwrap()));
+            assert!(told.contains(&format!("Cannot update parameter [{option}]")), "{told}");
+        }
+        let mut known = of("point", json!({ "null_value": "1,2" })).unwrap();
+        known.merge(&of("point", json!({ "null_value": [1, 2] })).unwrap()).unwrap();
+        let told = reason(known.merge(&of("point", json!({ "null_value": [1, 3] })).unwrap()));
+        assert!(told.contains("[null_value] from [1.0, 2.0] to [1.0, 3.0]"), "{told}");
     }
 
     #[test]

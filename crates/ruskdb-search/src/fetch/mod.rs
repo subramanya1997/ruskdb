@@ -29,7 +29,7 @@ use crate::query::mishap::Mishap;
 use crate::query::sought::Holds;
 use crate::request::{SearchRequest, SourceFilter, StoredFields};
 use crate::rescore::{self, Scoring};
-use crate::response::{About, Hit, single};
+use crate::response::{About, Hit, UNTOLD, single};
 use crate::scripts::{Ready, only_about};
 use crate::service::QueryContext;
 use crate::top::Candidate;
@@ -278,7 +278,7 @@ impl Fetcher {
             || self.seq_no
             || self.about
             || self.columns.iter().any(ColumnAsked::is_number)
-            || self.fields.system.iter().any(|name| name == "_version")
+            || self.fields.system.iter().any(|(_, name)| name == "_version")
             || self.inner.iter().any(Section::needs_numbers)
             || self.lookups.as_ref().is_some_and(LookupPlan::needs_numbers)
     }
@@ -347,24 +347,26 @@ impl Fetcher {
         let numbers = numbers_of(split, numbers, address)?;
         if let Some(DocNumbers { version, seq_no }) = numbers {
             hit.version = self.version.then_some(version);
-            hit.seq_no = self.seq_no.then_some(seq_no);
+            let told = if mapper.hides_numbers() { UNTOLD } else { seq_no as i64 };
+            hit.seq_no = self.seq_no.then_some(told);
             if self.about {
                 let (routing, ignored) = (hit.routing.clone(), hit.ignored.clone());
                 hit.about = Some(About { version, seq_no, routing, ignored });
             }
         }
         self.show_system(numbers, &mut hit);
-        if self.fields.system.iter().any(|name| name == DOC_COUNT) {
+        for (called, _) in self.fields.system.iter().filter(|(_, name)| name == DOC_COUNT) {
             let column = segment.fast_fields().column_opt::<u64>(DOC_COUNT).map_err(read_error)?;
             if let Some(count) = column.and_then(|column| column.first(doc)) {
-                hit.fields.insert(DOC_COUNT.to_string(), vec![count].into());
+                hit.fields.insert(called.clone(), vec![count].into());
             }
         }
         for column in &self.fields.series {
             let values = opened.show(segment, column, doc, None)?;
             hit.fields.insert(column.name.clone(), values.into());
         }
-        self.vectors.read(split.searcher(), segment, doc, opened, &mut hit.fields)?;
+        let Hit { fields, ignored_values, .. } = &mut hit;
+        self.vectors.read(split.searcher(), segment, doc, opened, fields, ignored_values)?;
         if let Some(source) = hit.source.take() {
             hit.source = Some(self.vectors.spell_out(source)?);
         }
@@ -410,7 +412,7 @@ impl Fetcher {
     /// Fills in what `fields` asks for that every document has.
     fn show_system(&self, numbers: Option<DocNumbers>, hit: &mut Hit) {
         hit.fields.extend(self.fields.constants());
-        for name in &self.fields.system {
+        for (called, name) in &self.fields.system {
             let values: Vec<Value> = match name.as_str() {
                 "_id" => vec![hit.id.clone().into()],
                 // Only documents may have one.
@@ -422,7 +424,7 @@ impl Fetcher {
                 _ => numbers.iter().map(|numbers| numbers.version.into()).collect(),
             };
             if !values.is_empty() {
-                hit.fields.insert(name.clone(), values.into());
+                hit.fields.insert(called.clone(), values.into());
             }
         }
     }
@@ -523,6 +525,8 @@ impl Fetcher {
         // only shown as the value of a field.
         hit.version = source.numbers.filter(|_| self.version).map(|numbers| numbers.version);
         self.show_computed(segment, doc, opened, hit)?;
+        let Hit { fields, ignored_values, .. } = &mut *hit;
+        self.vectors.read(split.searcher(), segment, doc, opened, fields, ignored_values)?;
         self.show_system(source.numbers, hit);
         let from_source: Vec<String> =
             hit.fields.keys().filter(|name| !self.only_stored(name)).cloned().collect();
@@ -544,11 +548,17 @@ impl Fetcher {
         // Fields have their full names, in filters as well.
         let raw = object.map(|object| wrapped(path, object).to_string());
         let held = Held::new(raw.as_deref(), apart).with(made.marked);
-        if let (true, Some(object)) = (self.with_source, object) {
+        if let (true, Some(object), Some(raw)) = (self.with_source, object, &raw) {
             let shown = match &self.filter {
-                None => serde_json::to_string(object).map_err(Error::internal)?,
-                Some(filter) => {
-                    let picked = filter.pick(&held.source.fields)?;
+                None if !self.vectors.spells_out() => {
+                    serde_json::to_string(object).map_err(Error::internal)?
+                }
+                filter => {
+                    let picked = match filter {
+                        Some(filter) => filter.pick(&held.source.fields)?,
+                        None => RawValue::from_string(raw.clone()).map_err(Error::internal)?,
+                    };
+                    let picked = self.vectors.spell_out(picked)?;
                     let picked: Value = serde_json::from_str(picked.get()).map_err(Error::internal)?;
                     unwrapped(path, &picked).map_or_else(|| "{}".into(), Value::to_string)
                 }

@@ -22,6 +22,17 @@ pub enum FieldType {
     Range,
     /// Places on the earth.
     Point,
+    /// Places on a flat map.
+    Place,
+    /// Shapes on the earth or on a flat map.
+    Shape,
+}
+
+impl FieldType {
+    /// Whether it says where something is.
+    pub fn is_geometry(self) -> bool {
+        matches!(self, FieldType::Point | FieldType::Place | FieldType::Shape)
+    }
 }
 
 macro_rules! kinds {
@@ -118,6 +129,8 @@ impl Kind {
             Kind::Ip => FieldType::Ip,
             Kind::Binary => FieldType::Binary,
             Kind::GeoPoint => FieldType::Point,
+            Kind::Point => FieldType::Place,
+            Kind::GeoShape | Kind::Shape => FieldType::Shape,
             kind if kind.ends().is_some() => FieldType::Range,
             _ => return None,
         })
@@ -390,6 +403,45 @@ impl Kind {
                 "time_series_dimension",
                 "time_series_metric",
             ],
+            Kind::Point => &[
+                "copy_to",
+                "doc_values",
+                "fields",
+                "ignore_malformed",
+                "ignore_z_value",
+                "index",
+                "meta",
+                "null_value",
+                "store",
+                "synthetic_source_keep",
+            ],
+            Kind::GeoShape => &[
+                "coerce",
+                "copy_to",
+                "doc_values",
+                "fields",
+                "ignore_malformed",
+                "ignore_z_value",
+                "index",
+                "meta",
+                "on_script_error",
+                "orientation",
+                "script",
+                "store",
+                "synthetic_source_keep",
+            ],
+            Kind::Shape => &[
+                "coerce",
+                "copy_to",
+                "doc_values",
+                "fields",
+                "ignore_malformed",
+                "ignore_z_value",
+                "index",
+                "meta",
+                "orientation",
+                "synthetic_source_keep",
+            ],
             kind if kind.is_numeric() => NUMBER,
             kind if kind.ends().is_some() => RANGE,
             // What the others take is up to those who implement them.
@@ -449,6 +501,8 @@ impl From<FieldType> for Kind {
             FieldType::Binary => Kind::Binary,
             FieldType::Range => Kind::LongRange,
             FieldType::Point => Kind::GeoPoint,
+            FieldType::Place => Kind::Point,
+            FieldType::Shape => Kind::GeoShape,
         }
     }
 }

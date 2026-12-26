@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use ruskdb_analysis::Registry;
-use ruskdb_common::{DOC_COUNT, Error, FieldType, IndexConfig, KeptSource, Result};
+use ruskdb_common::{DOC_COUNT, Error, FieldType, IndexConfig, KeptSource, Kind, Result};
 use serde_json::{Value as Json, json};
 use tantivy::TantivyDocument;
 use tantivy::schema::{Field, Value};
@@ -74,6 +74,10 @@ impl Copies {
             }
         }
         to.apart_bytes += from.apart_bytes;
+        for (number, shapes) in &from.shapes {
+            let Some((_, other)) = self.numbers.iter().find(|(own, _)| own == number) else { continue };
+            shapes.iter().for_each(|shape| to.add_shape(*other, shape.clone()));
+        }
     }
 }
 
@@ -98,16 +102,14 @@ impl Level {
                 let why = "[script] in nested objects is not supported yet";
                 return Err(Error::invalid(format!("field [{}]: {why}", field.name)));
             }
-            if let Some(vector) = mapper.vectors.first() {
-                let why = "type [dense_vector] in nested objects is not supported yet";
-                return Err(Error::invalid(format!("field [{}]: {why}", vector.name)));
-            }
             if let Some(field) = mapper.completions.first() {
                 let why = "type [completion] in nested objects is not supported yet";
                 return Err(Error::invalid(format!("field [{}]: {why}", field.name)));
             }
-            if let Some(field) = mapper.features.first().filter(|_| nested.in_above || nested.in_documents) {
-                let (name, kind) = (&field.name, field.options.kind.name());
+            let vector = mapper.vectors.first().map(|field| (&field.name, Kind::DenseVector));
+            let special = vector.or_else(|| mapper.features.first().map(|f| (&f.name, f.options.kind)));
+            if let Some((name, kind)) = special.filter(|_| nested.in_above || nested.in_documents) {
+                let kind = kind.name();
                 let why = "in nested objects that are included in what they are in is not supported yet";
                 return Err(Error::invalid(format!("field [{name}]: type [{kind}] {why}")));
             }

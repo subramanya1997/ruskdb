@@ -166,10 +166,13 @@ impl Tally {
             }
             return;
         }
-        let last = owners.iter().copied().max().map_or(0, |last| last as usize + 1);
+        let there = owners.iter().copied().filter(|&owner| owner != NOWHERE);
+        let last = there.max().map_or(0, |last| last as usize + 1);
         let mut places = vec![NOWHERE; last];
         for (place, owner) in owners.iter().enumerate() {
-            places[*owner as usize] = place as u32;
+            if let Some(slot) = places.get_mut(*owner as usize) {
+                *slot = place as u32;
+            }
         }
         for (number, &count) in self.counts.iter().enumerate().filter(|(_, count)| **count > 0) {
             let (owner, code) = self.slots.get(number as u32);

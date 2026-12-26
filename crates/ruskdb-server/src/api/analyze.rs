@@ -16,6 +16,7 @@ use super::options::{Params, only_known};
 use super::written::{Body, PARSE_EXCEPTION, sort_of};
 use super::{ApiError, settings};
 use crate::Node;
+use crate::warnings::about_filters;
 
 /// `GET|POST /_analyze`: with what is built in, or defined in the request.
 pub(super) async fn analyze(
@@ -245,6 +246,7 @@ impl Request {
         if self.tokenizer.is_none() && self.filters.is_empty() && self.char_filters.is_empty() {
             return analyzer("default");
         }
+        about_filters(&self.filters);
         let custom = Custom {
             tokenizer: self.tokenizer.as_ref(),
             char_filters: &self.char_filters,

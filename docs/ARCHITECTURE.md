@@ -288,28 +288,40 @@ hold:
   has announced itself in the pass directly before.
 - A time in the future is never old. If the clock of the bucket has not gone on
   like that of the process since the last pass, the pass is left out; so is the
-  first one of a node.
+  first one of a node, and any while the clock of the node differs from that of
+  the bucket by more than a minute.
 - The index is taken out of the stream in one conditional change of the
   registry, by what the stream and the settings of the cluster say at that
-  moment. The change also notes its name and uuid as to be deleted. Only then it
-  is deleted, if it still has that uuid; a node that stops in between leaves the
-  note to the others. Every deletion is logged with the index, its age and the
-  retention.
+  moment. The same change notes its name, its uuid and the time, so whoever
+  stops after it leaves the rest to the others.
+- It is deleted after waiting for as long as replaced splits stay in the bucket
+  (five minutes, and what a node may know the registry late by), so five to ten
+  minutes after it has left its stream. Until then it is a hidden index of its
+  own that takes no documents. Whoever began to read it through its stream is
+  done by then or has pinned it, so short scrolls need no pin for this. If nodes
+  keep replaced splits for different times the shortest counts, here as there.
+- The deletion is conditional on that note and the uuid. Putting the index into
+  a stream again takes the note back, and so does deleting it by hand. To delete
+  it, a node first seals the note, after which that is refused, and looks for
+  pins then. Whoever opens a scroll or a point in time on such an index by its
+  own name pins it at once and looks for the seal after. So one of the two sees
+  the other. Every deletion is logged with the index, its age and the retention.
 - An index that somebody has blocked, in whatever way, or closed stays, with a
   warning in the log and in `_health_report`. Elasticsearch deletes some of them.
   This is looked at once more in the very change that deletes the index. Nothing
   can be cloned, shrunk or split that is not blocked for writes, so what is
   being copied that way stays as well.
-- An index with a pin stays: a scroll or a point in time that lasts for some
-  minutes, or an operation by query. `_reindex` pins the indexes of data streams
-  that it reads from the beginning. Shorter searches leave no trace that other
-  nodes could see, so they do not keep an index. A pin that is made in the very
-  moment in which an index is given up comes too late, and what needs it fails.
+- An index with a pin stays in its stream: a scroll or a point in time that
+  lasts for more than some minutes, or an operation by query.
   Snapshots, once there are any, will have to pin what they are made of.
 - An index that names a policy (`index.lifecycle.name`) is left alone, unless it
   does not prefer that (`index.lifecycle.prefer_ilm`): there are no such policies
   here, but whoever named one did not ask for this. An index of time series stays
   until its time is over.
+
+`_lifecycle/explain` says how old an index is by what is counted here: for one
+that was put into its stream, `generation_time` is the time since its last
+change, not since its creation as in Elasticsearch.
 
 `downsampling` is kept for streams that are not time series, for which it means
 nothing, and refused for those that are. `frozen_after` changes nothing: old
@@ -359,7 +371,8 @@ the shape of Elasticsearch with what is true here:
 Settings of the cluster are accepted if they do something here
 (`action.auto_create_index`, `action.destructive_requires_name`,
 `search.aggs.*metric_scripts`, `search.aggs.rewrite_to_filter_by_filter`,
-`search.max_buckets`) or are about moving shards, which changes nothing. `persistent` ones are in the registry.
+`search.max_buckets`, `search.default_allow_partial_results`,
+`search.default_keep_alive`, `search.max_keep_alive`) or are about moving shards, which changes nothing. `persistent` ones are in the registry.
 `transient` ones hold for the node that was asked, until it stops.
 
 Clients of Elasticsearch that insist on talking to it are told so with
@@ -449,6 +462,16 @@ document many times costs next to nothing.
 Every document has a version and a sequence number, and a write can be made to
 depend on either (`if_seq_no`, `version_type=external`).
 
+Sequence numbers are not a column. A split knows which number each of its
+commits began with, and a document its place in one. Queries, sorting and
+`docvalue_fields` on `_seq_no` work it out from there, and look at all documents
+of the splits that are searched.
+
+An index with `index.disable_sequence_numbers` does not tell them: writes answer
+with -2, and queries and conditions on them are refused. They are still
+there, since commits and operations by query need them to notice other writers,
+so the setting makes nothing smaller here.
+
 ### Changing what a query finds
 
 `_delete_by_query`, `_update_by_query` and `_reindex` are one operation: go
@@ -481,8 +504,10 @@ other write.
   other: of documents that end up with the same id, the last one stays.
 - **`requests_per_second`** is kept by when pages begin, at the page size that
   was asked for. It can be changed while the operation runs.
-- **`slices`** share the work out by places in the snapshot, and `auto` is 1
-  since an index is one shard. A slice that a client asks for by itself is
+- **`slices`** share the work out by places in the snapshot. An index is one
+  shard whatever its settings say, but `auto` goes by what they say: as many as
+  `number_of_shards` of the source, the least of them if there are several
+  sources, and 20 at most. A slice that a client asks for by itself is
   made by a hash of `_id`, as the others may come from later snapshots.
 - **Scripts** (`by_query/change.rs`) run on a page before any of it is written,
   on at most half of the cores, and after them the pipelines, if there are any.
@@ -591,9 +616,13 @@ splits, and when those are merged, makes no difference to scores. Good to know:
   worth something else in a search of the last hour.
 - Documents whose text comes to no words do not count for how rare a word is,
   nor for how long texts are.
+- What is scored once more, by a retriever above another, is worth what it is
+  in the search that found it: the same splits count, also those that none of
+  the documents left is in.
 - Each index of a search counts by itself, as each shard does in
   Elasticsearch. With `search_type=dfs_query_then_fetch` all of them count
-  together.
+  together, and so they do in a search that has a `knn` section or begins with
+  a `knn` retriever.
 
 In a cluster, the node receiving the request assigns each split to a searcher
 by rendezvous hashing on the split id, so the same split lands on the same
@@ -635,13 +664,19 @@ words stay ordinals until a segment is done. What segments, splits and indexes
 find is joined first. Only then are lists cut, other aggregations computed
 from the results, and documents fetched, those of the final answer alone.
 
+Terms without documents (`min_doc_count: 0`) are told once per segment, not for
+each bucket they are asked in. A bucket takes those it can show when it is
+finished, so its answer does not depend on which splits have its documents. As
+in Elasticsearch, these are only terms of indexes that have the bucket.
+
 Memory is counted per request, an answer has at most 65,536 buckets (the
 cluster setting `search.max_buckets` can lower that), and scripts over results
 have ten seconds together. A few things are not as in Elasticsearch, where a
 search goes to shards that know nothing of each other:
 
 - `significant_terms` and `significant_text` count over all splits, and
-  without deleted documents. `rare_terms` is exact.
+  without deleted documents. `rare_terms` is exact, also where indexes have the
+  same whole numbers with different types.
 - `sampler` and `diversified_sampler` take their best documents from each
   segment. `random_sampler` takes the same documents for the same seed as long
   as a segment exists.
@@ -662,7 +697,12 @@ search goes to shards that know nothing of each other:
   and infinite ones, with `hdr` as well.
 - An order by another aggregation may take more buckets than an answer can
   have. A request gets a thousand times that limit for them.
-- `geohex_grid` and `geo_line` are not supported yet.
+- `geo_line` puts up to `size` points in order and cuts off the rest. In a
+  `time_series` it leaves out the points that bend the line the least instead.
+  Each split does that by itself first, so which points stay can depend on how
+  documents are spread over splits. A line of one point is a `Point`, since
+  GeoJSON has no line with one end.
+- `geohex_grid` is not supported yet.
 
 Gaps between buckets are only filled once it is known that their number stays
 within the limit, so two dates at both ends of time cost as much as any two.
@@ -685,7 +725,9 @@ object whose name says until when, and whoever removes old splits lists the
 pins first. It ends by itself, so a node that dies leaves nothing behind for
 good. A context stays for a day at most without being used and for seven days
 in all, and an index can be held at some 500 versions at a time. Clocks of
-nodes may differ by a minute.
+nodes may differ by a minute. Before a node removes pins that have ended, or
+splits that were replaced long enough ago, it asks the bucket for the time, so
+one whose clock is ahead takes nothing away too early.
 
 ### Compaction
 
@@ -758,6 +800,21 @@ they did not exist.
   `ignore_malformed`, a list that is broken as such is left out as a whole.
   Distances are calculated with the tables that Lucene has, and are the same
   to the last digit on every machine.
+- `geo_shape`, `shape` and `point`: shapes on the earth, and shapes and places
+  on a flat map, given as GeoJSON or as well-known text. The corners of a shape
+  on the earth are held in the steps of `geo_point`, and those on a flat map as
+  short floating point numbers, as in Elasticsearch. What lies across the date
+  line is cut in two there. All shapes that a document has in a field are held
+  together: two columns, the second one with `..to` behind its name, have the
+  south-western and the north-eastern corner of what they lie in, and a column
+  of bytes, `..shape`, all of their edges, if they are more than one place. The
+  hidden field `..cells` has the few cells that have all of the shapes: not
+  more than 16, and one for most. A `point` is held like a `geo_point`. A
+  document's shapes may have 16 MiB as held, and a single one a million places.
+  One that crosses the date line several times with each edge is refused.
+  A polygon whose edges cross each other is refused, and looking for that ends
+  with an error if the edges are so close to each other that it would take
+  long. Circles can be asked for, but not held.
 
 ### Words of texts by document
 
@@ -939,10 +996,8 @@ does nothing of all this.
 
 What is different from Elasticsearch:
 
-- For nested objects, `dense_vector`, `completion`, `significant_text`,
-  `collapse` in `inner_hits` and `explain` in `top_hits` are refused. So is a
-  document whose objects have a new field with a list of 128 or more floats,
-  which would become a `dense_vector`.
+- For nested objects, `completion`, `significant_text`, `collapse` in
+  `inner_hits` and `explain` in `top_hits` are refused.
 - Inner hits cannot be sorted by a field of the document around them, nor
   documents by a `constant_keyword` field with `nested`.
 - In the hits themselves, words of objects are marked wherever they are in the
@@ -950,9 +1005,15 @@ What is different from Elasticsearch:
   Elasticsearch, too, but it marks nothing in fields with `term_vector`. In
   fields with `store` neither does. In `inner_hits` only what matches is
   marked.
-- Fields of features (`sparse_vector`, `rank_feature`, `rank_features`) cannot
-  be in objects with `include_in_parent` or `include_in_root`.
+- Fields of vectors and features (`dense_vector`, `sparse_vector`,
+  `rank_feature`, `rank_features`) cannot be in objects with
+  `include_in_parent` or `include_in_root`.
 - Objects do not count as documents in `_stats` and `_cat/indices`.
+- Scores go by how common a word is among the objects of a path, or among the
+  documents. Elasticsearch counts both together, which makes a difference for
+  fields with `include_in_parent` or `include_in_root`: it counts their words
+  more than once. A search of the documents alone would have to open all
+  nested objects to do the same.
 - A split from before the mapping had the field has no such objects, until the
   documents are written again.
 
@@ -1167,6 +1228,12 @@ often a document has the one it has most often, and where they stand. Other
 patterns that score every match the same are kept the same way. To read all of
 them into memory for a phrase would take too much of it, so words in many
 documents are read as the search goes on once there are more than 262,144 places.
+
+The same documents are found, but their scores are not those of Elasticsearch.
+There, a document is worth more if several of its words begin as typed, and is
+compared with an average length that counts every beginning. Here the best of
+these words counts, and the average is one of whole words. How rare a typed
+beginning is goes by the documents that have it, as there.
 
 The rest of what a search product expects, by milestone:
 
@@ -1391,6 +1458,16 @@ An index without vectors has no such file, and nothing looks for one.
   by document, so that one is held apart from the source, with the weights as
   the index has them. With `exclude_source_vectors: false` a mapping means
   what it says, and what it leaves out is gone with the next update.
+- **`index.mode: vectordb_document`** is an ordinary index with other
+  defaults: vectors are `bfloat16` where a mapping does not name an
+  `element_type`, which takes half the room, and it does not return them
+  unasked, whatever the settings say.
+- **Nested objects** with vectors have a file of their own at each level. A
+  `knn` section finds each document once, by its nearest object, so `k` counts
+  documents; the same goes for a clause in `nested`, for whatever that turns
+  its objects into. Filters may be about the objects, about what they are in
+  and about the documents. `inner_hits` shows the objects that pass them, the
+  nearest first.
 - **Scripts** read the same file, a window of documents at a time, and compare
   vectors with functions of their own (`cosineSimilarity`, `dotProduct`,
   `l1norm`, `l2norm`, `hamming`).
@@ -1461,8 +1538,10 @@ nothing else.
   is one shard here.
 - `distance_feature` is no such field: it reads the column of a date or of
   points and scores every document that has one, as Elasticsearch does. If
-  only the best hits are wanted, the distances of points that are farther away
-  than the worst of these are not worked out.
+  only the best hits are wanted and a segment is large, a distance is found
+  out first that as many documents are not farther away than: for points from
+  the documents in the cells around the origin, else from a sample of some
+  thousands. After that only documents within this distance are looked at.
 
 ### Hybrid search
 
@@ -1537,6 +1616,46 @@ in a sort, where Elasticsearch leaves it out for a single place in metres; a
 nothing; and a clause with two fields is refused rather than using the last.
 A `geo_grid` query with `geohex` is refused.
 
+### Shapes
+
+`geo_shape` and `shape` ask how what a document has lies to a shape:
+`intersects`, `disjoint`, `within` or `contains`. On points this comes down to
+an area, as above. The other clauses for the earth but `geo_polygon` also find
+`geo_shape` fields, as if they asked for a shape that `intersects`.
+
+The edges of a shape are held in the order they are in, with frames around
+runs of them, and around runs of those. So a question about a shape looks only
+at the edges close to the place it is about, however many there are. On which
+side of an edge a place is, and whether two edges cross, is worked out without
+rounding errors.
+
+A document is listed under cells that have all of its shapes, in one of 15
+sizes, some times as large as the shapes are. The cells that a query touches,
+and all larger ones around these, tell which documents to look at; if they are
+too many, all are looked at. The two corners then tell of most documents
+whether they are found. Of the others the edges are read, for many documents at
+once in the order they are stored in, or one by one if another clause leaves
+few.
+
+All of this work is counted, also that of cutting up the shape that is asked
+for. It ends when the time of the request is up.
+
+What is found is exact for the coordinates as they are held. That is where it
+differs from Elasticsearch, which cuts shapes into triangles: there, edges that
+lie on one line count as meeting though they are apart, what only touches at a
+corner is not always found, and spikes without an area get lost. Among random
+shapes with corners on whole degrees that is about one hit in a hundred, and
+with corners a hundredth of a degree apart there was none in 20,000. A query
+whose polygon has a hole outside of itself makes no sense, and finds other
+things here than there.
+
+Further differences: `MULTIPOINT EMPTY` and other collections of nothing are
+taken for a field without a value, where Elasticsearch fails to index the
+document; `exists` finds `point` fields without doc values; and in `fields`,
+the parts of what is cut at the date line may come in another order. Vector
+tiles (`mvt`), scripts over these fields, runtime fields of the type
+`geo_shape` and `geohex` cells are refused.
+
 ### Retrievers
 
 A `retriever` says what finds documents, and may be made of others. `standard`
@@ -1607,6 +1726,33 @@ What is different from Elasticsearch:
   that change documents by a query.
 - Errors say the same with other words, without the line and the column.
 
+### Where details differ
+
+Differences from Elasticsearch in small things that no section above is about.
+Most are there because the other answer would hide a mistake or say something
+that is not so.
+
+- **Aliases in templates.** A `filter` or a `routing` of the wrong type is
+  refused in every template. Elasticsearch drops it from composable ones, and
+  the alias then shows everything.
+- **`_msearch`.** A search that cannot be read fails by itself, and the others
+  are answered. Elasticsearch refuses all of them. What concerns the request as
+  a whole is refused as a whole: indexes named next to a point in time, or
+  `rest_total_hits_as_int` with a total that is not exact.
+- **Contexts.** `search.max_keep_alive` cannot be more than a day, which is as
+  long as splits that were replaced can be held.
+- **`_routing` with `doc_values`.** A `term` query scores such documents by how
+  common the value is, and not 1. The mapping shows options that were given
+  even if they are the usual ones.
+- **Equal hits.** Hits with the same score or sort value come in the order of
+  the splits. Elasticsearch begins with the segment that has the newest
+  `@timestamp`, if the mapping had that field from the start.
+- **`_capabilities`** says `null`, for unknown, about every path but its own.
+  Elasticsearch has a list of names there, most of which stand for something in
+  its own code.
+- **`_features`** has one entry, `tasks`, and there is no `_reset`.
+- **Aggregations on `_seq_no` and `_version`** are refused.
+
 ## Performance levers
 
 What makes queries fast, in rough order of payoff:
@@ -1647,7 +1793,7 @@ traffic it unlocks:
 - Stored scripts: `_scripts`, `_script_context`, `_script_language`.
 - Search: `match`, `match_phrase`, `term`, `terms`, `range`, `bool`,
   `query_string`, `exists`; `geo_distance`, `geo_bounding_box`, `geo_polygon`,
-  `geo_grid`; `from`/`size`, `sort`, also by `_geo_distance`, `search_after`.
+  `geo_grid`, `geo_shape`, `shape`; `from`/`size`, `sort`, also by `_geo_distance`, `search_after`.
 - Aggregations by an engine of our own (`ruskdb-search/src/aggs`): buckets of
   terms, histograms, ranges, filters; metrics, percentiles, `top_hits`; and
   pipeline aggregations over their results. It is bound to the mapping of each
@@ -1678,7 +1824,7 @@ stays out: moving shards between nodes, and searches across clusters.
 | `ruskdb-metastore` | Manifest versions, put-if-absent commits, epochs |
 | `ruskdb-split` | Split file format, hotcache, tantivy `Directory` |
 | `ruskdb-analysis` | Analyzers, tokenizer filters, synonym sets |
-| `ruskdb-geo` | Points: the forms they are written in, how they are held, distances; areas, and which cells lie in them |
+| `ruskdb-geo` | Points and shapes: the forms they are written in, how they are held, distances, how they lie to each other; areas, and which cells lie in them |
 | `ruskdb-script` | Painless, Lucene expressions and Mustache templates |
 | `ruskdb-extract` | Taking texts apart: grok, dissect, URIs, user agents, sizes, HTML |
 | `ruskdb-pipeline` | Ingest pipelines: processors, conditions, templates; documents in, documents out |

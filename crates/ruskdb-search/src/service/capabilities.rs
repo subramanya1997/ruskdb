@@ -196,7 +196,8 @@ fn fields_of(mapping: &Mapping, mapper: &DocMapper, asked: &FieldsAsked, filters
             let searchable =
                 !matches!(*name, "_source" | DOC_COUNT) && !of_series && !NOT_SEARCHED.contains(name);
             let kind = if *name == DOC_COUNT { Kind::Integer.name() } else { name };
-            let (metadata, aggregatable) = (true, *aggregatable);
+            let aggregatable = *aggregatable || *name == "_routing" && mapper.routing().has_column();
+            let metadata = true;
             fields.insert(
                 name.to_string(),
                 Capability { kind, metadata, searchable, aggregatable, ..Capability::default() },
@@ -276,7 +277,7 @@ fn add_parents(fields: &mut Fields, mapping: &Mapping, mapper: &DocMapper) {
 enum Sign {
     /// Anything in its index or column.
     Of(Field),
-    /// Its name among those of the fields that have neither.
+    /// Its name among those of the fields without a column.
     Listed(Term),
 }
 
@@ -292,13 +293,15 @@ fn sign_of(path: &str, mapper: &DocMapper) -> Option<Sign> {
         "_ignored" | "_routing" => return mapper.field(path).map(|(field, _)| Sign::Of(field)),
         _ => {}
     }
+    // Whichever field has the words has the column.
+    let in_column = |name: &str| mapper.indexed(name).is_some_and(|holder| holder.fast);
     match mapper.mapped(path) {
         Some(field) if field.runtime.is_some() => None,
         // Texts may have no words, and do not all have an index.
-        Some(field) => match listed(&field.stored_as).filter(|_| field.kept) {
-            None => Some(Sign::Of(field.field)),
-            listed => listed,
-        },
+        Some(field) if field.kept && !in_column(&field.stored_as) => {
+            listed(&field.stored_as).or(field.indexed.then_some(Sign::Of(field.field)))
+        }
+        Some(field) => Some(Sign::Of(field.field)),
         None => match mapper.completion(path) {
             Some(suggested) => Some(Sign::Of(suggested.field)),
             None if mapper.lookup(path).is_some() => None,

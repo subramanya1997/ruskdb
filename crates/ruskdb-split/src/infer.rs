@@ -16,7 +16,7 @@ use serde_json::{Map, Value, json};
 
 use crate::completion::CompletionField;
 use crate::constant;
-use crate::document::{NOT_GIVEN, check_key, no_object, not_an_object, unreadable};
+use crate::document::{NO_OBJECT, NOT_GIVEN, check_key, no_object, not_an_object, unreadable};
 use crate::features::FeatureField;
 use crate::flattened::{Flat, each_value};
 use crate::mapper::{DocMapper, ignores_malformed, reading, takes_anything};
@@ -40,6 +40,8 @@ pub(crate) struct Inference {
     date_detection: bool,
     numeric_detection: bool,
     dates: Vec<DateFormat>,
+    /// What texts become if no template is for them.
+    text: FieldMapping,
     /// Characters a name may have, and whether fields with longer ones are
     /// left out rather than refused.
     max_name: Option<u64>,
@@ -157,6 +159,7 @@ impl Template {
         })
     }
 
+    /// Whether it is for a field that no template was chosen for.
     fn matches(&self, path: &str, name: &str, detected: &str) -> bool {
         let is = |t: &String| t == "*" || t == detected;
         self.is_selective
@@ -363,6 +366,19 @@ fn filled(mapping: &Value, name: &str, kind: &str) -> Value {
     mapping
 }
 
+/// The field that an index makes of texts.
+fn text_field(config: &IndexConfig) -> FieldMapping {
+    let is_on = |name: &str| config.setting(name).is_none() || config.is_set(name);
+    if !is_on("mapping.dynamic_strings.auto_text") {
+        return FieldMapping::new(Kind::Keyword);
+    }
+    let mut field = FieldMapping::new(Kind::Text);
+    if is_on("mapping.dynamic_strings.auto_keyword_subfield") {
+        field.fields.insert("keyword".into(), FieldMapping::new(Kind::Keyword).with("ignore_above", 256));
+    }
+    field
+}
+
 impl Inference {
     pub fn new(config: &IndexConfig) -> Result<Self> {
         let mapping = &config.mapping;
@@ -383,6 +399,7 @@ impl Inference {
                 Some(value) => formats(value)?,
                 None => formats(&json!(DATES))?,
             },
+            text: text_field(config),
             max_depth: config.max_depth() as usize,
             room: config.room(),
             max_name: config.max_name(),
@@ -396,8 +413,10 @@ impl Inference {
         })
     }
 
-    /// Looks for new fields of the document `id`, which has already `brought`
-    /// some, `runtime` fields among them, and had others `ignored`.
+    /// Looks for new fields of the document `id`, which has `chosen` templates
+    /// for some, has already `brought` others, `runtime` fields among them, and
+    /// had more `ignored`.
+    #[allow(clippy::too_many_arguments)]
     pub fn finder<'a, 'd>(
         &'a self,
         (id, chosen): (&'a str, &'a ChosenTemplates),
@@ -445,10 +464,11 @@ impl Inference {
                 });
             }
             None if is_dimension && default.kind == Kind::Text => FieldMapping::new(Kind::Keyword),
+            None if detected == "string" => self.text.clone(),
             None => default,
         };
         let field = if is_dimension && !field.is_alias() { field.as_dimension()? } else { field };
-        Ok(Found::Field(field))
+        Ok(Found::Field(self.settled(field)))
     }
 
     /// The template that was chosen for a field, or else the first one that is
@@ -479,7 +499,10 @@ impl Inference {
         let Place { name, .. } = place;
         let template = self.template(place, "object").filter(|template| !template.is_runtime);
         let kind = template.and_then(|template| template.mapping.get("type"));
-        kind.is_some_and(|kind| fill_in(kind, name, "object") == Kind::GeoPoint.name())
+        let points = [Kind::GeoPoint, Kind::Point].map(Kind::name);
+        kind.is_some_and(|kind| {
+            fill_in(kind, name, "object").as_str().is_some_and(|kind| points.contains(&kind))
+        })
     }
 
     /// The field of vectors that a list is a value of, if it is one: because a
@@ -492,7 +515,7 @@ impl Inference {
             if template.is_runtime {
                 return Ok(None);
             }
-            let field = template.field(path, name, detected)?;
+            let field = self.settled(template.field(path, name, detected)?);
             return Ok(Some(field).filter(|field| field.kind == Kind::DenseVector));
         }
         if as_runtime {
@@ -500,7 +523,14 @@ impl Inference {
         }
         let looks_like_one =
             VECTOR_LENGTHS.contains(&items.len()) && first.is_f64() && items.iter().all(Value::is_number);
-        looks_like_one.then(|| FieldMapping::new(Kind::DenseVector).with_dims(items.len(), path)).transpose()
+        let field = || self.settled(FieldMapping::new(Kind::DenseVector)).with_dims(items.len(), path);
+        looks_like_one.then(field).transpose()
+    }
+
+    /// A new field with what the mode of the index makes of it.
+    fn settled(&self, mut field: FieldMapping) -> FieldMapping {
+        field.settle_element(self.index.mode().element());
+        field
     }
 
     /// The type of a value as templates call it, and what it becomes if none
@@ -532,9 +562,7 @@ impl Inference {
                 other => ("date", date.with("format", other)),
             };
         }
-        let mut field = FieldMapping::new(Kind::Text);
-        field.fields.insert("keyword".into(), FieldMapping::new(Kind::Keyword).with("ignore_above", 256));
-        ("string", field)
+        ("string", FieldMapping::new(Kind::Text))
     }
 }
 
@@ -551,8 +579,9 @@ pub(crate) fn full_name(parent: &str, key: &str) -> String {
 
 /// Whether a value of a field of this type can be an object.
 fn takes_objects(kind: Kind) -> bool {
-    matches!(kind, Kind::Flattened | Kind::GeoPoint | Kind::RankFeatures | Kind::SparseVector)
-        || kind.ends().is_some()
+    let is_geometry = matches!(kind, Kind::GeoPoint | Kind::GeoShape | Kind::Point | Kind::Shape);
+    let has_numbers = matches!(kind, Kind::Flattened | Kind::RankFeatures | Kind::SparseVector);
+    is_geometry || has_numbers || kind.ends().is_some()
 }
 
 impl<'a> Finder<'a, '_> {
@@ -692,7 +721,7 @@ impl<'a> Finder<'a, '_> {
             vector = self.rules.vector(place, items, as_runtime).map_err(no_field)?;
             // Otherwise only for points it matters what a list is as a whole.
             let has_points = match fields.get(key) {
-                Some(known) => known.kind == Kind::GeoPoint,
+                Some(known) => matches!(known.kind, Kind::GeoPoint | Kind::Point),
                 None => self.rules.makes_points(place),
             };
             if vector.is_none() && (!has_points || items.is_empty()) {
@@ -723,6 +752,10 @@ impl<'a> Finder<'a, '_> {
                     _ => match self.rules.field(place, value, as_runtime, in_series).map_err(no_field)? {
                         Found::Field(field) if field.is_alias() => return Err(only_a_name("write", &path)),
                         Found::Field(field) => Some(field),
+                        Found::Runtime(_) if value.is_object() => {
+                            let kind = FieldMapping::new(Kind::Object).kind;
+                            return Err(unreadable(&path, kind, self.id, value, NO_OBJECT.into()));
+                        }
                         Found::Runtime(field) => {
                             // Of several values the last one counts.
                             if self.runtime.insert(path, field.into()).is_none() {
@@ -802,7 +835,7 @@ impl<'a> Finder<'a, '_> {
         if sure || ignores_malformed(&self.rules.index, field) {
             return Ok(());
         }
-        if field.kind == Kind::GeoPoint {
+        if matches!(field.kind, Kind::GeoPoint | Kind::Point) {
             let reading = reading(&self.rules.index, path, field)?;
             return points_in(value).try_for_each(|point| {
                 let (value, read) = match point {

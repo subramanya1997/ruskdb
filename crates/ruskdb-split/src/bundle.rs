@@ -174,6 +174,10 @@ fn write_split(scratch: &ScratchDirectory, out: &mut impl Write) -> Result<Layou
             let index = Index::open(LevelDirectory::with_meta(recorder.clone(), meta)).map_err(index_err)?;
             names.extend(index.load_metas().map_err(index_err)?.list_segment_files());
             names.extend(level.segments.values().map(|segment| path_of_links(segment)));
+            names.extend(level.segments.values().map(|segment| vectors_path(segment)));
+            for segment in level.segments.values() {
+                SegmentVectors::open(index.directory(), segment)?;
+            }
             replay(&index, scratch, &recorder, path_of_links)?;
         }
     }

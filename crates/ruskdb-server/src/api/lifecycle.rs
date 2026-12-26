@@ -7,7 +7,9 @@ use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use ruskdb_common::{Error, IndexConfig, Problem, Result};
-use ruskdb_metastore::{Access, Expand, Lifecycle, Manifest, Round, Row, Stream, Streams, now_ms};
+use ruskdb_metastore::{
+    Access, Expand, Expired, Expiry, Lifecycle, Manifest, Round, Row, Stream, Streams, now_ms,
+};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -19,8 +21,8 @@ use super::stream_options::{not_built, read_flag, unreadable, within, wrong_kind
 use super::{ApiResult, json_body};
 use crate::Node;
 use crate::streams::{
-    Aging, Limits, check, describe, lifecycle_of, named_policy, next_config, origin, policy_of,
-    prefers_policy, thins_out,
+    Aging, Limits, check, describe, lifecycle_of, named_policy, next_config, origin, parse_interval,
+    policy_of, prefers_policy, thins_out,
 };
 use crate::templates::problem;
 use crate::units::{parse_time, time_text};
@@ -58,7 +60,8 @@ fn read_round(value: &Value) -> Result<Round, Problem> {
             _ => return Err(unreadable(format!("[{place}] unknown field [{key}]"))),
         };
         let Value::String(text) = value else { return Err(wrong_kind(place, key, value)) };
-        within(place, key, parse_time(key, text).map_err(problem))?;
+        let read = if key == "after" { parse_time(key, text) } else { parse_interval(key, text) };
+        within(place, key, read.map_err(problem))?;
         *part = Some(text.clone());
     }
     let missing = |name: &str| Problem::bad("illegal_argument_exception", format!("Required [{name}]"));
@@ -220,8 +223,19 @@ async fn change(node: &Node, names: &str, params: &Params, lifecycle: Option<Lif
 }
 
 /// Why the lifecycle of its data stream does nothing to an index.
-fn why_unmanaged(index: &str, of: Option<(&str, &Stream, Row)>, config: &IndexConfig) -> Option<String> {
+fn why_unmanaged(
+    index: &str,
+    of: Option<(&str, &Stream, Row)>,
+    config: &IndexConfig,
+    given_up: Option<&Expiry>,
+) -> Option<String> {
     let Some((name, stream, row)) = of else {
+        if let Some(Expiry { stream, retention, .. }) = given_up {
+            return Some(format!(
+                "Index [{index}] is about to be deleted: data stream [{stream}] has given it up, as it was older \
+                 than [{retention}]."
+            ));
+        }
         return Some(format!(
             "Index [{index}] does not belong to a data stream, so it cannot be managed by data stream lifecycle."
         ));
@@ -250,15 +264,22 @@ pub(super) async fn explain(
     Query(params): Query<Params>,
 ) -> ApiResult {
     let staleness = node.config.search.manifest_staleness;
-    let (streams, limits) = (node.metastore.streams(staleness).await?, node.limits(staleness).await?);
+    let (streams, expired) = node.metastore.registry().read_both::<Streams, Expired>(staleness).await?;
+    let limits = node.limits(staleness).await?;
     let (defaults, human, now) = (flag(&params, "include_defaults"), flag(&params, "human"), now_ms());
-    let explained = |manifest: &Manifest| -> Result<Value> {
-        let index = manifest.config.name.as_str();
-        let of = streams.of(index).map(|(name, stream)| {
+    let of = |index: &str| {
+        streams.of(index).map(|(name, stream)| {
             let is_failure = stream.failures.indexes.iter().any(|backing| backing.index == index);
             (name, stream, if is_failure { Row::Failures } else { Row::Data })
-        });
-        let reason = why_unmanaged(index, of, &manifest.config);
+        })
+    };
+    // `last_change` is for an index that has come into its row in another way
+    // than by a rollover: then that is what its age counts from.
+    let explained = |manifest: &Manifest, last_change: Option<u64>| -> Result<Value> {
+        let index = manifest.config.name.as_str();
+        let of = of(index);
+        let given_up = expired.of(index, &manifest.uuid);
+        let reason = why_unmanaged(index, of, &manifest.config, given_up);
         let mut out = json!({ "index": index, "managed_by_lifecycle": reason.is_none() });
         let Some((name, stream, row)) = of.filter(|_| reason.is_none()) else {
             out["unmanaged_reason"] = reason.into();
@@ -278,7 +299,10 @@ pub(super) async fn explain(
         let ended_at = backing.and_then(|backing| backing.ended_at_ms);
         if let Some(ended_at) = ended_at {
             say_when("rollover_date", "time_since_rollover", ended_at)?;
-            let since = origin(&manifest.config)?.unwrap_or(ended_at);
+        }
+        if let Some(changed_at) = ended_at.or(last_change) {
+            // Earlier builds have accepted any text for the date.
+            let since = origin(&manifest.config).ok().flatten().unwrap_or(changed_at);
             out["generation_time"] = since_then(since, now).into();
         }
         let after = lifecycle_of(stream, row).and_then(|lifecycle| lifecycle.frozen_after.as_ref());
@@ -298,7 +322,21 @@ pub(super) async fn explain(
     let mut out = Map::new();
     for manifest in node.metastore.find(&index, &expand(&params, Expand::INDEXES)?, staleness).await? {
         manifest.check(Access::ReadMetadata)?;
-        out.insert(manifest.config.name.clone(), explained(&manifest)?);
+        let index = manifest.config.name.as_str();
+        let is_followed = of(index).is_some_and(|(_, stream, row)| {
+            let before_last = stream.row(row).split_last().map_or(&[][..], |(_, before)| before);
+            before_last.iter().any(|it| it.index == index && it.ended_at_ms.is_none())
+        });
+        let last_change = match is_followed {
+            true => node.metastore.last_change(index).await.map(Some),
+            false => Ok(None),
+        };
+        let last_change = match last_change {
+            // It has just been deleted.
+            Err(Error::NotFound(_)) => None,
+            last_change => last_change?,
+        };
+        out.insert(index.to_string(), explained(&manifest, last_change)?);
     }
     Ok(Json(json!({ "indices": out })))
 }

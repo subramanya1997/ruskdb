@@ -24,7 +24,7 @@ pub fn count_vectors<'a>(
     let mut others: Vec<&str> = others.into_iter().collect();
     let mut counts = BTreeMap::new();
     let file = Path::new(LEVELS_FILE);
-    if !others.is_empty() && files.exists(file).map_err(index_err)? {
+    if files.exists(file).map_err(index_err)? {
         // A level comes after the one around it, which has none of its fields.
         let levels = LevelsFile::parse(&files.atomic_read(file).map_err(index_err)?)?.levels;
         for level in levels.into_iter().rev() {
@@ -32,11 +32,9 @@ pub fn count_vectors<'a>(
                 |name: &&str| name.strip_prefix(&*level.path).is_some_and(|rest| rest.starts_with('.'));
             let (within, rest) = others.into_iter().partition::<Vec<_>, _>(is_in);
             others = rest;
-            if !within.is_empty() {
-                let meta = serde_json::to_vec(&level.meta).map_err(index_err)?;
-                let objects = LevelDirectory::with_meta(files.clone(), meta);
-                count_in(&Index::open(objects).map_err(index_err)?, &within, &mut counts)?;
-            }
+            let meta = serde_json::to_vec(&level.meta).map_err(index_err)?;
+            let objects = LevelDirectory::with_meta(files.clone(), meta);
+            count_in(&Index::open(objects).map_err(index_err)?, &within, &mut counts)?;
         }
     }
     count_in(index, &others, &mut counts)?;

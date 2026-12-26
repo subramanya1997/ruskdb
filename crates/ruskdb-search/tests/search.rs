@@ -144,6 +144,25 @@ async fn every_clause_finds_the_right_documents_across_splits() {
             json!({ "bool": { "should": [{ "match": { "title": "planet" } }, { "term": { "genre": "scifi" } }, { "range": { "year": { "gte": 2000 } } }], "minimum_should_match": 3 } }),
             &["martian"],
         ),
+        // Too few clauses are never enough, also if there are none at all.
+        (
+            json!({ "bool": { "filter": [{ "term": { "genre": "fantasy" } }], "should": [], "minimum_should_match": 1 } }),
+            &[],
+        ),
+        (json!({ "bool": { "must": { "term": { "genre": "fantasy" } }, "minimum_should_match": "2" } }), &[]),
+        (
+            json!({ "bool": { "filter": { "term": { "genre": "fantasy" } }, "minimum_should_match": "100%" } }),
+            &["piranesi"],
+        ),
+        (
+            json!({ "bool": { "filter": { "term": { "genre": "fantasy" } }, "minimum_should_match": "1<2" } }),
+            &["piranesi"],
+        ),
+        // Only exclusions ask for no other clause.
+        (
+            json!({ "bool": { "must_not": { "range": { "year": { "gte": 1000 } } }, "minimum_should_match": 1 } }),
+            &["untitled"],
+        ),
         (json!({ "query_string": { "query": "planet AND desert" } }), &["dune"]),
         (json!({ "query_string": { "query": "genre:fantasy OR year:1960" } }), &["mockingbird", "piranesi"]),
         (json!({ "query_string": { "query": "desert ocean", "default_operator": "and" } }), &[]),

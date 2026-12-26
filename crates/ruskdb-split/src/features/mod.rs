@@ -13,12 +13,13 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
+use ruskdb_analysis::MAX_WORD;
 use ruskdb_common::{FeatureOptions, FieldMapping, Kind, Leaf, Problem, Result, java_text, token};
 use serde_json::{Map, Value};
 use tantivy::schema::{Field, IndexRecordOption, SchemaBuilder, TextFieldIndexing, TextOptions};
 use tantivy::tokenizer::{PreTokenizedString, Token};
 
-use crate::document::{MAX_WORD, refused, too_long, unreadable};
+use crate::document::{refused, too_long, unreadable};
 
 pub use weighed::{Weighed, WeightsFile};
 

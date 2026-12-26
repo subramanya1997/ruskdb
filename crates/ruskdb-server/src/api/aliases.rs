@@ -12,32 +12,145 @@ use ruskdb_metastore::names::{aliases_of, check_plain, matches};
 use ruskdb_metastore::{Alias, Expand};
 use serde_json::{Map, Value, json};
 
+use super::bulk::token;
 use super::options::{Params, expand};
 use super::{ApiResult, json_body};
 use crate::Node;
-use crate::aliases::{AliasAction, no_such_aliases, read_property};
+use crate::aliases::{AliasAction, no_such_aliases};
 
 /// Actions one request may ask for.
 const MAX_ACTIONS: usize = 10_000;
 
+/// Where a request says something about an alias. What it may say is the same
+/// everywhere, but not how a value may be written.
+#[derive(Clone, Copy, PartialEq)]
+enum Place<'a> {
+    /// With an index that is to be created, for the alias of this name.
+    NewIndex(&'a str),
+    /// One of several actions.
+    Action,
+    /// In a request for this alias.
+    Alone,
+}
+
+impl Place<'_> {
+    /// The error for a value that `key` cannot have.
+    fn refuse(self, key: &str, value: &Value) -> Error {
+        let token = token(value);
+        match (self, value) {
+            (Self::NewIndex(alias), Value::String(_) | Value::Bool(_)) => {
+                let (kind, value) = match value {
+                    Value::String(text) => ("String", text.clone()),
+                    other => ("boolean", other.to_string()),
+                };
+                Error::invalid(format!(
+                    "Unsupported {kind} type value [{value}] for field [{key}] in alias [{alias}]"
+                ))
+            }
+            (Self::NewIndex(alias), _) => {
+                Error::invalid(format!("Unknown token [{token}] in alias [{alias}]"))
+            }
+            (Self::Action, _) => {
+                let reason = format!("[add] {key} doesn't support values of type: {token}");
+                Problem::bad("x_content_parse_exception", reason).into()
+            }
+            (Self::Alone, Value::Null | Value::Array(_) | Value::Object(_)) => {
+                Problem::bad("parsing_exception", format!("Unexpected token [{token}]")).into()
+            }
+            (Self::Alone, _) => Error::invalid(format!("Unsupported field [{key}]")),
+        }
+    }
+
+    fn text(self, key: &str, value: &Value) -> Result<Option<String>> {
+        match (value, self) {
+            (Value::String(text), _) => Ok(Some(text.clone())),
+            (Value::Number(number), Self::Action | Self::Alone) => Ok(Some(number.to_string())),
+            (Value::Bool(flag), Self::Alone) => Ok(Some(flag.to_string())),
+            _ => Err(self.refuse(key, value)),
+        }
+    }
+
+    fn flag(self, key: &str, value: &Value) -> Result<Option<bool>> {
+        match (value, self) {
+            (Value::Bool(flag), _) => Ok(Some(*flag)),
+            (Value::String(text), Self::Action | Self::Alone) => match text.as_str() {
+                "true" => Ok(Some(true)),
+                "false" => Ok(Some(false)),
+                _ => {
+                    let reason =
+                        format!("Failed to parse value [{text}] as only [true] or [false] are allowed.");
+                    let cause = Problem::bad("illegal_argument_exception", reason);
+                    Err(match self {
+                        Self::Action => {
+                            let reason = format!("[add] failed to parse field [{key}]");
+                            Problem::bad("x_content_parse_exception", reason).because(cause).into()
+                        }
+                        _ => cause.into(),
+                    })
+                }
+            },
+            _ => Err(self.refuse(key, value)),
+        }
+    }
+}
+
+/// What a request says about an alias, under any of the names there are for
+/// it. `None` if this is no property of an alias.
+fn read_property(alias: &mut Alias, key: &str, value: &Value, place: Place<'_>) -> Option<Result<()>> {
+    let read = match key {
+        "filter" => match value {
+            Value::Object(filter) => {
+                alias.filter = (!filter.is_empty()).then(|| value.clone());
+                Ok(())
+            }
+            _ => Err(place.refuse(key, value)),
+        },
+        // The more special ones count wherever they stand.
+        "routing" => place.text(key, value).map(|routing| {
+            alias.index_routing = alias.index_routing.take().or_else(|| routing.clone());
+            alias.search_routing = alias.search_routing.take().or(routing);
+        }),
+        "index_routing" | "indexRouting" | "index-routing" => {
+            place.text(key, value).map(|routing| alias.index_routing = routing)
+        }
+        "search_routing" | "searchRouting" | "search-routing" => {
+            place.text(key, value).map(|routing| alias.search_routing = routing)
+        }
+        "is_write_index" => place.flag(key, value).map(|flag| alias.is_write_index = flag),
+        // Not to be hidden is what an alias is anyway, and not kept.
+        "is_hidden" => place.flag(key, value).map(|flag| alias.is_hidden = flag.filter(|hidden| *hidden)),
+        _ => return None,
+    };
+    Some(read)
+}
+
 /// `{"name": {"filter": ...}}`, as in the body of a request to create an
-/// index and in templates.
+/// index.
 pub(super) fn read_aliases(value: &Value) -> Result<BTreeMap<String, Alias>> {
-    let refuse = |what: String| Error::from(Problem::bad("parse_exception", what));
-    let aliases = match value {
-        Value::Null => return Ok(BTreeMap::new()),
-        Value::Object(aliases) => aliases,
-        _ => return Err(refuse("key [aliases] must be an object".into())),
+    read_named(value, false)
+}
+
+/// The same in a template, where `null` is as good as nothing.
+pub(super) fn read_template_aliases(value: &Value) -> Result<BTreeMap<String, Alias>> {
+    if value.is_null() { Ok(BTreeMap::new()) } else { read_named(value, true) }
+}
+
+fn read_named(value: &Value, null_is_nothing: bool) -> Result<BTreeMap<String, Alias>> {
+    let Value::Object(aliases) = value else {
+        return Err(Problem::bad("parse_exception", "key [aliases] must be an object").into());
     };
     let mut out = BTreeMap::new();
     for (name, options) in aliases {
         let mut alias = Alias::default();
-        let Some(options) = options.as_object() else {
-            return Err(refuse(format!("alias [{name}] must be an object")));
+        let given = |value: &Value| !(null_is_nothing && value.is_null());
+        let options = match options {
+            Value::Object(options) => Some(options),
+            other if given(other) => return Err(Error::invalid("No alias is specified")),
+            _ => None,
         };
-        for (key, value) in options {
-            let read = read_property(&mut alias, key, value);
-            read.ok_or_else(|| Error::invalid(format!("unknown field [{key}] in alias [{name}]")))??;
+        for (key, value) in options.into_iter().flatten().filter(|(_, value)| given(value)) {
+            let read = read_property(&mut alias, key, value, Place::NewIndex(name));
+            read.ok_or_else(|| Error::invalid(format!("Unknown field [{key}] in alias [{name}]")))??;
         }
         out.insert(name.clone(), alias);
     }
@@ -85,7 +198,9 @@ fn read_action(value: &Value) -> Result<AliasAction> {
                 Value::Null => {}
                 _ => return Err(malformed(format!("[{kind}] [must_exist] must be true or false"), None)),
             },
-            _ if kind == "add" => read_property(&mut alias, key, value).ok_or_else(unknown)??,
+            _ if kind == "add" => {
+                read_property(&mut alias, key, value, Place::Action).ok_or_else(unknown)??
+            }
             _ => return Err(unknown()),
         }
     }
@@ -173,7 +288,7 @@ pub(super) async fn put_alias(
                     ("index", Value::String(index)) => indexes = vec![index.clone()],
                     ("alias", Value::String(alias)) => names = vec![alias.clone()],
                     ("is_hidden", _) => return Err(unsupported().into()),
-                    _ => read_property(&mut alias, key, value).ok_or_else(unsupported)??,
+                    _ => read_property(&mut alias, key, value, Place::Alone).ok_or_else(unsupported)??,
                 }
             }
         }

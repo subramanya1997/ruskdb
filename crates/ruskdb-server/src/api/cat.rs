@@ -854,6 +854,9 @@ const RECOVERY: Columns = &[
     ("type", "ty", "+empty_store for a new index, or existing_store"),
     ("stage", "st", "+always done"),
     ("local_retries", "lr", "+always 0"),
+    ("priority", "pr", "+always unassigned_new_primary: it was made anew"),
+    ("gate", "g", "+always n/a: nothing holds it up"),
+    ("blocked_for_millis", "bfm", "+likewise"),
     ("source_host", "shost", "+always n/a: nothing is copied from other nodes"),
     ("source_node", "snode", "+likewise"),
     ("target_host", "thost", "+machine of the node that answers"),
@@ -900,6 +903,7 @@ pub(super) async fn recovery_of(
             row.push(shard["type"].as_str().map(str::to_ascii_lowercase).into());
             row.push("done".into());
             row.push(shard["local_retries"].as_u64().into());
+            row.extend(["unassigned_new_primary", "n/a", "n/a"].map(Cell::from));
             row.extend(
                 ["n/a", "n/a", &node.identity.host, &node.identity.name, "n/a", "n/a"].map(Cell::from),
             );

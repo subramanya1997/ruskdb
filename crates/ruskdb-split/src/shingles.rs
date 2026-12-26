@@ -14,7 +14,8 @@ use tantivy::postings::TermInfo;
 use tantivy::schema::IndexRecordOption;
 use tantivy::{DocId, DocSet, InvertedIndexReader, SegmentReader, TERMINATED};
 
-/// Follows the name of a field, and then the size. No name has it.
+/// Follows the name of a field, and then the size. A name may have it, which
+/// would only confuse the scores of that index.
 const TOLD: char = '\u{2}';
 /// In place of a number, if there are words but no shingle.
 const NONE: &str = "none";

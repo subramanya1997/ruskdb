@@ -53,7 +53,7 @@ pub(crate) struct Fields {
     pub level: Option<usize>,
     /// What knows the fields of the documents and of all nested objects.
     whole: Arc<DocMapper>,
-    pub numbers: DocsNumbers,
+    pub numbers: Arc<DocsNumbers>,
     pub copies: Arc<Copies>,
 }
 
@@ -86,9 +86,10 @@ impl Fields {
         index: Arc<str>,
         level: Option<usize>,
         whole: Arc<DocMapper>,
+        numbers: Arc<DocsNumbers>,
         copies: Arc<Copies>,
     ) -> Self {
-        Self { mapper, index, level, whole, numbers: DocsNumbers::default(), copies }
+        Self { mapper, index, level, whole, numbers, copies }
     }
 
     /// The fields whose values are copied to this one.
@@ -124,7 +125,7 @@ impl Fields {
     }
 
     /// A field of these, or one that only others have.
-    pub(super) fn mapped(&self, name: &str) -> Option<&MappedField> {
+    pub(crate) fn mapped(&self, name: &str) -> Option<&MappedField> {
         self.mapper.mapped(name).or_else(|| self.everywhere().find_map(|mapper| mapper.mapped(name)))
     }
 
@@ -303,6 +304,9 @@ impl Documents {
         if self.fields.level.is_some() {
             return Err(format!("the field [{name}] cannot be read for nested objects yet"));
         }
+        if name == SEQ_NO {
+            self.fields.mapper.check_seq_no().map_err(|why| why.reason)?;
+        }
         let numbers = self.fields.numbers.of(segment).ok_or_else(|| {
             format!("the field [{name}] can only be read by scripts that have its name written in them")
         })?;
@@ -312,7 +316,10 @@ impl Documents {
     fn vectors(&self, field: &str) -> ruskdb_common::Result<Option<VectorReader>> {
         let Some(segment) = &self.segment else { return Ok(None) };
         let id = segment.segment_id();
-        let searcher = self.splits.with(id)?;
+        let searcher = match self.fields.level {
+            None => self.splits.with(id)?,
+            Some(level) => self.splits.of_level(level, id)?,
+        };
         let vectors = SegmentVectors::open(searcher.index().directory(), &id.uuid_string())?;
         vectors.field(self.fields.mapper.own_name(field)).cloned().map(VectorReader::new).transpose()
     }

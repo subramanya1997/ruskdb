@@ -50,6 +50,7 @@ fn config() -> IndexConfig {
         },
         "mapping": { "properties": {
             "typed": { "type": "search_as_you_type", "search_analyzer": "either" },
+            "free": { "type": "search_as_you_type", "norms": false },
             "t": { "type": "text", "fields": {
                 "pairs": field("pairs"),
                 "more": field("more"),
@@ -70,7 +71,7 @@ async fn index(texts: &[&str]) -> TestCluster {
     let docs: Vec<Value> = texts
         .iter()
         .enumerate()
-        .map(|(n, text)| json!({ "_id": n.to_string(), "t": text, "typed": text }))
+        .map(|(n, text)| json!({ "_id": n.to_string(), "t": text, "typed": text, "free": text }))
         .collect();
     cluster.ingest_docs("p", &docs).await.unwrap();
     cluster
@@ -103,6 +104,23 @@ async fn fields_of_shingles_score_as_in_elasticsearch() {
     let beside = vec![(0, 1.01665), (2, 0.91181), (6, 1.11579), (7, 0.69637), (10, 0.82657)];
     let either =
         vec![(0, 0.7714), (2, 1.24667), (3, 0.62334), (6, 0.74836), (7, 0.79112), (8, 0.7714), (10, 1.04592)];
+    let typing = |field: &str, text: &str| {
+        let fields = [field.to_string(), format!("{field}._2gram"), format!("{field}._3gram")];
+        json!({ "multi_match": { "query": text, "type": "bool_prefix", "fields": fields } })
+    };
+    let typed_without_lengths = vec![
+        (0, 1.40616),
+        (1, 0.63476),
+        (2, 4.08091),
+        (3, 2.0447),
+        (4, 0.31738),
+        (5, 0.63853),
+        (6, 1.75731),
+        (7, 7.08091),
+        (8, 1.72731),
+        (9, 1.27329),
+        (10, 2.89114),
+    ];
     for (query, wanted) in [
         (query("match", "t.pairs", "red boat", none()), pair.clone()),
         (query("match", "t.pairs", "red boat house", none()), either),
@@ -153,6 +171,13 @@ async fn fields_of_shingles_score_as_in_elasticsearch() {
             query("match_bool_prefix", "t.pairs", "red boat ho", none()),
             vec![(0, 0.7714), (2, 1.62334), (3, 1.0), (6, 0.74836), (7, 1.39556), (8, 1.0), (10, 1.52296)],
         ),
+        // Without lengths.
+        (
+            query("match", "free._2gram", "red boat", none()),
+            vec![(0, 0.7714), (2, 0.7714), (6, 0.97245), (7, 0.7714), (10, 0.7714)],
+        ),
+        (query("match_phrase", "free", "red boat house", none()), vec![(2, 1.26481), (7, 1.26481)]),
+        (typing("free", "red boat house in"), typed_without_lengths),
         // Asked for by the shingle as such.
         (json!({ "term": { "t.pairs": "red boat" } }), pair),
         (json!({ "term": { "t.pairs": "red" } }), vec![]),

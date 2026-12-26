@@ -25,6 +25,7 @@ mod runtime;
 mod scratch;
 mod scripted;
 mod series;
+mod shapes;
 mod shingles;
 mod synthetic;
 mod tokens;
@@ -48,7 +49,9 @@ pub use grow::{check_files, combine_metas, complete_lengths, widest_schema};
 pub use infer::ChosenTemplates;
 pub use left_out::{LeftOut, returns_as_written};
 pub use local::{SplitCache, SplitCacheStats};
-pub use mapper::{DocMapper, ID_FIELD, MappedField, SOURCE_FIELD, SystemFields, upper_ends, without_words};
+pub use mapper::{
+    DocMapper, ID_FIELD, MappedField, SOURCE_FIELD, SystemFields, shapes_of, upper_ends, without_words,
+};
 pub use nested::{LEVELS_FILE, Level, Links, MergedSegment, NestedParts, Objects, SplitLevel, write_objects};
 pub use numbers::{
     DocNumbers, IGNORED_FIELD, Names, PLACE_FIELD, ROUTING_FIELD, SegmentNumbers, SegmentTable, SplitNumbers,
@@ -59,15 +62,15 @@ pub use runtime::{FieldScript, Lookup, RuntimeField};
 pub use scratch::ScratchDirectory;
 pub use scripted::{ScriptClock, Tally, as_precise, metadata};
 pub use series::{
-    Identity, NO_ROUTING, Period, ROUTING_HASH_FIELD, SERIES_FIELD, Series, check_times, complete, instant,
-    route_by_dimensions,
+    Identity, NO_ROUTING, Period, ROUTING_HASH_FIELD, SERIES_FIELD, Series, check_shards, check_times,
+    complete, instant, route_by_dimensions,
 };
 pub use shingles::ToldShingles;
 pub use tokens::TokenCounts;
 pub use values::{Reading, Scalar, base64_text, ip_text, parse_ip, to_half};
 pub use vectors::{
-    DocIds, DocVector, FieldVectors, Magnitudes, Part, SegmentVectors, VectorField, VectorSpool,
-    count_vectors, join_vectors,
+    DocIds, DocVector, FieldVectors, Magnitudes, Part, SegmentVectors, SpooledVectors, VectorField,
+    VectorSpool, count_vectors, join_vectors,
 };
 
 /// The error for a failed read through tantivy. Trouble with the bucket,

@@ -4,11 +4,12 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 
+use ruskdb_analysis::MAX_WORD;
 use ruskdb_common::{
     DOC_COUNT, Dynamic, Error, FieldMapping, FieldType, IndexConfig, KeptSource, Kind, METADATA, Mapping,
     NewFields, Problem, Result, TIMESTAMP, java_text, only_a_name, token,
 };
-use ruskdb_geo::{NOT_NUMBERS, Point, geohash, points_in};
+use ruskdb_geo::{Budget, Geometry, NOT_NUMBERS, Point, geohash, points_in};
 use serde_json::{Map, Value};
 use tantivy::schema::{Field, Value as _};
 use tantivy::tokenizer::{PreTokenizedString, Token};
@@ -24,6 +25,7 @@ use crate::nested::{Level, Objects};
 use crate::ranges::ip_at;
 use crate::scripted::{Made, Tally};
 use crate::series::{Dimensions, Identity};
+use crate::shapes;
 use crate::shingles::Shingled;
 use crate::synthetic::{Form, Keep, forms};
 use crate::values::Scalar;
@@ -98,6 +100,8 @@ pub(crate) struct Node {
     pub(crate) keyed: bool,
     /// Whether that field has points, one of which can be a list.
     pub(crate) point: bool,
+    /// Whether that field has shapes.
+    shape: bool,
     /// Whether that field takes no lists of several, as positions of a series.
     single: bool,
     /// Whether one of its values can be an object.
@@ -164,9 +168,10 @@ impl Node {
         node.alias = mapping.is_alias();
         node.dimensions = mapping.has_dimensions();
         node.flat = mapping.kind == Kind::Flattened;
-        node.point = mapping.kind == Kind::GeoPoint;
+        node.point = matches!(mapping.kind, Kind::GeoPoint | Kind::Point);
+        node.shape = matches!(mapping.kind, Kind::GeoShape | Kind::Shape);
         node.single = node.point && mapping.text("time_series_metric").is_some();
-        node.takes_objects = node.flat || node.point || mapping.kind.ends().is_some();
+        node.takes_objects = node.flat || node.point || node.shape || mapping.kind.ends().is_some();
         let length = before + usize::from(before > 0) + name.len();
         if mapping.is_dotted() {
             node.dotted = Some(length);
@@ -204,9 +209,12 @@ pub(crate) struct Frame<'a> {
     values: BTreeMap<usize, Vec<u64>>,
     /// By the number of the field.
     features: Vec<(usize, features::Found)>,
+    vectors: Vec<DocVector>,
     /// Values to be held apart from the source, by field, and their bytes.
     pub(crate) apart: Map<String, Value>,
     pub(crate) apart_bytes: usize,
+    /// The same for all shapes of a field.
+    pub(crate) shapes: Vec<(usize, Vec<Geometry>)>,
 }
 
 impl<'a> Frame<'a> {
@@ -221,8 +229,19 @@ impl<'a> Frame<'a> {
             worded: HashSet::new(),
             values: BTreeMap::new(),
             features: Vec::new(),
+            vectors: Vec::new(),
             apart: Map::new(),
             apart_bytes: 0,
+            shapes: Vec::new(),
+        }
+    }
+
+    /// Adds a shape to the field `number`. All it has are held together, once
+    /// they are known.
+    pub(crate) fn add_shape(&mut self, number: usize, shape: Geometry) {
+        match self.shapes.iter_mut().find(|(other, _)| *other == number) {
+            Some((_, shapes)) => shapes.push(shape),
+            None => self.shapes.push((number, vec![shape])),
         }
     }
 
@@ -313,9 +332,17 @@ impl<'a> Frame<'a> {
         }
     }
 
-    /// Adds what is known once all values have been read: the features, and
-    /// which fields have a value.
-    fn finish(&mut self) {
+    /// Adds what is known once all values have been read: the shapes, the
+    /// features, and which fields have a value.
+    fn finish(&mut self, id: &str) -> Result<()> {
+        for (number, shapes) in std::mem::take(&mut self.shapes) {
+            let field = &self.mapper.fields[number];
+            let is_there = shapes::add(field, shapes, &mut self.doc).map_err(|why| {
+                let (name, kind) = (&field.name, field.kind.name());
+                refused(format!("failed to parse field [{name}] of type [{kind}] in {}", document(id)), why)
+            })?;
+            self.counts[number] = is_there.into();
+        }
         let features = std::mem::take(&mut self.features);
         if let Some(system) = self.mapper.system_fields() {
             for (field, count) in self.mapper.fields.iter().zip(&self.counts) {
@@ -335,12 +362,16 @@ impl<'a> Frame<'a> {
             for (number, _) in features.iter().filter(|(_, found)| found.is_there()) {
                 self.doc.add_text(system.field_names, &self.mapper.features[*number].name);
             }
+            for vector in &self.vectors {
+                self.doc.add_text(system.field_names, &vector.field);
+            }
         }
         for (number, found) in features {
             if let Some(text) = found.into_text() {
                 self.doc.add_pre_tokenized_text(self.mapper.features[number].field, text);
             }
         }
+        Ok(())
     }
 }
 
@@ -365,9 +396,13 @@ struct Draft<'a> {
     objects: Vec<Vec<(u32, TantivyDocument)>>,
     num_objects: u64,
     times: Option<(i64, i64)>,
+    /// Those of the nested objects that are done.
     vectors: Vec<DocVector>,
     /// By the number of the field. Only documents have any.
     completions: Vec<(usize, completion::Found)>,
+    /// What may still be spent on cutting shapes, and on looking for edges that
+    /// cross each other.
+    checks: Budget,
     ignored: BTreeSet<Cow<'a, str>>,
     missing: NewFields,
     /// How many fields `missing` counts for.
@@ -516,12 +551,12 @@ impl Tree {
                     node.features.push(number);
                 }
             }
+            for (number, field) in mapper.vectors.iter().enumerate() {
+                root.at(&field.name).vector = Some(number);
+            }
         }
         for (number, field) in documents.constants.iter().enumerate() {
             root.at(&field.source).constants.push(number);
-        }
-        for (number, field) in documents.vectors.iter().enumerate() {
-            root.at(&field.name).vector = Some(number);
         }
         for (number, field) in documents.completions.iter().enumerate() {
             root.at(&field.source).completions.push(number);
@@ -583,6 +618,9 @@ pub(crate) fn not_an_object(path: &str) -> Error {
     Problem::bad("document_parsing_exception", reason).into()
 }
 
+/// Why a field takes no objects, if there is no more to say.
+pub(crate) const NO_OBJECT: &str = "Expected a value but found an object";
+
 /// Why there cannot be a value for a field.
 pub(crate) const NOT_GIVEN: &str = "Cannot index data directly into a field with a [script] parameter";
 
@@ -609,9 +647,6 @@ pub(crate) fn no_object(field: &str, id: &str, value: &Value) -> Error {
 pub(crate) fn is_longer(text: &str, most: usize) -> bool {
     text.len() > most && text.encode_utf16().count() > most
 }
-
-/// Bytes a word may have to be indexed whole, as in Lucene.
-pub(crate) const MAX_WORD: usize = 32_766;
 
 /// Why a word is too long, the way Elasticsearch tells it.
 pub(crate) fn too_long(field: &str, word: &str) -> String {
@@ -648,8 +683,9 @@ impl DocMapper {
         self.build_tracking(id, raw, value, &ChosenTemplates::new(), &mut Tally::default())
     }
 
-    /// Like [`build`](Self::build), and also records in the `tally` of a
-    /// batch the name of every field this document gives more than one value.
+    /// Like [`build`](Self::build), with the dynamic templates `chosen` for new
+    /// fields. Also records in the `tally` of a batch the name of every field
+    /// this document gives more than one value.
     /// A split that knows which fields are single-valued can count term
     /// matches from the term dictionary alone. New fields come from the
     /// dynamic templates that were `chosen` for them, if any were.
@@ -711,19 +747,18 @@ impl DocMapper {
                 tally.multi_valued.insert(field.name.clone());
             }
         }
-        frame.finish();
+        frame.finish(id)?;
         if let Some(system) = self.system_fields() {
             for name in &draft.ignored {
                 frame.doc.add_text(system.ignored, name.as_ref());
-            }
-            for vector in &draft.vectors {
-                frame.doc.add_text(system.field_names, &vector.field);
             }
         }
         let objects = self.levels.iter().zip(draft.objects).filter(|(_, docs)| !docs.is_empty());
         let objects = objects.map(|(level, docs)| Objects { path: level.path.clone(), docs }).collect();
         let (times, missing) = (draft.times, draft.missing);
-        Ok(Built { doc: frame.doc, vectors: draft.vectors, times, missing, objects, identity })
+        let mut vectors = frame.vectors;
+        vectors.append(&mut draft.vectors);
+        Ok(Built { doc: frame.doc, vectors, times, missing, objects, identity })
     }
 
     fn read<'a>(
@@ -747,6 +782,7 @@ impl DocMapper {
             times: None,
             vectors: Vec::new(),
             completions: Vec::new(),
+            checks: Budget(shapes::MOST_CHECKS),
             ignored: BTreeSet::new(),
             missing: NewFields::default(),
             brought: 0,
@@ -859,6 +895,11 @@ impl DocMapper {
             return self.found_suggestions(number, node, value, draft);
         }
         match value {
+            Value::Array(items)
+                if (node.point || node.shape) && !node.copy_to.is_empty() && !items.is_empty() =>
+            {
+                Err(not_copied(path, &node.copy_to))
+            }
             Value::Array(_) if node.point => points_in(value).enumerate().try_for_each(|(at, point)| {
                 if node.single && at > 0 {
                     let why = format!("field type for [{path}] does not accept more than single value");
@@ -931,9 +972,11 @@ impl DocMapper {
             draft.count_apart(object.apart_bytes)?;
         }
         object.store(None);
-        object.finish();
+        object.finish(draft.id)?;
         // The one it is in comes after all that are done at its level.
         let parent = level.above.map_or(0, |above| draft.objects[above].len());
+        let own = draft.objects[number].len() as u32;
+        draft.vectors.extend(object.vectors.drain(..).map(|vector| DocVector { object: own, ..vector }));
         draft.objects[number].push((parent as u32, object.doc));
         Ok(())
     }
@@ -951,7 +994,7 @@ impl DocMapper {
             return Ok(());
         }
         for target in &node.copy_to {
-            if node.point && !value.is_string() {
+            if value.is_object() || ((node.point || node.shape) && !value.is_string()) {
                 return Err(not_copied(path, &node.copy_to));
             }
             self.copy(target, value, draft)?;
@@ -972,21 +1015,23 @@ impl DocMapper {
     }
 
     /// Adds one value to the field that has it and to its sub-fields. Those of
-    /// a point get the geohash of what it was read as, if it was.
+    /// a point get the geohash of what it was read as, if it was, and those of
+    /// shapes and places on a flat map nothing.
     fn give<'a>(&'a self, node: &'a Node, value: &Value, draft: &mut Draft<'a>) -> Result<()> {
         self.compare(node, value, draft)?;
         for number in &node.completions {
             let field = &self.completions[*number];
             draft.suggestions(*number).take(&field.name, &field.options, value)?;
         }
-        if !node.point || node.fields.len() < 2 {
+        if !(node.point || node.shape) || node.fields.len() < 2 {
             return node.fields.iter().try_for_each(|number| self.add(*number, value, draft));
         }
         let fields = &draft.here.mapper.fields;
         let mut hash = None;
         for number in node.fields.iter().filter(|number| !fields[**number].sub_field) {
             self.add(*number, value, draft)?;
-            if let Ok(Some(Scalar::Point(point))) = fields[*number].taken(value) {
+            let is_known = fields[*number].field_type == FieldType::Point;
+            if is_known && let Ok(Some(Scalar::Point(point))) = fields[*number].taken(value) {
                 hash = Some(Value::String(geohash(point, usize::MAX)));
             }
         }
@@ -1324,7 +1369,7 @@ impl DocMapper {
     ) -> Result<()> {
         self.add_vector(number, value, draft)?;
         if value.is_array() && !node.copy_to.is_empty() {
-            return Err(not_copied(&self.vectors[number].name, &node.copy_to));
+            return Err(not_copied(&draft.here.mapper.vectors[number].name, &node.copy_to));
         }
         match value {
             Value::Null => Ok(()),
@@ -1432,8 +1477,8 @@ impl DocMapper {
     }
 
     fn add_vector(&self, number: usize, value: &Value, draft: &mut Draft<'_>) -> Result<()> {
-        let field = &self.vectors[number];
-        if draft.vectors.iter().any(|vector| vector.field == field.name) {
+        let field = &draft.here.mapper.vectors[number];
+        if draft.here.vectors.iter().any(|vector| vector.field == field.name) {
             let why = format!(
                 "Field [{}] of type [dense_vector] doesn't support indexing multiple values for the same field in \
                  the same document",
@@ -1446,7 +1491,7 @@ impl DocMapper {
         }
         match vectors::take(field, draft.id, value)? {
             Taken::Vector(vector) => {
-                draft.vectors.push(vector);
+                draft.here.vectors.push(vector);
                 Ok(())
             }
             // The first vector there is says how long they are.
@@ -1550,6 +1595,14 @@ impl DocMapper {
                 let why = too_long(&mapped.name, word);
                 return Err(unreadable(&mapped.name, mapped.kind, draft.id, value, why));
             }
+            if let Some(analyzer) = mapped.index_analyzer.as_ref().filter(|_| mapped.indexed)
+                && let Some(long) = analyzer.too_long(word)
+            {
+                let size = format!("bytes can be at most {MAX_WORD} in length; got {}", long.len());
+                let cause = Problem::bad("max_bytes_length_exceeded_exception", size);
+                let why = Problem::bad("illegal_argument_exception", too_long(&mapped.name, &long));
+                return Err(why.because(cause).into());
+            }
             if let Some(shingled) = &mapped.shingled
                 && (draft.here.counts[number] > 0 || !shingled.lengths)
             {
@@ -1573,10 +1626,17 @@ impl DocMapper {
             (Ok(None), Some(instead)) if self.tree.exact => mapped.reading.read(instead),
             (read, _) => read,
         };
+        let read = match read {
+            Ok(Some(Scalar::Shape(given))) => {
+                let shape = shapes::settled(&mapped.reading, *given, &mut draft.checks);
+                shape.map(|shape| Some(Scalar::Shape(Box::new(shape))))
+            }
+            read => read,
+        };
         let scalar = match read {
             Ok(Some(scalar)) => scalar,
             Ok(None) => return Ok(()),
-            Err(_) if mapped.ignore_malformed => {
+            Err(_) if mapped.ignore_malformed && !(self.tree.exact && mapped.refuses(value)) => {
                 draft.ignored.insert(Cow::Borrowed(&mapped.name));
                 return Ok(());
             }
@@ -1620,6 +1680,14 @@ impl DocMapper {
                     draft.here.doc.add_u64(cells, Point::cell(held));
                 }
             }
+            Scalar::Place(place) => {
+                let held = mapped.reading.plane().hold(place);
+                draft.here.doc.add_i64(field, held);
+                if let Some(cells) = mapped.cells {
+                    draft.here.doc.add_u64(cells, Point::cell(held));
+                }
+            }
+            Scalar::Shape(shape) => draft.here.add_shape(number, *shape),
             Scalar::Date(nanos) => {
                 let count = mapped.reading.date_count(nanos);
                 draft.here.doc.add_date(field, DateTime::from_timestamp_nanos(count));

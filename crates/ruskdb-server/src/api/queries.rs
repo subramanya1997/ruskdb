@@ -175,7 +175,7 @@ pub(super) async fn explain(
         let mut document = Map::from_iter([("found".to_string(), json!(true))]);
         if let Some(seq_no) = hit.seq_no {
             document.insert("_seq_no".into(), json!(seq_no));
-            document.insert("_primary_term".into(), json!(1));
+            document.insert("_primary_term".into(), json!(i64::from(seq_no >= 0)));
         }
         if let Some(source) = &hit.source {
             document.insert("_source".into(), serde_json::from_str(source.get()).map_err(Error::internal)?);

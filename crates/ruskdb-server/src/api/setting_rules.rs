@@ -1,7 +1,9 @@
 //! What values index settings take, whether they can be changed, and what
 //! holds where nothing is said.
 
-use crate::units::parse_time;
+use std::num::IntErrorKind;
+
+use crate::units::{parse_time, unit_of_time};
 use ruskdb_common::{Error, Problem, Result};
 
 use self::Change::{Always, Never, WhenClosed};
@@ -57,12 +59,23 @@ pub const RULES: &[Rule] = &[
     rule("hidden", "false", Flag, Always),
     rule("highlight.max_analyzed_offset", "1000000", Number(1), Always),
     rule("highlight.max_number_of_fragments", "10000", Number(1), Always),
+    rule("disable_sequence_numbers", "false", Flag, Never),
+    rule("lifecycle.indexing_complete", "false", Flag, Always),
+    rule("lifecycle.name", "", Text, Always),
+    rule("lifecycle.origination_date", "-1", Long(-1), Always),
+    rule("lifecycle.parse_origination_date", "false", Flag, Always),
+    rule("lifecycle.prefer_ilm", "true", Flag, Always),
+    rule("lifecycle.rollover_alias", "", Text, Always),
+    rule("lifecycle.skip", "false", Flag, Always),
+    rule("lifecycle.step.wait_time_threshold", "12h", TimeWithin("1h", "106751d"), Always),
     rule("load_fixed_bitset_filters_eagerly", "true", Flag, WhenClosed),
     rule("look_ahead_time", "9m", TimeWithin("1m", "7d"), Always),
     rule("look_back_time", "2h", TimeWithin("1m", "7d"), Always),
     rule("mapping.array_objects.limit", "50000", Number(1), Always),
     rule("mapping.coerce", "true", Flag, WhenClosed),
     rule("mapping.depth.limit", "20", Number(1), Always),
+    rule("mapping.dynamic_strings.auto_keyword_subfield", "true", Flag, Always),
+    rule("mapping.dynamic_strings.auto_text", "true", Flag, Always),
     rule("mapping.exclude_source_vectors", "true", Flag, Never),
     rule("mapping.field_name_length.ignore_dynamic_beyond_limit", "false", Flag, Always),
     rule("mapping.field_name_length.limit", "9223372036854775807", Long(1), Always),
@@ -153,6 +166,10 @@ pub fn check(name: &str, text: &str) -> Result<()> {
         OneOf(names) if names.iter().any(|known| known.eq_ignore_ascii_case(text)) => Ok(()),
         OneOf(names) => refuse(&format!("must be one of [{}]", names.join(", "))),
         Number(least) | Long(least) => match text.parse::<i64>() {
+            Err(error) if *error.kind() == IntErrorKind::PosOverflow => {
+                let most = if matches!(rule.kind, Number(_)) { i32::MAX.into() } else { i64::MAX };
+                refuse(&format!("must be <= {most}"))
+            }
             Err(_) => {
                 let cause = Problem::bad("number_format_exception", format!("For input string: \"{text}\""));
                 let reason = format!("Failed to parse value [{text}] for setting [index.{name}]");
@@ -195,8 +212,7 @@ fn check_time(text: &str) -> Result<(), &'static str> {
         return Err("negative durations are not supported");
     }
     let digits = text.bytes().take_while(u8::is_ascii_digit).count();
-    let units = ["nanos", "micros", "ms", "s", "m", "h", "d"];
-    if !units.contains(&text[digits..].to_ascii_lowercase().as_str()) {
+    if unit_of_time(&text[digits..]).is_none() {
         return Err("unit is missing or unrecognized");
     }
     text[..digits].parse::<i64>().map(|_| ()).map_err(|_| "failed to parse the number")
@@ -216,6 +232,12 @@ mod tests {
             ("priority", "-1"),
             ("number_of_replicas", "1.5"),
             ("max_result_window", "99999999999"),
+            ("max_result_window", "99999999999999999999"),
+            ("lifecycle.origination_date", "soon"),
+            ("lifecycle.origination_date", "-2"),
+            ("lifecycle.origination_date", "9223372036854775808"),
+            ("lifecycle.step.wait_time_threshold", "59m"),
+            ("lifecycle.step.wait_time_threshold", "2M"),
             ("hidden", "maybe"),
             ("refresh_interval", "5"),
             ("refresh_interval", "-3s"),

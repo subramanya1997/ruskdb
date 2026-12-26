@@ -20,6 +20,7 @@ use super::bucket::terms::Terms;
 use super::bucket::variable::VariableHistogram;
 use super::metric::cardinality::Cardinality;
 use super::metric::geo::Points;
+use super::metric::line::GeoLine;
 use super::metric::matrix::MatrixStats;
 use super::metric::percentiles::Percentiles;
 use super::metric::scripted::ScriptedMetric;
@@ -59,6 +60,7 @@ pub(crate) const KINDS: &[(&str, Types)] = &[
     ("geo_bounds", &["geopoint"]),
     ("geo_centroid", &["geopoint"]),
     ("geo_distance", &["geopoint"]),
+    ("geo_line", &["geopoint"]),
     ("geohash_grid", &["geopoint"]),
     ("geotile_grid", &["geopoint"]),
     ("global", OTHER),
@@ -102,7 +104,6 @@ const MISSING: &[&str] = &[
     "change_point",
     "children",
     "frequent_item_sets",
-    "geo_line",
     "geohex_grid",
     "inference",
     "moving_percentiles",
@@ -154,6 +155,7 @@ pub(crate) fn parse(kind: &str, name: &str, options: &Options<'_>) -> Result<Opt
         "geohash_grid" | "geotile_grid" => agg(Grid::parse(kind, name, options)?),
         "geo_bounds" => leaf(Points::bounds(options)?),
         "geo_centroid" => leaf(Points::centroid(options)?),
+        "geo_line" => leaf(GeoLine::parse(options)?),
         "histogram" => agg(Histogram::numbers(name, options)?),
         "date_histogram" => agg(Histogram::dates(name, options)?),
         "auto_date_histogram" => agg(AutoHistogram::parse(name, options)?),

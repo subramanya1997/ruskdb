@@ -9,7 +9,7 @@
 //! have found.
 
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
@@ -23,7 +23,7 @@ use tantivy::DocAddress;
 use super::everywhere::Everywhere;
 use super::failures;
 use super::finish::{All, limit_total};
-use super::gather::place_of;
+use super::gather::{either, place_of};
 use super::{Moment, OpenSplit, Part, SearchService, join_err};
 use crate::aggs;
 use crate::knn::{Knn, Known, Nearest, VectorReader, Vectors, choose};
@@ -42,6 +42,9 @@ const MAX_PRODUCTS: usize = 16 << 30;
 /// Documents whose vectors are read one after another, where each may take a
 /// request to the bucket.
 const READ_TOGETHER: usize = 16;
+/// The least score of a document that is pinned is just above this, two to the
+/// power of 127. Nothing below a pin counts for more.
+const BELOW_PINS: f32 = f32::from_bits(0x7f00_0000);
 /// Documents that may be pinned, in all indexes together.
 const MAX_FOUND: usize = 10_000;
 /// Retrievers that search at the same time, of those whose lists are merged.
@@ -68,16 +71,25 @@ impl Place {
 struct Found {
     /// The best first.
     best: Vec<Place>,
+    /// The times that were looked at in each index, all if there is nothing
+    /// for it.
+    within: Vec<Times>,
     total: u64,
     capped: bool,
 }
+
+/// From when until when, where either end may be open.
+type Times = (Option<i64>, Option<i64>);
 
 /// What a retriever comes to.
 struct Outcome {
     /// The best first.
     best: Vec<Place>,
     all: Extent,
-    /// The queries it began with, as they were asked.
+    /// The times at which all of it was looked for in each index.
+    within: Vec<Times>,
+    /// The queries it began with, as they were asked, and the filters of
+    /// those that looked for vectors.
     asked: Vec<Value>,
     /// How many documents its searches were to return, at most.
     size: usize,
@@ -138,19 +150,17 @@ impl SearchService {
             failures: Vec::new(),
             timed_out: false,
         };
-        let Outcome { best, all, mut asked, size } =
+        let Outcome { best, all, within, asked, size } =
             course.run(retriever, request.size.max(1), counts).await?;
         let all = if least.is_some() { Extent::Best } else { all };
         let only_ranked = matches!(all, Extent::Best);
 
         let named = std::mem::take(&mut course.named);
+        let found_by = any_of(asked);
         let ranked = SearchRequest {
             retriever: None,
-            knn: vec![course.known(&best, named)],
-            found_by: match asked.len() {
-                0 | 1 => asked.pop(),
-                _ => Some(json!({ "bool": { "should": asked } })),
-            },
+            knn: vec![course.known(&best, &within, named)],
+            found_by: found_by.clone(),
             nearest: Some(size),
             min_score: least,
             aggs: request.aggs.clone().filter(|_| only_ranked),
@@ -166,19 +176,25 @@ impl SearchService {
                 counted = found;
                 None
             }
-            Extent::Matching { mut queries, known, .. } if aggs.is_some() || wants_total => {
-                let has_query = !queries.is_empty();
+            Extent::Matching { queries, mut known, .. } if aggs.is_some() || wants_total => {
+                let mut query = any_of(queries);
+                if aggs.is_some_and(|aggs| aggs.may_score) {
+                    // Only what has been ranked has a score.
+                    query = query.map(|query| json!({ "bool": { "filter": [query] } }));
+                    let ranked: HashSet<_> = best.iter().map(Place::address).collect();
+                    known.retain(|place| !ranked.contains(&place.address()));
+                    known.iter_mut().for_each(|place| place.score = 0.0);
+                    known.extend(&best);
+                }
                 Some(SearchRequest {
-                    query: match queries.len() {
-                        0 | 1 => queries.pop(),
-                        _ => Some(json!({ "bool": { "should": queries } })),
-                    },
                     // Without a query it is about these, even if there are
                     // none.
-                    knn: match has_query && known.is_empty() {
+                    knn: match query.is_some() && known.is_empty() {
                         true => Vec::new(),
-                        false => vec![course.known(&known, Vec::new())],
+                        false => vec![course.known(&known, &within, Vec::new())],
                     },
+                    query,
+                    found_by,
                     nearest: Some(size),
                     size: 0,
                     post_filter: request.post_filter.clone(),
@@ -231,6 +247,19 @@ impl SearchService {
         response.took = moment.started.elapsed();
         Ok(response)
     }
+}
+
+/// What any of these queries finds.
+fn any_of(mut queries: Vec<Value>) -> Option<Value> {
+    match queries.len() {
+        0 | 1 => queries.pop(),
+        _ => Some(json!({ "bool": { "should": queries } })),
+    }
+}
+
+/// The best first, and of those as good as each other the first one.
+fn sort(places: &mut [Place]) {
+    places.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.address().cmp(&b.address())));
 }
 
 /// The error of a part that could not do its work because the one before it
@@ -298,7 +327,7 @@ impl<'a> Course<'a> {
                 })?
             }
         };
-        let Outcome { best, all, .. } = &mut outcome;
+        let Outcome { best, all, within, .. } = &mut outcome;
         let name = retriever.source_name();
         self.named.extend(name.map(|name| (name.clone(), best.clone())));
         if steps.len() < retriever.steps.len() {
@@ -315,7 +344,7 @@ impl<'a> Course<'a> {
             *best = match action {
                 Action::Rescore(passes) => {
                     let again = SearchRequest {
-                        knn: vec![self.known(&before, Vec::new())],
+                        knn: vec![self.known(&before, within, Vec::new())],
                         size: window(passes),
                         rescore: passes.clone(),
                         ..self.common()
@@ -326,6 +355,8 @@ impl<'a> Course<'a> {
                 Action::Diversify(diversify) => self.diversified(diversify, child, before).await?,
                 Action::Pin(pin) => {
                     let pinned = self.pinned(pin).await?;
+                    // Those may be of any time.
+                    within.clear();
                     if let Extent::Matching { known, counted, .. } = all {
                         known.retain(|place| !pinned.iter().any(|pin| pin.address() == place.address()));
                         known.extend(&pinned);
@@ -333,7 +364,10 @@ impl<'a> Course<'a> {
                     }
                     let mut there: HashSet<_> = pinned.iter().map(Place::address).collect();
                     let mut together = pinned;
-                    together.extend(before.into_iter().filter(|place| there.insert(place.address())));
+                    let others = before.into_iter().filter(|place| there.insert(place.address()));
+                    together
+                        .extend(others.map(|place| Place { score: place.score.min(BELOW_PINS), ..place }));
+                    sort(&mut together);
                     together.truncate(pin.window);
                     together
                 }
@@ -350,7 +384,9 @@ impl<'a> Course<'a> {
     /// What the search of a retriever finds.
     async fn found(&mut self, base: SearchRequest, counts: bool) -> Result<Outcome> {
         let SearchRequest { query, knn, sort, min_score, collapse, rescore, size, .. } = base;
-        let asked: Vec<Value> = query.iter().cloned().collect();
+        let mut asked: Vec<Value> = query.iter().cloned().collect();
+        let filters = knn.iter().filter(|knn| !knn.filter.is_empty());
+        asked.extend(filters.map(|knn| json!({ "bool": { "filter": knn.filter } })));
         let by_vector = !knn.is_empty();
         let search = SearchRequest {
             query,
@@ -363,7 +399,7 @@ impl<'a> Course<'a> {
             track_total: if counts && !by_vector { self.request.track_total } else { TrackTotal::No },
             ..self.common()
         };
-        let Found { best, total, capped } = self.search(self.parts, &search).await?;
+        let Found { best, within, total, capped } = self.search(self.parts, &search).await?;
         let all = if by_vector {
             let counted = Some((best.len() as u64, false));
             Extent::Matching { queries: Vec::new(), known: best.clone(), counted }
@@ -378,7 +414,7 @@ impl<'a> Course<'a> {
                 counted: counts.then_some((total, capped)),
             }
         };
-        Ok(Outcome { best, all, asked, size })
+        Ok(Outcome { best, all, within, asked, size })
     }
 
     /// What several retrievers find, as one list.
@@ -392,6 +428,7 @@ impl<'a> Course<'a> {
         let mut merged: HashMap<(usize, usize, DocAddress), Place> = HashMap::new();
         let (mut queries, mut known, mut asked) = (Vec::new(), Vec::new(), Vec::new());
         let mut size = fusion.window;
+        let mut within: Vec<Option<Times>> = vec![None; self.parts.len()];
         for (child, (course, outcome)) in fusion.children.iter().zip(runs) {
             let mut outcome =
                 outcome.map_err(|error| in_child(fusion.kind(), child.retriever.kind(), error))?;
@@ -401,6 +438,10 @@ impl<'a> Course<'a> {
             self.timed_out |= course.timed_out;
             asked.append(&mut outcome.asked);
             size = size.max(outcome.size);
+            for (part, times) in within.iter_mut().enumerate() {
+                let own = outcome.within.get(part).copied().unwrap_or_default();
+                *times = Some(times.map_or(own, |times| either(times, own)));
+            }
             match outcome.all {
                 Extent::Best => known.extend(&outcome.best),
                 Extent::Matching { queries: some, known: more, .. } => {
@@ -420,8 +461,9 @@ impl<'a> Course<'a> {
         if let Some(least) = fusion.least {
             best.retain(|place| place.score >= least);
         }
-        best.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.address().cmp(&b.address())));
+        sort(&mut best);
         best.truncate(fusion.window);
+        let within = within.into_iter().map(Option::unwrap_or_default).collect();
         let all = match fusion.least.is_some_and(|least| least > 0.0) {
             true => Extent::Best,
             false => {
@@ -431,7 +473,7 @@ impl<'a> Course<'a> {
                 Extent::Matching { queries, known, counted }
             }
         };
-        Ok(Outcome { best, all, asked, size })
+        Ok(Outcome { best, all, within, asked, size })
     }
 
     /// What all searches have in common that this one is made of.
@@ -450,13 +492,13 @@ impl<'a> Course<'a> {
     }
 
     /// Documents that have been found, as something to search by.
-    fn known(&self, best: &[Place], named: Vec<(String, Vec<Place>)>) -> Knn {
+    fn known(&self, best: &[Place], within: &[Times], named: Vec<(String, Vec<Place>)>) -> Knn {
         let mut splits = vec![HashSet::new(); self.parts.len()];
         for place in best {
             splits[place.part].insert(place.split);
         }
         let named = named.into_iter().map(|(name, best)| (name, self.by_part(&best))).collect();
-        Knn::of_known(Known { nearest: self.by_part(best), splits, named })
+        Knn::of_known(Known { nearest: self.by_part(best), splits, within: within.to_vec(), named })
     }
 
     fn by_part(&self, best: &[Place]) -> Vec<Arc<Nearest>> {
@@ -477,7 +519,7 @@ impl<'a> Course<'a> {
         let service = self.service;
         let request = &*service.comparable(parts, request, self.moment).await?;
         let everywhere = Everywhere::new(parts, request, self.moment);
-        let across = (request.scores_across && parts.len() > 1).then_some(&everywhere);
+        let across = (request.weighs_across() && parts.len() > 1).then_some(&everywhere);
         let moment = Moment { everywhere: self.moment.everywhere.or(across), ..self.moment };
         let gathering = Box::pin(service.gather_all(parts, request, None, moment)).await?;
         let All::Gathered(mut gathered, failures) = gathering else { return Ok(Found::default()) };
@@ -487,13 +529,14 @@ impl<'a> Course<'a> {
         for other in &gathered[1..] {
             ranking.goes_with(&other.ranking).map_err(failures::in_fetch)?;
         }
-        let mut found = Found::default();
+        let mut found = Found { within: vec![Times::default(); self.parts.len()], ..Found::default() };
         let mut candidates = Vec::new();
         for of_index in &mut gathered {
             // Some may be missing among them.
             let name = of_index.fetcher.index();
             let named = |part: &Part| part.manifest.config.name == name;
             let Some(part) = self.parts.iter().position(named) else { continue };
+            found.within[part] = of_index.within;
             found.total += of_index.total;
             found.capped |= of_index.capped;
             self.timed_out |= of_index.timed_out;
@@ -519,19 +562,38 @@ impl<'a> Course<'a> {
 
     /// The documents to put first, each with a score that no query gives.
     async fn pinned(&mut self, Pin { docs, .. }: &Pin) -> Result<Vec<Place>> {
-        // Two to the power of 127, and from there a step for each.
-        let bits = 2.0f32.powi(127).to_bits();
-        let score = |at: usize| f32::from_bits(bits + 1 + (docs.len() - at) as u32);
-        let mut by_index: BTreeMap<Option<&str>, Vec<Value>> = BTreeMap::new();
+        // A step for each.
+        let score = |at: usize| f32::from_bits(BELOW_PINS.to_bits() + 1 + (docs.len() - at) as u32);
+        let mut names: Vec<Arc<[(String, bool)]>> = Vec::new();
+        if docs.iter().any(|doc| doc.index.is_some()) {
+            for part in self.parts {
+                names.push(self.service.names_beside(&part.manifest).await?);
+            }
+        }
+        let called = |name: Option<&str>| -> Vec<Part> {
+            let Some(name) = name.filter(|name| *name != "_all") else { return self.parts.to_vec() };
+            let has_name = |(part, others): &(&Part, &Arc<[(String, bool)]>)| {
+                part.manifest.config.name == name || others.iter().any(|(other, _)| other == name)
+            };
+            self.parts.iter().zip(&names).filter(has_name).map(|(part, _)| part.clone()).collect()
+        };
+        // Those that are looked for in the same indexes, with these.
+        let mut sought: Vec<(Vec<Part>, Vec<Value>)> = Vec::new();
+        let mut numbers: HashMap<Option<&str>, usize> = HashMap::new();
         for (at, doc) in docs.iter().enumerate() {
             let only = json!({ "ids": { "values": [doc.id] } });
             let clause = json!({ "constant_score": { "filter": only, "boost": score(at) } });
-            by_index.entry(doc.index.as_deref()).or_default().push(clause);
+            let number = match numbers.entry(doc.index.as_deref()) {
+                Entry::Occupied(known) => *known.get(),
+                Entry::Vacant(new) => {
+                    sought.push((called(*new.key()), Vec::new()));
+                    *new.insert(sought.len() - 1)
+                }
+            };
+            sought[number].1.push(clause);
         }
         let mut all: Vec<Place> = Vec::new();
-        for (index, clauses) in by_index {
-            let is_meant = |part: &&Part| index.is_none_or(|index| part.manifest.config.name == index);
-            let parts: Vec<Part> = self.parts.iter().filter(is_meant).cloned().collect();
+        for (parts, clauses) in sought {
             if parts.is_empty() {
                 continue;
             }
@@ -545,7 +607,7 @@ impl<'a> Course<'a> {
             };
             all.extend(self.search(&parts, &search).await?.best);
         }
-        all.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.address().cmp(&b.address())));
+        sort(&mut all);
         // One may have been named with its index and without.
         let mut there = HashSet::new();
         all.retain(|place| there.insert(place.address()));
@@ -586,7 +648,10 @@ impl<'a> Course<'a> {
         });
         let chosen = chosen.await?;
         self.timed_out |= mishap.is_set();
-        Ok(chosen.into_iter().map(|at| places[at]).collect())
+        let mut chosen: Vec<Place> = chosen.into_iter().map(|at| places[at]).collect();
+        // They were chosen in another order.
+        sort(&mut chosen);
+        Ok(chosen)
     }
 
     /// The vectors that documents have in a field, and the documents, but for

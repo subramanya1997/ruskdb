@@ -62,7 +62,12 @@ impl Point {
 /// in turns, counted from the south pole and the date line.
 pub(crate) fn interleaved(held: i64) -> u64 {
     let from_zero = held as u64 ^ 0x8000_0000_8000_0000;
-    spread(from_zero as u32) << 1 | spread((from_zero >> 32) as u32)
+    in_turns((from_zero >> 32) as u32, from_zero as u32)
+}
+
+/// The same for steps counted from there.
+pub(crate) fn in_turns(lat: u32, lon: u32) -> u64 {
+    spread(lon) << 1 | spread(lat)
 }
 
 /// A number with a zero before each of its bits.

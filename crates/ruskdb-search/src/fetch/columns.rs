@@ -4,9 +4,9 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
-use ruskdb_common::{DOC_COUNT, Kind, MODE_FIELD, Problem, Result, glob};
+use ruskdb_common::{DOC_COUNT, FieldType, Kind, MODE_FIELD, Problem, Result, glob};
 use ruskdb_dates::DateFormat;
-use ruskdb_geo::Point;
+use ruskdb_geo::{Geometry, Place, Point};
 use ruskdb_split::{
     DocNumbers, IGNORED_FIELD, MappedField, Names, ROUTING_FIELD, Reading, Scalar, SegmentVectors, Span,
     base64_text, ip_text, read_error,
@@ -38,7 +38,8 @@ pub(crate) enum Format {
     Decimal(Decimal),
     /// With how the ends are read, and the form of those that are dates.
     Range(Box<Reading>, DateFormat),
-    /// These are for points, which otherwise are written as in columns.
+    /// These are for points and shapes, which otherwise are written as in
+    /// columns.
     GeoJson,
     Wkt,
     /// The same in bytes.
@@ -53,8 +54,9 @@ impl Format {
         }
     }
 
-    /// What `fields` shows of points, or why there is no such format.
-    pub fn of_points(name: Option<&str>, field: &str) -> std::result::Result<Self, String> {
+    /// What `fields` shows of points and shapes, or why there is no such
+    /// format.
+    pub fn of_shapes(name: Option<&str>, field: &str) -> std::result::Result<Self, String> {
         Ok(match name {
             None | Some("geojson") => Self::GeoJson,
             Some("wkt") => Self::Wkt,
@@ -77,6 +79,22 @@ impl Format {
                 base64_text(&[&head[..], &lon.to_le_bytes(), &lat.to_le_bytes()].concat()).into()
             }
             _ => point_text(point).into(),
+        }
+    }
+
+    /// A place on a flat map.
+    pub fn show_place(&self, place: Place) -> Value {
+        match self {
+            Self::GeoJson | Self::Wkt | Self::Wkb => self.show_shape(&Geometry::from(place)),
+            _ => format!("{}, {}", java_double(place.x), java_double(place.y)).into(),
+        }
+    }
+
+    pub fn show_shape(&self, shape: &Geometry) -> Value {
+        match self {
+            Self::GeoJson => shape.to_json(),
+            Self::Wkt => shape.to_text().into(),
+            _ => base64_text(&shape.to_wkb()).into(),
         }
     }
 
@@ -118,6 +136,11 @@ pub(crate) struct ColumnAsked {
     computed: Option<Computed>,
     /// What it is for every document, if that is known.
     same: Option<String>,
+}
+
+fn unformatted(name: &str, kind: Kind) -> Problem {
+    let reason = format!("Field [{name}] of type [{}] does not support custom formats", kind.name());
+    Problem::bad("illegal_argument_exception", reason)
 }
 
 impl ColumnAsked {
@@ -164,8 +187,14 @@ impl ColumnAsked {
             vec![Self { name, column, held, format: Format::Plain, computed: None, same: None }]
         };
         match (asked.name.as_str(), mapper.system_fields()) {
-            ("_seq_no" | "_version", Some(_)) => return Ok(system(Held::Long)),
+            (name @ ("_seq_no" | "_version"), Some(_)) => {
+                if name == "_seq_no" {
+                    mapper.check_seq_no()?;
+                }
+                return Ok(system(Held::Long));
+            }
             ("_ignored", Some(_)) => return Ok(system(Held::Text)),
+            ("_routing", Some(_)) if mapper.routing().has_column() => return Ok(system(Held::Text)),
             ("_id", _) => {
                 return Err(illegal(crate::ranking::no_id_column(mapper).into()).into());
             }
@@ -192,15 +221,15 @@ impl ColumnAsked {
         let mut columns = Vec::new();
         for (name, constant) in mapper.constants_called(&asked.name) {
             if format.is_some_and(|format| format != "use_field_mapping") {
-                return Err(illegal(format!(
-                    "Field [{name}] of type [{}] does not support custom formats",
-                    Kind::ConstantKeyword.name()
-                ))
-                .into());
+                return Err(unformatted(name, Kind::ConstantKeyword).into());
             }
             columns.extend(constant.value().map(|value| Self::of_same(name, value)));
         }
         for (field, name, column) in mapper.holders(&asked.name) {
+            let is_shape = matches!(field.field_type, FieldType::Place | FieldType::Shape);
+            if is_shape && field.fast && format.is_some() {
+                return Err(unformatted(name, field.kind).into());
+            }
             let held = Held::of(field).filter(|_| field.has_column());
             let held = held.ok_or_else(|| no_column(mapper, index, name))?;
             let format = Self::format(field, name, held, format, ctx)?;
@@ -222,7 +251,7 @@ impl ColumnAsked {
         let (name, column) = (field.name.clone(), field.name.clone());
         let held = Held::of(field).unwrap_or(Held::Text);
         let format = match held {
-            Held::Point => Format::of_points(format, &name)
+            Held::Point => Format::of_shapes(format, &name)
                 .map_err(|why| not_fetched(&name, asked.map_or(&name, |asked| &asked.name), why))?,
             _ => Self::format(field, &name, held, format, ctx)?,
         };

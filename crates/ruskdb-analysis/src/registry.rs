@@ -12,7 +12,9 @@ use crate::filters::{self, Filter};
 use crate::options::Options;
 use crate::synonyms::{self, Rules, Shelf, Source, SynonymMap, SynonymSets};
 use crate::tokenizers::Tokenizer;
-use crate::{Analyzer, Inner, Named, Tokens, bad, builtin, chars};
+use crate::{
+    Analyzer, Expansion, Inner, MAX_OLDER_WORD, MAX_WORD, Named, SHORT_TEXT, Tokens, bad, builtin, chars,
+};
 
 /// The analyzers and normalizers of one index.
 pub struct Registry {
@@ -32,6 +34,8 @@ pub struct Registry {
     shows_sets: bool,
     /// See [`for_index`](Self::for_index).
     drops_empty: bool,
+    /// Bytes that a word may have.
+    longest: usize,
 }
 
 /// An analyzer put together for one request: names or definitions.
@@ -124,10 +128,12 @@ impl Registry {
     /// The same for an index, for searches with the sets of synonyms.
     ///
     /// Those of an `older` format do not have the words that a filter has
-    /// taken every letter from, so they are not to be looked for either.
+    /// taken every letter from, nor very long ones, so they are not to be
+    /// looked for either.
     pub fn for_index(config: &AnalysisConfig, older: bool, sets: Option<SynonymSets>) -> Result<Self> {
-        let mut registry =
-            Self { config: config.clone(), sets, drops_empty: older, ..Self::empty(false, false) };
+        let longest = if older { MAX_OLDER_WORD } else { MAX_WORD };
+        let config = config.clone();
+        let mut registry = Self { config, sets, drops_empty: older, longest, ..Self::empty(false, false) };
         registry.define_all()?;
         Ok(registry)
     }
@@ -193,6 +199,7 @@ impl Registry {
             sets: None,
             shows_sets: false,
             drops_empty: false,
+            longest: MAX_WORD,
         }
     }
 
@@ -276,7 +283,8 @@ impl Registry {
     /// Builds an analyzer that comes with us, which does not see what an
     /// index calls `stop` or `lowercase`.
     fn built_in(&self, name: &str, def: &Value) -> Result<Analyzer> {
-        let analyzer = Self::empty(self.strict, false).custom_analyzer(name, def)?;
+        let plain = Self { longest: self.longest, ..Self::empty(self.strict, false) };
+        let analyzer = plain.custom_analyzer(name, def)?;
         Ok(analyzer.built_in())
     }
 
@@ -368,7 +376,7 @@ impl Registry {
             true => 0,
             false => Options::new(Some(def)).number("position_increment_gap", VALUE_GAP)?,
         };
-        Ok(finish(parts, steps, &synonyms, gap, self.drops_empty))
+        Ok(finish(parts, steps, &synonyms, gap, self.drops_empty, self.longest))
     }
 
     /// Puts an analyzer together from the parts a request names or defines.
@@ -396,7 +404,7 @@ impl Registry {
             }
             parts.filters.push(Named { name, part: Arc::new(part) });
         }
-        Ok(finish(parts, Vec::new(), &Synonyms::default(), VALUE_GAP, self.drops_empty))
+        Ok(finish(parts, Vec::new(), &Synonyms::default(), VALUE_GAP, self.drops_empty, self.longest))
     }
 
     /// The name and the definition of a part of a request.
@@ -515,6 +523,7 @@ fn finish(
     synonyms: &Synonyms<'_>,
     value_gap: usize,
     drops_empty: bool,
+    longest: usize,
 ) -> Analyzer {
     let mut indexed: Vec<Arc<Filter>> = parts
         .filters
@@ -534,7 +543,12 @@ fn finish(
     let keeps_words = parts.char_filters.is_empty()
         && matches!(parts.tokenizer.part, Tokenizer::Keyword)
         && indexed.iter().all(|filter| filter.keeps_words());
+    // Beginnings are short, whatever the word is.
+    let is_cut = matches!(expansion, Some((Expansion::Prefix { .. }, _)));
+    let may_be_long = parts.tokenizer.part.longest().is_none_or(|longest| longest > SHORT_TEXT);
     let inner = Inner {
+        longest,
+        refuses_long: may_be_long && longest == MAX_WORD && !is_cut,
         keeps_words,
         reads_offsets: parts.filters.iter().any(|filter| filter.part.reads_offsets),
         parts,

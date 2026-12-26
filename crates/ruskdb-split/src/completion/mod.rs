@@ -12,7 +12,7 @@ use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use ruskdb_analysis::{Analyzer, Row};
+use ruskdb_analysis::{Analyzer, MAX_WORD, Row};
 use ruskdb_common::{
     CompletionOptions, Context, ContextKind, Error, FieldMapping, Kind, Leaf, Problem, Result, java_text,
     token,
@@ -21,7 +21,7 @@ use ruskdb_geo::{NOT_NUMBERS, Rules, geohash, point_of_geohash, points_in, read_
 use serde_json::{Map, Value, json};
 use tantivy::schema::{BytesOptions, Field, SchemaBuilder};
 
-use crate::document::{MAX_WORD, refused, too_long};
+use crate::document::{refused, too_long};
 use crate::mapper::DocMapper;
 use crate::values::Scalar;
 

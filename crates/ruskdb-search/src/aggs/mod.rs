@@ -26,6 +26,7 @@ mod source;
 mod tree;
 mod value;
 mod valued;
+mod zeros;
 
 use std::sync::Arc;
 
@@ -37,6 +38,7 @@ pub(crate) use block::check_buckets;
 pub use block::{AggregationRules, MAX_BUCKETS};
 pub(crate) use collect::{Bound, Collected, Place};
 pub(crate) use compare::{Comparison, Loaded, Lookup};
+pub(crate) use meter::Meters;
 pub(crate) use metric::top::{Found, hit_json};
 pub(crate) use partial::Partial;
 pub(crate) use script::deadline;
@@ -49,7 +51,6 @@ pub fn kinds() -> impl Iterator<Item = (&'static str, &'static [&'static str])> 
 }
 
 use answer::Finishing;
-use meter::Meters;
 use options::refused;
 use script::Scripted;
 use source::Shape;
@@ -76,6 +77,8 @@ pub(crate) struct Request {
     pub is_fleeting: bool,
     /// The fields whose values it reads, and maybe others.
     fields: Vec<String>,
+    /// Whether anything may go by scores.
+    pub may_score: bool,
     /// Whether anything stands in for missing values, so that it matters what
     /// type a field has in other indexes.
     pub fills_in: bool,
@@ -97,8 +100,13 @@ impl Request {
     pub fn parse(json: &Value) -> Result<Self> {
         let mut fields = Vec::new();
         named_fields(json, &mut fields);
-        let fills_in = fills_in(json);
-        Ok(Self { fields, fills_in, ..Self::of(tree::parse(json)?, crate::query::changes_with_time(json)) })
+        let (fills_in, may_score) = (fills_in(json), may_score(json));
+        Ok(Self {
+            fields,
+            fills_in,
+            may_score,
+            ..Self::of(tree::parse(json)?, crate::query::changes_with_time(json))
+        })
     }
 
     fn of(level: Level, mut is_fleeting: bool) -> Self {
@@ -133,6 +141,7 @@ impl Request {
             calls_scripts,
             fields,
             fills_in: false,
+            may_score: true,
             has_scripted_metrics,
             has_buckets,
             counts_once: false,
@@ -163,6 +172,7 @@ impl Request {
         let mapper = binding.ctx.builder.mapper();
         let is_runtime = |name: &String| mapper.mapped(name).is_some_and(|field| field.runtime.is_some());
         let needs = binding.needs.get();
+        debug_assert!(self.may_score || !(needs.scores || tree::any_needs_scores(&aggs)));
         Ok(Bound {
             request: self.clone(),
             aggs,
@@ -178,8 +188,22 @@ impl Request {
     }
 
     /// Joins what splits or indexes have found.
-    pub fn merge(&self, sets: Vec<Vec<Partial>>) -> Result<Vec<Partial>> {
-        self.level.merge(sets)
+    pub fn merge(&self, mut sets: Vec<Vec<Partial>>) -> Result<Vec<Partial>> {
+        if !self.needs_all_splits {
+            return self.level.merge(sets);
+        }
+        let zeros = sets.iter_mut().flat_map(zeros::take).collect();
+        let mut parts = self.level.merge(sets)?;
+        parts.push(Partial::Zeros(zeros::join(zeros, &self.level)?));
+        Ok(parts)
+    }
+
+    /// Tells partial results of an index which of the indexes it is.
+    pub fn stamp_index(&self, parts: &mut [Partial], at: u32) {
+        self.stamp(parts, |found| found.address.index = at);
+        if self.needs_all_splits && at > 0 {
+            zeros::stamp(parts, at);
+        }
     }
 
     /// Tells of the documents in partial results where they are from.
@@ -194,7 +218,7 @@ impl Request {
     /// [`lookups`](Self::lookups) found.
     pub fn finish(
         &self,
-        parts: Vec<Partial>,
+        mut parts: Vec<Partial>,
         bound: &[Arc<Bound>],
         comparison: &Comparison,
         occasion: &Occasion,
@@ -235,7 +259,8 @@ impl Request {
             mapped.next().or(known.clone().next()).cloned().unwrap_or_default()
         };
         let shapes: Vec<Shape> = (0..self.count).map(shape).collect();
-        self.level.finish(parts, &Finishing::new(&shapes, comparison, occasion, most_buckets))
+        let zeros = zeros::take(&mut parts);
+        self.level.finish(parts, &Finishing::new(&shapes, comparison, zeros, occasion, most_buckets))
     }
 
     /// What to show of documents, by number of the aggregation that returns
@@ -273,6 +298,20 @@ fn fills_in(json: &Value) -> bool {
         Value::Object(object) => {
             object.contains_key("missing") && object.contains_key("field") || object.values().any(fills_in)
         }
+        _ => false,
+    }
+}
+
+/// Whether anything may go by scores. It says so unless it is sure.
+fn may_score(json: &Value) -> bool {
+    const KINDS: &[&str] = &["top_hits", "top_metrics", "sampler", "diversified_sampler", "scripted_metric"];
+    match json {
+        Value::String(text) => text.contains("_score"),
+        Value::Array(items) => items.iter().any(may_score),
+        Value::Object(object) => object.iter().any(|(key, value)| {
+            let is_stored = key == "script" && value.get("id").is_some();
+            is_stored || KINDS.contains(&key.as_str()) || may_score(value)
+        }),
         _ => false,
     }
 }

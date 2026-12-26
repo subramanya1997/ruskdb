@@ -4,8 +4,49 @@
 //! came. But a document that was written with a routing value is not found
 //! without it if that leads to another shard, and callers may count on that.
 
+use serde_json::{Map, Value};
+
+use crate::mapping::settle_flag;
 use crate::murmur3::hash32;
-use crate::{IndexConfig, IndexMode, Problem};
+use crate::{IndexConfig, IndexMode, Mapping, Problem, Result, java_text, mapping_error};
+
+/// What a mapping can say about `_routing`. None of it holds unless it does.
+const OPTIONS: &[&str] = &["required", "doc_values"];
+
+/// Checks what a mapping says about `_routing`.
+pub(crate) fn settle_routing(options: &mut Value) -> Result<()> {
+    let Value::Object(options) = options else {
+        return Err(mapping_error("[_routing] config must be an object"));
+    };
+    for (option, value) in options.iter_mut() {
+        if !OPTIONS.contains(&option.as_str()) {
+            return Err(mapping_error(format!("unknown parameter [{option}] on metadata field [_routing]")));
+        }
+        settle_flag(value)?;
+    }
+    Ok(())
+}
+
+/// Refuses to change what the mapping of an index says about `_routing`: its
+/// documents are there already.
+pub(crate) fn check_change(known: &Mapping, new: &Mapping) -> Result<()> {
+    let said = |mapping: &Mapping| {
+        let options = mapping.options.get("_routing").and_then(Value::as_object);
+        options.filter(|options| !options.is_empty()).cloned()
+    };
+    let (Some(known), Some(new)) = (said(known), said(new)) else { return Ok(()) };
+    let mut reason = "Mapper for [_routing] conflicts with existing mapper:".to_string();
+    let mut differs = false;
+    for option in OPTIONS {
+        let value = |of: &Map<String, Value>| of.get(*option).map_or("false".to_string(), java_text);
+        let (from, to) = (value(&known), value(&new));
+        if from != to {
+            differs = true;
+            reason.push_str(&format!("\n\tCannot update parameter [{option}] from [{from}] to [{to}]"));
+        }
+    }
+    if differs { Err(Problem::bad("illegal_argument_exception", reason).into()) } else { Ok(()) }
+}
 
 /// What an index makes of the routing values its documents come with.
 #[derive(Debug, Clone)]
@@ -13,6 +54,9 @@ pub struct Routing {
     index: String,
     /// Whether documents may only be named together with one.
     required: bool,
+    /// Whether documents can be sorted and counted by their values, which
+    /// getting one then does not tell.
+    has_column: bool,
     shards: u32,
     /// For an index of time series, whose documents go by their dimensions
     /// and by nothing else: whether their ids have the longer form.
@@ -23,13 +67,22 @@ impl Routing {
     pub fn of(config: &IndexConfig) -> Self {
         let shards = config.number("number_of_shards").and_then(|n| u32::try_from(n).ok());
         let options = config.mapping.options.get("_routing");
-        let required = options.and_then(|options| options.get("required"));
+        let is_on = |name: &str| {
+            let given = options.and_then(|options| options.get(name));
+            given.is_some_and(|given| given == true || given == "true")
+        };
         Self {
             index: config.name.clone(),
-            required: required.is_some_and(|required| required == true || required == "true"),
+            required: is_on("required"),
+            has_column: is_on("doc_values"),
             shards: shards.unwrap_or(1).max(1),
             series: (config.mode() == IndexMode::TimeSeries).then(|| config.has_long_ids()),
         }
+    }
+
+    /// Whether documents can be sorted and counted by their values.
+    pub fn has_column(&self) -> bool {
+        self.has_column
     }
 
     /// Whether it can make a difference which value is given.

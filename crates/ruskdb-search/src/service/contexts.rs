@@ -17,12 +17,25 @@ use crate::request::{Params, PointInTime, SearchRequest, SortKey, TrackTotal};
 use crate::response::SearchResponse;
 
 /// The longest a context stays without being used. Elasticsearch's limit.
-const MAX_KEEP_ALIVE: Duration = Duration::from_secs(24 * 3600);
+pub const LONGEST_KEPT: Duration = Duration::from_secs(24 * 3600);
 /// The longest it stays however often it is used: what it is about is kept
 /// from being removed all the while.
 const MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
-/// For who does not say how long.
-const KEEP_ALIVE: Duration = Duration::from_secs(300);
+
+/// How long contexts stay without being used.
+#[derive(Debug, Clone, Copy)]
+pub struct KeepAlive {
+    /// For who does not say how long.
+    pub usual: Duration,
+    /// For who does.
+    pub longest: Duration,
+}
+
+impl Default for KeepAlive {
+    fn default() -> Self {
+        Self { usual: Duration::from_secs(300), longest: LONGEST_KEPT }
+    }
+}
 
 /// Replaced splits are taken to stay so much shorter than they are meant
 /// to: clocks differ, and pinning takes a moment.
@@ -95,7 +108,7 @@ impl Remembered {
         moka::sync::Cache::builder()
             .max_capacity(32 << 20)
             .weigher(|_: &String, seen: &Self| seen.weight())
-            .time_to_live(MAX_KEEP_ALIVE)
+            .time_to_live(LONGEST_KEPT)
             .build()
     }
 }
@@ -114,19 +127,23 @@ fn in_words(time: Duration) -> String {
     }
 }
 
-/// How long to keep a context that is to be kept for so long.
-fn allowed(keep_alive: Option<Duration>) -> Result<Duration, Problem> {
-    match keep_alive {
-        None | Some(Duration::ZERO) => Ok(KEEP_ALIVE),
-        Some(time) if time > MAX_KEEP_ALIVE => Err(Problem::bad(
-            "illegal_argument_exception",
-            format!(
-                "Keep alive for request ({}) is too large. It must be less than ({}).",
-                in_words(time),
-                in_words(MAX_KEEP_ALIVE)
-            ),
-        )),
-        Some(time) => Ok(time),
+impl KeepAlive {
+    /// How long to keep a context that is to be kept for so long.
+    fn allow(self, asked: Option<Duration>) -> Result<Duration, Problem> {
+        let longest = self.longest.min(LONGEST_KEPT);
+        match asked {
+            None | Some(Duration::ZERO) => Ok(self.usual.min(longest)),
+            Some(time) if time > longest => Err(Problem::bad(
+                "illegal_argument_exception",
+                format!(
+                    "Keep alive for request ({}) is too large. It must be less than ({}). This limit can be set \
+                     by changing the [search.max_keep_alive] cluster level setting.",
+                    in_words(time),
+                    in_words(longest)
+                ),
+            )),
+            Some(time) => Ok(time),
+        }
     }
 }
 
@@ -270,8 +287,22 @@ impl SearchService {
             indexes: parts.iter().map(index).collect(),
         };
         context.check()?;
-        self.extend(&mut context, parts, keep_alive, holder).await?;
+        let expired = self.inner.metastore.expired(self.inner.config.manifest_staleness).await?;
+        // An index that its data stream has given up is kept for those who
+        // began before that, not for those who come now.
+        let unpinned = match context.indexes.iter().any(|it| expired.of(&it.name, &it.uuid).is_some()) {
+            true => 0,
+            false => self.unpinned(&context),
+        };
+        self.extend_beyond(unpinned, &mut context, parts, keep_alive, holder).await?;
         Ok(context)
+    }
+
+    /// Until when a context can do without pins. Whatever its indexes have
+    /// replaced since stays for a while, and so does an index that its data
+    /// stream has given up.
+    fn unpinned(&self, context: &Context) -> u64 {
+        context.opened + millis(self.inner.config.retired_grace.saturating_sub(MARGIN))
     }
 
     /// Makes a context last for this long from now, if it does not anyway.
@@ -283,15 +314,28 @@ impl SearchService {
         keep_alive: Option<Duration>,
         holder: Holder,
     ) -> Result<()> {
-        let keep_alive = allowed(keep_alive).map_err(|problem| match context.indexes.first() {
+        self.extend_beyond(self.unpinned(context), context, parts, keep_alive, holder).await
+    }
+
+    async fn extend_beyond(
+        &self,
+        unpinned: u64,
+        context: &mut Context,
+        parts: &[Part],
+        keep_alive: Option<Duration>,
+        holder: Holder,
+    ) -> Result<()> {
+        let limits = match self.inner.keep_alive_rule.get() {
+            Some(rule) if holder == Holder::Client => rule().await?,
+            _ => KeepAlive::default(),
+        };
+        let keep_alive = limits.allow(keep_alive).map_err(|problem| match context.indexes.first() {
             Some(index) => problem.in_search(&index.name, &index.uuid),
             None => problem,
         })?;
         let now = now_ms();
         let latest = context.opened + millis(MAX_AGE);
         context.until = context.until.max(now + millis(keep_alive)).min(latest);
-        // Whatever the indexes have replaced since stays for a while.
-        let unpinned = context.opened + millis(self.inner.config.retired_grace.saturating_sub(MARGIN));
         let kept = unpinned.max(context.pinned);
         if context.until <= kept {
             return Ok(());
@@ -322,7 +366,12 @@ impl SearchService {
                 }
             }
             let now = self.held_parts(context).await?;
-            if now.iter().zip(parts).any(|(now, part)| now.gone.is_some() && part.gone.is_none()) {
+            let expired = self.inner.metastore.expired(Duration::ZERO).await?;
+            let is_sealed = |it: &HeldIndex| expired.of(&it.name, &it.uuid).is_some_and(|it| it.sealed);
+            if now.iter().zip(parts).any(|(now, part)| now.gone.is_some() && part.gone.is_none())
+                || there.iter().any(|index| is_sealed(index))
+            {
+                self.let_go(context).await;
                 return Err(context.missing());
             }
         }
@@ -588,8 +637,12 @@ mod tests {
 
     #[test]
     fn keeping_contexts_has_a_limit() {
-        assert_eq!(allowed(None), Ok(KEEP_ALIVE));
-        assert_eq!(allowed(Some(MAX_KEEP_ALIVE)), Ok(MAX_KEEP_ALIVE));
-        assert!(allowed(Some(MAX_KEEP_ALIVE * 2)).unwrap_err().reason.contains("(2d) is too large"));
+        let (minute, limits) = (Duration::from_secs(60), KeepAlive::default());
+        assert_eq!(limits.allow(None), Ok(5 * minute));
+        assert_eq!(limits.allow(Some(LONGEST_KEPT)), Ok(LONGEST_KEPT));
+        assert!(limits.allow(Some(LONGEST_KEPT * 2)).unwrap_err().reason.contains("(2d) is too large"));
+        let short = KeepAlive { usual: minute, longest: minute };
+        assert_eq!(short.allow(Some(Duration::ZERO)), Ok(minute));
+        assert!(short.allow(Some(2 * minute)).unwrap_err().reason.contains("(2m) is too large"));
     }
 }

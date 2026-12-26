@@ -298,7 +298,7 @@ fn record(writer: &mut ColumnarWriter, doc: DocId, value: &Scalar, making: &Maki
         Scalar::Point(point) => writer.record_numerical(doc, NAME, point.held()),
         // Words have a dictionary of their own, and nothing that is made is any
         // of the others.
-        Scalar::Text(_) | Scalar::Binary(_) | Scalar::Range(_) => {}
+        Scalar::Text(_) | Scalar::Binary(_) | Scalar::Range(_) | Scalar::Place(_) | Scalar::Shape(_) => {}
     }
 }
 

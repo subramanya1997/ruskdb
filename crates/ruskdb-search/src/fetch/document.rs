@@ -153,7 +153,7 @@ fn taken_apart<'v>(field: &MappedField, mut found: Vec<&'v Value>) -> Vec<&'v Va
         found = found.into_iter().flat_map(leaves).filter_map(text).collect();
     }
     match field.kind {
-        Kind::GeoPoint => found.into_iter().flat_map(points_in).flatten().collect(),
+        Kind::GeoPoint | Kind::Point => found.into_iter().flat_map(points_in).flatten().collect(),
         _ => found.into_iter().flat_map(leaves).collect(),
     }
 }

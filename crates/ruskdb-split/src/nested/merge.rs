@@ -17,6 +17,7 @@ use crate::grow::{check_files, combine_metas, complete_lengths};
 use crate::index_err;
 use crate::scratch::ScratchDirectory;
 use crate::tokens::TokenCounts;
+use crate::vectors::{Part, SegmentVectors, join_vectors};
 
 /// What has become of some segments. Of those that stay as they are, there
 /// is one, and it is `merged` as well.
@@ -47,6 +48,12 @@ impl Kept {
         let mut alive = tantivy_common::BitSet::with_max_value_and_full(self.docs);
         self.deleted.iter().for_each(|doc| alive.remove(*doc));
         Some(AliveBitSet::from(tantivy_common::ReadOnlyBitSet::from(&alive)))
+    }
+
+    /// The segment with its vectors, to be joined with others.
+    fn part_with(&self, vectors: SegmentVectors) -> Part<'_> {
+        let is_alive = Box::new(|doc| self.deleted.binary_search(&doc).is_err());
+        Part { vectors, max_doc: self.docs, is_alive }
     }
 }
 
@@ -222,7 +229,15 @@ impl Merge<'_> {
                     let merged = merge_filtered_segments(&segments, settings.clone(), alive, output.clone());
                     let ids = merged.and_then(|merged| merged.searchable_segment_ids()).map_err(index_err)?;
                     let id = ids.first().ok_or_else(|| index_err("merging nested objects left nothing"))?;
-                    (id.uuid_string(), Some(output.meta()?))
+                    let id = id.uuid_string();
+                    let vectors = parts.iter().map(|part| {
+                        let vectors = SegmentVectors::open(index.directory(), part)?;
+                        Ok(kept[part].part_with(vectors))
+                    });
+                    let vectors = vectors.collect::<Result<Vec<_>>>()?;
+                    let left = parts.iter().map(|part| kept[part].left()).sum();
+                    join_vectors(self.scratch, &id, left, &vectors)?;
+                    (id, Some(output.meta()?))
                 }
             };
             // A segment that stays has the same links if its parents stayed.

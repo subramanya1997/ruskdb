@@ -229,7 +229,7 @@ impl Page {
                 FieldType::Ip => Scalar::Ip(value.as_ip_addr()?),
                 FieldType::Binary => Scalar::Binary(value.as_bytes()?.to_vec()),
                 FieldType::Point => Scalar::Point(Point::of_held(value.as_i64()?)),
-                FieldType::Range => return None,
+                FieldType::Range | FieldType::Place | FieldType::Shape => return None,
             })
         };
         doc.get_all(field.field).filter_map(value).collect()
@@ -343,8 +343,13 @@ impl MappedField {
     /// document by document.
     pub fn seen_by_scripts(&self, index: &str) -> Result<FieldKind, String> {
         let (name, kind) = (&self.name, self.kind.name());
-        if self.field_type == FieldType::Range && self.fast {
-            return Err(format!("the range field [{name}] cannot be read document by document yet"));
+        let unread = match self.field_type {
+            FieldType::Range => Some("range"),
+            FieldType::Place | FieldType::Shape => Some(kind),
+            _ => None,
+        };
+        if let Some(what) = unread.filter(|_| self.fast) {
+            return Err(format!("the {what} field [{name}] cannot be read document by document yet"));
         }
         if self.has_column() {
             return Ok(self.kind_for_scripts());
@@ -400,7 +405,11 @@ impl MappedField {
             (_, FieldType::Ip) => FieldKind::Ip,
             (_, FieldType::Binary) => FieldKind::Binary,
             (_, FieldType::Point) => FieldKind::GeoPoint,
-            (_, FieldType::Text | FieldType::Keyword | FieldType::Range) => FieldKind::Keyword,
+            // Of the last ones scripts read nothing.
+            (
+                _,
+                FieldType::Text | FieldType::Keyword | FieldType::Range | FieldType::Place | FieldType::Shape,
+            ) => FieldKind::Keyword,
         }
     }
 
@@ -486,7 +495,7 @@ impl Scalar {
             Scalar::Point(point) => out.push_point(point.lat, point.lon),
             Scalar::Ip(ip) => out.push_str(&ip_text(*ip)),
             Scalar::Binary(bytes) => out.push_bytes(bytes),
-            Scalar::Range(_) => {}
+            Scalar::Range(_) | Scalar::Place(_) | Scalar::Shape(_) => {}
         }
     }
 
@@ -502,6 +511,8 @@ impl Scalar {
             Scalar::Ip(ip) => ip_text(*ip).into(),
             Scalar::Binary(bytes) => base64_text(bytes).into(),
             Scalar::Point(point) => json!({ "lat": point.lat, "lon": point.lon }),
+            Scalar::Place(place) => json!({ "x": place.x, "y": place.y }),
+            Scalar::Shape(shape) => shape.to_json(),
             Scalar::Range(_) => Value::Null,
         }
     }

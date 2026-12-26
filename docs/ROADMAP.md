@@ -198,7 +198,9 @@ Goal: filtered approximate nearest-neighbour search with a cold query in single-
 - [x] Data streams, their aliases, settings and mappings, `_rollover`, `_modify`, `_migrate`, `_stats`
 - [x] `geo_point` fields
 - [x] Geo queries on points: `geo_distance`, `geo_bounding_box`, `geo_polygon`, `geo_grid`; `distance_feature`; sorting by `_geo_distance`
-- [ ] Grids and other geo aggregations; `geo_shape`, `point` and `shape` fields
+- [x] `geo_shape`, `point` and `shape` fields, `geo_shape` and `shape` queries, on points as well
+- [x] Aggregations over points: `geohash_grid`, `geotile_grid`, `geo_distance`, `geo_bounds`, `geo_centroid`
+- [ ] Refused so far: aggregations over shapes, `geohex` cells, vector tiles, runtime fields of the type `geo_shape`
 - [x] Failure stores of data streams, with `::failures`, `_options` and their retention; streams for logs (`_streams`)
 - [x] Lifecycles of data streams: `data_retention`, by stream, template and cluster; rollover by age and size
 - [ ] Downsampling of time series
