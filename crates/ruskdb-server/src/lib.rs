@@ -17,6 +17,7 @@ mod node;
 mod pipelines;
 mod resize;
 mod rollover;
+mod snapshots;
 mod streams;
 mod synonyms;
 mod tasks;

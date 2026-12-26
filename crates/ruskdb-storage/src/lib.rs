@@ -4,7 +4,11 @@
 //! simulated latency (for benchmarking cold reads on a laptop) on top of
 //! `object_store`.
 
+mod folder;
+mod pace;
+
 use std::ops::Range;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -21,6 +25,9 @@ use object_store::{
 use ruskdb_common::{Error, Result};
 use tokio::runtime::{Builder, Runtime};
 use tokio::task::JoinHandle;
+
+use folder::Folder;
+pub use pace::Pace;
 
 /// Objects larger than this cannot be copied with one request.
 const LARGEST_COPY: u64 = 5 << 30;
@@ -83,6 +90,54 @@ pub struct ObjectInfo {
     pub modified_at_ms: u64,
 }
 
+/// What an object consists of, to tell later whether it still does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Contents {
+    pub size: u64,
+    pub crc32: u32,
+}
+
+impl Contents {
+    pub fn of(data: &[u8]) -> Self {
+        Self { size: data.len() as u64, crc32: crc32fast::hash(data) }
+    }
+}
+
+/// Who runs a bucket. Credentials are always those in the environment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Service {
+    /// The region and the endpoint are in the environment, too.
+    S3,
+    R2 {
+        account: String,
+    },
+}
+
+impl Service {
+    fn open(&self, bucket: &str) -> Result<Arc<dyn ObjectStore>> {
+        let builder = AmazonS3Builder::from_env().with_bucket_name(bucket);
+        let builder = match self {
+            Self::S3 => builder,
+            Self::R2 { account } => builder
+                .with_region("auto")
+                .with_endpoint(format!("https://{account}.r2.cloudflarestorage.com")),
+        };
+        Ok(Arc::new(builder.build().map_err(storage_err)?))
+    }
+}
+
+/// Where objects are.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Place {
+    Folder(PathBuf),
+    Bucket {
+        service: Service,
+        name: String,
+    },
+    /// In memory, or whatever else the store is.
+    Other,
+}
+
 type BlockKey = (Arc<str>, u64);
 /// A range GET in progress, shared by everyone waiting on its blocks.
 type Fetch = futures::future::Shared<futures::future::BoxFuture<'static, std::result::Result<Bytes, String>>>;
@@ -135,6 +190,7 @@ async fn apart<T: Send + 'static>(work: impl Future<Output = Result<T>> + Send +
 #[derive(Clone)]
 pub struct Storage {
     store: Arc<dyn ObjectStore>,
+    place: Arc<Place>,
     /// Key prefix inside the bucket, without leading or trailing slash.
     prefix: Arc<str>,
     options: StorageOptions,
@@ -158,31 +214,84 @@ impl Storage {
     /// - `s3://bucket/prefix`: credentials, region and endpoint from `AWS_*` env
     /// - `r2://account-id/bucket/prefix`: Cloudflare R2, credentials from `AWS_*` env
     pub fn from_uri(uri: &str, options: StorageOptions) -> Result<Self> {
-        let (store, prefix): (Arc<dyn ObjectStore>, String) = if uri == "memory://" {
-            (Arc::new(InMemory::new()), String::new())
+        if uri == "memory://" {
+            Ok(Self::new(Arc::new(InMemory::new()), "", options))
         } else if let Some(rest) = uri.strip_prefix("s3://") {
             let (bucket, prefix) = rest.split_once('/').unwrap_or((rest, ""));
-            let s3 = AmazonS3Builder::from_env().with_bucket_name(bucket).build().map_err(storage_err)?;
-            (Arc::new(s3), prefix.to_string())
+            Self::in_bucket(Service::S3, bucket, prefix, options)
         } else if let Some(rest) = uri.strip_prefix("r2://") {
             let mut parts = rest.splitn(3, '/');
             let (Some(account), Some(bucket)) = (parts.next(), parts.next()) else {
                 return Err(Error::invalid("r2 uri must be r2://account-id/bucket[/prefix]"));
             };
-            let r2 = AmazonS3Builder::from_env()
-                .with_bucket_name(bucket)
-                .with_region("auto")
-                .with_endpoint(format!("https://{account}.r2.cloudflarestorage.com"))
-                .build()
-                .map_err(storage_err)?;
-            (Arc::new(r2), parts.next().unwrap_or("").to_string())
+            let service = Service::R2 { account: account.to_string() };
+            Self::in_bucket(service, bucket, parts.next().unwrap_or(""), options)
         } else {
             let dir = uri.strip_prefix("file://").unwrap_or(uri);
             std::fs::create_dir_all(dir).map_err(storage_err)?;
             let fs = LocalFileSystem::new_with_prefix(dir).map_err(storage_err)?.with_automatic_cleanup(true);
-            (Arc::new(fs), String::new())
-        };
-        Ok(Self::new(store, prefix.trim_matches('/'), options))
+            let place = Place::Folder(std::path::Path::new(dir).canonicalize().map_err(storage_err)?);
+            Ok(Self::new(Arc::new(fs), "", options).at(place))
+        }
+    }
+
+    fn in_bucket(service: Service, name: &str, prefix: &str, options: StorageOptions) -> Result<Self> {
+        let store = service.open(name)?;
+        let place = Place::Bucket { service, name: name.to_string() };
+        Ok(Self::new(store, prefix.trim_matches('/'), options).at(place))
+    }
+
+    fn at(self, place: Place) -> Self {
+        Self { place: place.into(), ..self }
+    }
+
+    /// Opens a folder that has to be there. Links in it are not followed.
+    pub fn in_folder(dir: &std::path::Path, options: StorageOptions) -> Result<Self> {
+        let folder = Folder::open(dir).map_err(storage_err)?;
+        let place = Place::Folder(dir.canonicalize().map_err(storage_err)?);
+        Ok(Self::new(Arc::new(folder), "", options).at(place))
+    }
+
+    /// Opens a bucket of whoever has this one, with the credentials that
+    /// this one is opened with, or of S3 if this is no bucket.
+    pub fn other_bucket(&self, name: &str, prefix: &str, options: StorageOptions) -> Result<Self> {
+        match &*self.place {
+            Place::Bucket { name: own, .. } if own == name => Ok(self.beside(prefix, options)),
+            Place::Bucket { service, .. } => Self::in_bucket(service.clone(), name, prefix, options),
+            _ => Self::in_bucket(Service::S3, name, prefix, options),
+        }
+    }
+
+    /// The same store under another prefix. Copying between the two is done
+    /// by the store.
+    pub fn beside(&self, prefix: &str, options: StorageOptions) -> Self {
+        let place = Place::clone(&self.place);
+        Self::new(self.store.clone(), prefix.trim_matches('/'), options).at(place)
+    }
+
+    /// The folder, if this is one.
+    pub fn folder(&self) -> Option<&std::path::Path> {
+        match &*self.place {
+            Place::Folder(path) => Some(path),
+            _ => None,
+        }
+    }
+
+    /// The name of the bucket, if this is in one.
+    pub fn bucket(&self) -> Option<&str> {
+        match &*self.place {
+            Place::Bucket { name, .. } => Some(name),
+            _ => None,
+        }
+    }
+
+    /// Without a slash at either end.
+    pub fn prefix(&self) -> &str {
+        &self.prefix
+    }
+
+    fn shares_store_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.store, &other.store)
     }
 
     pub fn new(store: Arc<dyn ObjectStore>, prefix: &str, options: StorageOptions) -> Self {
@@ -192,6 +301,7 @@ impl Storage {
             .build();
         Self {
             store,
+            place: Place::Other.into(),
             prefix: prefix.into(),
             options,
             counters: Arc::default(),
@@ -279,26 +389,29 @@ impl Storage {
 
     /// Uploads a local file, reading it in parts so memory use stays at a
     /// few part-sized buffers however large the file is.
-    pub async fn put_file(&self, key: &str, file: &std::path::Path) -> Result<u64> {
+    pub async fn put_file(&self, key: &str, file: &std::path::Path) -> Result<Contents> {
         let (storage, key, file) = (self.clone(), key.to_string(), file.to_path_buf());
         apart(async move { storage.upload(&key, &file).await }).await
     }
 
-    async fn upload(&self, key: &str, file: &std::path::Path) -> Result<u64> {
+    async fn upload(&self, key: &str, file: &std::path::Path) -> Result<Contents> {
         use tokio::io::AsyncReadExt;
         let mut source = tokio::fs::File::open(file).await.map_err(storage_err)?;
         let size = source.metadata().await.map_err(storage_err)?.len();
         if size <= MULTIPART_THRESHOLD as u64 {
             let mut data = Vec::with_capacity(size as usize);
             source.read_to_end(&mut data).await.map_err(storage_err)?;
+            let contents = Contents::of(&data);
             self.put(key, Bytes::from(data)).await?;
-            return Ok(size);
+            return Ok(contents);
         }
         self.simulate(1.6).await;
         self.counters.puts.fetch_add(1, Relaxed);
         self.counters.put_bytes.fetch_add(size, Relaxed);
         let upload = self.store.put_multipart(&self.full(key)).await.map_err(storage_err)?;
         let mut writer = WriteMultipart::new_with_chunk_size(upload, MULTIPART_CHUNK);
+        let mut checksum = crc32fast::Hasher::new();
+        let mut size = 0;
         loop {
             let mut part = BytesMut::with_capacity(MULTIPART_CHUNK);
             while part.len() < MULTIPART_CHUNK {
@@ -309,11 +422,13 @@ impl Storage {
             if part.is_empty() {
                 break;
             }
+            checksum.update(&part);
+            size += part.len() as u64;
             writer.wait_for_capacity(2).await.map_err(storage_err)?;
             writer.put(part.freeze());
         }
         writer.finish().await.map_err(storage_err)?;
-        Ok(size)
+        Ok(Contents { size, crc32: checksum.finalize() })
     }
 
     /// Downloads a whole object to a local file without buffering it in
@@ -567,10 +682,78 @@ impl Storage {
         apart(async move {
             match size {
                 0..=LARGEST_COPY => store.copy(&from, &to).await.map_err(storage_err),
-                _ => copy_in_parts(&*store, &from, &to).await,
+                _ => carry(&*store, &from, &*store, &to, &Pace::default()).await.map(|_| ()),
             }
         })
         .await
+    }
+
+    /// Copies an object of `size` bytes from another storage. If both are in
+    /// the same store that does it, and nobody has seen what is in there.
+    /// Else the bytes pass through here, as fast as `pace` lets them.
+    pub async fn copy_from(
+        &self,
+        source: &Self,
+        from: &str,
+        to: &str,
+        size: u64,
+        pace: &Arc<Pace>,
+    ) -> Result<Option<Contents>> {
+        if self.shares_store_with(source) && size <= LARGEST_COPY {
+            self.simulate(1.6).await;
+            self.counters.puts.fetch_add(1, Relaxed);
+            let (store, from, to) = (self.store.clone(), source.full(from), self.full(to));
+            apart(async move { store.copy(&from, &to).await.map_err(storage_err) }).await?;
+            return Ok(None);
+        }
+        self.carry_from(source, from, to, pace).await.map(Some)
+    }
+
+    /// Copies an object from another storage through here, however near the
+    /// two are, to know what is in there.
+    pub async fn carry_from(
+        &self,
+        source: &Self,
+        from: &str,
+        to: &str,
+        pace: &Arc<Pace>,
+    ) -> Result<Contents> {
+        self.simulate(2.6).await;
+        source.counters.gets.fetch_add(1, Relaxed);
+        self.counters.puts.fetch_add(1, Relaxed);
+        let (here, there, pace) = (self.store.clone(), source.store.clone(), pace.clone());
+        let (from, to) = (source.full(from), self.full(to));
+        let carried = apart(async move { carry(&*there, &from, &*here, &to, &pace).await }).await?;
+        source.counters.get_bytes.fetch_add(carried.size, Relaxed);
+        self.counters.put_bytes.fetch_add(carried.size, Relaxed);
+        Ok(carried)
+    }
+
+    /// Reads all of an object to see what is in it.
+    pub async fn contents(&self, key: &str, pace: &Arc<Pace>) -> Result<Option<Contents>> {
+        self.simulate(1.0).await;
+        self.counters.gets.fetch_add(1, Relaxed);
+        let (store, path, pace) = (self.store.clone(), self.full(key), pace.clone());
+        let read = apart(async move {
+            let found = match store.get(&path).await {
+                Ok(found) => found,
+                Err(object_store::Error::NotFound { .. }) => return Ok(None),
+                Err(e) => return Err(storage_err(e)),
+            };
+            let mut checksum = crc32fast::Hasher::new();
+            let mut size = 0;
+            let mut chunks = found.into_stream();
+            while let Some(chunk) = chunks.next().await {
+                let chunk = chunk.map_err(storage_err)?;
+                checksum.update(&chunk);
+                size += chunk.len() as u64;
+                pace.take(chunk.len() as u64).await;
+            }
+            Ok(Some(Contents { size, crc32: checksum.finalize() }))
+        });
+        let read = read.await?;
+        self.counters.get_bytes.fetch_add(read.map_or(0, |read| read.size), Relaxed);
+        Ok(read)
     }
 
     /// The time in milliseconds by the clock of the store, which all nodes
@@ -612,24 +795,53 @@ fn modified_at(meta: &object_store::ObjectMeta) -> u64 {
 }
 
 /// Copies an object by reading and writing it.
-async fn copy_in_parts(store: &dyn ObjectStore, from: &Path, to: &Path) -> Result<()> {
-    let mut source = store.get(from).await.map_err(storage_err)?.into_stream();
-    let upload = store.put_multipart(to).await.map_err(storage_err)?;
+async fn carry(
+    source: &dyn ObjectStore,
+    from: &Path,
+    target: &dyn ObjectStore,
+    to: &Path,
+    pace: &Pace,
+) -> Result<Contents> {
+    let found = source.get(from).await.map_err(storage_err)?;
+    let expected = found.meta.size;
+    if expected <= MULTIPART_THRESHOLD as u64 {
+        pace.take(expected).await;
+        let data = found.bytes().await.map_err(storage_err)?;
+        let contents = Contents::of(&data);
+        all_of_it(from, expected, contents.size)?;
+        target.put(to, PutPayload::from(data)).await.map_err(storage_err)?;
+        return Ok(contents);
+    }
+    let upload = target.put_multipart(to).await.map_err(storage_err)?;
     let mut writer = WriteMultipart::new_with_chunk_size(upload, MULTIPART_CHUNK);
-    while let Some(chunk) = source.next().await {
-        let chunk = match chunk {
-            Ok(chunk) => chunk,
-            Err(error) => {
-                // What has been uploaded would be kept, and paid for.
-                let _ = writer.abort().await;
-                return Err(storage_err(error));
-            }
-        };
-        writer.wait_for_capacity(4).await.map_err(storage_err)?;
-        writer.write(&chunk);
+    let mut checksum = crc32fast::Hasher::new();
+    let mut size = 0;
+    let carried = async {
+        let mut chunks = found.into_stream();
+        while let Some(chunk) = chunks.next().await {
+            let chunk = chunk.map_err(storage_err)?;
+            pace.take(chunk.len() as u64).await;
+            checksum.update(&chunk);
+            size += chunk.len() as u64;
+            writer.wait_for_capacity(4).await.map_err(storage_err)?;
+            writer.write(&chunk);
+        }
+        all_of_it(from, expected, size)
+    };
+    if let Err(error) = carried.await {
+        // What has been uploaded would be kept, and paid for.
+        let _ = writer.abort().await;
+        return Err(error);
     }
     writer.finish().await.map_err(storage_err)?;
-    Ok(())
+    Ok(Contents { size, crc32: checksum.finalize() })
+}
+
+fn all_of_it(key: &Path, expected: u64, read: u64) -> Result<()> {
+    match expected == read {
+        true => Ok(()),
+        false => Err(Error::Storage(format!("[{key}] ended after {read} of its {expected} bytes"))),
+    }
 }
 
 /// Objects deleted at once by [`Storage::delete_all`].
@@ -730,7 +942,13 @@ mod tests {
             let data: Vec<u8> = (0..MULTIPART_CHUNK + 77).map(|i| (i % 251) as u8).collect();
             s.put("a/x", Bytes::from(data.clone())).await.unwrap();
             s.copy("a/x", "b/y", data.len() as u64).await.unwrap();
-            copy_in_parts(&*s.store, &s.full("a/x"), &s.full("c/z")).await.unwrap();
+            let other = mem(8);
+            let pace = Arc::default();
+            assert_eq!(s.copy_from(&s.beside("a", s.options.clone()), "x", "c/z", 5, &pace).await, Ok(None));
+            let carried = other.copy_from(&s, "a/x", "x", 5, &pace).await.unwrap();
+            assert_eq!(carried, Some(Contents::of(&data)));
+            assert_eq!(other.contents("x", &pace).await, Ok(carried));
+            assert_eq!(other.contents("y", &pace).await, Ok(None));
             s.delete("a/x").await.unwrap();
             for copy in ["b/y", "c/z"] {
                 assert!(s.get(copy).await.unwrap().unwrap() == data, "{copy}");
@@ -888,7 +1106,7 @@ mod tests {
             let data: Vec<u8> = (0..size).map(|i| (i % 249) as u8).collect();
             let source = dir.path().join("source");
             std::fs::write(&source, &data).unwrap();
-            assert_eq!(s.put_file("obj", &source).await.unwrap(), size as u64);
+            assert_eq!(s.put_file("obj", &source).await, Ok(Contents::of(&data)));
             let target = dir.path().join("target");
             assert_eq!(s.download("obj", &target).await.unwrap(), Some(size as u64));
             assert!(std::fs::read(&target).unwrap() == data, "round trip of {size} bytes");

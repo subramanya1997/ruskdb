@@ -39,6 +39,15 @@ pub fn end_of_pin(now: u64, until: u64) -> u64 {
     until.div_ceil(step).saturating_mul(step)
 }
 
+/// How the holders of pins begin that copy an index for a snapshot.
+const SNAPSHOT: &str = "snapshot";
+
+/// Who holds the pins of a snapshot. An index with such a pin cannot be
+/// deleted.
+pub fn holder_for_snapshot(id: &str) -> String {
+    format!("{SNAPSHOT}{id}")
+}
+
 fn prefix(index: &str) -> String {
     format!("indexes/{}/pins", index_folder(index))
 }
@@ -68,9 +77,17 @@ struct Found {
 
 impl Found {
     fn read(object: ObjectInfo) -> Option<Self> {
-        let mut parts = object.path.rsplit('/').next()?.splitn(3, '-');
+        Self::parse(object.path)
+    }
+
+    fn parse(path: String) -> Option<Self> {
+        let mut parts = path.rsplit('/').next()?.splitn(3, '-');
         let (until, version) = (parts.next()?.parse().ok()?, parts.next()?.parse().ok()?);
-        Some(Self { path: object.path, until, version })
+        Some(Self { path, until, version })
+    }
+
+    fn is_of_snapshot(&self) -> bool {
+        self.path.rsplit('-').next().is_some_and(|holder| holder.starts_with(SNAPSHOT))
     }
 
     fn has_ended(&self, now: u64) -> bool {
@@ -143,6 +160,26 @@ impl Metastore {
         Ok(!live.is_empty())
     }
 
+    /// Refuses to delete an index that a snapshot is made of, to go by its files.
+    pub(crate) async fn check_files_not_copied(&self, index: &str, files: &BTreeSet<String>) -> Result<()> {
+        let folder = format!("{}/", prefix(index));
+        let pins = files.iter().filter(|path| path.starts_with(&folder)).cloned();
+        self.check_no_snapshot(index, pins.filter_map(Found::parse).collect()).await
+    }
+
+    async fn check_no_snapshot(&self, index: &str, mut pins: Vec<Found>) -> Result<()> {
+        pins.retain(Found::is_of_snapshot);
+        let (_, live) = self.sort_out(pins, now_ms()).await?;
+        if live.is_empty() {
+            return Ok(());
+        }
+        let reason = format!(
+            "cannot delete index [{index}] while a snapshot of it is being made: try again once that is done, or \
+             delete the snapshot"
+        );
+        Err(Problem::new(400, "snapshot_in_progress_exception", reason).into())
+    }
+
     /// Those that have ended and those that have not, at the time `now` by
     /// the clock of this node. If that finds some that have ended the bucket
     /// is asked for the time as well: a clock that is ahead must not take away
@@ -153,6 +190,16 @@ impl Metastore {
             false => now,
         };
         Ok(pins.into_iter().partition(|pin| pin.has_ended(now)))
+    }
+
+    /// Refuses if a snapshot is being made of one of these indexes. One can
+    /// begin right after that; deleting an index looks again.
+    pub async fn check_not_copied(&self, indexes: &[String]) -> Result<()> {
+        for index in indexes {
+            known_name(index)?;
+            self.check_no_snapshot(index, self.pins(index).await?).await?;
+        }
+        Ok(())
     }
 
     async fn pins(&self, index: &str) -> Result<Vec<Found>> {
@@ -318,6 +365,31 @@ mod tests {
             assert_eq!((gone.len(), live.len()), (ended, 2 - ended));
             assert!(live.iter().any(|pin| pin.version == 2));
         }
+    }
+
+    #[tokio::test]
+    async fn what_a_snapshot_is_made_of_cannot_be_deleted() {
+        let metastore = Metastore::new(Storage::from_uri("memory://", StorageOptions::default()).unwrap());
+        for name in ["a", "b"] {
+            let config = IndexConfig { name: name.into(), ..IndexConfig::default() };
+            metastore.create_index(config).await.unwrap();
+        }
+        let holder = holder_for_snapshot("0z");
+        let pin = Pin { version: 1, until: now_ms() + 1000, holder: &holder };
+        metastore.pin("a", &pin).await.unwrap();
+        // A search that goes on does not keep an index.
+        metastore.pin("b", &Pin { holder: "0z", ..pin }).await.unwrap();
+        let refused = metastore.delete_index("a").await.unwrap_err();
+        assert!(
+            matches!(refused, Error::Problem(problem) if problem.kind == "snapshot_in_progress_exception")
+        );
+        assert!(metastore.check_not_copied(&["b".into(), "a".into()]).await.is_err());
+        metastore.delete_index("b").await.unwrap();
+        metastore.unpin("a", &pin).await.unwrap();
+        let ended = Pin { until: now_ms() - 10 * STEP_MS, ..pin };
+        metastore.pin("a", &ended).await.unwrap();
+        metastore.check_not_copied(&["a".into()]).await.unwrap();
+        metastore.delete_index("a").await.unwrap();
     }
 
     #[tokio::test]

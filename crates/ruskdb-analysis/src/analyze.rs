@@ -124,6 +124,18 @@ impl Analyzer {
     /// How many words a text has once every filter is done with it. With
     /// `gaps`, those that were taken out count as well.
     pub fn count(&self, text: &str, gaps: bool) -> Result<usize> {
+        let tokens = self.finished(text)?;
+        if gaps {
+            return Ok(tokens.end);
+        }
+        let mut places: Vec<usize> = tokens.list.iter().map(|token| token.position).collect();
+        places.sort_unstable();
+        places.dedup();
+        Ok(places.len())
+    }
+
+    /// The tokens of a text once every filter is done with it.
+    pub(crate) fn finished(&self, text: &str) -> Result<Tokens> {
         let limits = Limits { tokens: usize::MAX, chars: usize::MAX };
         let source = Source::new(self, text, &limits, &mut |_, _| {})?;
         let mut tokens = self.tokenize(&source)?;
@@ -132,13 +144,7 @@ impl Analyzer {
             tokens = filter.part.apply(tokens);
             check(&tokens)?;
         }
-        if gaps {
-            return Ok(tokens.end);
-        }
-        let mut places: Vec<usize> = tokens.list.iter().map(|token| token.position).collect();
-        places.sort_unstable();
-        places.dedup();
-        Ok(places.len())
+        Ok(tokens)
     }
 
     /// The tokens after every step. The texts follow each other without a

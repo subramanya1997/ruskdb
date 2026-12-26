@@ -104,6 +104,10 @@ impl Level {
                 let why = "[script] in nested objects is not supported yet";
                 return Err(Error::invalid(format!("field [{}]: {why}", field.name)));
             }
+            if let Some(field) = mapper.completions.first() {
+                let why = "type [completion] in nested objects is not supported yet";
+                return Err(Error::invalid(format!("field [{}]: {why}", field.name)));
+            }
             let vector = mapper.vectors.first().map(|field| (&field.name, Kind::DenseVector));
             let special = vector.or_else(|| mapper.features.first().map(|f| (&f.name, f.options.kind)));
             if let Some((name, kind)) = special.filter(|_| nested.in_above || nested.in_documents) {

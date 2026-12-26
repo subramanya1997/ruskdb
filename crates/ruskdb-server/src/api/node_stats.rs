@@ -16,6 +16,7 @@ use super::nodes::{about, in_memory};
 use super::options::{Params, flag, unrecognized};
 use super::stats::Wanted;
 use super::{ApiResult, ingest};
+use crate::auth::Role;
 use crate::counters::{Count, Tally};
 use crate::units::add_readable;
 use crate::{Node, machine};
@@ -50,6 +51,7 @@ async fn show(
     metrics: Option<&str>,
     of_indexes: Option<&str>,
     params: &Params,
+    role: Role,
 ) -> ApiResult {
     let path = uri.path();
     let names: Vec<&str> = metrics.unwrap_or("_all").split(',').collect();
@@ -67,7 +69,14 @@ async fn show(
         let known = METRICS.iter().chain(NOT_COUNTED).copied();
         return Err(unrecognized(path, "metric", &[name], known).into());
     }
-    let wants = |name: &str| all || names.contains(&name);
+    // Who may see which repositories there are, see `auth`.
+    let sees_repositories = role >= Role::Admin;
+    if names.contains(&"repositories") && !sees_repositories {
+        return Err(
+            Error::Forbidden("only a key for administration is told about repositories".into()).into()
+        );
+    }
+    let wants = |name: &str| all && (name != "repositories" || sees_repositories) || names.contains(&name);
     if let Some(metrics) = of_indexes.filter(|_| !wants("indices")) {
         return Err(Error::invalid(format!(
             "request [{path}] contains index metrics [{metrics}] but indices stats not requested"
@@ -108,8 +117,7 @@ async fn show(
             "indexing_pressure" => writes(node),
             "os" => operating_system(),
             "process" => process(),
-            // None can be made, so there is none.
-            "repositories" => json!({}),
+            "repositories" => repositories(node).await?,
             "transport" => transport(),
             name if TOTALS.contains(&name) => total(node, name).await?,
             _ => continue,
@@ -121,6 +129,14 @@ async fn show(
         add_readable(&mut out);
     }
     Ok(Json(out))
+}
+
+/// How long this node has waited for each repository, so as not to exceed the
+/// speed that it was given.
+async fn repositories(node: &Node) -> Result<Value> {
+    let known = node.repositories(node.config.search.manifest_staleness).await?;
+    let waits = known.0.keys().map(|name| (name.clone(), node.repository_waits(name)));
+    Ok(waits.collect::<Map<_, _>>().into())
 }
 
 fn indexes(node: &Node, wanted: &Wanted, level: &str, found: &[Arc<Manifest>], tally: &Tally) -> Value {
@@ -135,8 +151,9 @@ fn indexes(node: &Node, wanted: &Wanted, level: &str, found: &[Arc<Manifest>], t
     let mut out = wanted.describe(tally);
     mappings(&mut out, found);
     if level != "node" {
+        let held = node.search.fielddata();
         let each = found.iter().map(|manifest| {
-            let mut stats = wanted.describe(&node.tally(manifest));
+            let mut stats = wanted.describe(&node.tally(manifest, &held));
             if level == "shards" {
                 stats = json!([{ "0": stats }]);
             } else {
@@ -318,51 +335,61 @@ pub(super) async fn totals(
     Ok(Json(out))
 }
 
-pub(super) async fn all(State(node): State<Node>, uri: Uri, Query(params): Query<Params>) -> ApiResult {
-    show(&node, &uri, "_all", None, None, &params).await
+pub(super) async fn all(
+    State(node): State<Node>,
+    role: Role,
+    uri: Uri,
+    Query(params): Query<Params>,
+) -> ApiResult {
+    show(&node, &uri, "_all", None, None, &params, role).await
 }
 
 pub(super) async fn metrics(
     State(node): State<Node>,
+    role: Role,
     uri: Uri,
     Path(metrics): Path<String>,
     Query(params): Query<Params>,
 ) -> ApiResult {
-    show(&node, &uri, "_all", Some(&metrics), None, &params).await
+    show(&node, &uri, "_all", Some(&metrics), None, &params, role).await
 }
 
 pub(super) async fn index_metrics(
     State(node): State<Node>,
+    role: Role,
     uri: Uri,
     Path((metrics, of_indexes)): Path<(String, String)>,
     Query(params): Query<Params>,
 ) -> ApiResult {
-    show(&node, &uri, "_all", Some(&metrics), Some(&of_indexes), &params).await
+    show(&node, &uri, "_all", Some(&metrics), Some(&of_indexes), &params, role).await
 }
 
 pub(super) async fn of(
     State(node): State<Node>,
+    role: Role,
     uri: Uri,
     Path(list): Path<String>,
     Query(params): Query<Params>,
 ) -> ApiResult {
-    show(&node, &uri, &list, None, None, &params).await
+    show(&node, &uri, &list, None, None, &params, role).await
 }
 
 pub(super) async fn metrics_of(
     State(node): State<Node>,
+    role: Role,
     uri: Uri,
     Path((list, metrics)): Path<(String, String)>,
     Query(params): Query<Params>,
 ) -> ApiResult {
-    show(&node, &uri, &list, Some(&metrics), None, &params).await
+    show(&node, &uri, &list, Some(&metrics), None, &params, role).await
 }
 
 pub(super) async fn index_metrics_of(
     State(node): State<Node>,
+    role: Role,
     uri: Uri,
     Path((list, metrics, of_indexes)): Path<(String, String, String)>,
     Query(params): Query<Params>,
 ) -> ApiResult {
-    show(&node, &uri, &list, Some(&metrics), Some(&of_indexes), &params).await
+    show(&node, &uri, &list, Some(&metrics), Some(&of_indexes), &params, role).await
 }

@@ -96,6 +96,11 @@ struct ServeArgs {
     #[arg(long, env = "RUSKDB_RESULT_CACHE_MB", default_value_t = 64)]
     result_cache_mb: u64,
 
+    /// Memory for the words of texts whose mapping asks for `fielddata`, in
+    /// MiB. A request that needs more than is left is refused.
+    #[arg(long, env = "RUSKDB_FIELDDATA_MB", default_value_t = ruskdb_search::USUAL_FIELDDATA_BYTES >> 20)]
+    fielddata_mb: u64,
+
     /// Cores searches may use: the threads that search a split's segments,
     /// and how many splits are searched at once across all requests.
     /// Defaults to every core.
@@ -110,6 +115,21 @@ struct ServeArgs {
     /// longer, and to begin new indexes for it in time.
     #[arg(long, env = "RUSKDB_NO_LIFECYCLES")]
     no_lifecycles: bool,
+
+    /// Folder that repositories for snapshots of the type `fs` may be in, or
+    /// below. Has to be there, on a file system that all nodes share. Can be
+    /// given several times, or as a list with commas. There can be no such
+    /// repository without.
+    #[arg(long, env = "RUSKDB_SNAPSHOT_FOLDER", value_name = "FOLDER", value_delimiter = ',')]
+    snapshot_folder: Vec<PathBuf>,
+
+    /// Bucket that repositories for snapshots of the type `s3` may be in, as
+    /// `name` or `name/prefix`, reached the same way as the storage. The
+    /// bucket of the storage itself has to be named, too. Can be given
+    /// several times, or as a list with commas. There can be no such
+    /// repository without.
+    #[arg(long, env = "RUSKDB_SNAPSHOT_BUCKET", value_name = "BUCKET", value_delimiter = ',')]
+    snapshot_bucket: Vec<String>,
 
     /// Tell clients that this is Elasticsearch 9: in the version and tagline
     /// at `/` and in the header `X-Elastic-Product`. Its official clients
@@ -159,6 +179,10 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
 
     config.es_compatible_info = args.es_compatible_info;
     config.lifecycles = !args.no_lifecycles;
+    // A variable that is set to nothing is a list with one empty name.
+    let given = |folder: &PathBuf| !folder.as_os_str().is_empty();
+    config.snapshot_folders = args.snapshot_folder.into_iter().filter(given).collect();
+    config.snapshot_buckets = args.snapshot_bucket.into_iter().filter(|bucket| !bucket.is_empty()).collect();
 
     config.admin_key = args.admin_key.filter(|key| !key.is_empty());
     if let Some(key) = &config.admin_key
@@ -174,6 +198,7 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
     config.split_cache_bytes = args.disk_cache_mb << 20;
     config.result_cache_bytes = args.result_cache_mb << 20;
     config.split_cache_dir = args.disk_cache_dir;
+    ruskdb_search::limit_fielddata(args.fielddata_mb << 20);
     // A background task keeps manifests fresh, so searches need not check
     // the bucket themselves. Writes through this node are seen at once.
     let refresh = Duration::from_millis(args.refresh_interval_ms.max(100));

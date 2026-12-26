@@ -1,5 +1,6 @@
 //! Suggestions for the words of a request.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
@@ -12,14 +13,15 @@ use super::{OpenSplit, Part, QueryContext, SearchService, join_err};
 use crate::suggesters::{SuggestRequest, Suggested};
 
 impl SearchService {
-    /// What an index suggests. This reads the words of its fields in every
-    /// split, but no documents.
+    /// What an index suggests, and the splits with documents that belong to
+    /// it. This reads the words of its fields in every split, but no
+    /// documents.
     pub(super) async fn suggested(
         &self,
         part: &Part,
         ctx: &Arc<QueryContext>,
         request: &SuggestRequest,
-    ) -> Result<Suggested, Stop> {
+    ) -> Result<(Suggested, HashMap<usize, OpenSplit>), Stop> {
         let Part { manifest, filter, .. } = part;
         let index = manifest.config.name.as_str();
         if filter.is_some() {
@@ -43,8 +45,10 @@ impl SearchService {
         }
         let pool = self.inner.io_pool.clone();
         let run = move || {
-            let searchers: Vec<Searcher> = open.into_iter().map(|split| split.searcher).collect();
-            planned.run(&searchers, &pool)
+            let searchers: Vec<Searcher> = open.iter().map(|split| split.searcher.clone()).collect();
+            let suggested = planned.run(&searchers, &pool)?;
+            let splits = suggested.splits().map(|number| (number, open[number].clone())).collect();
+            Ok::<_, Error>((suggested, splits))
         };
         Ok(tokio::task::spawn_blocking(run).await.map_err(join_err)??)
     }

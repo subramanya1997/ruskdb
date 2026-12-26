@@ -2382,6 +2382,7 @@ dependencies = [
  "ruskdb-pipeline",
  "ruskdb-script",
  "ruskdb-search",
+ "ruskdb-snapshots",
  "ruskdb-split",
  "ruskdb-storage",
  "ruskdb-testkit",
@@ -2395,6 +2396,29 @@ dependencies = [
  "tower-http",
  "tracing",
  "tracing-subscriber",
+ "ulid",
+]
+
+[[package]]
+name = "ruskdb-snapshots"
+version = "0.0.1"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "futures",
+ "moka",
+ "object_store",
+ "parking_lot",
+ "rand 0.9.5",
+ "ruskdb-common",
+ "ruskdb-ingest",
+ "ruskdb-metastore",
+ "ruskdb-storage",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
  "ulid",
 ]
 
@@ -2429,7 +2453,9 @@ dependencies = [
 name = "ruskdb-storage"
 version = "0.0.1"
 dependencies = [
+ "async-trait",
  "bytes",
+ "crc32fast",
  "futures",
  "moka",
  "object_store",

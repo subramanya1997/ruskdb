@@ -119,6 +119,13 @@ impl Levels {
         &self.mapper
     }
 
+    /// The segments of the levels that somebody has asked for.
+    pub fn opened(&self) -> impl Iterator<Item = SegmentId> {
+        let opened = self.levels.iter().flatten().filter_map(|(_, opened)| opened.get());
+        let segments = opened.flat_map(|level| level.stats.searcher().segment_readers());
+        segments.map(SegmentReader::segment_id)
+    }
+
     /// The place of an open segment of a level, if it is one of this split.
     pub fn ordinal(&self, level: usize, segment: SegmentId) -> Option<SegmentOrdinal> {
         let (_, opened) = self.levels.get(level)?.as_ref()?;

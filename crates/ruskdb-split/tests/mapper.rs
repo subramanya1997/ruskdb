@@ -424,6 +424,26 @@ fn only_what_is_asked_for_is_in_the_schema() {
 }
 
 #[test]
+fn columns_are_not_shared_by_name() {
+    for (kind, column) in [
+        ("long_range", "x..to"),
+        ("geo_point", "x..cells"),
+        ("point", "x..cells"),
+        ("geo_shape", "x..to"),
+        ("shape", "x..shape"),
+        ("flattened", "x..keyed"),
+    ] {
+        let of =
+            |fields: Value| DocMapper::new(&config(json!({ "subobjects": false, "properties": fields })));
+        let long = json!({ "type": "long" });
+        let error = of(json!({ "x": { "type": kind }, column: long })).map(drop).unwrap_err().to_string();
+        assert!(error.contains(&format!("type [{kind}] beside a field [{column}]")), "{error}");
+        of(json!({ "x": { "type": kind }, column: { "type": "alias", "path": "x" }, "y": long })).unwrap();
+        of(json!({ "x": long, column: long })).unwrap();
+    }
+}
+
+#[test]
 fn shapes_have_columns_and_cells() {
     let names = |kind: &str, options: Value| {
         let mut field = json!({ "type": kind });

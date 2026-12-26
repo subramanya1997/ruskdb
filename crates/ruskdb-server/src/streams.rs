@@ -30,7 +30,7 @@ pub(crate) use self::aging::{
 pub(crate) use self::failures::{Fate, Kept, Refused, fate_of, with_suppressed};
 pub use self::lifecycle::keep_to_lifecycles;
 pub(crate) use self::logs::{LOGS, LogStreams, may_be_logs};
-pub(crate) use self::own::{Outlook, Reach, add_own, next_config, reach};
+pub(crate) use self::own::{Outlook, Reach, content_of, next_config, reach};
 pub(crate) use self::times::{joined, prepare};
 use crate::Node;
 use crate::api::settings;
@@ -289,7 +289,7 @@ impl Node {
             return Err(Problem::bad("resource_already_exists_exception", reason).into());
         }
         self.check_not_taken(name).await?;
-        let design = templates.compose(name, template)?;
+        let design = templates.compose(name, template, &[])?;
         design.aliases.values().try_for_each(check_alias_of_stream)?;
 
         let mut stream = begin(about, &design, 1, Vec::new())?;
@@ -444,6 +444,10 @@ impl Node {
         if names.is_empty() {
             return Ok(());
         }
+        // Before the streams are gone: their indexes could not be deleted.
+        let backing = names.iter().filter_map(|name| streams.get(name)).flat_map(Stream::all);
+        let backing: Vec<String> = backing.map(|backing| backing.index.clone()).collect();
+        self.metastore.check_not_copied(&backing).await?;
         let node = self.clone();
         let deletion = tokio::spawn(async move {
             let gone = node.forget_streams(&names).await?;
@@ -635,7 +639,7 @@ impl Node {
         let templates = self.templates().await?;
         let template = template_of(&templates, alias)?;
         let about = template.data_stream.unwrap_or_default();
-        let design = templates.compose(alias, template)?;
+        let design = templates.compose(alias, template, &[])?;
         // The last one takes new documents.
         indexes.sort_by_key(|(_, writes)| *writes);
         for (manifest, _) in &indexes {

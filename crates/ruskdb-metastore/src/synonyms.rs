@@ -85,7 +85,8 @@ struct Read {
     rules: SynonymRules,
 }
 
-fn key(object: &str) -> String {
+/// Where the rules of a version are.
+pub fn rules_key(object: &str) -> String {
     format!("{FOLDER}/{object}.json")
 }
 
@@ -133,7 +134,7 @@ impl Default for Shared {
 }
 
 async fn read_rules(storage: &Storage, object: &str) -> Result<Arc<SynonymRules>> {
-    let key = key(object);
+    let key = rules_key(object);
     let Some(bytes) = storage.get(&key).await? else {
         return Err(Error::Storage(format!("[{key}] is gone")));
     };
@@ -243,7 +244,7 @@ impl Metastore {
             Next::Rules { bytes, body, rules } => {
                 let object = ulid::Ulid::new().to_string().to_lowercase();
                 let version = SynonymVersion { version: 0, object, rules: rules.len() as u64, bytes };
-                self.storage.put(&key(&version.object), body).await?;
+                self.storage.put(&rules_key(&version.object), body).await?;
                 self.synonyms.rules.insert(version.object.clone(), rules).await;
                 Some(version)
             }
@@ -323,7 +324,7 @@ impl Metastore {
             let old = unnamed.iter().filter(|(_, since)| since.elapsed() >= grace);
             old.map(|(object, _)| object.clone()).collect()
         };
-        self.storage.delete_all(over.iter().map(|object| key(object)).collect()).await?;
+        self.storage.delete_all(over.iter().map(|object| rules_key(object)).collect()).await?;
         self.synonyms.unnamed.lock().retain(|object, _| !over.contains(object));
         Ok(over.len())
     }
