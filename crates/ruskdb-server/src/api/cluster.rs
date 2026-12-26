@@ -16,6 +16,7 @@ use ruskdb_metastore::{Expand, Manifest};
 use serde_json::{Map, Value, json};
 
 use super::allocation::NotVoting;
+use super::desired_nodes;
 use super::options::{Params, expand, flag, strict_flag};
 use super::settings::{self, nest};
 use super::stats::routing;
@@ -23,6 +24,7 @@ use super::{ApiResult, json_body, nodes};
 use crate::Node;
 use crate::auth::Known;
 use crate::cluster::{self, DEFAULTS, Settings};
+use crate::desired::Desired;
 use crate::units::parse_time;
 
 pub(super) const CLUSTER_NAME: &str = "ruskdb";
@@ -365,7 +367,7 @@ async fn metadata(node: &Node, uuid: &str, found: &[std::sync::Arc<Manifest>]) -
     let templates = &node.templates().await?.legacy;
     let not_voting: std::sync::Arc<NotVoting> =
         node.metastore.registry().read(node.config.search.manifest_staleness).await?;
-    Ok(json!({
+    let mut out = json!({
         // Nobody votes on who is master.
         "cluster_coordination": {
             "term": 0,
@@ -377,7 +379,13 @@ async fn metadata(node: &Node, uuid: &str, found: &[std::sync::Arc<Manifest>]) -
         "cluster_uuid_committed": uuid != "_na_",
         "templates": templates,
         "indices": indexes,
-    }))
+    });
+    let desired: std::sync::Arc<Desired> =
+        node.metastore.registry().read(node.config.search.manifest_staleness).await?;
+    if let Some(plan) = &desired.latest {
+        out["desired_nodes"] = json!({ "latest": desired_nodes::describe(plan, true) });
+    }
+    Ok(out)
 }
 
 /// `GET /_cluster/state/{metrics}/{index}`.

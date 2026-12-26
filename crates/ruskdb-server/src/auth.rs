@@ -177,6 +177,8 @@ pub fn required_role(method: &Method, path: &str) -> Option<Role> {
         (Some("_capabilities" | "_features"), None) => return Some(reading_or(Role::Admin)),
         // Asked with a body, but only asked.
         (Some("_cluster"), Some("allocation")) => return Some(Role::Read),
+        (Some("_internal"), Some("prevalidate_node_removal")) => return Some(Role::Read),
+        (Some("_internal"), _) => return Some(reading_or(Role::Admin)),
         // Reading is for them only, too: a key for searching goes into shops
         // and apps, which have no business with names of buckets, or with
         // indexes that are gone.
@@ -418,6 +420,9 @@ mod tests {
             (Method::GET, "/_cluster/health/logs"),
             (Method::GET, "/_cluster/settings"),
             (Method::POST, "/_cluster/allocation/explain"),
+            (Method::GET, "/_internal/desired_nodes/_latest"),
+            (Method::GET, "/_internal/desired_balance"),
+            (Method::POST, "/_internal/prevalidate_node_removal"),
             (Method::GET, "/_health_report"),
             (Method::GET, "/_data_stream/logs/_settings"),
             (Method::GET, "/_remote/info"),
@@ -518,6 +523,10 @@ mod tests {
             (Method::PUT, "/_data_stream/logs/_mappings"),
             (Method::POST, "/_cluster/voting_config_exclusions"),
             (Method::DELETE, "/_cluster/voting_config_exclusions"),
+            (Method::PUT, "/_internal/desired_nodes/h/1"),
+            (Method::PUT, "/_internal/desired_nodes/h/_search"),
+            (Method::DELETE, "/_internal/desired_nodes"),
+            (Method::DELETE, "/_internal/desired_balance"),
             (Method::POST, "/_tasks/_cancel"),
             (Method::DELETE, "/logs"),
             (Method::POST, "/logs/_forcemerge"),

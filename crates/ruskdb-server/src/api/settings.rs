@@ -476,15 +476,16 @@ fn given(config: &IndexConfig) -> Map<String, Value> {
 pub(super) fn nest(flat: Map<String, Value>) -> Value {
     let mut out = json!({});
     for (name, value) in flat {
-        let mut place = &mut out;
-        for part in name.split('.') {
-            // A setting may have the name of a group of others.
-            if !place.is_object() {
-                *place = json!({});
+        let (mut place, mut rest) = (&mut out, name.as_str());
+        while let Some((part, inner)) = rest.split_once('.') {
+            // A setting may have the name of a group of others, which then
+            // keep that part of their names.
+            if place.get(part).is_some_and(|there| !there.is_object()) {
+                break;
             }
-            place = &mut place[part];
+            (place, rest) = (&mut place[part], inner);
         }
-        *place = value;
+        place[rest] = value;
     }
     out
 }

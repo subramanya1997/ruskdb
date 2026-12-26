@@ -131,6 +131,11 @@ struct ServeArgs {
     #[arg(long, env = "RUSKDB_SNAPSHOT_BUCKET", value_name = "BUCKET", value_delimiter = ',')]
     snapshot_bucket: Vec<String>,
 
+    /// What the node calls itself. A plan of desired nodes tells nodes apart
+    /// by their names, so each needs one of its own there.
+    #[arg(long, env = "RUSKDB_NODE_NAME", default_value = "ruskdb")]
+    node_name: String,
+
     /// Tell clients that this is Elasticsearch 9: in the version and tagline
     /// at `/` and in the header `X-Elastic-Product`. Its official clients
     /// refuse to work without. The real version is always told as well.
@@ -177,6 +182,9 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
     // Listening on every address says nothing about how to get here.
     config.http_address = (!args.listen.ip().is_unspecified()).then(|| args.listen.to_string());
 
+    if !args.node_name.trim().is_empty() {
+        config.name = args.node_name;
+    }
     config.es_compatible_info = args.es_compatible_info;
     config.lifecycles = !args.no_lifecycles;
     // A variable that is set to nothing is a list with one empty name.
@@ -223,6 +231,7 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
             tokio::time::sleep(Duration::from_secs(3600)).await;
         }
     });
+    tokio::spawn(ruskdb_server::tell_when_wanted(node.clone(), refresh));
     if node.config.lifecycles {
         tokio::spawn(ruskdb_server::keep_to_lifecycles(node.clone()));
     }
