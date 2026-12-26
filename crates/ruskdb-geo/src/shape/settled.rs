@@ -274,10 +274,13 @@ fn not_on_earth(at: Position) -> String {
 }
 
 /// The places of a line. Only those beyond a pole are brought back: how a
-/// line goes on tells whether it crosses the date line.
-fn beside_poles(line: Vec<Position>) -> Result<Vec<Position>, String> {
+/// line goes on tells whether it crosses the date line. A line goes down on
+/// the other side of the pole, but a ring stays on its own side, as what is in
+/// it would be somewhere else otherwise.
+fn beside_poles(line: Vec<Position>, is_ring: bool) -> Result<Vec<Position>, String> {
     let places = line.into_iter().map(|at| match at.x.is_finite() && (-90.0..=90.0).contains(&at.y) {
         true => Ok(at),
+        false if is_ring => Ok(Position { y: on_earth(at)?.y, ..at }),
         false => on_earth(at),
     });
     let mut places = places.collect::<Result<Vec<_>, _>>()?;
@@ -313,7 +316,7 @@ fn between(from: Position, to: Position, x: f64) -> Position {
 }
 
 fn cut_line<T: Toll>(line: Vec<Position>, cutter: &mut Cutter<'_, T>) -> Result<Vec<Vec<Position>>, String> {
-    let line = beside_poles(line)?;
+    let line = beside_poles(line, false)?;
     let mut pieces = Vec::new();
     let Some(first) = line.first() else { return Ok(pieces) };
     let mut turns = turn(first.x);
@@ -354,7 +357,7 @@ fn cut_region<T: Toll>(
     turns_left: bool,
     cutter: &mut Cutter<'_, T>,
 ) -> Result<Vec<Rings>, String> {
-    let mut rings = rings.into_iter().map(beside_poles).collect::<Result<Rings, _>>()?;
+    let mut rings = rings.into_iter().map(|ring| beside_poles(ring, true)).collect::<Result<Rings, _>>()?;
     let Some((outer, holes)) = rings.split_first_mut() else { return Ok(Vec::new()) };
     let (west, east) = ends(outer);
     let area = path(outer).twice_area();
@@ -592,6 +595,33 @@ mod tests {
             settled("POLYGON ((160 0, 200 0, 200 20, 160 20, 160 0), (185 5, 185 15, 190 15, 190 5, 185 5))");
         let Geometry::MultiPolygon(halves) = read(&holed.unwrap()) else { panic!("not cut") };
         assert_eq!(halves.iter().map(Vec::len).collect::<Vec<_>>(), [1, 2]);
+    }
+
+    #[test]
+    fn rings_stay_on_their_side_of_a_pole() {
+        for (text, held) in [
+            (
+                "POLYGON ((0 60, 20 60, 20 90.00000000000001, 0 90.00000000000001, 0 60))",
+                "POLYGON ((0.0 60.0, 20.0 60.0, 20.0 89.99999999999999, 0.0 89.99999999999999, 0.0 60.0))",
+            ),
+            (
+                "POLYGON ((0 -80, 0 -95, 20 -95, 20 -80, 0 -80))",
+                "POLYGON ((0.0 -80.0, 0.0 -85.0, 20.0 -85.0, 20.0 -80.0, 0.0 -80.0))",
+            ),
+            (
+                "POLYGON ((0 60, 20 60, 20 95, 0 95, 0 60), (5 65, 5 70, 10 70, 5 65))",
+                "POLYGON ((0.0 60.0, 20.0 60.0, 20.0 85.0, 0.0 85.0, 0.0 60.0), \
+                 (5.0 65.0, 5.0 70.0, 10.0 70.0, 5.0 65.0))",
+            ),
+            (
+                "POLYGON ((170 60, 190 60, 190 91, 170 91, 170 60))",
+                "MULTIPOLYGON (((180.0 60.0, 180.0 89.0, 170.0 89.0, 170.0 60.0, 180.0 60.0)),\
+                 ((-180.0 89.0, -180.0 60.0, -170.0 60.0, -170.0 89.0, -180.0 89.0)))",
+            ),
+            ("LINESTRING (0 80, 20 95)", "LINESTRING (0.0 80.0, -160.0 85.0)"),
+        ] {
+            assert_eq!(settled(text).unwrap(), held, "{text}");
+        }
     }
 
     /// No place gets lost or is added where a ring is cut, however it goes.

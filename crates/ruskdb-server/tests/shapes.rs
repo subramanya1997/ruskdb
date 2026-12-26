@@ -260,6 +260,36 @@ async fn shapes_lie_to_shapes() {
     }
 }
 
+/// Sums of floating point numbers end a little beyond the poles.
+#[tokio::test(flavor = "multi_thread")]
+async fn polygons_reach_the_poles() {
+    let api = Api::new();
+    let fields = json!({ "g": { "type": "geo_shape" }, "p": { "type": "geo_point" } });
+    api.ok("PUT", "/s", json!({ "mappings": { "properties": fields } })).await;
+    let to = |lat: &str| format!("POLYGON ((-30 0, 40 0, 40 {lat}, -30 {lat}, -30 0))");
+    let north = to("90.00000000000001");
+    for (id, document) in [
+        ("a", json!({ "g": north })),
+        ("b", json!({ "g": to("-90.00000000000001") })),
+        ("c", json!({ "g": to("95") })),
+        ("d", json!({ "p": [10, 75] })),
+        ("e", json!({ "p": [100, 75] })),
+    ] {
+        api.ok("PUT", &format!("/s/_doc/{id}?refresh"), document).await;
+    }
+    for (field, shape, found) in [
+        ("g", "POINT (10 75)", "a c"),
+        ("g", "POINT (10 89.99)", "a"),
+        ("g", "POINT (10 -75)", "b"),
+        ("g", "POINT (100 75)", ""),
+        ("g", "POINT (-170 89.99)", ""),
+        ("p", &north, "d"),
+    ] {
+        let query = json!({ "query": { "geo_shape": { field: { "shape": shape } } } });
+        assert_eq!(ids(&api.ok("POST", "/s/_search", query).await), found, "{shape}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn other_clauses_find_shapes_on_the_earth() {
     let api = shapes().await;
