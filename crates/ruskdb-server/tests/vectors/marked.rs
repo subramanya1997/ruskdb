@@ -46,11 +46,13 @@ fn index(has_vectors: bool, settings: &Value, source: &Value) -> Value {
     } } })
 }
 
+/// No object has only vectors: what is left of one without them depends on
+/// whether its index knows of vectors.
 const DOCUMENTS: &[&str] = &[
     // As usual libraries write them.
     r#"{"k":0,"t":"red fox","v":[0.10000000149011612,9.999999747378752e-06,-1.0],"o":{"w":[0.1,0.25],"b":[1,-2]},"n":[{"t":"a","c":[0.5,0.25]},{"t":"b"},{"t":"c","c":[1.5,0.1]}],"left":"out"}"#,
     r#"{"k":1,"v":[0.10000000149011612, 0.5, 1e-07],"t":"red hen","o.w":[1.5E-4,0.5],"n":{"c":[0.1, 0.2],"m":[{"k":1,"d":[0.5]},{"k":2},{"d":[7.5]}]}}"#,
-    r#"{"k":2,"v":[0.000095,0.5,1e-9],"half":[0.5,0.25],"bits":[-1,16],"off":{"v":[0.5]},"n":[{"m":{"d":[1.25]}},{"c":[3.5,4.5],"m":[{"d":[2.5],"k":3}]}],"x":{"v":[0.5,0.5,0.5]}}"#,
+    r#"{"k":2,"v":[0.000095,0.5,1e-9],"half":[0.5,0.25],"bits":[-1,16],"off":{"v":[0.5]},"n":[{"m":{"d":[1.25],"k":7}},{"c":[3.5,4.5],"m":[{"d":[2.5],"k":3}]}],"x":{"v":[0.5,0.5,0.5]}}"#,
 ];
 
 /// As nobody writes them, or as somebody does by hand.
@@ -236,7 +238,10 @@ async fn sources_come_back_to_the_letter() {
             ("_update/0?_source=true", json!({ "doc": { "k": 10 } })),
             ("_update/1?_source=true", json!({ "script": "ctx._source.k += 10" })),
             ("_update/2", json!({ "script": "ctx._source.n[1].c = ctx._source.v.subList(0, 2)" })),
-            ("_update/0", json!({ "doc": { "o": { "w": [0.75, 0.5] }, "n": [{ "c": [0.1, 0.3] }] } })),
+            (
+                "_update/0",
+                json!({ "doc": { "o": { "w": [0.75, 0.5] }, "n": [{ "c": [0.1, 0.3], "t": "d" }] } }),
+            ),
             (
                 "_update_by_query?refresh=true",
                 json!({ "query": { "term": { "k": 11 } },
