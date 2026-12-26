@@ -38,6 +38,11 @@ impl VectorField {
         Some(Self { name: name.into(), vector, mapping: mapping.clone() })
     }
 
+    /// Whether other fields get what it is given.
+    pub(crate) fn is_copied(&self) -> bool {
+        self.mapping.options.contains_key("copy_to") || !self.mapping.fields.is_empty()
+    }
+
     /// The vector that a value in a source stands for, if it is one.
     pub fn numbers(&self, value: &Value) -> Option<Numbers> {
         read(value, &self.vector).ok()
@@ -55,6 +60,13 @@ pub struct DocVector {
     pub object: u32,
     /// Whether its length is kept though comparing does not take it.
     pub keeps_length: bool,
+}
+
+impl DocVector {
+    /// Its numbers as they will be read from the index.
+    pub(crate) fn numbers(&self) -> Numbers {
+        self.space.decode(&self.vector.bytes, self.vector.magnitude)
+    }
 }
 
 /// Why a value is no vector.

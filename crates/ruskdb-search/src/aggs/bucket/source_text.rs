@@ -4,12 +4,13 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use ruskdb_common::Result;
-use ruskdb_split::read_error;
+use ruskdb_split::{SourceVectors, read_error};
 use serde_json::{Value, json};
+use tantivy::index::SegmentId;
 use tantivy::schema::FieldType;
 use tantivy::store::StoreReader;
 use tantivy::tokenizer::TextAnalyzer;
-use tantivy::{DocId, TantivyDocument};
+use tantivy::{DocId, Searcher, TantivyDocument};
 
 use crate::aggs::block::{Budget, Lease};
 use crate::aggs::options::refused;
@@ -17,6 +18,7 @@ use crate::aggs::source::Binding;
 use crate::aggs::tree::Segment;
 use crate::aggs::value::{NumberSet, mix};
 use crate::fetch::Held;
+use crate::nested::inner::rest_of;
 use crate::service::QueryContext;
 
 /// Words in a row from which on a text counts as copied.
@@ -60,6 +62,9 @@ impl Reading {
             names: self.names.clone(),
             // Documents come in the order they are stored.
             store: segment.reader.get_store_reader(1).map_err(read_error)?,
+            searcher: segment.split.searcher().clone(),
+            segment: segment.reader.segment_id(),
+            vectors: None,
             analyzer: self.analyzer.clone(),
             copies: self.without_copies.then(|| Copies::new(segment.budget)),
             budget: segment.budget.clone(),
@@ -92,6 +97,9 @@ pub(super) struct SourceText {
     ctx: Arc<QueryContext>,
     names: Vec<String>,
     store: StoreReader,
+    searcher: Searcher,
+    segment: SegmentId,
+    vectors: Option<Arc<SourceVectors>>,
     analyzer: TextAnalyzer,
     copies: Option<Copies>,
     budget: Arc<Budget>,
@@ -104,9 +112,21 @@ impl SourceText {
         let mut clock = self.work.as_ref().map(|_| Instant::now());
         let stored: TantivyDocument = self.store.get(doc).map_err(read_error)?;
         let mapper = self.ctx.builder.mapper();
-        let source = mapper.source_of(&stored);
-        self.budget.read(source.map_or(0, str::len))?;
-        let held = Held::new(source, mapper.held_apart(&stored));
+        // What is read may be a vector, too.
+        let wanted = |vector: &str| {
+            let is_read = |name: &String| rest_of(vector, name).is_some();
+            mapper.is_shared(vector) || self.names.iter().any(is_read)
+        };
+        let vectors = || {
+            if let Some(vectors) = &self.vectors {
+                return Ok(vectors.clone());
+            }
+            let opened = SourceVectors::open(self.searcher.index().directory(), &self.segment.uuid_string())?;
+            Ok(self.vectors.insert(Arc::new(opened)).clone())
+        };
+        let source = mapper.source_of(&stored, doc, wanted, vectors)?;
+        self.budget.read(source.as_ref().map_or(0, |source| source.len()))?;
+        let held = Held::new(source.as_deref(), mapper.held_apart(&stored));
         for name in &self.names {
             let field = mapper.mapped(name);
             let apart = field.and_then(|field| held.stored(field));

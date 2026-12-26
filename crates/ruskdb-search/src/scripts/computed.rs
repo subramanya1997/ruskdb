@@ -6,7 +6,7 @@ use std::sync::Arc;
 use ruskdb_common::{Error, FieldType, Problem, java_text};
 use ruskdb_geo::points_in;
 use ruskdb_script::{Refusal, Values};
-use ruskdb_split::{FieldScript, MappedField, Reading, Scalar, read_error};
+use ruskdb_split::{FieldScript, MappedField, Reading, Scalar, SourceVectors, read_error};
 use serde_json::Value;
 use tantivy::store::StoreReader;
 use tantivy::{DocId, SegmentReader, TantivyDocument};
@@ -83,8 +83,9 @@ impl Computed {
             Some(script) => fields.announce(&script.script, &occasion.mishap),
             None => {
                 field.runtime.as_ref()?;
-                if fields.level.is_some() {
-                    // The source is in the documents around.
+                if fields.level.is_some() || fields.mapper.is_shared(name) {
+                    // The source is in the documents around, or has only a
+                    // mark for the vector whose name this goes by.
                     occasion.mishap.expect_scripts();
                 }
             }
@@ -155,6 +156,7 @@ struct Source {
     store: Option<StoreReader>,
     /// Instead of that for nested objects.
     given: Option<Given>,
+    vectors: Option<Arc<SourceVectors>>,
     splits: Splits,
     pace: Pace,
 }
@@ -187,6 +189,7 @@ impl Reader {
                 segment: segment.clone(),
                 store: None,
                 given: None,
+                vectors: None,
                 splits: splits.clone(),
                 pace: Pace::new(),
             }),
@@ -325,7 +328,7 @@ impl Source {
                 Some(given) => given,
                 None => self.given.insert(self.splits.given(level, self.segment.segment_id())?),
             };
-            collect(&given.of(doc)?, &self.path, reading, &mut values);
+            collect(&given.of(doc, false)?, &self.path, reading, &mut values);
             return Ok(values);
         }
         let store = match &self.store {
@@ -333,8 +336,10 @@ impl Source {
             None => self.store.insert(self.segment.get_store_reader(STORE_BLOCKS).map_err(read_error)?),
         };
         let stored: TantivyDocument = store.get(doc).map_err(read_error)?;
-        if let Some(source) = self.fields.mapper.source_of(&stored) {
-            let source: Value = serde_json::from_str(source).map_err(Error::internal)?;
+        let (mapper, splits, id) = (&self.fields.mapper, &self.splits, self.segment.segment_id());
+        let open = || splits.vectors(id, &mut self.vectors);
+        if let Some(source) = mapper.source_of(&stored, doc, |name| mapper.is_shared(name), open)? {
+            let source: Value = serde_json::from_str(&source).map_err(Error::internal)?;
             collect(&source, &self.path, reading, &mut values);
         }
         Ok(values)

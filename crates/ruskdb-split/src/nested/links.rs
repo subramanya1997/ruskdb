@@ -11,7 +11,7 @@ use tantivy::columnar::ColumnValues;
 use tantivy::columnar::column_values::{
     ALL_U64_CODEC_TYPES, load_u64_based_column_values, serialize_u64_based_column_values,
 };
-use tantivy::directory::Directory;
+use tantivy::directory::{Directory, ManagedDirectory, OwnedBytes};
 
 use crate::{index_err, read_error};
 
@@ -68,9 +68,19 @@ impl Links {
 
     /// Opens those of a segment. Call from a blocking thread.
     pub(crate) fn open(directory: &dyn Directory, segment: &str) -> Result<Self> {
-        let corrupt = || Error::Index(format!("corrupt links of the nested objects in segment {segment}"));
         let bytes = directory.open_read(&path_of(segment)).map_err(read_error)?;
-        let mut bytes = bytes.read_bytes().map_err(read_error)?;
+        Self::parse(segment, bytes.read_bytes().map_err(read_error)?)
+    }
+
+    /// The same where a file is thought to have what tantivy puts at the end
+    /// of its own.
+    pub(crate) fn load(directory: &ManagedDirectory, segment: &str) -> Result<Self> {
+        let bytes = directory.atomic_read(&path_of(segment)).map_err(read_error)?;
+        Self::parse(segment, OwnedBytes::new(bytes))
+    }
+
+    fn parse(segment: &str, mut bytes: OwnedBytes) -> Result<Self> {
+        let corrupt = || Error::Index(format!("corrupt links of the nested objects in segment {segment}"));
         if bytes.len() < 12 || &bytes[..4] != MAGIC {
             return Err(corrupt());
         }

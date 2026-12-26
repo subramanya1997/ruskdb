@@ -104,6 +104,11 @@ fn hexadecimal(text: &str) -> Option<Vec<i8>> {
         .collect()
 }
 
+pub(crate) fn to_hexadecimal(bytes: &[i8]) -> String {
+    let digit = |half: u8| char::from_digit(half.into(), 16).unwrap_or_default();
+    bytes.iter().flat_map(|byte| [digit(*byte as u8 >> 4), digit(*byte as u8 & 15)]).collect()
+}
+
 /// The base64 text of a vector, as [`decode`] reads it.
 pub fn encode(numbers: &Numbers) -> String {
     let bytes: Vec<u8> = match numbers {

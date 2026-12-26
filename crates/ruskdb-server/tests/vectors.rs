@@ -20,6 +20,8 @@ mod in_objects;
 mod left_out;
 #[path = "vectors/lookups.rs"]
 mod lookups;
+#[path = "vectors/marked.rs"]
+mod marked;
 #[path = "vectors/modes.rs"]
 mod modes;
 #[path = "vectors/older.rs"]

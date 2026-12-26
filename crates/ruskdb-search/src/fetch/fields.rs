@@ -170,6 +170,11 @@ impl FieldPlan {
         has_fields || has_long || !self.inside.is_empty()
     }
 
+    /// Whether a vector that nested objects have is taken from the source.
+    pub fn takes_vector(&self, name: &str) -> bool {
+        self.vectors.has(name) || self.inside.iter().any(|inside| inside.plan.takes_vector(name))
+    }
+
     /// The fields that have the same value whatever the source says.
     pub fn constants(&self) -> impl Iterator<Item = (String, Value)> {
         self.constants.iter().map(|(name, value)| (name.clone(), vec![value.as_str()].into()))

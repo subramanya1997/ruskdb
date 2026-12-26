@@ -20,7 +20,7 @@ use futures::StreamExt;
 use parking_lot::Mutex;
 use ruskdb_common::{Error, NewFields, Problem, Result, Routing};
 use ruskdb_split::{
-    Built, ChosenTemplates, DocMapper, DocNumbers, Names, ROUTING_FIELD, ScriptClock, SegmentVectors, Tally,
+    Built, ChosenTemplates, DocMapper, DocNumbers, Names, ROUTING_FIELD, ScriptClock, SourceVectors, Tally,
     read_error,
 };
 use tantivy::indexer::UserOperation;
@@ -456,7 +456,7 @@ struct Worker {
     splits: HashMap<String, Opened>,
     /// The vectors of those of their segments, by split and segment, that
     /// have been needed for documents whose source lacks them.
-    vectors: Mutex<HashMap<(String, String), SegmentVectors>>,
+    vectors: Mutex<HashMap<(String, String), Arc<SourceVectors>>>,
     limits: Allowances,
     /// Ids of documents with fields that cannot be added to the mapping.
     unmapped: Arc<HashMap<String, Error>>,
@@ -577,22 +577,26 @@ impl Worker {
     /// What is kept of a document, together with the vectors that its source
     /// lacks. Without them the new document would have none.
     fn source(&self, doc: &TantivyDocument, searcher: &Searcher, place: &Place) -> Result<Option<String>> {
-        let Some(source) = self.mapper.source_of(doc) else { return Ok(None) };
+        let open = || {
+            let key = (place.split.clone(), place.segment.clone());
+            let known = self.vectors.lock().get(&key).cloned();
+            Ok(match known {
+                Some(vectors) => vectors,
+                None => {
+                    let vectors = SourceVectors::open(searcher.index().directory(), &place.segment)?;
+                    self.vectors.lock().entry(key).or_insert(Arc::new(vectors)).clone()
+                }
+            })
+        };
+        let source = self.mapper.source_of(doc, place.doc, |_| true, open)?;
+        let Some(source) = source else { return Ok(None) };
         let left_out = self.mapper.left_out();
         if left_out.is_empty() {
-            return Ok(Some(source.to_owned()));
+            return Ok(Some(source.into_owned()));
         }
-        let key = (place.split.clone(), place.segment.clone());
-        let known = self.vectors.lock().get(&key).cloned();
-        let vectors = match known {
-            Some(vectors) => vectors,
-            None => {
-                let vectors = SegmentVectors::open(searcher.index().directory(), &place.segment)?;
-                self.vectors.lock().entry(key).or_insert(vectors).clone()
-            }
-        };
-        let vector = |name: &str| vectors.field(name).map_or(Ok(None), |field| field.of(place.doc));
-        let source = self.mapper.put_back(source, self.mapper.held_apart(doc), left_out, vector)?;
+        let vectors = open()?;
+        let vector = |name: &str| vectors.own().field(name).map_or(Ok(None), |field| field.of(place.doc));
+        let source = self.mapper.put_back(&source, self.mapper.held_apart(doc), left_out, vector)?;
         Ok(Some(source.into_owned()))
     }
 

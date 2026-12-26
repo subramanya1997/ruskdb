@@ -1356,11 +1356,20 @@ An index without vectors has no such file, and nothing looks for one.
   manifest, for `_stats`, `_nodes/stats`, `_cluster/stats` and `_cat`, which
   need not open any split. Deleted documents count until a merge drops them.
 - **Sources** leave vectors out unless a request asks for them
-  (`index.mapping.exclude_source_vectors`). They are kept as they were
-  written, so nothing is lost to rounding when a document is updated or
-  copied. `fields` and `docvalue_fields` read the file of vectors.
-  A mapping whose `_source` is to be kept without its vectors (`includes`,
-  `excludes`) saves the space, and loses none: they are read from the file of
+  (`index.mapping.exclude_source_vectors`). `fields` and `docvalue_fields`
+  read the file of vectors.
+- **A vector is stored once** if its text can be made again from the numbers in
+  the file of vectors, to the letter. The stored source then has a short mark
+  in its place, which names the field, the object (of nested ones) and the way
+  the numbers were written: as Rust, Python, JavaScript or Java write them, of
+  32 bits or widened to 64, with or without spaces, or as base64 or hexadecimal
+  text. Whoever reads a source gets the text back, and vectors that a request
+  has no use for are not read. All others are kept as they were written: `0.10`
+  or `1e-1`, whole numbers written both ways in one vector, more digits than 32
+  bits hold, or numbers that `bfloat16` or the length for the cosine has
+  changed. So nothing is lost to rounding when a document is updated or copied.
+- **Sources kept in part.** A mapping whose `_source` is to be kept without its
+  vectors (`includes`, `excludes`) loses none: they are read from the file of
   vectors and put back into the source when a document is updated or copied,
   or when they are asked for. The index has a `sparse_vector` by token and not
   by document, so that one is held apart from the source, with the weights as

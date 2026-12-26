@@ -7,6 +7,8 @@ license.workspace = true
 
 [dependencies]
 base64 = "0.22"
+# What serde_json writes numbers with.
+zmij = "1"
 
 [dev-dependencies]
 rand.workspace = true

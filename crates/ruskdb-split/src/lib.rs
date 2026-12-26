@@ -16,6 +16,7 @@ mod infer;
 mod left_out;
 mod local;
 mod mapper;
+mod marks;
 mod nested;
 mod numbers;
 mod ranges;
@@ -48,6 +49,7 @@ pub use local::{SplitCache, SplitCacheStats};
 pub use mapper::{
     DocMapper, ID_FIELD, MappedField, SOURCE_FIELD, SystemFields, shapes_of, upper_ends, without_words,
 };
+pub use marks::SourceVectors;
 pub use nested::{LEVELS_FILE, Level, Links, MergedSegment, NestedParts, Objects, SplitLevel, write_objects};
 pub use numbers::{
     DocNumbers, IGNORED_FIELD, Names, PLACE_FIELD, ROUTING_FIELD, SegmentNumbers, SegmentTable, SplitNumbers,

@@ -1416,11 +1416,6 @@ impl DocMapper {
         &self.tree.root
     }
 
-    /// The source of a document, if it is kept.
-    pub fn source_of<'a>(&self, doc: &'a TantivyDocument) -> Option<&'a str> {
-        doc.get_first(self.source).and_then(|value| value.as_str()).filter(|source| !source.is_empty())
-    }
-
     /// The values that are held apart from the source: an object with a list
     /// for each field, by the name it is [stored as](MappedField::stored_as).
     pub fn held_apart<'a>(&self, doc: &'a TantivyDocument) -> Option<&'a str> {

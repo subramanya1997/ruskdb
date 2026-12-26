@@ -5,7 +5,7 @@ use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use ruskdb_common::{Error, Result};
-use ruskdb_split::read_error;
+use ruskdb_split::{SourceVectors, read_error};
 use serde_json::{Map, Value};
 use tantivy::index::SegmentId;
 use tantivy::store::StoreReader;
@@ -25,8 +25,10 @@ pub(crate) struct Given {
     path: String,
     /// The paths that lead there, each from the one before.
     steps: Vec<String>,
-    /// A document with its objects.
-    last: Option<(DocId, Vec<Map<String, Value>>)>,
+    /// A document with its objects, and whether they have their vectors.
+    last: Option<(DocId, bool, Vec<Map<String, Value>>)>,
+    around: SegmentId,
+    vectors: Option<Arc<SourceVectors>>,
 }
 
 impl Given {
@@ -34,7 +36,8 @@ impl Given {
         let missing = || Error::Index("a nested object is in no document".into());
         let ordinal = levels.ordinal(level, segment).ok_or_else(missing)?;
         let (around, way) = levels.home(level, ordinal)?.ok_or_else(missing)?;
-        let store = levels.documents().segment_reader(around).get_store_reader(STORE_BLOCKS);
+        let around = levels.documents().segment_reader(around);
+        let store = around.get_store_reader(STORE_BLOCKS);
         let store = store.map_err(read_error)?;
         let mut paths = vec![&*levels.mapper().levels()[level].path];
         let mut above = levels.mapper().levels()[level].above;
@@ -49,26 +52,38 @@ impl Given {
         };
         let mut steps: Vec<String> = paths.iter().zip(outer).map(step).collect();
         steps.reverse();
-        Ok(Self { way, store, path, steps, last: None, levels })
+        Ok(Self { way, store, path, steps, last: None, around: around.segment_id(), vectors: None, levels })
     }
 
     /// An object within what says where it is. Without anything in it if the
-    /// source is not kept.
-    pub fn of(&mut self, object: DocId) -> Result<Value> {
+    /// source is not kept, and without vectors unless it is to be `whole`.
+    pub fn of(&mut self, object: DocId, whole: bool) -> Result<Value> {
         let document = self.way.parent(object);
-        if self.last.as_ref().is_none_or(|(last, _)| *last != document) {
-            self.last = Some((document, self.read(document)?));
+        let is_known = |(last, is_whole, _): &(DocId, bool, _)| *last == document && *is_whole >= whole;
+        if !self.last.as_ref().is_some_and(is_known) {
+            self.last = Some((document, whole, self.read(document, whole)?));
         }
         let place = (object - self.way.first(document)) as usize;
-        let found = self.last.as_ref().and_then(|(_, objects)| objects.get(place));
+        let found = self.last.as_ref().and_then(|(_, _, objects)| objects.get(place));
         Ok(found.map_or_else(|| Map::new().into(), |found| wrapped(&self.path, found)))
     }
 
     /// The objects of a document in the order in which they are indexed.
-    fn read(&self, document: DocId) -> Result<Vec<Map<String, Value>>> {
+    fn read(&mut self, document: DocId, whole: bool) -> Result<Vec<Map<String, Value>>> {
         let stored: TantivyDocument = self.store.get(document).map_err(read_error)?;
-        let Some(raw) = self.levels.mapper().source_of(&stored) else { return Ok(Vec::new()) };
-        let mut objects = vec![serde_json::from_str(raw).map_err(Error::internal)?];
+        let (levels, vectors) = (&self.levels, &mut self.vectors);
+        let open = || {
+            if let Some(vectors) = vectors {
+                return Ok(vectors.clone());
+            }
+            let directory = levels.documents().index().directory();
+            let opened = SourceVectors::open(directory, &self.around.uuid_string())?;
+            Ok(vectors.insert(Arc::new(opened)).clone())
+        };
+        let mapper = levels.mapper();
+        let wanted = |name: &str| whole || mapper.is_shared(name);
+        let Some(raw) = mapper.source_of(&stored, document, wanted, open)? else { return Ok(Vec::new()) };
+        let mut objects = vec![serde_json::from_str(&raw).map_err(Error::internal)?];
         for step in &self.steps {
             let mut further = Vec::new();
             for object in &objects {
