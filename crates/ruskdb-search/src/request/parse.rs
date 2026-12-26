@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use ruskdb_common::{Error, Problem, Result};
 pub(crate) use ruskdb_common::{flag, flag_text, names, parsing, token, unknown_key};
+use ruskdb_dates::{NotATime, time_in_nanos};
 use serde_json::{Map, Value};
 
 pub(crate) fn x_content(reason: impl Into<String>) -> Error {
@@ -77,41 +78,25 @@ pub(crate) fn from(n: i64) -> Result<usize> {
 
 /// `1m`, `30s`, `100ms`; `None` for `-1`, which is no limit.
 pub fn time_value(setting: &str, text: &str) -> Result<Option<Duration>> {
-    let given = text.trim().to_ascii_lowercase();
-    let fails = |why: &str| {
-        Error::invalid(format!(
-            "failed to parse setting [{setting}] with value [{text}] as a time value: {why}"
-        ))
-    };
-    if given == "-1" {
+    if text.trim() == "-1" {
         return Ok(None);
     }
-    if given == "0" {
-        return Ok(Some(Duration::ZERO));
-    }
-    const UNITS: [(&str, u64); 7] = [
-        ("nanos", 1),
-        ("micros", 1_000),
-        ("ms", 1_000_000),
-        ("s", 1_000_000_000),
-        ("m", 60_000_000_000),
-        ("h", 3_600_000_000_000),
-        ("d", 86_400_000_000_000),
-    ];
-    let in_unit = |(unit, nanos): &(&str, u64)| Some((given.strip_suffix(unit)?.trim(), *nanos));
-    let Some((number, nanos)) = UNITS.iter().find_map(in_unit) else {
-        return Err(fails("unit is missing or unrecognized"));
-    };
-    let number: i64 = number.parse().map_err(|_| {
-        let fraction = number.parse::<f64>().is_ok_and(f64::is_finite);
-        let why = if fraction { ", fractional time values are not supported" } else { "" };
-        let cause = Problem::bad("number_format_exception", format!("For input string: \"{number}\""));
-        Problem::bad("illegal_argument_exception", format!("failed to parse [{text}]{why}")).because(cause)
-    })?;
-    match u64::try_from(number) {
-        Ok(number) => Ok(Some(Duration::from_nanos(number.saturating_mul(nanos)))),
-        Err(_) => Err(fails("negative durations are not supported")),
-    }
+    let nanos = nanos(setting, text)?;
+    Ok(Some(Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX))))
+}
+
+/// The same in nanoseconds, of which there cannot be less than none.
+pub fn nanos(setting: &str, text: &str) -> Result<u128> {
+    let read = time_in_nanos(text).and_then(|nanos| u128::try_from(nanos).map_err(|_| NotATime::Negative));
+    read.map_err(|why| {
+        let reason = why.describe(text, setting);
+        match why.number() {
+            None => Error::invalid(reason),
+            Some(number) => {
+                Problem::bad("illegal_argument_exception", reason).because(not_a_number(number)).into()
+            }
+        }
+    })
 }
 
 #[cfg(test)]
@@ -136,7 +121,7 @@ mod tests {
         assert_eq!(time_value("timeout", "10ms"), Ok(Some(Duration::from_millis(10))));
         assert_eq!(time_value("timeout", "2 h"), Ok(Some(Duration::from_secs(7200))));
         assert_eq!(time_value("timeout", "-1"), Ok(None));
-        for wrong in ["", "1", "x", "1x", "-5s", "1.5s", "99999999999999999999s"] {
+        for wrong in ["", "1", "x", "1x", "-5s", "1.5s", "99999999999999999999s", "1M", "1 M", "1m ", "-1m"] {
             assert!(time_value("timeout", wrong).is_err(), "{wrong}");
         }
     }

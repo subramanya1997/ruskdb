@@ -24,7 +24,7 @@ use std::fmt;
 
 pub use crate::epoch::{to_millis, to_nanos};
 pub use crate::format::{DateFormat, Locale};
-pub use crate::rounding::{Interval, Rounding, duration, parse_offset};
+pub use crate::rounding::{Interval, NotATime, Rounding, duration, parse_offset, time_in_nanos};
 pub use crate::zone::TimeZone;
 
 /// Why a format, a text or a time zone was refused, in the words

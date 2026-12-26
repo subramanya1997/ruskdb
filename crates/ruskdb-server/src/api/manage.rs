@@ -14,7 +14,7 @@ use super::settings::Update;
 use super::{ApiResult, json_body};
 use crate::Node;
 use crate::manage::Block;
-use crate::streams::Goal;
+use crate::streams::{Goal, Purpose};
 use crate::warnings::about_source_mode;
 
 /// To change something there has to be something.
@@ -38,7 +38,7 @@ pub(super) async fn put_mapping(
     check_plain(&index)?;
     let expand = expand(&params, CHANGED)?;
     let index = match flag(&params, "write_index_only") {
-        true => node.index_to_write(&index, Goal::default(), false).await?.index.into_owned(),
+        true => node.index_to_write(&index, Goal::default(), Purpose::Use).await?.index.into_owned(),
         false => index,
     };
     node.grow_mapping(&index, &expand, &body).await?;

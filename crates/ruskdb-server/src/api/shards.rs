@@ -106,7 +106,7 @@ fn recovered(node: &Node, manifest: &Manifest, detailed: bool, human: bool) -> R
 /// The shards of indexes as `recovered` describes them, unless only those are
 /// wanted that are still on their way.
 pub(super) async fn recoveries(node: &Node, index: &str, params: &Params) -> Result<Vec<(String, Value)>> {
-    let expand = expand(params, Expand::INDEXES)?;
+    let expand = expand(params, Expand { closed: true, ..Expand::INDEXES })?;
     let found = node.metastore.find(index, &expand, node.config.search.manifest_staleness).await?;
     let (detailed, human) = (flag(params, "detailed"), flag(params, "human"));
     let wanted = found.iter().filter(|m| m.config.unusable.is_none() && !flag(params, "active_only"));
@@ -134,7 +134,7 @@ pub(super) async fn shard_stores(
     Path(index): Path<String>,
     Query(params): Query<Params>,
 ) -> ApiResult {
-    let expand = expand(&params, Expand::INDEXES)?;
+    let expand = expand(&params, Expand::EVERYTHING)?;
     let found = node.metastore.find(&index, &expand, node.config.search.manifest_staleness).await?;
     let mut healthy = false;
     for status in params.get("status").map_or("yellow,red", String::as_str).split(',') {

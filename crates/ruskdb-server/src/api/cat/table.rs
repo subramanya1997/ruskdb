@@ -162,7 +162,7 @@ impl Format {
     /// What the parameter says, or else the first type a client accepts that
     /// is one of these.
     fn read(params: &Params, headers: &HeaderMap) -> Result<Self> {
-        match params.get("format").map(String::as_str) {
+        match params.get("format").map(|format| format.to_ascii_lowercase()).as_deref() {
             Some("json" | "application/json") => return Ok(Self::Json),
             Some("yaml" | "application/yaml") => return Ok(Self::Yaml),
             Some(other @ ("cbor" | "smile")) => {
@@ -359,6 +359,7 @@ mod tests {
     async fn for_programs() {
         let json = r#"[{"i":"b","rep":null},{"i":"long","rep":"x"}]"#;
         assert_eq!(shown(&[("h", "i,rep"), ("format", "json")], "*/*").await, json);
+        assert_eq!(shown(&[("h", "i,rep"), ("format", "JSON")], "").await, json);
         assert_eq!(shown(&[("h", "i,rep")], "text/x, application/json").await, json);
         let yaml = "---\n- i: \"b\"\n  rep: null\n- i: \"long\"\n  rep: \"x\"\n";
         assert_eq!(shown(&[("h", "i,rep"), ("format", "yaml")], "application/json").await, yaml);
