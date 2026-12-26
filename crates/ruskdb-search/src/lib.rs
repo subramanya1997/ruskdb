@@ -25,6 +25,7 @@ pub mod request;
 mod rescore;
 mod response;
 mod restrict;
+mod roaring;
 mod scripts;
 mod service;
 mod software_version;

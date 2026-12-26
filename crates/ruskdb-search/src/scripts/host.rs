@@ -31,7 +31,6 @@ use crate::nested::given::Given as Objects;
 use crate::query::mishap::Mishap;
 use crate::ranking::Held;
 use crate::texts::Texts;
-use crate::turn::Pace;
 
 /// Blocks of stored documents a script has at hand.
 const STORE_BLOCKS: usize = 2;
@@ -204,7 +203,6 @@ pub(super) struct Documents {
     /// Instead of that for nested objects.
     objects: OnceCell<RefCell<Objects>>,
     given: RefCell<Given>,
-    pace: RefCell<Pace>,
 }
 
 /// `values` in ascending order. Most documents have one.
@@ -246,7 +244,6 @@ impl Documents {
     ) -> Self {
         let (named, left_out) = (RefCell::default(), RefCell::default());
         let (store, objects) = (OnceCell::new(), OnceCell::new());
-        let (given, pace) = (RefCell::default(), RefCell::new(Pace::new()));
         Self {
             fields,
             segment,
@@ -258,8 +255,7 @@ impl Documents {
             left_out,
             store,
             objects,
-            given,
-            pace,
+            given: RefCell::default(),
         }
     }
 
@@ -346,8 +342,13 @@ impl Documents {
         Ok(vector.map(|vector| vector.numbers))
     }
 
+    /// None if there are no documents. One may take as long to read as
+    /// thousands of others, so this looks at the time before each.
     fn document(&self, doc: DocId) -> Result<Option<TantivyDocument>, String> {
         let Some(segment) = &self.segment else { return Ok(None) };
+        if self.mishap.is_due() {
+            return Err(OVER.into());
+        }
         let store = match self.store.get() {
             Some(store) => store,
             None => {
@@ -359,9 +360,12 @@ impl Documents {
         store.get(doc).map(Some).map_err(|error| self.unreadable(read_error(error)))
     }
 
-    /// A nested object as it was given.
+    /// A nested object as it was given. This looks at the time, too.
     fn object(&self, level: usize, object: DocId) -> Result<Option<String>, String> {
         let Some(segment) = &self.segment else { return Ok(None) };
+        if self.mishap.is_due() {
+            return Err(OVER.into());
+        }
         let objects = match self.objects.get() {
             Some(objects) => objects,
             None => {
@@ -379,11 +383,6 @@ impl Documents {
         let mut given = self.given.borrow_mut();
         if let Some(values) = given.of(doc, field) {
             return Ok(values);
-        }
-        // Sources may be long, so this looks at the time.
-        self.pace.borrow_mut().step(&self.mishap);
-        if self.mishap.is_set() {
-            return Err(OVER.into());
         }
         if let Some(level) = self.fields.level {
             let Some(object) = self.object(level, doc)? else { return Ok(Rc::default()) };
@@ -416,7 +415,8 @@ impl Documents {
 impl Host for Documents {
     fn column(&self, name: &str) -> Result<Option<Column>, String> {
         let mut all = self.named.borrow_mut();
-        if let Some(id) = all.iter().position(|named| &*named.name == name && named.given.is_none()) {
+        let is_known = |named: &Rc<Named>| &*named.name == name && named.given.is_none();
+        if let Some(id) = all.iter().position(is_known) {
             return Ok(Some(Column { id, kind: all[id].kind }));
         }
         let Some((held, kind)) = self.fields.find(name)? else { return Ok(None) };
@@ -438,9 +438,8 @@ impl Host for Documents {
         let field = self.fields.mapped(name);
         let Some(kind) = field.and_then(MappedField::given_to_scripts) else { return self.column(name) };
         let mut all = self.named.borrow_mut();
-        let known = all.iter().position(|named| &*named.name == name && named.given.is_some());
-        let id = known.unwrap_or_else(|| {
-            let given = Some(self.given.borrow_mut().add(name));
+        let is_known = |named: &Rc<Named>| &*named.name == name && named.given.is_some();
+        let id = all.iter().position(is_known).unwrap_or_else(|| {
             all.push(Rc::new(Named {
                 name: name.into(),
                 held: None,
@@ -451,7 +450,7 @@ impl Host for Documents {
                 words: RefCell::default(),
                 computed: None,
                 numbers: None,
-                given,
+                given: Some(self.given.borrow_mut().add(name)),
             }));
             all.len() - 1
         });

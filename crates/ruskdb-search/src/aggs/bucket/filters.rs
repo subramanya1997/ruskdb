@@ -13,6 +13,7 @@ use crate::aggs::source::Binding;
 use crate::aggs::tree::{Agg, Aggregation, Bound, Level, Segment};
 use crate::aggs::value::Key;
 use crate::leaf::SplitStats;
+use crate::query::mishap::Mishap;
 
 /// Filters one aggregation can have.
 const MAX_FILTERS: usize = 1024;
@@ -195,6 +196,7 @@ impl Bound for BoundFilters {
             at: Vec::new(),
             buckets: Vec::new(),
             lease: Lease::new(segment.budget),
+            mishap: segment.mishap.clone(),
         }))
     }
 }
@@ -211,6 +213,7 @@ struct FiltersCollector {
     at: Vec<u32>,
     buckets: Vec<u32>,
     lease: Lease,
+    mishap: Mishap,
 }
 
 impl Collector for FiltersCollector {
@@ -232,6 +235,9 @@ impl Collector for FiltersCollector {
                 }
             });
         }
+        // A query that ran out of time knows of no more matches, but there may
+        // be some.
+        let has_other = self.places == Places::WithOther && !self.mishap.is_set();
         // By document, and then by query.
         if self.matches.len() > 1 {
             self.marks.sort_unstable();
@@ -258,7 +264,7 @@ impl Collector for FiltersCollector {
                 }
                 _ => marks.iter().for_each(|(_, query)| put(at, *query)),
             }
-            if marks.is_empty() && self.places == Places::WithOther {
+            if marks.is_empty() && has_other {
                 put(at, all);
             }
         }

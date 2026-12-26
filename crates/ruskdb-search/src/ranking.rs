@@ -11,11 +11,12 @@ use ruskdb_script::Context;
 use ruskdb_split::{ConstantField, DocMapper, MappedField, ip_text, parse_ip};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tantivy::query::{BooleanQuery, Occur, Query};
+use tantivy::query::{Occur, Query};
 
 use crate::geo::Measure;
 use crate::nested::inside::InsideQuery;
 use crate::nested::sort::Within;
+use crate::query::guarded::bool_of;
 use crate::query::{Occasion, QueryBuilder, on_shard};
 use crate::request::{Missing, Mode, NestedSort, NumericType, ScriptKind, SortDistance, SortKey, SortScript};
 use crate::response::single;
@@ -783,13 +784,15 @@ impl Within {
                 (None, own) => own.map(Arc::from),
                 (Some(outer), None) => Some(Arc::from(outer)),
                 (Some(outer), Some(own)) => {
-                    Some(Arc::new(BooleanQuery::new(vec![(Occur::Must, own), (Occur::Must, outer)])))
+                    let both = vec![(Occur::Must, own), (Occur::Must, outer)];
+                    Some(bool_of(both, 0).into())
                 }
             };
             (from, found) = (Some(level), Some(level).filter(|_| Some(level) != builder.level()));
         }
         let most = nested.max_children.map_or(usize::MAX, |most| usize::try_from(most).unwrap_or(0));
-        Ok(found.map(|level| Self { around: builder.level(), level, filter, most }))
+        let mishap = occasion.mishap.clone();
+        Ok(found.map(|level| Self { around: builder.level(), level, filter, most, mishap }))
     }
 }
 

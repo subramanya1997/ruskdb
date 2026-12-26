@@ -260,8 +260,15 @@ impl<'a> Building<'a> {
 
     /// The field that a clause is on, if it is on one.
     fn field_named<'v>(&self, kind: &str, body: &'v Value) -> Option<&'v str> {
-        const NAMING: &[&str] =
-            &["dense_vector", "distance_feature", "exists", "knn", "rank_feature", "sparse_vector"];
+        const NAMING: &[&str] = &[
+            "bitmap_terms",
+            "dense_vector",
+            "distance_feature",
+            "exists",
+            "knn",
+            "rank_feature",
+            "sparse_vector",
+        ];
         const SEVERAL: &[&str] = &[
             "bool",
             "boosting",

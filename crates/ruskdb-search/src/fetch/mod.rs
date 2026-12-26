@@ -16,7 +16,7 @@ use ruskdb_script::Context;
 use ruskdb_split::{DocNumbers, SplitNumbers, read_error};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
-use tantivy::query::{EnableScoring, Query, Scorer};
+use tantivy::query::{EnableScoring, Query};
 use tantivy::schema::Value as _;
 use tantivy::{DocAddress, DocId, SegmentReader, TantivyDocument};
 
@@ -27,6 +27,7 @@ use crate::profile::{Clock, Step};
 use crate::query::Occasion;
 use crate::query::mishap::Mishap;
 use crate::query::sought::Holds;
+use crate::query::two_steps::Among;
 use crate::request::{SearchRequest, SourceFilter, StoredFields};
 use crate::rescore::{self, Scoring};
 use crate::response::{About, Hit, UNTOLD, single};
@@ -692,16 +693,16 @@ impl Fetcher {
         let mut matched: Vec<Vec<(String, Value)>> = vec![Vec::new(); hits.len()];
         for (name, query) in &self.named {
             let weight = query.weight(scoring).map_err(err)?;
-            let mut open: Option<(u32, Box<dyn Scorer>)> = None;
+            let mut open: Option<(u32, Among)> = None;
             for ((candidate, _), matched) in hits.iter().zip(&mut matched) {
                 let DocAddress { segment_ord, doc_id: doc } = candidate.doc;
                 if open.as_ref().is_none_or(|(ord, _)| *ord != segment_ord) {
                     let segment = split.searcher().segment_reader(segment_ord);
-                    open = Some((segment_ord, weight.scorer(segment, 1.0).map_err(err)?));
+                    open = Some((segment_ord, Among::new(weight.scorer(segment, 1.0).map_err(err)?)));
                 }
-                let Some((_, scorer)) = &mut open else { continue };
-                if scorer.doc() == doc || (scorer.doc() < doc && scorer.seek(doc) == doc) {
-                    matched.push((name.clone(), single(scorer.score())));
+                let Some((_, among)) = &mut open else { continue };
+                if among.has(doc) {
+                    matched.push((name.clone(), single(among.score())));
                 }
             }
         }

@@ -3,8 +3,7 @@
 
 use tantivy::Term;
 use tantivy::query::{
-    AllQuery, BooleanQuery, EmptyQuery, ExistsQuery, Occur, PhrasePrefixQuery, PhraseQuery, Query,
-    RangeQuery, TermQuery,
+    AllQuery, EmptyQuery, ExistsQuery, Occur, PhrasePrefixQuery, PhraseQuery, Query, RangeQuery, TermQuery,
 };
 use tantivy::schema::{Field, Schema, Type};
 
@@ -14,11 +13,12 @@ use crate::geo::{LyingQuery, WithinQuery};
 use crate::knn::{NearestQuery, RankedQuery, VectorQuery};
 use crate::nested::query::NestedQuery;
 use crate::phrase::PrunedPhraseQuery;
-use crate::query::compound::as_asked;
+use crate::query::bitmap::BitmapQuery;
 use crate::query::constant::ConstantQuery;
 use crate::query::covering::CoveringQuery;
 use crate::query::distance_text;
 use crate::query::functions::FunctionScoreQuery;
+use crate::query::guarded::clauses_of;
 use crate::query::pattern::PatternQuery;
 use crate::query::positions_text;
 use crate::query::runtime::RuntimeQuery;
@@ -241,6 +241,9 @@ fn with_parts(query: &dyn Query, schema: &Schema) -> Described {
     if let Some(query) = query.downcast_ref::<WithinQuery>() {
         return Described::new("IndexOrDocValuesQuery", query.text());
     }
+    if let Some(query) = query.downcast_ref::<BitmapQuery>() {
+        return Described::new("BitmapTermsQuery", query.text());
+    }
     if let Some(query) = query.downcast_ref::<LyingQuery>() {
         return Described::new("IndexOrDocValuesQuery", query.text());
     }
@@ -309,11 +312,11 @@ fn with_parts(query: &dyn Query, schema: &Schema) -> Described {
         let text = format!("function score ({}, functions: [{query}])", inner.text);
         return Described::new("FunctionScoreQuery", text);
     }
-    let Some(query) = query.downcast_ref::<BooleanQuery>() else {
+    let Some((clauses, required)) = clauses_of(query) else {
         return in_its_words(query, schema);
     };
     let mut texts = Vec::new();
-    for (occur, clause) in query.clauses().iter().map(as_asked) {
+    for (occur, clause) in clauses.iter().map(|(occur, clause)| (*occur, &**clause)) {
         // What only has to match counts nothing.
         let filter = clause.downcast_ref::<ConstantQuery>().filter(|filter| filter.score() == 0.0);
         let (sign, clause) = match (occur, filter) {
@@ -328,9 +331,8 @@ fn with_parts(query: &dyn Query, schema: &Schema) -> Described {
         }
     }
     let mut text = texts.join(" ");
-    let optional = query.clauses().iter().filter(|(occur, _)| *occur == Occur::Should).count();
-    let required = query.get_minimum_number_should_match();
-    if required > 1 || (required == 1 && optional < query.clauses().len() && optional > 0) {
+    let optional = clauses.iter().filter(|(occur, _)| *occur == Occur::Should).count();
+    if required > 1 || (required == 1 && optional < clauses.len() && optional > 0) {
         text = format!("({text})~{required}");
     }
     Described { kind: "BooleanQuery", text }
@@ -340,6 +342,7 @@ fn with_parts(query: &dyn Query, schema: &Schema) -> Described {
 mod tests {
     use std::ops::Bound;
 
+    use tantivy::query::BooleanQuery;
     use tantivy::query::TermSetQuery;
     use tantivy::schema::{FAST, INDEXED, STRING, TEXT};
 

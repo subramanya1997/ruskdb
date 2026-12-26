@@ -182,7 +182,6 @@ impl Metric {
             Err(Unfit::Class(class)) => {
                 Err(illegal(format!("Cannot write type [{}] to stream", class.replace('$', "."))))
             }
-            Err(Unfit::Key(class)) => Err(illegal(format!("Cannot write a map with keys of type [{class}]"))),
             Err(_) => Err(illegal(
                 "Iterable object is self-referencing itself (Scripted metric aggs combine script)".into(),
             )),

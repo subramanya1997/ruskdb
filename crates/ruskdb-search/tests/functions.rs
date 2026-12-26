@@ -166,20 +166,82 @@ async fn functions_change_scores() {
 }
 
 async fn check(cluster: &TestCluster, query: &Value, wanted: &[(usize, f64)]) {
+    check_scores(cluster, query, wanted).await;
+    // A filter finds the same.
+    let filtered = scores(cluster, &json!({ "bool": { "filter": query } })).await;
+    assert!(filtered.iter().map(|(id, _)| id).eq(wanted.iter().map(|(id, _)| id)), "{query}");
+}
+
+async fn check_scores(cluster: &TestCluster, query: &Value, wanted: &[(usize, f64)]) {
     let found = scores(cluster, query).await;
     let near =
         |(a, b): (&(usize, f64), &(usize, f64))| a.0 == b.0 && (a.1 - b.1).abs() <= 1e-4 * b.1.max(1e-9);
     let same = found.len() == wanted.len() && found.iter().zip(wanted).all(near);
     assert!(same, "{query}: {found:?} instead of {wanted:?}");
-
-    // A filter finds the same, and an explanation comes to the same.
-    let filtered = scores(cluster, &json!({ "bool": { "filter": query } })).await;
-    assert!(filtered.iter().map(|(id, _)| id).eq(found.iter().map(|(id, _)| id)), "{query}");
+    // An explanation comes to the same.
     let explained = cluster.search("p", json!({ "query": query, "explain": true })).await.unwrap();
     for hit in explained.hits {
         let explained = serde_json::to_value(&hit).unwrap()["_explanation"]["value"].as_f64().unwrap();
         let score = f64::from(hit.score.unwrap());
         assert!((explained - score).abs() <= 1e-5 * score, "{query}: {explained} for {score}");
+    }
+}
+
+/// It goes to the query in a function, wherever that is, and not to what the
+/// function adds. The scores are those of Elasticsearch 9.6.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_boost_around_functions_goes_to_their_queries() {
+    let cluster = small().await;
+    let (red, boat) = (json!({ "match": { "t": "red" } }), json!({ "match": { "t": "boat" } }));
+    let by = |mode: &str| {
+        let factor = json!({ "field": "n", "missing": 1 });
+        json!({ "function_score": { "query": red, "field_value_factor": factor, "boost_mode": mode } })
+    };
+    let mut large = by("sum");
+    large["function_score"]["min_score"] = json!(1.9);
+    let mut unscored = by("sum");
+    unscored["function_score"]["boost"] = json!(0);
+    let squared =
+        json!({ "script_score": { "script": "_score * _score" }, "boost_mode": "replace", "query": red });
+    let one_more = json!({ "query": red, "script": { "source": "_score + 1" }, "min_score": 3 });
+    let deep = json!({ "bool": { "must": by("max"), "boost": 2 } });
+    for (query, wanted) in [
+        (
+            json!({ "bool": { "must": by("sum"), "should": boat, "boost": 2.5 } }),
+            vec![(0, 2.942289), (1, 6.299147), (3, 2.265621)],
+        ),
+        (json!({ "bool": { "must": by("replace"), "boost": 2.5 } }), vec![(0, 1.0), (1, 5.0), (3, 1.0)]),
+        (
+            json!({ "dis_max": { "queries": [by("avg"), boat], "tie_breaker": 0.5, "boost": 2.5 } }),
+            vec![(0, 1.471144), (1, 3.149574), (2, 1.181754), (3, 1.13281)],
+        ),
+        (json!({ "dis_max": { "queries": [deep], "boost": 1.5 } }), vec![(0, 1.165373), (1, 5.0), (3, 1.0)]),
+        (
+            json!({ "boosting": { "positive": by("min"), "negative": boat, "negative_boost": 0.5, "boost": 2.5 } }),
+            vec![(0, 0.4855723), (1, 1.299147), (3, 0.3164052)],
+        ),
+        // Of these alone it is for all that comes out.
+        (
+            json!({ "bool": {
+                "must": { "boosting": { "positive": by("sum"), "negative": boat, "negative_boost": 0.5 } },
+                "boost": 2.5,
+            } }),
+            vec![(0, 1.735572), (1, 13.799147), (3, 1.566405)],
+        ),
+        (json!({ "bool": { "must": large, "boost": 2.5 } }), vec![(0, 1.971144), (1, 6.299147)]),
+        (
+            json!({ "bool": { "must": { "function_score": squared }, "boost": 2.5 } }),
+            vec![(0, 0.9431216), (1, 1.687783), (3, 0.400449)],
+        ),
+        (
+            json!({ "bool": { "must": { "script_score": one_more }, "boost": 2.5 } }),
+            vec![(0, 3.471144), (1, 3.799147), (3, 3.132811)],
+        ),
+        // Without any it is a filter, in which nothing is boosted.
+        (json!({ "bool": { "must": large, "boost": 0 } }), vec![(1, 0.0)]),
+        (unscored, vec![(0, 0.0), (1, 0.0), (3, 0.0)]),
+    ] {
+        check_scores(&cluster, &query, &wanted).await;
     }
 }
 

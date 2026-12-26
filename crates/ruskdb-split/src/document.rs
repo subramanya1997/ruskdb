@@ -201,7 +201,7 @@ pub(crate) struct Frame<'a> {
     /// How many values each field has got.
     pub(crate) counts: Vec<u32>,
     /// The words of keyword fields with several, so that each comes once.
-    words: HashSet<(Field, Box<str>)>,
+    words: Words,
     /// The fields with words among those that are [inspected](Inspected).
     pub(crate) worded: HashSet<Field>,
     /// How many words each value has of fields that [count](Shingled) their
@@ -225,7 +225,7 @@ impl<'a> Frame<'a> {
             mapper,
             doc: TantivyDocument::new(),
             counts,
-            words: HashSet::new(),
+            words: HashMap::new(),
             worded: HashSet::new(),
             values: BTreeMap::new(),
             features: Vec::new(),
@@ -268,9 +268,15 @@ impl<'a> Frame<'a> {
             && let Some(first) = self.doc.get_first(field).and_then(|value| value.as_str())
         {
             let first = first.into();
-            self.words.insert((field, first));
+            self.words.entry((field, first)).or_insert(1);
         }
-        self.words.insert((field, word.into()))
+        self.is_first(field, word)
+    }
+
+    fn is_first(&mut self, field: Field, word: &str) -> bool {
+        let times = self.words.entry((field, word.into())).or_default();
+        *times += 1;
+        *times == 1
     }
 
     /// Adds a text that is [inspected](Inspected).
@@ -288,7 +294,7 @@ impl<'a> Frame<'a> {
     /// `once` leaves out words that the field has already.
     pub(crate) fn add_tokens(&mut self, field: Field, mut tokens: Vec<Token>, once: bool) {
         if once {
-            tokens.retain(|token| self.words.insert((field, token.text.as_str().into())));
+            tokens.retain(|token| self.is_first(field, &token.text));
         }
         if !tokens.is_empty() {
             self.worded.insert(field);
@@ -374,6 +380,9 @@ impl<'a> Frame<'a> {
         Ok(())
     }
 }
+
+/// How often words are in the fields of a document.
+pub(crate) type Words = HashMap<(Field, Box<str>), u32>;
 
 /// How many words each of the texts has that a field has so far.
 fn words_of_each(doc: &TantivyDocument, field: Field, shingled: &Shingled) -> Vec<u64> {
@@ -713,7 +722,8 @@ impl DocMapper {
         let hash = self.series.as_ref().map(|series| series.hash(raw, value)).transpose()?;
         let mut draft = self.read((if hash.is_some() { "" } else { id }, chosen), raw, value)?;
         if let Some(calculated) = &self.calculated {
-            for (number, made) in calculated.values(self, id, raw, &mut draft.here.doc, tally)? {
+            let here = &mut draft.here;
+            for (number, made) in calculated.values(self, id, raw, (&mut here.doc, &mut here.words), tally)? {
                 self.add_made(number, &made, &mut draft)?;
             }
         }

@@ -4,11 +4,14 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 use ruskdb_common::Result;
-use tantivy::query::{EnableScoring, Query, Scorer};
+use tantivy::index::SegmentId;
+use tantivy::query::{EnableScoring, Query};
 use tantivy::{DocId, SegmentReader};
 
 use super::levels::Way;
 use crate::leaf::{SplitStats, err};
+use crate::query::mishap::Mishap;
+use crate::query::two_steps::{TwoSteps, steps_of};
 
 /// Whose values to sort by.
 #[derive(Debug, Clone)]
@@ -19,16 +22,21 @@ pub(crate) struct Within {
     pub level: usize,
     /// Which of the objects count. `None` for all.
     pub filter: Option<Arc<dyn Query>>,
-    /// How many of these at most, from the first one on.
+    /// How many of these at most, from the first one on. Those without a value
+    /// are not counted.
     pub most: usize,
+    pub mishap: Mishap,
 }
 
 /// The objects that count in a segment.
 pub(crate) struct Counted {
     way: Way,
     /// Used by one thread at a time, for documents in ascending order.
-    filter: Option<Mutex<Box<dyn Scorer>>>,
+    filter: Option<Mutex<Box<dyn TwoSteps>>>,
     most: usize,
+    mishap: Mishap,
+    /// Of what is sorted.
+    segment: SegmentId,
 }
 
 impl Within {
@@ -46,40 +54,44 @@ impl Within {
             None => None,
             Some(filter) => {
                 let scoring = EnableScoring::disabled_from_searcher(level.stats.searcher());
-                Some(Mutex::new(filter.weight(scoring).and_then(|w| w.scorer(&reader, 1.0)).map_err(err)?))
+                let scorer = filter.weight(scoring).and_then(|weight| weight.scorer(&reader, 1.0));
+                Some(Mutex::new(steps_of(scorer.map_err(err)?)))
             }
         };
-        Ok(Some((Counted { way, filter, most: self.most }, reader)))
+        let (most, mishap, segment) = (self.most, self.mishap.clone(), segment.segment_id());
+        Ok(Some((Counted { way, filter, most, mishap, segment }, reader)))
     }
 }
 
 impl Counted {
-    /// Calls `with` for the objects of `parent` that count. It says whether
-    /// an object has anything to sort by: those without are not among the
-    /// most there may be.
+    /// Calls `with` for the objects of `parent` that count, which says whether
+    /// one has a value.
     #[inline]
     pub fn each(&self, parent: DocId, mut with: impl FnMut(DocId) -> bool) {
-        let range = self.way.objects(parent);
+        let mut range = self.way.objects(parent);
         let mut left = self.most;
+        if left == 0 {
+            return;
+        }
+        let mut is_enough = |object| {
+            left -= usize::from(with(object));
+            left == 0
+        };
         let Some(filter) = &self.filter else {
-            for object in range {
-                if left == 0 {
-                    break;
-                }
-                left -= usize::from(with(object));
-            }
+            range.any(is_enough);
             return;
         };
         if range.is_empty() {
             return;
         }
         let mut objects = filter.lock();
-        if objects.doc() < range.start {
-            objects.seek(range.start);
+        let mut from = range.start;
+        while let Some(object) = objects.first_within(from..range.end) {
+            if is_enough(object) {
+                break;
+            }
+            from = object + 1;
         }
-        while left > 0 && objects.doc() < range.end {
-            left -= usize::from(with(objects.doc()));
-            objects.advance();
-        }
+        self.mishap.done_with(self.segment, parent);
     }
 }

@@ -9,6 +9,8 @@ use tantivy::{DocId, DocSet, Score, SegmentReader, TERMINATED};
 use super::levels::{Levels, Way, levels_of};
 use super::query::internal;
 use crate::query::constant::no_match;
+use crate::query::scripts::asks_script;
+use crate::query::two_steps::{TwoSteps, in_steps, steps_of};
 
 /// Finds the objects of a level in what `around` finds, all with the same
 /// score.
@@ -47,7 +49,8 @@ impl Query for InsideQuery {
             },
         };
         let weight = self.around.weight(EnableScoring::disabled_from_searcher(&around))?;
-        Ok(Box::new(InsideWeight { from: self.from, level: self.level, weight, levels }))
+        let asks_script = asks_script(&*self.around);
+        Ok(Box::new(InsideWeight { from: self.from, level: self.level, weight, asks_script, levels }))
     }
 }
 
@@ -55,6 +58,8 @@ struct InsideWeight {
     from: Option<usize>,
     level: usize,
     weight: Box<dyn Weight>,
+    /// Whether a script has a say in what these are in.
+    asks_script: bool,
     levels: Arc<Levels>,
 }
 
@@ -89,14 +94,16 @@ impl Weight for InsideWeight {
     fn scorer(&self, reader: &SegmentReader, boost: Score) -> tantivy::Result<Box<dyn Scorer>> {
         let Some((around, way)) = self.open(reader)? else { return Ok(Box::new(EmptyScorer)) };
         let around = self.weight.scorer(&around, 1.0)?;
+        if self.asks_script {
+            return Ok(in_steps(AskedObjects::new(steps_of(around), way, boost), reader));
+        }
         let mut objects = Objects { around, way, doc: TERMINATED, end: 0, score: boost };
         objects.settle(0);
         Ok(Box::new(objects))
     }
 
     fn explain(&self, reader: &SegmentReader, doc: DocId) -> tantivy::Result<Explanation> {
-        let mut scorer = self.scorer(reader, 1.0)?;
-        if scorer.doc() > doc || scorer.seek(doc) != doc {
+        if steps_of(self.scorer(reader, 1.0)?).first_within(doc..doc + 1).is_none() {
             return Err(no_match(doc));
         }
         Ok(Explanation::new("nested objects of what matches", 1.0))
@@ -175,5 +182,76 @@ impl DocSet for Objects {
 impl Scorer for Objects {
     fn score(&mut self) -> Score {
         self.score
+    }
+}
+
+/// The objects in others, or in documents, that a script is asked about.
+struct AskedObjects {
+    around: Box<dyn TwoSteps>,
+    way: Way,
+    doc: DocId,
+    /// Behind the last object in the current one around.
+    end: DocId,
+    /// Whether that one matches, once somebody has asked.
+    is_match: Option<bool>,
+    score: Score,
+}
+
+impl AskedObjects {
+    fn new(around: Box<dyn TwoSteps>, way: Way, score: Score) -> Self {
+        let mut objects = Self { around, way, doc: 0, end: 0, is_match: None, score };
+        objects.go_to(0);
+        objects
+    }
+
+    /// Goes to the first object from `target` on in another one around.
+    fn go_to(&mut self, target: DocId) {
+        (self.doc, self.is_match) = (TERMINATED, None);
+        if target >= self.way.num_objects() {
+            return;
+        }
+        let mut around = self.around.propose(self.way.parent(target));
+        while around != TERMINATED {
+            let range = self.way.objects(around);
+            let first = range.start.max(target);
+            if first < range.end {
+                (self.doc, self.end) = (first, range.end);
+                return;
+            }
+            around = self.around.propose(around + 1);
+        }
+    }
+}
+
+impl TwoSteps for AskedObjects {
+    fn propose(&mut self, target: DocId) -> DocId {
+        if self.doc < target {
+            match target < self.end {
+                true if self.is_match != Some(false) => self.doc = target,
+                true => self.go_to(self.end),
+                false => self.go_to(target),
+            }
+        }
+        self.doc
+    }
+
+    fn follow(&mut self) {
+        self.around.follow();
+    }
+
+    fn confirm(&mut self) -> bool {
+        *self.is_match.get_or_insert_with(|| self.around.confirm())
+    }
+
+    fn score(&mut self) -> Score {
+        self.score
+    }
+
+    fn size_hint(&self) -> u32 {
+        self.around.size_hint().saturating_mul(2).min(self.way.num_objects())
+    }
+
+    fn cost(&self) -> u64 {
+        self.around.cost()
     }
 }

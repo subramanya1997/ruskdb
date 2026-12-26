@@ -4,16 +4,16 @@ use std::sync::Arc;
 
 use ruskdb_common::{Error, Problem, Result};
 use serde_json::Value;
-use tantivy::query::{
-    AllQuery, BooleanQuery, EmptyQuery, EnableScoring, Explanation, Occur, Query, Scorer, Weight,
-};
-use tantivy::{DocId, DocSet, Score, SegmentReader, Term};
+use tantivy::query::{AllQuery, EmptyQuery, EnableScoring, Explanation, Occur, Query, Weight};
+use tantivy::{DocId, Score, SegmentReader, Term};
 
 use super::Building;
 use super::constant::{ConstantQuery, everything_scored, unscored};
+use super::guarded::bool_of;
 use super::options::{Minimum, ON_SHARDS, Options, token, unreadable};
 use super::scripts::asks_script;
 use super::telling::BestOf;
+use super::two_steps::{Among, Clause, Stepping, SteppingWeight, TwoSteps};
 
 impl Building<'_> {
     /// The clause in `body` under `key`, if there is one.
@@ -164,50 +164,7 @@ pub(super) fn combined(mut clauses: Vec<(Occur, Box<dyn Query>)>, required: usiz
     }
     // Without anything else at least one of the optional ones is needed.
     let required = if needed == 0 && optional > 0 { required.max(1) } else { required };
-    // A script is not to see what another clause leaves out. The clauses are
-    // asked in their order about where to begin, but about what they exclude
-    // only after that.
-    let asks = |(_, query): &(Occur, Box<dyn Query>)| asks_script(&**query);
-    if clauses.iter().any(|clause| clause.0 != Occur::MustNot && asks(clause)) {
-        clauses =
-            clauses.into_iter().map(|clause| if asks(&clause) { clause } else { sooner(clause) }).collect();
-        clauses.sort_by_key(asks);
-    }
-    Box::new(BooleanQuery::with_minimum_required_clauses(clauses, required))
-}
-
-/// An exclusion as something that documents have to match.
-fn sooner((occur, query): (Occur, Box<dyn Query>)) -> (Occur, Box<dyn Query>) {
-    match occur {
-        Occur::MustNot => (Occur::Must, ConstantQuery::boxed(Box::new(AllBut(query)), 0.0)),
-        _ => (occur, query),
-    }
-}
-
-/// The clause of a `bool` that [`sooner`] may have made this one from.
-pub(crate) fn as_asked((occur, query): &(Occur, Box<dyn Query>)) -> (Occur, &dyn Query) {
-    let filter = query.downcast_ref::<ConstantQuery>().map(ConstantQuery::inner);
-    match filter.and_then(|filter| filter.downcast_ref::<AllBut>()) {
-        Some(AllBut(excluded)) => (Occur::MustNot, &**excluded),
-        None => (*occur, &**query),
-    }
-}
-
-/// All documents that a query does not match, whose terms are of no interest.
-#[derive(Debug)]
-struct AllBut(Box<dyn Query>);
-
-impl Clone for AllBut {
-    fn clone(&self) -> Self {
-        Self(self.0.box_clone())
-    }
-}
-
-impl Query for AllBut {
-    fn weight(&self, scoring: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
-        let clauses = vec![(Occur::Must, Box::new(AllQuery) as _), (Occur::MustNot, self.0.box_clone())];
-        BooleanQuery::new(clauses).weight(unscored(scoring))
-    }
+    bool_of(clauses, required)
 }
 
 /// The matches of `query`, better if they match any of `beside` as well.
@@ -216,7 +173,7 @@ pub(super) fn with_beside(query: Box<dyn Query>, beside: Vec<Box<dyn Query>>) ->
         return query;
     }
     let beside = beside.into_iter().map(|query| (Occur::Should, query));
-    Box::new(BooleanQuery::new([(Occur::Must, query)].into_iter().chain(beside).collect()))
+    bool_of([(Occur::Must, query)].into_iter().chain(beside).collect(), 0)
 }
 
 /// An error in a clause of a `bool`, told as one in the `bool`.
@@ -247,7 +204,8 @@ impl Query for DemotingQuery {
             return Ok(positive);
         }
         let negative = self.negative.weight(unscored(scoring))?;
-        Ok(Box::new(DemotingWeight { positive, negative, factor: self.factor }))
+        let asks_script = asks_script(&*self.positive);
+        Ok(Box::new(SteppingWeight(DemotingWeight { positive, negative, factor: self.factor, asks_script })))
     }
 
     fn query_terms<'a>(&'a self, visitor: &mut dyn FnMut(&'a Term, bool)) {
@@ -260,19 +218,43 @@ struct DemotingWeight {
     positive: Box<dyn Weight>,
     negative: Box<dyn Weight>,
     factor: Score,
+    asks_script: bool,
 }
 
-impl Weight for DemotingWeight {
-    fn scorer(&self, reader: &SegmentReader, boost: Score) -> tantivy::Result<Box<dyn Scorer>> {
-        let positive = self.positive.scorer(reader, boost)?;
-        let negative = self.negative.scorer(reader, 1.0)?;
-        Ok(Box::new(DemotingScorer { positive, negative, factor: self.factor }))
+struct DemotingSteps<C> {
+    positive: C,
+    negative: Among,
+    factor: Score,
+    boost: Score,
+    at: DocId,
+}
+
+impl Stepping for DemotingWeight {
+    type Steps<C: Clause> = DemotingSteps<C>;
+
+    fn asks_script(&self) -> bool {
+        self.asks_script
     }
 
-    fn explain(&self, reader: &SegmentReader, doc: DocId) -> tantivy::Result<Explanation> {
-        let positive = self.positive.explain(reader, doc)?;
-        let mut negative = self.negative.scorer(reader, 1.0)?;
-        if !(negative.doc() <= doc && negative.seek(doc) == doc) {
+    fn on<C: Clause>(&self, segment: &SegmentReader, boost: Score) -> tantivy::Result<DemotingSteps<C>> {
+        Ok(DemotingSteps {
+            // What functions in it add to a score is boosted as well.
+            positive: C::of(self.positive.scorer(segment, 1.0)?),
+            negative: Among::most(self.negative.scorer(segment, 1.0)?),
+            factor: self.factor,
+            boost,
+            at: 0,
+        })
+    }
+
+    fn explain<C: Clause>(
+        &self,
+        segment: &SegmentReader,
+        doc: DocId,
+        mut steps: DemotingSteps<C>,
+    ) -> tantivy::Result<Explanation> {
+        let positive = self.positive.explain(segment, doc)?;
+        if !steps.negative.has(doc) {
             return Ok(positive);
         }
         let mut out = Explanation::new("product of:", positive.value() * self.factor);
@@ -280,41 +262,32 @@ impl Weight for DemotingWeight {
         out.add_const("negative_boost, as [negative] matches", self.factor);
         Ok(out)
     }
-
-    fn count(&self, reader: &SegmentReader) -> tantivy::Result<u32> {
-        self.positive.count(reader)
-    }
 }
 
-struct DemotingScorer {
-    positive: Box<dyn Scorer>,
-    negative: Box<dyn Scorer>,
-    factor: Score,
-}
-
-impl DocSet for DemotingScorer {
-    fn advance(&mut self) -> DocId {
-        self.positive.advance()
+impl<C: TwoSteps> TwoSteps for DemotingSteps<C> {
+    fn propose(&mut self, target: DocId) -> DocId {
+        self.at = self.positive.propose(target);
+        self.at
     }
 
-    fn seek(&mut self, target: DocId) -> DocId {
-        self.positive.seek(target)
+    fn follow(&mut self) {
+        self.positive.follow();
     }
 
-    fn doc(&self) -> DocId {
-        self.positive.doc()
+    fn confirm(&mut self) -> bool {
+        self.positive.confirm()
+    }
+
+    fn score(&mut self) -> Score {
+        let score = self.positive.score();
+        self.boost * if self.negative.has(self.at) { score * self.factor } else { score }
     }
 
     fn size_hint(&self) -> u32 {
         self.positive.size_hint()
     }
-}
 
-impl Scorer for DemotingScorer {
-    fn score(&mut self) -> Score {
-        let doc = self.positive.doc();
-        let score = self.positive.score();
-        let matches = self.negative.doc() <= doc && self.negative.seek(doc) == doc;
-        if matches { score * self.factor } else { score }
+    fn cost(&self) -> u64 {
+        self.positive.cost()
     }
 }

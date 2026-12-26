@@ -278,6 +278,16 @@ impl Source {
         Ok(source)
     }
 
+    /// The options of those that take a field and what stands in for it, and
+    /// nothing else.
+    pub fn of_numbers(options: &Options<'_>) -> Result<Self> {
+        let field = options.text("field")?.map(str::to_owned);
+        if field.is_none() {
+            return Err(refused("Required one of fields [field], but none were specified."));
+        }
+        Ok(Self { field, missing: stand_in(options)?, ..Self::default() })
+    }
+
     pub fn of_field(field: &str) -> Self {
         Self { field: Some(field.to_owned()), ..Self::default() }
     }

@@ -7,6 +7,7 @@
 
 pub(crate) mod automaton;
 mod beginnings;
+pub(crate) mod bitmap;
 pub(crate) mod compound;
 pub(crate) mod constant;
 pub(crate) mod constants;
@@ -19,8 +20,10 @@ mod flat;
 mod full_text;
 pub(crate) mod functions;
 mod geo;
+pub(crate) mod guarded;
+mod handed_down;
+pub(crate) mod in_time;
 mod intervals;
-mod judged;
 mod kinds;
 pub(crate) mod lookups;
 pub(crate) mod mishap;
@@ -46,6 +49,7 @@ mod strings;
 pub(crate) mod sums;
 pub(crate) mod telling;
 mod term_level;
+pub(crate) mod two_steps;
 mod typed_shingles;
 mod vectors;
 mod with_shingles;
@@ -822,7 +826,8 @@ impl QueryBuilder {
         };
         match kind {
             _ if self.is_old() => true,
-            "match_all" | "match_none" | "constant_score" | "range" | "exists" | "ids" | "terms" => false,
+            "match_all" | "match_none" | "constant_score" | "range" | "exists" | "ids" | "terms"
+            | "bitmap_terms" => false,
             "bool" => any("must") || any("should"),
             "nested" if body.get("score_mode").and_then(Value::as_str) == Some("none") => false,
             "nested" => body
@@ -1088,6 +1093,7 @@ const NOT_YET: &[&str] =
 
 /// For telling what a clause that is misspelt may have meant.
 const CLAUSES: &[&str] = &[
+    "bitmap_terms",
     "bool",
     "boosting",
     "constant_score",
@@ -1265,6 +1271,7 @@ impl Building<'_> {
             "term" => self.term_clause(body),
             "terms" => self.terms(body),
             "terms_set" => self.terms_set(body),
+            "bitmap_terms" => self.bitmap_terms(body),
             "wrapper" => self.wrapper(body),
             "ids" => self.ids(body),
             "range" => self.range(body),

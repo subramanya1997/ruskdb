@@ -12,7 +12,7 @@ use ruskdb_metastore::SplitMeta;
 use ruskdb_script::Asked;
 use ruskdb_split::DocMapper;
 use serde_json::{Value, json};
-use tantivy::query::{BooleanQuery, Query};
+use tantivy::query::Query;
 use tantivy::{DocAddress, Searcher};
 
 use super::everywhere::Everywhere;
@@ -30,6 +30,7 @@ use crate::leaf::{self, CountPlan, Known, LeafRequest, LeafResponse, Limits, Sep
 use crate::nested::inner::Shown;
 use crate::nested::query::NestedQuery;
 use crate::profile::{Profile, Times};
+use crate::query::guarded::union;
 use crate::query::mishap::{Abandoned, Mishap};
 use crate::query::telling::Boosted;
 use crate::query::{
@@ -298,11 +299,7 @@ fn joined(
     }
     let found = nearest.named.iter().map(|(name, found)| (name.clone(), NearestQuery(found.clone())));
     named.extend(found.map(|(name, found)| (name, Box::new(found) as Box<dyn Query>)));
-    let query = match any.len() {
-        1 => any.remove(0),
-        _ => Box::new(BooleanQuery::union(any)),
-    };
-    Ok(Built { query, named, shown, nested })
+    Ok(Built { query: union(any), named, shown, nested })
 }
 
 /// Where aggregations are made ready.
@@ -806,6 +803,7 @@ impl SearchService {
                 // Where there is a limit, splits may be searched in vain.
                 count_limit: request.track_total.limit().filter(|_| request.terminate_after.is_none()),
                 floor: Default::default(),
+                mishap: mishap.clone(),
             },
         });
         let opening = Instant::now();
@@ -1117,8 +1115,10 @@ impl SplitSearch {
             let segments = open.searcher.segment_readers();
             let id = |hit: &Candidate| segments[hit.doc.segment_ord as usize].segment_id();
             let before = found.hits.len();
-            found.hits.retain(|hit| !mishap.is_missed(id(hit), hit.doc.doc_id));
+            found.hits.retain(|hit| hit.doc.doc_id < mishap.first_missed(id(hit)));
             found.total -= (before - found.hits.len()).min(found.total as usize) as u64;
+            // Counting may have begun when the time was up.
+            found.total = found.total.max(found.hits.len() as u64);
         }
         times.opening += reading;
         times.aggregating = found.aggregating;

@@ -281,6 +281,15 @@ impl FieldMapping {
             *value = Value::Array(vec![value.take()]);
         }
         check_keep(&self.options)?;
+        if self.flag("index_terms", false) {
+            let refuse = |why: &str| Err(mapping_error(why));
+            if !matches!(self.kind, Kind::Integer | Kind::Long) {
+                return refuse("[index_terms] is only supported on [integer] and [long] fields");
+            }
+            if !self.flag("index", true) {
+                return refuse("[index_terms] requires that [index] is true");
+            }
+        }
         self.settle_series()?;
         let kind = self.kind;
         if kind == Kind::DenseVector {
@@ -635,7 +644,7 @@ impl FieldMapping {
         if let Some(option) = changed {
             let is_point = matches!(self.kind, Kind::GeoPoint | Kind::Point) && option == "null_value";
             let unsaid = match option.as_str() {
-                "time_series_dimension" => "false",
+                "time_series_dimension" | "index_terms" => "false",
                 "time_series_metric" | "value" => "null",
                 _ if is_point => "null",
                 _ => "default",
@@ -702,6 +711,7 @@ const FLAGS: &[&str] = &[
     "include_in_root",
     "index",
     "index_phrases",
+    "index_terms",
     "normalizer_skip_store_original_value",
     "norms",
     "positive_score_impact",
@@ -731,6 +741,7 @@ fn is_default(kind: Kind, option: &str, value: &Value) -> bool {
             | "eager_global_ordinals"
             | "fielddata"
             | "index_phrases"
+            | "index_terms"
             | "include_in_parent"
             | "include_in_root"
             | "split_queries_on_whitespace",
@@ -1675,6 +1686,11 @@ mod tests {
             of(json!({ "type": "words" })).contains("mapper type [words] declared on field [f] does not")
         );
         assert!(of(json!({ "type": "long", "scaling_factor": 2 })).contains("unknown parameter"));
+        let terms =
+            |kind: &str, index: bool| of(json!({ "type": kind, "index": index, "index_terms": true }));
+        assert!(terms("short", true).contains("only supported on [integer] and [long] fields"));
+        assert!(terms("unsigned_long", true).contains("unknown parameter [index_terms]"));
+        assert!(terms("long", false).contains("[index_terms] requires that [index] is true"));
         assert_eq!(
             reason(Mapping::from_request(&json!({ "propertys": {} }))),
             "Failed to parse mapping: Root mapping definition has unsupported parameters:  [propertys : {}]"

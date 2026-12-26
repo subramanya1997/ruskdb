@@ -9,8 +9,8 @@ use std::time::Instant;
 
 use parking_lot::Mutex;
 use ruskdb_common::{Error, Problem};
-use tantivy::DocId;
 use tantivy::index::SegmentId;
+use tantivy::{DocId, TERMINATED};
 
 /// Ends the work on a request in one index: because of an error, because its
 /// time is up, or because nobody waits for the answer any more. Whoever scores
@@ -35,6 +35,10 @@ struct State {
 impl Mishap {
     pub fn with_deadline(deadline: Option<Instant>) -> Self {
         Self(Arc::new(State { deadline, ..State::default() }))
+    }
+
+    pub fn has_deadline(&self) -> bool {
+        self.0.deadline.is_some()
     }
 
     /// Ends the work because of an error. Keeps the first one only: a script
@@ -66,16 +70,25 @@ impl Mishap {
         }
     }
 
-    /// To be told of documents for which a script did not come to an end, of
-    /// each segment in their order.
+    /// To be told of documents for which a script did not come to an end.
     pub fn miss(&self, segment: SegmentId, doc: DocId) {
-        self.0.missed.lock().entry(segment).or_insert(doc);
+        let mut missed = self.0.missed.lock();
+        let first = missed.entry(segment).or_insert(doc);
+        *first = doc.min(*first);
     }
 
-    /// Whether what is said about a document is worth nothing, as the work
-    /// ended before its script did.
-    pub fn is_missed(&self, segment: SegmentId, doc: DocId) -> bool {
-        self.0.missed.lock().get(&segment).is_some_and(|first| doc >= *first)
+    /// To be told of a document once all has been said about it. If the work
+    /// ended meanwhile, something may be missing in that.
+    pub fn done_with(&self, segment: SegmentId, doc: DocId) {
+        if self.is_set() {
+            self.miss(segment, doc);
+        }
+    }
+
+    /// From which document of a segment on what is said is worth nothing, as
+    /// the work ended before a script did.
+    pub fn first_missed(&self, segment: SegmentId) -> DocId {
+        self.0.missed.lock().get(&segment).copied().unwrap_or(TERMINATED)
     }
 
     /// Lets the work go on with what was found until now, however little
