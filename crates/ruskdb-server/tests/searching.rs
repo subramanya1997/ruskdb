@@ -1897,6 +1897,75 @@ async fn nothing_is_marked_in_what_a_query_excludes() {
 }
 
 #[tokio::test]
+async fn what_is_left_out_of_a_source_is_nowhere_to_be_seen() {
+    let api = Api::new();
+    let objects = json!({ "n": { "type": "nested", "properties": { "m": { "type": "nested" } } } });
+    api.create("all", mapping(objects.clone())).await;
+    let kept = json!({ "_source": { "excludes": ["*.password"] }, "properties": objects });
+    api.create("part", json!({ "mappings": kept })).await;
+    let document = json!({
+        "user": { "password.hash": "y", "name": "z" }, "user.password.hash": "x",
+        "logins": [{ "password.old": [1], "at": 1 }, { "password.old": 2 }, { "password": { "a": 1 } }],
+        "n": [{ "k": "a", "o": { "k": "z", "l": 1 }, "m": [{ "k": "b", "l": 1 }], "password.x": 1 }]
+    });
+    let shown = json!({
+        "user": { "name": "z" }, "logins": [{ "at": 1 }],
+        "n": [{ "k": "a", "o": { "k": "z", "l": 1 }, "m": [{ "k": "b", "l": 1 }] }]
+    });
+    for index in ["all", "part"] {
+        api.fill(index, &[vec![document.clone()]]).await;
+    }
+    assert_eq!(api.ok("GET", "/part/_source/0", json!({})).await, shown);
+
+    let hide = "_source_excludes=*.password";
+    let filter = json!({ "excludes": ["*.password"] });
+    let answer = api.ok("GET", &format!("/all/_source/0?{hide}"), json!({})).await;
+    assert_eq!(answer, shown);
+    let answer = api.ok("GET", &format!("/all/_doc/0?{hide}"), json!({})).await;
+    assert_eq!(answer["_source"], shown);
+    let answer = api.ok("POST", "/all/_mget", json!({ "docs": [{ "_id": "0", "_source": filter }] })).await;
+    assert_eq!(answer["docs"][0]["_source"], shown);
+    let all = json!({ "query": { "match_all": {} } });
+    let answer = api.ok("POST", &format!("/all/_explain/0?{hide}"), all.clone()).await;
+    assert_eq!(answer["get"]["_source"], shown);
+    let answer = api.search(&format!("/all/_search?{hide}"), all).await;
+    assert_eq!(hits(&answer)[0]["_source"], shown);
+    let top = json!({ "top_hits": { "_source": filter } });
+    let answer = api.search("/all/_search", json!({ "_source": filter, "aggs": { "top": top } })).await;
+    assert_eq!(hits(&answer)[0]["_source"], shown);
+    assert_eq!(answer["aggregations"]["top"]["hits"]["hits"][0]["_source"], shown);
+    let copy = json!({ "source": { "index": "all", "_source": filter }, "dest": { "index": "copy" } });
+    api.ok("POST", "/_reindex?refresh=true", copy).await;
+    assert_eq!(api.ok("GET", "/copy/_source/0", json!({})).await, shown);
+    let answer = api.ok("POST", &format!("/all/_update/0?{hide}"), json!({ "doc": { "user.b": 1 } })).await;
+    assert_eq!(answer["get"]["_source"]["logins"], shown["logins"], "{answer}");
+    assert_eq!(answer["get"]["_source"]["user"], shown["user"], "{answer}");
+
+    // Of objects in a list, and of what an update returns, a star stands
+    // for any part of a path.
+    let nested = |path: &str| {
+        let inner = json!({ "_source": ["*.k"] });
+        json!({ "query": { "nested": { "path": path, "query": { "match_all": {} }, "inner_hits": inner } } })
+    };
+    let whole = json!({ "k": "a", "o": { "k": "z" }, "m": [{ "k": "b" }] });
+    for (path, expected) in [("n", &whole), ("n.m", &json!({ "k": "b" }))] {
+        let answer = api.search("/all/_search", nested(path)).await;
+        assert_eq!(&hits(&answer)[0]["inner_hits"][path]["hits"]["hits"][0]["_source"], expected);
+    }
+    let top = json!({ "top": { "top_hits": { "_source": ["*.k"] } } });
+    let aggs = json!({ "n": { "nested": { "path": "n" }, "aggs": top } });
+    let answer = api.search("/all/_search", json!({ "size": 0, "aggs": aggs })).await;
+    assert_eq!(answer["aggregations"]["n"]["top"]["hits"]["hits"][0]["_source"], whole);
+    let change = json!({ "doc": { "c": 1 } });
+    let answer = api.ok("POST", "/all/_update/0?_source_includes=*.k", change).await;
+    assert_eq!(answer["get"]["_source"], json!({ "n": [whole] }));
+    let answer = api.search("/all/_search", json!({ "_source": ["*.k"] })).await;
+    assert_eq!(hits(&answer)[0]["_source"], json!({ "n": [{ "k": "a" }] }));
+    let answer = api.search("/all/_search", json!({ "_source": ["*.k"], "fields": ["user.name"] })).await;
+    assert_eq!(hits(&answer)[0]["_source"], json!({ "n": [whole] }));
+}
+
+#[tokio::test]
 async fn objects_have_their_stored_values_without_a_source() {
     let api = Api::new();
     let stored = json!({ "type": "text", "store": true });

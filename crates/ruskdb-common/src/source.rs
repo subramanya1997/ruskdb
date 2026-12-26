@@ -6,7 +6,8 @@ use std::collections::BTreeMap;
 
 use serde_json::{Map, Value, value::RawValue};
 
-use crate::{Error, IndexConfig, Problem, Result, glob, java_text, mapping_error};
+use crate::glob::{glob, glob_around};
+use crate::{Error, IndexConfig, Problem, Result, java_text, mapping_error};
 use crate::{flag, names, parsing, token, unknown_key};
 
 /// Patterns that the mapping may have for what is kept, and bytes in each.
@@ -157,12 +158,16 @@ pub(crate) fn merge_source(known: Option<&Value>, new: &Value) -> Result<()> {
 /// and may use `*`; naming an object keeps everything inside it.
 ///
 /// In `includes`, a `*` stands for one name or a part of it, and `**` for
-/// one or more names. If one of `excludes` has a `*`, it stands for any
-/// part of a path in all of them. That is how Elasticsearch reads them.
+/// one or more names. If one of `excludes` has a `*`, or the filter is
+/// `across`, it stands for any part of a path in all of them. That is how
+/// Elasticsearch reads them.
 ///
-/// An object or list that loses all it had is not returned either. With a
-/// `*` in one of `excludes` it stays as an empty field, and it is lists that
-/// lose their empty members.
+/// A name in a document may have dots itself: what is written as
+/// `{"a": {"b.c": 1}}` is in `a.b` like what is written as an object.
+///
+/// An object or list that loses all it had is not returned either. Where a
+/// `*` stands for any part of a path it stays as an empty field, and it is
+/// lists that lose their empty members.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SourceFilter {
     /// Empty keeps every field that is not excluded.
@@ -176,6 +181,11 @@ pub struct SourceFilter {
     /// Paths of fields that are left out as if they had never been there: what
     /// they were in stays, even with nothing in it.
     pub without: Vec<String>,
+    /// Whether a `*` stands for any part of a path in any case. In
+    /// Elasticsearch it does wherever it has taken the source apart before:
+    /// for nested objects, for what an update returns, next to `fields`, and
+    /// if it has put vectors back.
+    pub across: bool,
 }
 
 impl SourceFilter {
@@ -280,7 +290,7 @@ impl SourceFilter {
                 let fields: BTreeMap<String, &RawValue> =
                     serde_json::from_str(raw).map_err(Error::internal)?;
                 let any = self.pick_fields(&fields, path, out)?;
-                Ok(any || (wanted && self.stays_empty(self.is_empty(fields.keys(), path), listed)))
+                Ok(any || (wanted && self.stays_empty(self.is_empty(fields.keys(), path), path, listed)))
             }
             Some(b'[') => {
                 let items: Vec<&RawValue> = serde_json::from_str(raw).map_err(Error::internal)?;
@@ -298,7 +308,7 @@ impl SourceFilter {
                 }
                 let any = out.len() > start;
                 out.push(']');
-                Ok(any || (wanted && self.stays_empty(was_empty, listed)))
+                Ok(any || (wanted && self.stays_empty(was_empty, path, listed)))
             }
             _ => {
                 if wanted {
@@ -322,15 +332,16 @@ impl SourceFilter {
         keys.all(is_without)
     }
 
-    /// Whether a value with nothing in it is returned, as a member of a list
-    /// or as a field.
-    fn stays_empty(&self, was_empty: bool, listed: bool) -> bool {
-        if self.leaves_out_across() { !listed } else { was_empty }
+    /// Whether the value at `path` is returned with nothing in it, as a member
+    /// of a list or as a field. Where nothing is excluded, it can only have
+    /// lost what is as if it had never been there.
+    fn stays_empty(&self, was_empty: bool, path: &str, listed: bool) -> bool {
+        if self.is_across() && reaches_into(&self.excludes, path) { !listed } else { was_empty }
     }
 
     /// Whether a `*` stands for more than one name.
-    fn leaves_out_across(&self) -> bool {
-        self.excludes.iter().any(|pattern| pattern.contains('*'))
+    fn is_across(&self) -> bool {
+        self.across || self.excludes.iter().any(|pattern| pattern.contains('*'))
     }
 
     /// `source` with only the wanted fields.
@@ -354,6 +365,11 @@ impl SourceFilter {
         self.keeps(path) == Kept::Not
     }
 
+    /// Whether the value of the field at `path` is returned.
+    pub fn shows(&self, path: &str) -> bool {
+        self.keeps(path) == Kept::Wanted
+    }
+
     fn keeps(&self, path: &str) -> Kept {
         if self.is_always_kept(path) {
             return Kept::Wanted;
@@ -366,21 +382,16 @@ impl SourceFilter {
 
     fn wants(&self, path: &str) -> Kept {
         // Named itself, or inside something named.
-        let names = |pattern: &String| {
-            glob(pattern, path)
-                || path.strip_prefix(pattern.as_str()).is_some_and(|rest| rest.starts_with('.'))
-        };
+        let names = |pattern: &String| glob_around(pattern, path);
         if self.excludes.iter().any(names) || self.without.iter().any(|without| without == path) {
             return Kept::Not;
         }
         if self.includes.is_empty() {
             return Kept::Wanted;
         }
-        let across = self.leaves_out_across();
-        let inside = |pattern: &String| path.match_indices('.').any(|(at, _)| glob(pattern, &path[..at]));
+        let across = self.is_across();
         let keeps = |pattern: &String| match pattern.contains('*') {
             true if !across => name_by_name(pattern, path),
-            true if inside(pattern) => Kept::Wanted,
             _ if names(pattern) => Kept::Wanted,
             _ if reaches_into(std::slice::from_ref(pattern), path) => Kept::Perhaps,
             _ => Kept::Not,
@@ -404,7 +415,7 @@ impl SourceFilter {
 
     /// What is wanted of a value, which may be a member of a list.
     fn part(&self, value: &Value, path: &str, wanted: bool, listed: bool) -> Option<Value> {
-        let stays = |any: bool, was_empty: bool| any || (wanted && self.stays_empty(was_empty, listed));
+        let stays = |any: bool, was_empty: bool| any || (wanted && self.stays_empty(was_empty, path, listed));
         match value {
             Value::Object(object) => {
                 let part = self.object(object, path);

@@ -230,6 +230,9 @@ impl Fetcher {
         let count = named.len();
         named.sort_by_key(|(name, _)| place_of_name(name, count));
         let (vectors, filter) = VectorPlan::resolve(request, ctx)?;
+        let fields = FieldPlan::resolve(&request.fields, root, ctx, occasion)?;
+        let takes_apart = fields.reads_source() || vectors.is_asked();
+        let filter = filter.map(|filter| SourceFilter { across: filter.across || takes_apart, ..filter });
         Ok(Self {
             ctx: ctx.clone(),
             objects,
@@ -239,7 +242,7 @@ impl Fetcher {
             with_id: request.stored_fields != Some(StoredFields::None) || !request.script_fields.is_empty(),
             with_source: request.returns_source(),
             filter,
-            fields: FieldPlan::resolve(&request.fields, root, ctx, occasion)?,
+            fields,
             stored: StoredPlan::resolve(request.stored_fields.as_ref(), ctx)?,
             reshapes: request.force_synthetic_source
                 && *builder.mapper().kept_source() != KeptSource::Synthetic,

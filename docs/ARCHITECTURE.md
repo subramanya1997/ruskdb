@@ -1015,6 +1015,14 @@ the source, because an answer without it would look as if the document lacked
 those fields. `fields` and `highlight`, which read the source, find nothing.
 Where a part was left out, an update starts from the part that is there.
 
+A name with dots counts as the objects it could have been written as:
+`"excludes": ["*.password"]` also leaves out what a document has under
+`"user.password.hash"`. Earlier versions kept such fields if the pattern had a
+`*`, and documents that they stored show them until they are indexed again.
+That has to start from the original documents: `_update_by_query` and
+`_reindex` read the stored source, so whatever was left out of it could not be
+searched any more either.
+
 Fields with `store: true` do not depend on it. Usually their values are taken
 from the source, so that asking for `store` costs nothing. Only an index that
 leaves out some of the source holds them a second time, as JSON next to it,
