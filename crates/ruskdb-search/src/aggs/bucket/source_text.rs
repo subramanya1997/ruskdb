@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use ruskdb_common::Result;
-use ruskdb_split::read_error;
+use ruskdb_split::{MappedField, read_error};
 use serde_json::{Value, json};
 use tantivy::schema::FieldType;
 use tantivy::store::StoreReader;
@@ -42,6 +42,12 @@ impl Reading {
         without_copies: bool,
     ) -> Result<Self> {
         let mapper = binding.ctx.builder.mapper();
+        if mapper.mapped(name).is_some_and(MappedField::leaves_out_words) {
+            return Err(refused(format!(
+                "significant_text of [{name}] is not supported yet, as its analyzer makes words that the index does \
+                 not have"
+            )));
+        }
         let analyzer = mapper.field(name).and_then(|(field, _)| {
             let FieldType::Str(options) = mapper.schema().get_field_entry(field).field_type() else {
                 return None;

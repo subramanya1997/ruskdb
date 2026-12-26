@@ -966,6 +966,94 @@ async fn the_words_of_nested_texts_are_held_and_cleared_as_well() {
     }
 }
 
+/// Expected is what Elasticsearch 9.6 answers. An index has only the words that
+/// such analyzers start from.
+#[tokio::test]
+async fn words_that_an_index_leaves_out_are_read_by_document_too() {
+    let api = Api::new();
+    let filters = json!({
+        "begun": { "type": "edge_ngram", "min_gram": 1, "max_gram": 2 },
+        "rows": { "type": "shingle" },
+        "triples": { "type": "shingle", "min_shingle_size": 3, "max_shingle_size": 3, "output_unigrams": false },
+        "same": { "type": "synonym", "synonyms": ["cat, feline"] }
+    });
+    let analyzer = |filters: &[&str]| {
+        let filters: Vec<&str> = ["lowercase"].iter().chain(filters).copied().collect();
+        json!({ "type": "custom", "tokenizer": "standard", "filter": filters })
+    };
+    let analyzers = json!({
+        "begun": analyzer(&["begun"]), "rows": analyzer(&["rows"]), "triples": analyzer(&["triples"]),
+        "fewer": analyzer(&["stop", "rows"]), "same": analyzer(&["same"]), "both": analyzer(&["same", "begun"])
+    });
+    let text = |analyzer: &str| json!({ "type": "text", "fielddata": true, "analyzer": analyzer });
+    let with = |mut text: Value, option: &str, value: Value| {
+        text[option] = value;
+        text
+    };
+    let often = with(text("begun"), "fielddata_frequency_filter", json!({ "min": 2 }));
+    let properties = json!({
+        "begun": text("begun"), "rows": text("rows"), "triples": text("triples"), "often": often,
+        "fewer": text("fewer"), "same": text("same"), "both": text("both"),
+        "placeless": with(text("rows"), "index_options", json!("freqs")),
+        "close": with(text("rows"), "position_increment_gap", json!(0)),
+        "typed": { "type": "search_as_you_type" }
+    });
+    let names: Vec<String> = properties.as_object().unwrap().keys().cloned().collect();
+    let settings = json!({ "analysis": { "analyzer": analyzers, "filter": filters } });
+    api.create("a", json!({ "settings": settings, "mappings": { "properties": properties } })).await;
+    let texts = [json!("Big Cat"), json!(["Big red Cat", "a cat"]), Value::Null, json!("x")];
+    let doc = |text: &Value| names.iter().map(|name| (name.clone(), text.clone())).collect::<Value>();
+    api.fill("a", &[texts.iter().map(doc).collect()]).await;
+
+    let cases = [
+        ("begun", "a1 b2 bi2 c2 ca2 r1 re1 x1 ", "x1 re7 ca4 null0 "),
+        ("rows", "a1 a cat1 big2 big cat1 big red1 cat2 red1 red cat1 x1 ", "x1 red cat7 cat3 null0 "),
+        ("triples", "big red cat1 ", "big red cat1 null0 null0 null0 "),
+        ("often", "b2 bi2 c2 ca2 ", "ca4 ca4 null0 null0 "),
+    ];
+    for (field, words, sorted) in cases {
+        let by_word = json!({ "field": field, "size": 50, "order": { "_key": "asc" } });
+        let body = json!({
+            "sort": [{ field: "desc" }], "docvalue_fields": [field],
+            "script_fields": { "size": { "script": format!("doc['{field}'].size()") } },
+            "aggs": { "a": { "terms": by_word } }
+        });
+        let answer = api.search("/a/_search", body).await;
+        let buckets = answer["aggregations"]["a"]["buckets"].as_array().unwrap().iter();
+        let found: String =
+            buckets.map(|b| format!("{}{} ", b["key"].as_str().unwrap(), b["doc_count"])).collect();
+        assert_eq!(found, words, "{field}");
+        let of_hit = |hit: &Value| {
+            let count = hit["fields"][field].as_array().map_or(0, Vec::len);
+            assert_eq!(hit["fields"]["size"], json!([count]), "{field}");
+            format!("{}{count} ", hit["sort"][0].as_str().unwrap_or("null"))
+        };
+        assert_eq!(hits(&answer).iter().map(of_hit).collect::<String>(), sorted, "{field}");
+    }
+
+    for field in ["fewer", "same", "both", "placeless", "close"] {
+        let script = json!({ "s": { "script": format!("doc['{field}'].size()") } });
+        for body in [
+            json!({ "sort": [field] }),
+            json!({ "aggs": { "a": { "terms": { "field": field } } } }),
+            json!({ "docvalue_fields": [field] }),
+            json!({ "script_fields": script }),
+        ] {
+            let (status, answer) = api.refused("/a/_search", body).await;
+            let why = format!("fielddata of [{field}] is not supported yet: its analyzer ");
+            assert!(status == 400 && answer.to_string().contains(&why), "{answer}");
+        }
+    }
+    for field in ["begun", "rows", "same", "typed._2gram", "typed._index_prefix"] {
+        let body = json!({ "aggs": { "a": { "significant_text": { "field": field } } } });
+        let (status, answer) = api.refused("/a/_search", body).await;
+        assert!(status == 400 && answer.to_string().contains("not supported yet"), "{answer}");
+        let (status, answer) =
+            api.call(Method::GET, &format!("/a/_termvectors/0?fields={field}"), String::new()).await;
+        assert!(status == 400 && answer.to_string().contains("not supported yet"), "{answer}");
+    }
+}
+
 #[tokio::test]
 async fn what_fielddata_leaves_out_has_to_make_sense() {
     let api = Api::new();

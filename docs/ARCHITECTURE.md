@@ -829,6 +829,15 @@ the same trade here: memory for what a `keyword` field has on disk.
 - **A document has the codes of its words**, which are their places in the
   dictionary. That stays where it is, so memory holds 4 bytes for each word of
   each document and up to 5 for the document.
+- **Words that the index leaves out are made.** Where an analyzer ends with
+  `edge_ngram` or `shingle`, the index has only the words these start from. The
+  beginnings of words are made from its dictionary, and rows of words from
+  where each word is in a document. What is made is held in memory with its
+  text, and memory is asked for as it grows. Some of it cannot be known from
+  the index: synonyms that the analyzer adds, and rows if other filters drop
+  or add words, if `index_options` leaves out the places of words, if
+  `position_increment_gap` is 0, or in an index of an earlier format. Such a
+  field can be mapped, but reading its words by document is refused by name.
 - **There is a limit for a node**, 512 MiB unless `--fielddata-mb` says
   otherwise. How much a segment takes is counted from its dictionary before
   anything is built. If that is more than is left, what nobody has read for a
@@ -928,10 +937,14 @@ Where a part was left out, an update starts from the part that is there.
 A name with dots counts as the objects it could have been written as:
 `"excludes": ["*.password"]` also leaves out what a document has under
 `"user.password.hash"`. Earlier versions kept such fields if the pattern had a
-`*`, and documents that they stored show them until they are indexed again.
-That has to start from the original documents: `_update_by_query` and
-`_reindex` read the stored source, so whatever was left out of it could not be
-searched any more either.
+`*`, and documents that they stored go on showing them. A merge copies the
+source as it is, `_forcemerge` too. `_update_by_query` without a query or a
+script is the cheapest way to take them out, and `_reindex` into an index with
+the same `excludes` does so as well: both write the source anew, without them,
+and they can still be searched. But both start from the stored source, as in
+Elasticsearch, so what was rightly left out of it before cannot be searched
+afterwards. A script that sets `ctx.op` to `noop` for documents without such a
+name in their source spares these.
 
 Fields with `store: true` do not depend on it. Usually their values are taken
 from the source, so that asking for `store` costs nothing. Only an index that
