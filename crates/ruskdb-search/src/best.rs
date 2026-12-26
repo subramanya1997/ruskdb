@@ -26,6 +26,7 @@ use tantivy::{DocAddress, DocId, Score, Searcher, SegmentReader, Term};
 use crate::leaf::{SplitStats, err, for_all};
 use crate::phrase::PrunedPhraseQuery;
 use crate::query::constant::ConstantQuery;
+use crate::query::in_time::InTime;
 use crate::query::similarity::{FieldQuery, FieldStats};
 use crate::query::{distance, is_positional};
 use crate::term::CachedTermQuery;
@@ -88,6 +89,9 @@ pub(crate) fn best(
 /// score at most, and not by what is known of blocks of them.
 fn compares_documents(query: &dyn Query, searcher: &Searcher) -> bool {
     if let Some(query) = query.downcast_ref::<FieldQuery>() {
+        return compares_documents(query.inner(), searcher);
+    }
+    if let Some(query) = query.downcast_ref::<InTime>() {
         return compares_documents(query.inner(), searcher);
     }
     if let Some(query) = query.downcast_ref::<CachedTermQuery>() {

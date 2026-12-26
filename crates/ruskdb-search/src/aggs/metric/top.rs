@@ -16,6 +16,7 @@ use crate::aggs::partial::{Partial, parts};
 use crate::aggs::source::{Accepts, Binding, Shape, Source, Values};
 use crate::aggs::tree::{Agg, Aggregation, Bound, Level, Numbers, Segment};
 use crate::aggs::value::{Format, Held, Key, Real};
+use crate::query::mishap::Mishap;
 use crate::ranking::{self, By, Ranking, SortValue};
 use crate::request::parse::{int, unknown_key};
 use crate::request::{SearchRequest, SortKey};
@@ -411,6 +412,7 @@ impl BoundTop {
             lease: Lease::new(segment.budget),
             words: 0,
             word_lease: Lease::new(segment.budget),
+            mishap: segment.mishap.clone(),
         }
     }
 }
@@ -523,6 +525,7 @@ struct TopCollector<R> {
     /// The bytes of the words that are kept, which come and go.
     words: usize,
     word_lease: Lease,
+    mishap: Mishap,
 }
 
 impl<R: Rank> Collector for TopCollector<R> {
@@ -546,6 +549,10 @@ impl<R: Rank> Collector for TopCollector<R> {
             }
             self.rest.clear();
             self.rest.extend(others.iter().map(|lane| R::read(lane, doc, score)));
+            // A script may not have come to an end.
+            if self.mishap.is_set() {
+                continue;
+            }
             let mut entry = Entry { first: rank, rest: Vec::new(), doc, score: score.to_bits() };
             if is_full {
                 let Some(mut worst) = kept.best.peek_mut() else { continue };

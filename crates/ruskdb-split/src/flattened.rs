@@ -224,12 +224,8 @@ impl DocMapper {
         }
         let own = self.given_name(name);
         own.match_indices('.').find_map(|(at, _)| {
-            let before = &own[..at];
-            // A runtime field of the name has no keys.
-            if own == name && self.is_hidden(before) {
-                return None;
-            }
-            let field = self.with_keys.get(self.given_name(before))?;
+            // A runtime field that has taken this name has not taken the keys.
+            let field = self.with_keys.get(self.given_name(&own[..at]))?;
             Some(Keyed { field, key: &own[at + 1..] })
         })
     }
@@ -242,7 +238,7 @@ impl DocMapper {
         }
         let Some(keyed) = self.keyed(name) else { return self.own_name(name).into() };
         let whole = keyed.whole_name();
-        if self.is_hidden(keyed.holder()) || self.is_hidden(&whole) { name.into() } else { whole.into() }
+        if self.is_hidden(&whole) { name.into() } else { whole.into() }
     }
 
     /// What holds the values of `name`, be it a field or a key of a flattened

@@ -135,6 +135,8 @@ fn values_keep_their_types_on_the_way() {
         ("new HashSet([1])", "s instanceof HashSet && !s.add(1)"),
         ("['a': 1].keySet()", "s instanceof Set && s.contains('a')"),
         ("['b': 1, 'a': [2L]]", "s instanceof HashMap && s.a[0] instanceof Long"),
+        ("[1.5: 'x', null: 2, 'k': 3, [1]: 4]", "s[1.5] == 'x' && s[null] == 2 && s.k == 3 && s[[1]] == 4"),
+        ("[2L: 1]", "s.containsKey(2L) && !s.containsKey(2)"),
         ("new int[] { 1, 2 }", "((int[]) s)[1] == 2"),
         ("new String[] { 'a' }", "((def[]) s)[0] == 'a'"),
         ("new Date(5L)", "((Date) s).getTime() == 5"),
@@ -181,7 +183,11 @@ fn what_cannot_be_told_is_refused() {
         why(COMBINE, "return new StringBuilder('x')"),
         "can not write type [class java.lang.StringBuilder]"
     );
-    assert!(why("def m = new HashMap(); m.put(1, 2); return m", REDUCE).contains("[java.lang.Integer]"));
+    // Good enough for another script, but no JSON.
+    assert_eq!(
+        why("def m = new HashMap(); m.put(1, 2); return m", REDUCE),
+        "can not write a map with keys of type [class java.lang.Integer]"
+    );
 }
 
 #[test]

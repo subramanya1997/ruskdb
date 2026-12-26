@@ -14,13 +14,13 @@ use tantivy::{DocId, Score, SegmentReader, Term};
 
 use super::automaton::Matcher;
 use super::constant::ConstantQuery;
-use super::judged::{Judge, JudgedWeight, Judging};
 use super::options::{scalar_text, uncreated};
 use super::positions::{TooMany, Wanted};
+use super::two_steps::{Judge, Judged, Judging, SteppingWeight};
 use super::{Building, dates};
 use crate::fuzzy::{Near, Reach};
 use crate::geo::{self, Effort};
-use crate::scripts::{Computed, Reader};
+use crate::scripts::{Computed, Reader, number_text};
 
 #[derive(Debug, Clone)]
 pub(crate) struct RuntimeQuery {
@@ -156,7 +156,7 @@ impl fmt::Display for RuntimeQuery {
 
 impl Query for RuntimeQuery {
     fn weight(&self, _: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
-        Ok(Box::new(JudgedWeight(self.clone())))
+        Ok(Box::new(SteppingWeight(Judged(self.clone()))))
     }
 }
 
@@ -213,6 +213,14 @@ fn written(value: &Scalar) -> String {
     }
 }
 
+/// A value as the word that a runtime field makes of it.
+fn word_of(value: &Value) -> Result<String> {
+    match value {
+        Value::Number(number) => Ok(number_text(&number.to_string())),
+        other => scalar_text(other),
+    }
+}
+
 impl Building<'_> {
     /// The runtime field of this name, if it is one.
     pub(super) fn computed(&self, name: &str) -> Option<Computed> {
@@ -224,7 +232,7 @@ impl Building<'_> {
     fn computed_value(&self, field: &Computed, value: &Value) -> Result<Option<Scalar>> {
         let mapped = field.field();
         match mapped.field_type {
-            FieldType::Keyword => Ok(Some(Scalar::Text(scalar_text(value)?))),
+            FieldType::Keyword => Ok(Some(Scalar::Text(word_of(value)?))),
             // One moment, be it the first of a day.
             FieldType::Date => {
                 let moment = dates::moment(mapped, value, self.now).map_err(|error| match error {
@@ -243,7 +251,12 @@ impl Building<'_> {
     pub(super) fn computed_term(&self, field: Computed, value: &Value) -> Result<Box<dyn Query>> {
         let Some(wanted) = self.computed_value(&field, value)? else { return Ok(Box::new(EmptyQuery)) };
         let words = written(&wanted);
-        Ok(RuntimeQuery::boxed(field, Test::OneOf(vec![wanted]), words))
+        // Zero is the same number with either sign, though not in a set.
+        let wanted = match wanted {
+            Scalar::Double(0.0) => vec![Scalar::Double(-0.0), Scalar::Double(0.0)],
+            wanted => vec![wanted],
+        };
+        Ok(RuntimeQuery::boxed(field, Test::OneOf(wanted), words))
     }
 
     pub(super) fn computed_terms(&self, field: Computed, values: &[Value]) -> Result<Box<dyn Query>> {
@@ -255,7 +268,7 @@ impl Building<'_> {
             return Ok(Box::new(EmptyQuery));
         }
         wanted.sort_unstable_by(Scalar::order);
-        wanted.dedup();
+        wanted.dedup_by(|a, b| a.order(b).is_eq());
         let words: Vec<String> = wanted.iter().map(written).collect();
         Ok(RuntimeQuery::boxed(field, Test::OneOf(wanted), format!("[{}]", words.join(", "))))
     }
@@ -278,7 +291,7 @@ impl Building<'_> {
                 let bound = mapped.bound(value, included, is_upper);
                 return bound.map_err(cannot_be);
             }
-            let text = Scalar::Text(scalar_text(value)?);
+            let text = Scalar::Text(word_of(value)?);
             Ok(Some(if included { Bound::Included(text) } else { Bound::Excluded(text) }))
         };
         Ok(match (bound(lower, false)?, bound(upper, true)?) {

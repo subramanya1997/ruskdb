@@ -17,6 +17,7 @@ use super::automaton::DEFAULT_STATES;
 use super::compound::{combined, with_beside};
 use super::constant::{ConstantQuery, everything_scored};
 use super::full_text::Matching;
+use super::guarded::union;
 use super::options::{
     Fuzziness, Minimum, Options, conjunction, failed_to_create, illegal, is_not_yet, not_yet, scalar_text,
     token, unfit, unreadable,
@@ -24,7 +25,7 @@ use super::options::{
 use super::pattern::{Rewrite, boosted};
 use super::regexp::Flags;
 use super::telling::BestOf;
-use super::term_level::{Near, outside_of_operators, reach_options, union};
+use super::term_level::{Near, outside_of_operators, reach_options};
 use super::{Building, MAX_DEPTH, NOT_SEARCHED, dates};
 
 /// Clauses a text comes to, while more may be added and it is not known how

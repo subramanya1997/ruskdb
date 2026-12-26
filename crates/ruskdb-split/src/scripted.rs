@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use tantivy::TantivyDocument;
 use tantivy::schema::Value as _;
 
+use crate::document::Words;
 use crate::mapper::{DocMapper, ID_FIELD, MappedField};
 use crate::numbers::{IGNORED_FIELD, ROUTING_FIELD};
 use crate::values::{Reading, Scalar, base64_text, ip_text, parse_ip, to_half};
@@ -81,13 +82,14 @@ impl Calculated {
     }
 
     /// The values that scripts make for the document `id`. `doc` has the
-    /// others, and `raw` is the JSON it was given as.
+    /// others, a word that `words` counts only once, and `raw` is the JSON
+    /// it was given as.
     pub fn values(
         &self,
         mapper: &DocMapper,
         id: &str,
         raw: &str,
-        doc: &mut TantivyDocument,
+        (doc, words): (&mut TantivyDocument, &mut Words),
         tally: &Tally,
     ) -> Result<Vec<(usize, Rc<Made>)>> {
         let page = Rc::new(Page {
@@ -96,6 +98,7 @@ impl Calculated {
             id: id.into(),
             raw: raw.into(),
             doc: RefCell::new(std::mem::take(doc)),
+            words: RefCell::new(std::mem::take(words)),
             made: RefCell::default(),
             path: RefCell::default(),
             culprit: RefCell::default(),
@@ -116,7 +119,7 @@ impl Calculated {
         });
         let values = values.collect();
         tally.clock.spend(started.elapsed());
-        *doc = page.doc.take();
+        (*doc, *words) = (page.doc.take(), page.words.take());
         values
     }
 }
@@ -139,6 +142,7 @@ struct Page {
     id: String,
     raw: String,
     doc: RefCell<TantivyDocument>,
+    words: RefCell<Words>,
     /// The fields that scripts have made, by their numbers.
     made: RefCell<HashMap<usize, Outcome<Rc<Made>>>>,
     /// Those being made, one because of the other.
@@ -234,6 +238,17 @@ impl Page {
         };
         doc.get_all(field.field).filter_map(value).collect()
     }
+
+    /// The same, with a word as often as it was given.
+    fn given_each_time(&self, field: &MappedField) -> Vec<Scalar> {
+        let words = self.words.borrow();
+        let times = |value: &Scalar| match value {
+            Scalar::Text(word) => words.get(&(field.field, word.as_str().into())).map_or(1, |n| *n as usize),
+            _ => 1,
+        };
+        let each = |value: Scalar| std::iter::repeat_n(value.clone(), times(&value));
+        self.given(field).into_iter().flat_map(each).collect()
+    }
 }
 
 /// Reads the values of a document for one of its scripts.
@@ -279,13 +294,17 @@ impl Host for Reader {
             return Ok(());
         }
         let field = page.field(column);
+        // The columns of words and addresses will keep a value once, but have
+        // not been written yet. Everything else that does so has done it.
+        let is_kept_twice = field.fast && matches!(field.kind, Kind::Keyword | Kind::Ip);
         let mut values = match field.script {
             Some(_) => page.made_for_other(column)?.values.clone(),
+            None if is_kept_twice => page.given_each_time(field),
             None => page.given(field),
         };
         values.sort_unstable_by(Scalar::order);
         let is_word = matches!(field.field_type, FieldType::Text | FieldType::Keyword);
-        if is_word || matches!(field.field_type, FieldType::Ip | FieldType::Binary) {
+        if !is_kept_twice && (is_word || matches!(field.field_type, FieldType::Ip | FieldType::Binary)) {
             values.dedup();
         }
         let kind = field.kind_for_scripts();

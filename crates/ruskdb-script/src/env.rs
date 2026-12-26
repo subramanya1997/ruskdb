@@ -19,7 +19,7 @@ use crate::made;
 use crate::map::{Map, MapKind};
 use crate::meter::{self, Limits};
 use crate::record::Record;
-use crate::sent::{Sent, Unfit, pack};
+use crate::sent::{Sent, Unfit, check_answer, pack};
 use crate::types;
 use crate::value::Value;
 use crate::vm::Vm;
@@ -582,10 +582,10 @@ impl Env {
     pub fn run_reduce(&mut self) -> Result<Json, Problem> {
         let result = self.guarded(|vm| {
             let result = vm.main()?;
-            match pack(&result) {
+            match check_answer(&result) {
                 Err(Unfit::Thrown(thrown)) => Err(thrown),
                 Err(unfit) => Ok(Err(unfit)),
-                Ok(_) => json::to_json(&result).map(Ok),
+                Ok(()) => json::to_json(&result).map(Ok),
             }
         })?;
         result.map_err(|unfit| {
