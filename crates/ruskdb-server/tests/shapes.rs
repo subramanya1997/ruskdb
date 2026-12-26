@@ -328,6 +328,26 @@ async fn boxes_on_a_flat_map_may_be_turned_round() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn polygons_on_a_flat_map_are_judged_as_they_are_held() {
+    let api = Api::new();
+    let fields = json!({ "s": { "type": "shape" }, "g": { "type": "geo_shape" } });
+    api.ok("PUT", "/s", json!({ "mappings": { "properties": fields } })).await;
+    // Rounded to the numbers of the index it does not cross itself any more.
+    let small = "POLYGON ((13.447958077342353 52.2299347118983, 13.447995730677894 52.229943938527654, \
+                 13.448011986319868 52.229916349884114, 13.448063515637257 52.22995567378255, \
+                 13.447958077342353 52.2299347118983))";
+    api.ok("PUT", "/s/_doc/a", json!({ "s": small })).await;
+    let flat = "POLYGON ((16777216 0, 16777217 0, 16777217 1, 16777216 0))";
+    for (document, reason) in [
+        (json!({ "g": small }), "Polygon self-intersection"),
+        (json!({ "s": flat }), "at least three non-collinear points required"),
+    ] {
+        let (status, answer) = api.call("PUT", "/s/_doc/b", document).await;
+        assert!(status == 400 && answer.to_string().contains(reason), "{answer}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_first_shapes_of_a_field_may_be_a_list() {
     let api = Api::new();
     let point = json!({ "type": "Point", "coordinates": [1, 2] });
