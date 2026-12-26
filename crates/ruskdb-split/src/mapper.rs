@@ -131,6 +131,13 @@ pub struct MappedField {
 }
 
 impl MappedField {
+    /// Whether a value is refused even where malformed ones are ignored: an
+    /// object says that the field is meant to be something else. Only dates
+    /// and points overlook that.
+    pub(crate) fn refuses(&self, value: &Value) -> bool {
+        value.is_object() && !matches!(self.field_type, FieldType::Date | FieldType::Point)
+    }
+
     /// Whether its values are those of an object's keys.
     pub fn is_flattened(&self) -> bool {
         self.flat.is_some()
@@ -373,6 +380,8 @@ pub struct DocMapper {
     pub(crate) with_vectors: Option<SourceFilter>,
     format: u32,
     mode: IndexMode,
+    /// Whether the sequence numbers of documents are for its own use only.
+    hides_numbers: bool,
     pub(crate) tree: Arc<Tree>,
     pub(crate) levels: Arc<Vec<Level>>,
     pub(crate) series: Option<Arc<Series>>,
@@ -623,7 +632,7 @@ impl Fields<'_> {
             shapes,
             indexed,
             fast,
-            kept: !fast && (indexed || mapping.flag("store", false)),
+            kept: !fast && (indexed || mapping.flag("store", false) && !counts_words(mapping)),
             stored: mapping.flag("store", false),
             held_apart: false,
             part: None,
@@ -862,6 +871,12 @@ fn norms(mapping: &FieldMapping) -> bool {
     mapping.flag("norms", mapping.kind != Kind::MatchOnlyText)
 }
 
+/// Whether documents would be known to have the field by the length of its
+/// text, which there is only if it is indexed.
+fn counts_words(mapping: &FieldMapping) -> bool {
+    mapping.kind.field_type() == Some(FieldType::Text) && norms(mapping) || mapping.flag("norms", false)
+}
+
 /// Whether the length of a text is recorded. A value of which there are
 /// pieces, all in one place, is one word long. Its pieces would be counted.
 fn has_lengths(mapping: &FieldMapping, analyzer: &Analyzer) -> bool {
@@ -1035,6 +1050,7 @@ impl DocMapper {
             registry,
             format: config.format,
             mode: config.mode(),
+            hides_numbers: config.hides_numbers(),
             routing: Routing::of(config),
             with_vectors: with_vectors(&kept_source, &left_out),
             kept_source,
@@ -1047,6 +1063,7 @@ impl DocMapper {
     /// further than [`new`](Self::new), which has to take what there is.
     pub fn check(config: &IndexConfig) -> Result<()> {
         config.validate()?;
+        config.mapping.check_other_names()?;
         series::check(config)?;
         let source = config.mapping.options.get("_source");
         let filters = |name: &str| source.is_some_and(|options| options.get(name).is_some());
@@ -1055,7 +1072,6 @@ impl DocMapper {
             return Err(mapping_error(format!("Failed to parse mapping: {reason}")));
         }
         config.mapping.check_timestamp()?;
-        config.mapping.check_other_names()?;
         config.mapping.check_scopes()?;
         Self::new(config).and_then(|_| check_templates(config)).map_err(|cause| {
             let cause = as_problem(cause);
@@ -1156,6 +1172,12 @@ impl DocMapper {
             levels: Arc::default(),
             ..self.clone()
         }
+    }
+
+    /// Refuses a mapping that does not go with the index being one of time
+    /// series.
+    pub fn check_series(config: &IndexConfig) -> Result<()> {
+        series::check(config).map(|_| ())
     }
 
     /// Refuses a mapping that documents have made grow if it cannot work.
@@ -1452,6 +1474,22 @@ impl DocMapper {
 
     pub fn mode(&self) -> IndexMode {
         self.mode
+    }
+
+    pub fn hides_numbers(&self) -> bool {
+        self.hides_numbers
+    }
+
+    /// Refuses to go by sequence numbers where they are not told.
+    pub fn check_seq_no(&self) -> Result<(), Problem> {
+        match self.hides_numbers {
+            false => Ok(()),
+            true => Err(Problem::bad(
+                "illegal_argument_exception",
+                "Cannot query field [_seq_no]: _seq_no cannot be queried when [index.disable_sequence_numbers] \
+                 is [true]",
+            )),
+        }
     }
 
     /// What the index makes of the routing values of documents.

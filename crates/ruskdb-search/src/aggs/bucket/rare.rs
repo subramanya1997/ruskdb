@@ -5,7 +5,7 @@ use ruskdb_common::Result;
 use super::counter::Counter;
 use super::include::Filter;
 use super::tally::Counted;
-use super::terms::{kind_of, unify};
+use super::terms::{kind_of, unify_whole};
 use crate::aggs::answer::{Answer, Bucket, Finishing};
 use crate::aggs::block::{Block, Collector, MAX_BUCKETS, Subs, check_buckets};
 use crate::aggs::options::{Options, refused};
@@ -66,7 +66,7 @@ impl Aggregation for RareTerms {
     }
 
     fn merge(&self, mut parts: Vec<Partial>, subs: &Level) -> Result<Partial> {
-        unify(&mut parts);
+        unify_whole(&mut parts);
         let mut keyed = join_keyed(parts, subs)?;
         let mut gone = Vec::new();
         keyed.buckets.retain(|(key, group)| {

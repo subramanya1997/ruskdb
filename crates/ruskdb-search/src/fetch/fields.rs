@@ -30,8 +30,8 @@ pub(crate) struct FieldPlan {
     pub placed: Vec<ColumnAsked>,
     /// The names of those that are shown right in here.
     here: Vec<String>,
-    /// Metadata, by name.
-    pub system: Vec<String>,
+    /// Metadata by its name, after the name it was asked for by.
+    pub system: Vec<(String, String)>,
     /// What says which series a document belongs to.
     pub series: Vec<ColumnAsked>,
     /// What the mapping has the values of, with these.
@@ -90,8 +90,14 @@ impl FieldPlan {
                 return Err(not_fetched(name, name, why).into());
             }
             if READABLE.contains(&name) {
-                plan.system.push(name.to_string());
+                plan.system.push((name.to_string(), name.to_string()));
                 continue;
+            }
+            let aliases = mapper.other_names();
+            for (alias, whole) in
+                aliases.filter(|(alias, whole)| READABLE.contains(whole) && glob(name, alias))
+            {
+                plan.system.push((alias.to_string(), whole.to_string()));
             }
             // Not in the source, but in a column.
             if mapper.series_column(name).is_some() {

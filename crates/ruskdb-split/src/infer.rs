@@ -15,7 +15,7 @@ use ruskdb_geo::{NOT_NUMBERS, points_in};
 use serde_json::{Map, Value, json};
 
 use crate::constant;
-use crate::document::{NOT_GIVEN, check_key, no_object, not_an_object, unreadable};
+use crate::document::{NO_OBJECT, NOT_GIVEN, check_key, no_object, not_an_object, unreadable};
 use crate::features::FeatureField;
 use crate::flattened::{Flat, each_value};
 use crate::mapper::{DocMapper, ignores_malformed, reading, takes_anything};
@@ -39,6 +39,8 @@ pub(crate) struct Inference {
     date_detection: bool,
     numeric_detection: bool,
     dates: Vec<DateFormat>,
+    /// What texts become if no template is for them.
+    text: FieldMapping,
     /// Characters a name may have, and whether fields with longer ones are
     /// left out rather than refused.
     max_name: Option<u64>,
@@ -156,6 +158,7 @@ impl Template {
         })
     }
 
+    /// Whether it is for a field that no template was chosen for.
     fn matches(&self, path: &str, name: &str, detected: &str) -> bool {
         let is = |t: &String| t == "*" || t == detected;
         self.is_selective
@@ -362,6 +365,19 @@ fn filled(mapping: &Value, name: &str, kind: &str) -> Value {
     mapping
 }
 
+/// The field that an index makes of texts.
+fn text_field(config: &IndexConfig) -> FieldMapping {
+    let is_on = |name: &str| config.setting(name).is_none() || config.is_set(name);
+    if !is_on("mapping.dynamic_strings.auto_text") {
+        return FieldMapping::new(Kind::Keyword);
+    }
+    let mut field = FieldMapping::new(Kind::Text);
+    if is_on("mapping.dynamic_strings.auto_keyword_subfield") {
+        field.fields.insert("keyword".into(), FieldMapping::new(Kind::Keyword).with("ignore_above", 256));
+    }
+    field
+}
+
 impl Inference {
     pub fn new(config: &IndexConfig) -> Result<Self> {
         let mapping = &config.mapping;
@@ -382,6 +398,7 @@ impl Inference {
                 Some(value) => formats(value)?,
                 None => formats(&json!(DATES))?,
             },
+            text: text_field(config),
             max_depth: config.max_depth() as usize,
             room: config.room(),
             max_name: config.max_name(),
@@ -395,8 +412,10 @@ impl Inference {
         })
     }
 
-    /// Looks for new fields of the document `id`, which has already `brought`
-    /// some, `runtime` fields among them, and had others `ignored`.
+    /// Looks for new fields of the document `id`, which has `chosen` templates
+    /// for some, has already `brought` others, `runtime` fields among them, and
+    /// had more `ignored`.
+    #[allow(clippy::too_many_arguments)]
     pub fn finder<'a, 'd>(
         &'a self,
         (id, chosen): (&'a str, &'a ChosenTemplates),
@@ -444,6 +463,7 @@ impl Inference {
                 });
             }
             None if is_dimension && default.kind == Kind::Text => FieldMapping::new(Kind::Keyword),
+            None if detected == "string" => self.text.clone(),
             None => default,
         };
         let field = if is_dimension && !field.is_alias() { field.as_dimension()? } else { field };
@@ -541,9 +561,7 @@ impl Inference {
                 other => ("date", date.with("format", other)),
             };
         }
-        let mut field = FieldMapping::new(Kind::Text);
-        field.fields.insert("keyword".into(), FieldMapping::new(Kind::Keyword).with("ignore_above", 256));
-        ("string", field)
+        ("string", FieldMapping::new(Kind::Text))
     }
 }
 
@@ -733,6 +751,10 @@ impl<'a> Finder<'a, '_> {
                     _ => match self.rules.field(place, value, as_runtime, in_series).map_err(no_field)? {
                         Found::Field(field) if field.is_alias() => return Err(only_a_name("write", &path)),
                         Found::Field(field) => Some(field),
+                        Found::Runtime(_) if value.is_object() => {
+                            let kind = FieldMapping::new(Kind::Object).kind;
+                            return Err(unreadable(&path, kind, self.id, value, NO_OBJECT.into()));
+                        }
                         Found::Runtime(field) => {
                             // Of several values the last one counts.
                             if self.runtime.insert(path, field.into()).is_none() {

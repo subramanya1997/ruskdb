@@ -14,7 +14,7 @@ use ruskdb_metastore::names::matches;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
-use super::aliases::read_aliases;
+use super::aliases::read_template_aliases;
 use super::bulk::token;
 use super::lifecycle::{self, LIFECYCLE};
 use super::options::{Params, flag};
@@ -124,7 +124,7 @@ fn read_part(content: &mut Content, key: &str, value: &Value, part: Part) -> Opt
             about_source_mode(value);
             content.mappings = Some(unwrapped.clone());
         }),
-        "aliases" => read_aliases(value).map(|aliases| content.aliases = Some(aliases)),
+        "aliases" => read_template_aliases(value).map(|aliases| content.aliases = Some(aliases)),
         _ => return None,
     };
     Some(read)

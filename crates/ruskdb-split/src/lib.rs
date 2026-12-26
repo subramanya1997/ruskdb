@@ -60,8 +60,8 @@ pub use runtime::{FieldScript, Lookup, RuntimeField};
 pub use scratch::ScratchDirectory;
 pub use scripted::{ScriptClock, Tally, as_precise, metadata};
 pub use series::{
-    Identity, NO_ROUTING, Period, ROUTING_HASH_FIELD, SERIES_FIELD, Series, check_times, complete, instant,
-    route_by_dimensions,
+    Identity, NO_ROUTING, Period, ROUTING_HASH_FIELD, SERIES_FIELD, Series, check_shards, check_times,
+    complete, instant, route_by_dimensions,
 };
 pub use shingles::ToldShingles;
 pub use tokens::TokenCounts;

@@ -86,7 +86,8 @@ pub(crate) struct Options {
     pub max_docs: Option<u64>,
     /// Go on although documents have been changed meanwhile.
     pub proceed: bool,
-    pub slices: u32,
+    /// `None` leaves the number to the indexes.
+    pub slices: Option<u32>,
     /// Documents per second; infinite if there is no limit.
     pub per_second: f32,
     pub copies: Copies,
@@ -140,11 +141,10 @@ pub(crate) fn per_second(text: &str) -> Result<f32> {
     }
 }
 
-fn slices(text: &str) -> Result<u32> {
+fn slices(text: &str) -> Result<Option<u32>> {
     let reason = format!("[slices] must be a positive integer or the string \"auto\", but was [{text}]");
     let slices = match text.parse::<i32>() {
-        // Every index is a single shard.
-        _ if text == "auto" => 1,
+        _ if text == "auto" => return Ok(None),
         Ok(n) if n > 0 => n.unsigned_abs(),
         Ok(_) => return Err(Error::invalid(reason)),
         Err(_) => {
@@ -156,7 +156,7 @@ fn slices(text: &str) -> Result<u32> {
         true => Err(Error::invalid(format!(
             "The number of slices [{slices}] is too large. It must be less than [{MAX_SLICES}]."
         ))),
-        false => Ok(slices),
+        false => Ok(Some(slices)),
     }
 }
 
@@ -176,7 +176,7 @@ impl Options {
                 n.parse().map_err(|_| Error::invalid(format!("cannot parse ActiveShardCount[{n}]")))?,
             ),
         };
-        let slices = params.get("slices").map_or(Ok(1), slices)?;
+        let slices = params.get("slices").map_or(Ok(Some(1)), slices)?;
         let in_url = params.int("max_docs")?;
         let max_docs = match (in_body.map(max_docs).transpose()?, in_url.map(max_docs).transpose()?) {
             (Some(one), Some(other)) if one != other => {
@@ -185,7 +185,7 @@ impl Options {
             }
             (one, other) => one.or(other),
         };
-        if max_docs.is_some_and(|most| most < u64::from(slices)) {
+        if max_docs.is_some_and(|most| most < u64::from(slices.unwrap_or(1))) {
             return Err(Error::invalid("[max_docs] should be >= [slices]"));
         }
         Ok(Self {
@@ -364,7 +364,7 @@ impl Request {
                 elsewhere.join(", ")
             ));
         }
-        if search.slice.is_some() && options.slices > 1 {
+        if search.slice.is_some() && options.slices.is_some_and(|slices| slices > 1) {
             wrong.push("can't specify both manual and automatic slicing at the same time".into());
         }
         let (first, tells_versions) = (search.terminate_after, search.version);
@@ -406,11 +406,11 @@ mod tests {
     fn options_from_the_url_and_the_body() {
         let all = json!({ "query": { "match_all": {} } });
         let plain = read(Kind::Delete, &[], all.clone()).unwrap();
-        assert_eq!((plain.search.size, plain.options.slices, plain.options.max_docs), (1000, 1, None));
+        assert_eq!((plain.search.size, plain.options.slices, plain.options.max_docs), (1000, Some(1), None));
         assert!(!plain.search.include_source && plain.options.wait && !plain.options.proceed);
         let url = [("scroll_size", "7"), ("slices", "3"), ("max_docs", "5"), ("conflicts", "proceed")];
         let asked = read(Kind::Delete, &url, all.clone()).unwrap();
-        assert_eq!((asked.search.size, asked.options.slices, asked.options.max_docs), (7, 3, Some(5)));
+        assert_eq!((asked.search.size, asked.options.slices, asked.options.max_docs), (7, Some(3), Some(5)));
         assert!(asked.options.proceed);
 
         let slice = json!({ "slice": { "id": 0, "max": 2 }, "size": 3, "max_docs": "4" });

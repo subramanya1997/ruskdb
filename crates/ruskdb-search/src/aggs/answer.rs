@@ -18,6 +18,7 @@ use super::script::Scripted;
 use super::source::Shape;
 use super::tree::Agg;
 use super::value::{Format, Key, number_json};
+use super::zeros::Zeros;
 use crate::query::Occasion;
 use crate::response::single;
 use crate::turn::Pace;
@@ -94,6 +95,7 @@ pub(crate) struct Finishing<'a> {
     /// By number of the aggregation.
     pub shapes: &'a [Shape],
     comparison: &'a Comparison,
+    pub zeros: Vec<Zeros>,
     /// For scripts.
     pub occasion: &'a Occasion,
     pub pace: RefCell<Pace>,
@@ -113,12 +115,13 @@ impl<'a> Finishing<'a> {
     pub fn new(
         shapes: &'a [Shape],
         comparison: &'a Comparison,
+        zeros: Vec<Zeros>,
         occasion: &'a Occasion,
         most_buckets: usize,
     ) -> Self {
         let pace = RefCell::new(Pace::new());
         let (scripts, buckets, made) = Default::default();
-        Self { shapes, comparison, occasion, pace, scripts, buckets, made, most_buckets }
+        Self { shapes, comparison, zeros, occasion, pace, scripts, buckets, made, most_buckets }
     }
 
     /// What an aggregation wanted to know of other documents.

@@ -654,6 +654,9 @@ struct Context<'a> {
 /// there is or else the version of its deletion.
 fn violated(condition: Condition, now: Option<&Now<'_>>, deleted_version: Option<u64>) -> Option<String> {
     match condition {
+        Condition::Unchanged { seq_no } => {
+            violated(Condition::SeqNo { seq_no, primary_term: PRIMARY_TERM }, now, deleted_version)
+        }
         Condition::SeqNo { seq_no, primary_term } => {
             let required = format!("required seqNo [{seq_no}], primary term [{primary_term}].");
             match now.map(|now| now.seq_no) {

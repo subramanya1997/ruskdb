@@ -151,9 +151,43 @@ pub fn plane_distance(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     (x * x + y * y).sqrt() * EARTH_RADIUS
 }
 
+/// The area of the triangle between three points on a sphere whose radius is
+/// one.
+pub fn corner_area(a: Point, b: Point, c: Point) -> f64 {
+    let place = |point: Point| {
+        let (lat, lon) = (point.lat.to_radians(), point.lon.to_radians());
+        [math::cos(lat) * math::cos(lon), math::cos(lat) * math::sin(lon), math::sin(lat)]
+    };
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let [a, b, c] = [a, b, c].map(place);
+    // From one corner to the others: next to each other, their own cross
+    // product would drown in rounding.
+    let [u, v] = [b, c].map(|other| [other[0] - a[0], other[1] - a[1], other[2] - a[2]]);
+    let cross = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+    2.0 * dot(a, cross).abs().atan2(1.0 + dot(a, b) + dot(b, c) + dot(c, a))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn corners_have_the_area_of_their_triangle() {
+        let area = |a: (f64, f64), b: (f64, f64), c: (f64, f64)| {
+            let [a, b, c] = [a, b, c].map(|(lat, lon)| Point::new(lat, lon));
+            corner_area(a, b, c)
+        };
+        // An eighth of the sphere.
+        let eighth = area((0.0, 0.0), (0.0, 90.0), (90.0, 0.0));
+        assert!((eighth - PI / 2.0).abs() < 1e-12, "{eighth}");
+        assert_eq!(area((0.0, -10.0), (0.0, 5.0), (0.0, 20.0)), 0.0);
+        // So small that the earth is flat, wherever that is.
+        let step = 1e-5f64.to_radians();
+        for lon in [0.0, 179.999_995, -73.0] {
+            let small = area((0.0, lon), (1e-5, lon), (0.0, lon + 1e-5));
+            assert!((small / (step * step / 2.0) - 1.0).abs() < 1e-3, "{lon} {small}");
+        }
+    }
 
     #[test]
     fn close_to_the_exact_formula() {

@@ -10,7 +10,7 @@ use tantivy::{DateTime, DocId, SegmentReader, TantivyError};
 use crate::fetch::Values;
 use crate::geo::Points;
 use crate::query::Building;
-use crate::query::options::failed_to_create;
+use crate::query::options::{failed_to_create, uncreated};
 use crate::ranking::Held;
 use crate::scripts::{Computed, Fields, Reader, SEQ_NO, VERSION};
 
@@ -89,6 +89,9 @@ impl Building<'_> {
         let place = match self.computed(name) {
             Some(field) => Place::Runtime(field),
             None if [VERSION, SEQ_NO].contains(&name) => {
+                if name == SEQ_NO {
+                    self.index.mapper.check_seq_no().map_err(uncreated)?;
+                }
                 self.occasion.mishap.expect_numbers();
                 Place::Apart(fields.clone())
             }

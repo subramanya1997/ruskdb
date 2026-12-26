@@ -128,7 +128,7 @@ impl Building<'_> {
         let mut found: Option<(&str, Function)> = None;
         for (key, value) in map {
             match (key.as_str(), value) {
-                (_, Value::Null) | ("filter", Value::Object(_)) | ("weight", _) => {}
+                (_, Value::Null) | ("filter", Value::Object(_)) | ("weight" | "_name", _) => {}
                 (_, Value::Object(body)) => {
                     if let Some((before, _)) = found {
                         return Err(unreadable(format!(
@@ -150,8 +150,38 @@ impl Building<'_> {
                 return Err(unreadable(format!("{CLAUSE} {why}")));
             }
         };
-        let filter = self.inner(&options, "filter")?.filter(|filter| !filter.is::<AllQuery>());
+        let filter = self.inner(&options, "filter")?;
+        let own = options.get("filter").and_then(own_name);
+        self.name_after_function(options.name()?, own, filter.as_deref(), &function, weight);
+        let filter = filter.filter(|filter| !filter.is::<AllQuery>());
         Ok(Part { filter: filter.map(Arc::from), function, weight })
+    }
+
+    /// Has a filter that has just been read reported with what its function
+    /// gives instead of a score of its own, under the name of the function or
+    /// else the filter's `own`.
+    fn name_after_function(
+        &self,
+        name: Option<String>,
+        own: Option<&str>,
+        filter: Option<&dyn Query>,
+        function: &Function,
+        weight: Option<f32>,
+    ) {
+        let mut named = self.named.borrow_mut();
+        let is_own = |(last, _): &mut (String, Box<dyn Query>)| Some(last.as_str()) == own;
+        let by_itself = named.pop_if(is_own).map(|(own, _)| own);
+        let Some(name) = name.or(by_itself) else { return };
+        let query = Box::new(FunctionScoreQuery {
+            query: filter
+                .map_or_else(|| Box::new(AllQuery) as Box<dyn Query>, |filter| filter.box_clone())
+                .into(),
+            parts: vec![Part { filter: None, function: function.clone(), weight }],
+            modes: Modes { score: None, boost: BoostMode::Replace, max_boost: f32::MAX, min_score: None },
+            together: self.splits().clone(),
+            mishap: self.occasion.mishap.clone(),
+        });
+        named.push((name, query));
     }
 
     fn function(&self, name: &str, body: &Map<String, Value>) -> Result<Function> {
@@ -173,6 +203,13 @@ impl Building<'_> {
             _ => return Err(unknown(name)),
         })
     }
+}
+
+/// The name of a clause itself, not of those in it.
+fn own_name(clause: &Value) -> Option<&str> {
+    let body = clause.as_object()?.values().next()?.as_object()?;
+    let of_field = || body.values().next()?.get("_name");
+    body.get("_name").or_else(of_field)?.as_str()
 }
 
 fn weight(options: &Options<'_>) -> Result<Option<f32>> {

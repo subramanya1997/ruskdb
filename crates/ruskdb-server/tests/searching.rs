@@ -539,10 +539,11 @@ async fn scrolls_and_points_in_time() {
     // A point in time has indexes of its own.
     let (status, reason) = api.refusal("POST", "/a/_search?routing=x", body.clone()).await;
     assert!(status == 400 && reason.contains("[indices]") && reason.contains("[routing]"), "{reason}");
-    let lines = format!("{}\n{body}\n{}\n{body}\n", json!({}), json!({ "index": "a" }));
-    let answers = api.ok("POST", "/_msearch", Value::String(lines)).await;
-    assert_eq!(ids(&answers["responses"][0]), ["4"]);
-    assert_eq!(answers["responses"][1]["status"], 400);
+    let lines = |second: Value| Value::String(format!("{{}}\n{body}\n{second}\n{body}\n"));
+    let answers = api.ok("POST", "/_msearch", lines(json!({}))).await;
+    assert_eq!(ids(&answers["responses"][1]), ["4"]);
+    let (status, reason) = api.refusal("POST", "/_msearch", lines(json!({ "index": "a" }))).await;
+    assert!(status == 400 && reason.contains("[indices]"), "{reason}");
     assert_eq!(api.ok("DELETE", "/_pit", json!({ "id": pit })).await["num_freed"], 1);
     assert_eq!(api.refusal("POST", "/_search", body).await.0, 404);
 

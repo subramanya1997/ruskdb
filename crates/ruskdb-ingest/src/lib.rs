@@ -109,6 +109,8 @@ pub struct DocInput {
 pub enum Condition {
     /// The document there is has these numbers.
     SeqNo { seq_no: u64, primary_term: u64 },
+    /// The same asked by the node itself, about a document it has just read.
+    Unchanged { seq_no: u64 },
     /// The document there is, or its deletion if that was a moment ago, has a
     /// lower version than this one, which the new one is to have.
     External {
@@ -118,6 +120,19 @@ pub enum Condition {
     },
     /// The document there is has this version.
     Current(u64),
+}
+
+/// Refuses what goes by sequence numbers where they are not told.
+fn check_without_numbers(input: &DocInput) -> Result<()> {
+    let (kind, what) = match (&input.action, input.condition) {
+        (Action::Update(_), _) => ("update_not_supported_exception", "Updates are"),
+        (_, Some(Condition::SeqNo { .. })) => {
+            ("o_c_c_not_supported_exception", "Optimistic concurrency control is")
+        }
+        _ => return Ok(()),
+    };
+    let reason = format!("{what} not supported on indices with sequence numbers disabled");
+    Err(Problem::bad(kind, reason).into())
 }
 
 /// The primary term of every document. It would go up with each change of
@@ -391,6 +406,9 @@ impl PreparedBatch {
         let mapper = self.mapper.clone();
         if matches!(input.action, Action::Update(_)) {
             mapper.routing().check_update()?;
+        }
+        if mapper.hides_numbers() {
+            check_without_numbers(input)?;
         }
         mapper.routing().check(id, input.routing.as_deref())?;
         let write = match (&input.action, &input.id) {

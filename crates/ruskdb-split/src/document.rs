@@ -601,6 +601,9 @@ pub(crate) fn not_an_object(path: &str) -> Error {
     Problem::bad("document_parsing_exception", reason).into()
 }
 
+/// Why a field takes no objects, if there is no more to say.
+pub(crate) const NO_OBJECT: &str = "Expected a value but found an object";
+
 /// Why there cannot be a value for a field.
 pub(crate) const NOT_GIVEN: &str = "Cannot index data directly into a field with a [script] parameter";
 
@@ -663,8 +666,9 @@ impl DocMapper {
         self.build_tracking(id, raw, value, &ChosenTemplates::new(), &mut Tally::default())
     }
 
-    /// Like [`build`](Self::build), and also records in the `tally` of a
-    /// batch the name of every field this document gives more than one value.
+    /// Like [`build`](Self::build), with the dynamic templates `chosen` for new
+    /// fields. Also records in the `tally` of a batch the name of every field
+    /// this document gives more than one value.
     /// A split that knows which fields are single-valued can count term
     /// matches from the term dictionary alone. New fields come from the
     /// dynamic templates that were `chosen` for them, if any were.
@@ -964,7 +968,7 @@ impl DocMapper {
             return Ok(());
         }
         for target in &node.copy_to {
-            if (node.point || node.shape) && !value.is_string() {
+            if value.is_object() || ((node.point || node.shape) && !value.is_string()) {
                 return Err(not_copied(path, &node.copy_to));
             }
             self.copy(target, value, draft)?;
@@ -1532,7 +1536,7 @@ impl DocMapper {
         let scalar = match read {
             Ok(Some(scalar)) => scalar,
             Ok(None) => return Ok(()),
-            Err(_) if mapped.ignore_malformed => {
+            Err(_) if mapped.ignore_malformed && !(self.tree.exact && mapped.refuses(value)) => {
                 draft.ignored.insert(Cow::Borrowed(&mapped.name));
                 return Ok(());
             }

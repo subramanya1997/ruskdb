@@ -23,13 +23,15 @@ pub enum IndexMode {
     LogsDb,
     /// Documents that are found by their vectors.
     VectorDb,
+    /// What other indexes are joined with, in one piece.
+    Lookup,
 }
 
 /// Those there are in Elasticsearch and not here.
-const NOT_YET: &[&str] = &["columnar", "logsdb_columnar", "lookup", "vectordb_columnar"];
+const NOT_YET: &[&str] = &["columnar", "logsdb_columnar", "vectordb_columnar"];
 
 impl IndexMode {
-    const ALL: [Self; 4] = [Self::Standard, Self::TimeSeries, Self::LogsDb, Self::VectorDb];
+    const ALL: [Self; 5] = [Self::Standard, Self::TimeSeries, Self::LogsDb, Self::VectorDb, Self::Lookup];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -37,6 +39,7 @@ impl IndexMode {
             Self::TimeSeries => "time_series",
             Self::LogsDb => "logsdb",
             Self::VectorDb => "vectordb_document",
+            Self::Lookup => "lookup",
         }
     }
 
@@ -50,7 +53,7 @@ impl IndexMode {
     pub fn element(self) -> Element {
         match self {
             Self::VectorDb => Element::Bfloat16,
-            Self::Standard | Self::TimeSeries | Self::LogsDb => Element::Float,
+            Self::Standard | Self::TimeSeries | Self::LogsDb | Self::Lookup => Element::Float,
         }
     }
 
