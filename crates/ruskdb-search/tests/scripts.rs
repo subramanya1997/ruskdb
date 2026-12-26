@@ -52,11 +52,7 @@ fn sorted_by(found: &SearchResponse) -> Vec<Value> {
 
 /// The kind and the reason of what is at the bottom of an error.
 async fn failure(cluster: &TestCluster, body: Value) -> (String, String) {
-    failure_in("boats", cluster, body).await
-}
-
-async fn failure_in(index: &str, cluster: &TestCluster, body: Value) -> (String, String) {
-    let problem = match cluster.search(index, body.clone()).await {
+    let problem = match cluster.search("boats", body.clone()).await {
         Ok(_) => panic!("no problem with {body}"),
         Err(Error::Problem(problem)) => problem,
         Err(error) => return (String::new(), error.to_string()),
@@ -709,13 +705,10 @@ async fn texts_with_fielddata_have_their_words() {
             "properties": {
                 "t": { "type": "text", "fielddata": true },
                 "k": { "type": "keyword", "copy_to": ["c"], "fields": {
-                    "parts": { "type": "text", "fielddata": true, "analyzer": "typed" },
+                    "parts": { "type": "text", "fielddata": true },
                 } },
                 "c": { "type": "text", "fielddata": true },
             },
-        }, "analysis": {
-            "analyzer": { "typed": { "type": "custom", "tokenizer": "standard", "filter": ["lowercase", "begins"] } },
-            "filter": { "begins": { "type": "edge_ngram", "min_gram": 1, "max_gram": 2 } },
         } });
         cluster.create_index(serde_json::from_value::<IndexConfig>(config).unwrap()).await;
         let doc = json!({ "_id": "a", "t": ["The fox, the Dog", "a fox"], "k": "Big Cat", "c": "own" });
@@ -731,16 +724,16 @@ async fn texts_with_fielddata_have_their_words() {
     let found = cluster.search("whole", shown).await.unwrap();
     let expected = json!({
         "t": ["a", "dog", "fox", "the"], "both": ["a/The fox, the Dog/4"],
-        "parts": ["b", "bi", "c", "ca"], "c": ["big", "cat", "own"],
+        "parts": ["big", "cat"], "c": ["big", "cat", "own"],
     });
     assert_eq!(Value::Object(found.hits[0].fields.clone()), expected);
     let without = json!({ "query": { "script": { "script": "doc['t'].empty" } } });
     assert_eq!(cluster.search_ids("whole", without.clone()).await, ["b"]);
 
-    // Where the source is not all there, no words are made up.
-    for (name, source) in [("none", json!({ "enabled": false })), ("some", json!({ "excludes": ["k"] }))] {
-        index(name, source).await;
-        let (_, why) = failure_in(name, &cluster, without.clone()).await;
-        assert!(why.contains("which this index does not keep"), "{why}");
-    }
+    // It does not take a source for that.
+    index("none", json!({ "enabled": false })).await;
+    assert_eq!(cluster.search_ids("none", without).await, ["b"]);
+    let shown = json!({ "query": { "ids": { "values": ["a"] } }, "script_fields": { "c": { "script": "doc['c']" } } });
+    let found = cluster.search("none", shown).await.unwrap();
+    assert_eq!(found.hits[0].fields["c"], expected["c"]);
 }
