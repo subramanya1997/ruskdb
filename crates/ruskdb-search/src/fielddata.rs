@@ -630,7 +630,7 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(3);
         let texts: Vec<_> = [100, 110, 120, 4000].map(|documents| random(&mut rng, documents, 50)).into();
         let segments = segments(&texts);
-        let name = "t\0\00,2147483647,0";
+        let name = concat!("t\0\0", "0,2147483647,0");
         let taken = |shelf: &Shelf| shelf.room.taken.load(Ordering::Relaxed);
         let shelf = Shelf::new(12_000, Duration::ZERO);
         let open = |shelf: &Shelf, segment: usize| shelf.open(&segments[segment], name, all());
