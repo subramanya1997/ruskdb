@@ -123,6 +123,17 @@ impl Weight for ConstantWeight {
         self.inner.count(reader)
     }
 
+    /// Asks for many documents at a time, as there is nothing to ask about
+    /// each of them.
+    fn for_each(
+        &self,
+        reader: &SegmentReader,
+        callback: &mut dyn FnMut(DocId, Score),
+    ) -> tantivy::Result<()> {
+        self.inner
+            .for_each_no_score(reader, &mut |docs| docs.iter().for_each(|doc| callback(*doc, self.score)))
+    }
+
     fn for_each_no_score(
         &self,
         reader: &SegmentReader,

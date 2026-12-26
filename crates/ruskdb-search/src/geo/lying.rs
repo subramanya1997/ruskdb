@@ -154,6 +154,7 @@ impl LyingQuery {
 
 impl Query for LyingQuery {
     fn weight(&self, _: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
+        self.mishap.expect_shapes();
         Ok(Box::new(self.clone()))
     }
 }

@@ -172,12 +172,33 @@ pub(crate) fn in_steps(steps: impl TwoSteps, segment: &SegmentReader) -> Box<dyn
     Box::new(InSteps::new(Box::new(steps), segment))
 }
 
+/// The documents of a segment that are worth asking about.
+struct Docs {
+    /// Nobody wants to hear what is wrong with deleted ones.
+    alive: Option<AliveBitSet>,
+    end: DocId,
+}
+
+impl Docs {
+    fn of(segment: &SegmentReader) -> Self {
+        Self { alive: segment.alive_bitset().cloned(), end: segment.max_doc() }
+    }
+
+    fn are_alive(&self, doc: DocId) -> bool {
+        self.alive.as_ref().is_none_or(|alive| alive.is_alive(doc))
+    }
+
+    /// Asked where to go on, a clause may name a document after the last.
+    fn up_to_end(&self, doc: DocId) -> DocId {
+        if doc < self.end { doc } else { TERMINATED }
+    }
+}
+
 /// Being asked where it is, it may have to run a script, so it does no more
 /// than it has to.
 struct InSteps {
     steps: RefCell<Boxed>,
-    /// Nobody wants to hear what a script has to say about deleted ones.
-    alive: Option<AliveBitSet>,
+    docs: Docs,
     /// Documents before this one are of no interest any more.
     at: Cell<DocId>,
     /// Whether that one is known to match.
@@ -187,13 +208,12 @@ struct InSteps {
 
 impl InSteps {
     fn new(steps: Boxed, segment: &SegmentReader) -> Self {
-        let alive = segment.alive_bitset().cloned();
         let (at, is_match) = (Cell::new(0), Cell::new(false));
-        Self { steps: RefCell::new(steps), alive, at, is_match, follows: false }
+        Self { steps: RefCell::new(steps), docs: Docs::of(segment), at, is_match, follows: false }
     }
 
     fn confirms(&self, steps: &mut Boxed, doc: DocId) -> bool {
-        self.alive.as_ref().is_none_or(|alive| alive.is_alive(doc)) && steps.confirm()
+        self.docs.are_alive(doc) && steps.confirm()
     }
 
     fn go_to(&self, doc: DocId, is_match: bool) {
@@ -205,7 +225,7 @@ impl InSteps {
     fn settle(&self) -> DocId {
         while !self.is_match.get() {
             let mut steps = self.steps.borrow_mut();
-            let doc = steps.propose(self.at.get());
+            let doc = self.docs.up_to_end(steps.propose(self.at.get()));
             let is_match = doc == TERMINATED || self.confirms(&mut steps, doc);
             self.go_to(if is_match { doc } else { doc + 1 }, is_match);
         }
@@ -237,7 +257,7 @@ impl DocSet for InSteps {
         // It may have been asked about documents up to here, and said no.
         if self.at.get() < target || (self.at.get() == target && !self.is_match.get()) {
             let steps = &mut *self.steps.borrow_mut();
-            let doc = steps.propose(target);
+            let doc = self.docs.up_to_end(steps.propose(target));
             let is_match = doc == TERMINATED || (doc == target && self.confirms(steps, doc));
             self.go_to(if is_match { doc } else { doc.max(target + 1) }, is_match);
         }
@@ -271,7 +291,7 @@ impl Scorer for InSteps {
 /// takes less looking after.
 struct Straight<S> {
     steps: S,
-    alive: Option<AliveBitSet>,
+    docs: Docs,
     doc: DocId,
     /// Whether that one matches. If not, it is after a question about
     /// another.
@@ -280,20 +300,19 @@ struct Straight<S> {
 }
 
 impl<S: TwoSteps> Straight<S> {
-    fn new(steps: S, alive: Option<AliveBitSet>) -> Self {
-        let mut straight = Self { steps, alive, doc: 0, is_match: true, follows: false };
+    fn new(steps: S, docs: Docs) -> Self {
+        let mut straight = Self { steps, docs, doc: 0, is_match: true, follows: false };
         straight.go_to(0);
         straight
     }
 
-    /// What is wrong with a deleted document is of no interest.
     fn confirms(&mut self) -> bool {
-        self.alive.as_ref().is_none_or(|alive| alive.is_alive(self.doc)) && self.steps.confirm()
+        self.docs.are_alive(self.doc) && self.steps.confirm()
     }
 
     fn go_to(&mut self, mut target: DocId) -> DocId {
         loop {
-            self.doc = self.steps.propose(target);
+            self.doc = self.docs.up_to_end(self.steps.propose(target));
             if self.doc == TERMINATED || self.confirms() {
                 self.is_match = true;
                 return self.doc;
@@ -318,7 +337,7 @@ impl<S: TwoSteps> DocSet for Straight<S> {
             self.steps.follow();
         }
         if self.doc < target || !self.is_match {
-            self.doc = self.steps.propose(target);
+            self.doc = self.docs.up_to_end(self.steps.propose(target));
             self.is_match = self.doc == TERMINATED || (self.doc == target && self.confirms());
             if !self.is_match {
                 self.doc = self.doc.max(target + 1);
@@ -374,10 +393,7 @@ impl<W: Stepping> Weight for SteppingWeight<W> {
     fn scorer(&self, segment: &SegmentReader, boost: Score) -> tantivy::Result<Box<dyn Scorer>> {
         Ok(match self.0.asks_script() {
             true => in_steps(self.0.on::<Boxed>(segment, boost)?, segment),
-            false => {
-                let alive = segment.alive_bitset().cloned();
-                Box::new(Straight::new(self.0.on::<Plain>(segment, boost)?, alive))
-            }
+            false => Box::new(Straight::new(self.0.on::<Plain>(segment, boost)?, Docs::of(segment))),
         })
     }
 
@@ -392,21 +408,30 @@ impl<W: Stepping> Weight for SteppingWeight<W> {
     }
 
     fn explain(&self, segment: &SegmentReader, doc: DocId) -> tantivy::Result<Explanation> {
-        let mut steps = self.0.on::<Boxed>(segment, 1.0)?;
-        if steps.propose(doc) != doc || !steps.confirm() {
-            return Err(no_match(doc));
-        }
-        self.0.explain(segment, doc, steps)
+        explained(&self.0, segment, doc)
     }
+}
+
+/// Why a document matches. It takes the steps, whoever finds it.
+pub(super) fn explained<W: Stepping>(
+    weight: &W,
+    segment: &SegmentReader,
+    doc: DocId,
+) -> tantivy::Result<Explanation> {
+    let mut steps = weight.on::<Boxed>(segment, 1.0)?;
+    if steps.propose(doc) != doc || !steps.confirm() {
+        return Err(no_match(doc));
+    }
+    weight.explain(segment, doc, steps)
 }
 
 /// The same documents, all with one score.
 pub(super) fn all_scored(scorer: Box<dyn Scorer>, score: Score) -> Box<dyn Scorer> {
     match scorer.downcast::<InSteps>() {
         Ok(scorer) => {
-            let InSteps { steps, alive, at, is_match, follows } = *scorer;
+            let InSteps { steps, docs, at, is_match, follows } = *scorer;
             let steps: Boxed = Box::new(Constant { steps: steps.into_inner(), score });
-            Box::new(InSteps { steps: RefCell::new(steps), alive, at, is_match, follows })
+            Box::new(InSteps { steps: RefCell::new(steps), docs, at, is_match, follows })
         }
         Err(scorer) => Box::new(ConstScorer::new(scorer, score)),
     }
@@ -514,7 +539,7 @@ enum Places {
     Many(BinaryHeap<Reverse<(DocId, usize)>>),
 }
 
-const FEW: usize = 12;
+pub(super) const FEW: usize = 12;
 
 /// Clauses of which a document may match several.
 pub(super) struct Several<C> {
@@ -788,11 +813,15 @@ mod tests {
         }
     }
 
+    fn all() -> Docs {
+        Docs { alive: None, end: END }
+    }
+
     fn scorers() -> [Box<dyn Scorer>; 2] {
         let (at, is_match) = (Cell::new(0), Cell::new(false));
         let steps = RefCell::new(Boxed::of(even()));
-        let asking = InSteps { steps, alive: None, at, is_match, follows: false };
-        [Box::new(asking), Box::new(Straight::new(Plain::of(even()), None))]
+        let asking = InSteps { steps, docs: all(), at, is_match, follows: false };
+        [Box::new(asking), Box::new(Straight::new(Plain::of(even()), all()))]
     }
 
     #[test]

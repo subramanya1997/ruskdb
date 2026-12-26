@@ -26,6 +26,7 @@ struct State {
     /// Whether the deadline does not count any more.
     is_past_searching: AtomicBool,
     has_scripts: AtomicBool,
+    has_shapes: AtomicBool,
     asks_numbers: AtomicBool,
     /// By segment the first document that a script was not done with when the
     /// work ended.
@@ -113,6 +114,17 @@ impl Mishap {
     /// Whether the work may take much longer than most.
     pub fn has_scripts(&self) -> bool {
         self.0.has_scripts.load(Relaxed)
+    }
+
+    /// To be told of every shape that documents are compared with.
+    pub fn expect_shapes(&self) {
+        self.0.has_shapes.store(true, Relaxed);
+    }
+
+    /// Whether there are clauses that give up once the time is up. It takes
+    /// them long to find something.
+    pub fn may_give_up(&self) -> bool {
+        self.has_scripts() || self.0.has_shapes.load(Relaxed)
     }
 
     /// To be told of every script that reads the versions or sequence numbers

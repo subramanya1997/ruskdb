@@ -455,6 +455,30 @@ async fn endless_scripts_come_to_an_end() {
     assert!(started.elapsed() < Duration::from_secs(60), "{:?}", started.elapsed());
 }
 
+/// However few documents were found when the time was up, they are shown.
+#[tokio::test(flavor = "multi_thread")]
+async fn documents_that_were_found_in_time_are_shown() {
+    let cluster = TestCluster::new();
+    let config =
+        json!({ "name": "many", "format": 3, "mapping": { "properties": { "n": { "type": "long" } } } });
+    cluster.create_index(serde_json::from_value::<IndexConfig>(config).unwrap()).await;
+    let docs: Vec<Value> = (0..600).map(|n| json!({ "_id": n.to_string(), "n": n })).collect();
+    cluster.ingest_docs("many", &docs).await.unwrap();
+    // Fewer are found in all than are looked for at a time elsewhere.
+    let slow = "int s = 0; for (int i = 0; i < 1000; i++) { s += i } doc['n'].value % 10 == 0";
+    let some = json!({ "script": { "script": slow } });
+    for (query, sort) in [
+        (some.clone(), json!(["_score"])),
+        (some.clone(), json!(["_score", "n"])),
+        (json!({ "constant_score": { "filter": some } }), json!(["_score"])),
+        (json!({ "bool": { "filter": some } }), json!(["_score"])),
+    ] {
+        let body = json!({ "query": query, "sort": sort, "timeout": "200ms" });
+        let found = cluster.search("many", body).await.unwrap();
+        assert!(ids(&found).contains(&"0"), "{query}: {:?}", ids(&found));
+    }
+}
+
 /// Each script is too short to be stopped, so the time runs out between two
 /// of them. Nothing may be said about documents that no script has seen.
 #[tokio::test(flavor = "multi_thread")]

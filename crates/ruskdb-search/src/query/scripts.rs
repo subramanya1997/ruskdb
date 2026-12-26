@@ -95,26 +95,39 @@ impl Building<'_> {
 /// Whether a script has a say in what a query finds. The scorers of all these
 /// have [`TwoSteps`], and a query that is made of others has to know.
 pub(crate) fn asks_script(query: &dyn Query) -> bool {
+    asks(query, false)
+}
+
+/// Whether finding out what a query finds may go wrong with a document, as
+/// it does where a script or a function cannot make sense of it.
+pub(super) fn may_fail(query: &dyn Query) -> bool {
+    asks(query, true)
+}
+
+/// Whether a script, or a function if these count as well, has a say in what
+/// a query finds.
+fn asks(query: &dyn Query, functions: bool) -> bool {
+    let asks = |query: &dyn Query| asks(query, functions);
     if let Some((clauses, _)) = clauses_of(query) {
-        clauses.iter().any(|(_, clause)| asks_script(&**clause))
+        clauses.iter().any(|(_, clause)| asks(&**clause))
     } else if let Some(query) = query.downcast_ref::<BestOf>() {
-        query.each().any(asks_script)
+        query.each().any(asks)
     } else if let Some(query) = query.downcast_ref::<Boosted>() {
-        asks_script(query.inner())
+        asks(query.inner())
     } else if let Some(query) = query.downcast_ref::<DemotingQuery>() {
-        asks_script(&*query.positive)
+        asks(&*query.positive)
     } else if let Some(query) = query.downcast_ref::<ConstantQuery>() {
-        asks_script(query.inner())
+        asks(query.inner())
     } else if let Some(query) = query.downcast_ref::<ScriptScoreQuery>() {
-        query.min_score.is_some() || asks_script(query.inner())
+        query.min_score.is_some() || asks(query.inner())
     } else if let Some(query) = query.downcast_ref::<NestedQuery>() {
-        asks_script(&*query.objects)
+        asks(&*query.objects)
     } else if let Some(query) = query.downcast_ref::<InsideQuery>() {
-        asks_script(&*query.around)
+        asks(&*query.around)
     } else if let Some(query) = query.downcast_ref::<FunctionScoreQuery>() {
-        query.asks_script()
+        query.asks_script() || functions && (query.has_least() || asks(query.inner()))
     } else if let Some(query) = query.downcast_ref::<CoveringQuery>() {
-        query.asks_script()
+        query.asks_script() || query.each().any(asks)
     } else {
         query.is::<ScriptQuery>() || query.is::<RuntimeQuery>() || distance::asks_script(query)
     }

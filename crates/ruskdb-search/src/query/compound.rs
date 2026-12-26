@@ -4,16 +4,19 @@ use std::sync::Arc;
 
 use ruskdb_common::{Error, Problem, Result};
 use serde_json::Value;
-use tantivy::query::{AllQuery, EmptyQuery, EnableScoring, Explanation, Occur, Query, Weight};
-use tantivy::{DocId, Score, SegmentReader, Term};
+use tantivy::fastfield::AliveBitSet;
+use tantivy::query::{
+    AllQuery, BoostWeight, EmptyQuery, EnableScoring, Explanation, Occur, Query, Scorer, Weight,
+};
+use tantivy::{DocId, DocSet, Score, SeekDangerResult, SegmentReader, Term};
 
 use super::Building;
 use super::constant::{ConstantQuery, everything_scored, unscored};
 use super::guarded::bool_of;
 use super::options::{Minimum, ON_SHARDS, Options, token, unreadable};
-use super::scripts::asks_script;
+use super::scripts::{asks_script, may_fail};
 use super::telling::BestOf;
-use super::two_steps::{Among, Clause, Stepping, SteppingWeight, TwoSteps};
+use super::two_steps::{Among, Clause, Stepping, SteppingWeight, TwoSteps, explained};
 
 impl Building<'_> {
     /// The clause in `body` under `key`, if there is one.
@@ -196,16 +199,28 @@ pub(super) struct DemotingQuery {
     factor: Score,
 }
 
-impl Query for DemotingQuery {
-    fn weight(&self, scoring: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
+impl DemotingQuery {
+    /// With `boost` for what comes out.
+    pub fn boosted(&self, scoring: EnableScoring<'_>, boost: Score) -> tantivy::Result<Box<dyn Weight>> {
         let scored = scoring.is_scoring_enabled();
         let positive = self.positive.weight(scoring)?;
         if !scored {
             return Ok(positive);
         }
         let negative = self.negative.weight(unscored(scoring))?;
-        let asks_script = asks_script(&*self.positive);
-        Ok(Box::new(SteppingWeight(DemotingWeight { positive, negative, factor: self.factor, asks_script })))
+        let may_fail = may_fail(&*self.negative);
+        let weight = DemotingWeight { positive, negative, may_fail, factor: self.factor };
+        Ok(match asks_script(&*self.positive) {
+            true if boost == 1.0 => Box::new(SteppingWeight(weight)),
+            true => Box::new(BoostWeight::new(Box::new(SteppingWeight(weight)), boost)),
+            false => Box::new(Straight { weight, boost }),
+        })
+    }
+}
+
+impl Query for DemotingQuery {
+    fn weight(&self, scoring: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
+        self.boosted(scoring, 1.0)
     }
 
     fn query_terms<'a>(&'a self, visitor: &mut dyn FnMut(&'a Term, bool)) {
@@ -217,15 +232,157 @@ impl Query for DemotingQuery {
 struct DemotingWeight {
     positive: Box<dyn Weight>,
     negative: Box<dyn Weight>,
+    /// Whether a document may be a problem to `negative`.
+    may_fail: bool,
     factor: Score,
-    asks_script: bool,
+}
+
+/// Where no script says what matches `positive`. It is left to that how its
+/// documents are gone through then, which it may do in blocks.
+struct Straight {
+    weight: DemotingWeight,
+    boost: Score,
+}
+
+impl Weight for Straight {
+    fn scorer(&self, segment: &SegmentReader, boost: Score) -> tantivy::Result<Box<dyn Scorer>> {
+        // What functions in it add to a score is boosted as well.
+        let positive = self.weight.positive.scorer(segment, 1.0)?;
+        Ok(Box::new(DemotingScorer { positive, scores: self.weight.scores(segment, boost * self.boost)? }))
+    }
+
+    fn explain(&self, segment: &SegmentReader, doc: DocId) -> tantivy::Result<Explanation> {
+        let inner = explained(&self.weight, segment, doc)?;
+        if self.boost == 1.0 {
+            return Ok(inner);
+        }
+        // As for any other query with a boost.
+        let what = format!("Boost x{} of ...", self.boost);
+        let mut out = Explanation::new_with_string(what, inner.value() * self.boost);
+        out.add_detail(inner);
+        Ok(out)
+    }
+
+    fn count(&self, segment: &SegmentReader) -> tantivy::Result<u32> {
+        self.weight.positive.count(segment)
+    }
+
+    fn for_each(
+        &self,
+        segment: &SegmentReader,
+        callback: &mut dyn FnMut(DocId, Score),
+    ) -> tantivy::Result<()> {
+        let mut scores = self.weight.scores(segment, self.boost)?;
+        self.weight.positive.for_each(segment, &mut |doc, score| callback(doc, scores.of(doc, score)))
+    }
+
+    fn for_each_no_score(
+        &self,
+        segment: &SegmentReader,
+        callback: &mut dyn FnMut(&[DocId]),
+    ) -> tantivy::Result<()> {
+        self.weight.positive.for_each_no_score(segment, callback)
+    }
+
+    fn for_each_pruning(
+        &self,
+        mut threshold: Score,
+        segment: &SegmentReader,
+        callback: &mut dyn FnMut(DocId, Score) -> Score,
+    ) -> tantivy::Result<()> {
+        let mut scores = self.weight.scores(segment, self.boost)?;
+        // Who is demoted has no more than before, so that the score before
+        // tells who cannot do. A bit less is asked for as scores are rounded.
+        let boost = self.boost;
+        let before = move |threshold: Score| match threshold > 0.0 {
+            _ if boost == 1.0 => threshold,
+            true => threshold / boost * (1.0 - 4.0 * Score::EPSILON),
+            false => Score::MIN,
+        };
+        let first = before(threshold);
+        let mut look = |doc, score| {
+            let score = scores.of(doc, score);
+            if score > threshold {
+                threshold = callback(doc, score);
+            }
+            before(threshold)
+        };
+        // But the factor may be one that promotes. And whether a request fails
+        // must not depend on how many hits it asks for.
+        match self.weight.factor <= 1.0 && boost > 0.0 && !self.weight.may_fail {
+            true => self.weight.positive.for_each_pruning(first, segment, &mut look),
+            false => self.weight.positive.for_each(segment, &mut |doc, score| _ = look(doc, score)),
+        }
+    }
+}
+
+/// What becomes of the scores of `positive`.
+struct Demoted {
+    negative: Among,
+    /// What is wrong with a deleted document is of no interest. Not known
+    /// where nothing may be wrong.
+    alive: Option<AliveBitSet>,
+    factor: Score,
+    boost: Score,
+}
+
+impl Demoted {
+    /// Documents are asked for in their order.
+    fn of(&mut self, doc: DocId, score: Score) -> Score {
+        let is_alive = self.alive.as_ref().is_none_or(|alive| alive.is_alive(doc));
+        self.boost * if is_alive && self.negative.has(doc) { score * self.factor } else { score }
+    }
+}
+
+impl DemotingWeight {
+    fn scores(&self, segment: &SegmentReader, boost: Score) -> tantivy::Result<Demoted> {
+        let negative = Among::most(self.negative.scorer(segment, 1.0)?);
+        let alive = segment.alive_bitset().filter(|_| self.may_fail).cloned();
+        Ok(Demoted { negative, alive, factor: self.factor, boost })
+    }
+}
+
+struct DemotingScorer {
+    positive: Box<dyn Scorer>,
+    scores: Demoted,
+}
+
+impl DocSet for DemotingScorer {
+    fn advance(&mut self) -> DocId {
+        self.positive.advance()
+    }
+
+    fn seek(&mut self, target: DocId) -> DocId {
+        self.positive.seek(target)
+    }
+
+    fn seek_danger(&mut self, target: DocId) -> SeekDangerResult {
+        self.positive.seek_danger(target)
+    }
+
+    fn doc(&self) -> DocId {
+        self.positive.doc()
+    }
+
+    fn size_hint(&self) -> u32 {
+        self.positive.size_hint()
+    }
+
+    fn cost(&self) -> u64 {
+        self.positive.cost()
+    }
+}
+
+impl Scorer for DemotingScorer {
+    fn score(&mut self) -> Score {
+        let doc = self.positive.doc();
+        self.scores.of(doc, self.positive.score())
+    }
 }
 
 struct DemotingSteps<C> {
     positive: C,
-    negative: Among,
-    factor: Score,
-    boost: Score,
+    scores: Demoted,
     at: DocId,
 }
 
@@ -233,18 +390,12 @@ impl Stepping for DemotingWeight {
     type Steps<C: Clause> = DemotingSteps<C>;
 
     fn asks_script(&self) -> bool {
-        self.asks_script
+        true
     }
 
     fn on<C: Clause>(&self, segment: &SegmentReader, boost: Score) -> tantivy::Result<DemotingSteps<C>> {
-        Ok(DemotingSteps {
-            // What functions in it add to a score is boosted as well.
-            positive: C::of(self.positive.scorer(segment, 1.0)?),
-            negative: Among::most(self.negative.scorer(segment, 1.0)?),
-            factor: self.factor,
-            boost,
-            at: 0,
-        })
+        let positive = C::of(self.positive.scorer(segment, 1.0)?);
+        Ok(DemotingSteps { positive, scores: self.scores(segment, boost)?, at: 0 })
     }
 
     fn explain<C: Clause>(
@@ -254,7 +405,7 @@ impl Stepping for DemotingWeight {
         mut steps: DemotingSteps<C>,
     ) -> tantivy::Result<Explanation> {
         let positive = self.positive.explain(segment, doc)?;
-        if !steps.negative.has(doc) {
+        if !steps.scores.negative.has(doc) {
             return Ok(positive);
         }
         let mut out = Explanation::new("product of:", positive.value() * self.factor);
@@ -279,8 +430,7 @@ impl<C: TwoSteps> TwoSteps for DemotingSteps<C> {
     }
 
     fn score(&mut self) -> Score {
-        let score = self.positive.score();
-        self.boost * if self.negative.has(self.at) { score * self.factor } else { score }
+        self.scores.of(self.at, self.positive.score())
     }
 
     fn size_hint(&self) -> u32 {

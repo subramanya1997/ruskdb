@@ -9,6 +9,7 @@ use tantivy::query::{
 };
 use tantivy::{Score, Term};
 
+use super::compound::DemotingQuery;
 use super::guarded::best_of;
 use super::handed_down::handed_down;
 use super::positions::Wanted;
@@ -39,6 +40,9 @@ impl Query for Boosted {
     fn weight(&self, scoring: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
         if !scoring.is_scoring_enabled() {
             return self.inner.weight(scoring);
+        }
+        if let Some(demoting) = self.inner.downcast_ref::<DemotingQuery>() {
+            return demoting.boosted(scoring, self.boost);
         }
         match handed_down(self.inner(), self.boost) {
             Some(query) => query.weight(scoring),

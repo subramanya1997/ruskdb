@@ -1,5 +1,7 @@
 //! Queries that go by numbers in documents: `function_score` and `terms_set`.
 
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
 use ruskdb_common::IndexConfig;
 use ruskdb_ingest::{Action, DocInput};
 use ruskdb_search::{Hit, SearchRequest};
@@ -33,6 +35,12 @@ async fn small() -> TestCluster {
         json!({ "_id": "3", "t": "red boat on the lake", "x": 100 }),
     ])
     .await
+}
+
+/// Deletes a document.
+async fn delete(cluster: &TestCluster, id: &str) {
+    let gone = DocInput { id: Some(id.into()), action: Action::Delete, ..DocInput::default() };
+    cluster.ingest.write("p", vec![gone]).await.unwrap();
 }
 
 /// The documents that `query` finds with their scores, by id.
@@ -333,8 +341,7 @@ async fn functions_that_go_wrong() {
     assert_eq!(scores(&cluster, &nothing).await, []);
     // Nobody misses the value of a document that has gone.
     let factor = json!({ "function_score": { "field_value_factor": { "field": "n" } } });
-    let gone = DocInput { id: Some("3".into()), action: Action::Delete, ..DocInput::default() };
-    cluster.ingest.write("p", vec![gone]).await.unwrap();
+    delete(&cluster, "3").await;
     assert_eq!(scores(&cluster, &factor).await, [(0, 1.0), (1, 5.0), (2, 10.0)]);
 }
 
@@ -442,7 +449,175 @@ async fn documents_say_how_many_terms_they_need() {
         assert!(format!("{error:?}").contains(why), "{query}: {error:?}");
     }
     // Nobody misses the number of a document that has gone.
-    let gone = DocInput { id: Some("3".into()), action: Action::Delete, ..DocInput::default() };
-    cluster.ingest.write("p", vec![gone]).await.unwrap();
+    delete(&cluster, "3").await;
     assert_eq!(scores(&cluster, &without).await.len(), 3);
+}
+
+/// Makes a query of another.
+type Around<'a> = Box<dyn Fn(&Value) -> Value + 'a>;
+
+/// Without a script scores are worked out in one go, which has to come to the
+/// same as in steps.
+#[tokio::test(flavor = "multi_thread")]
+async fn scores_do_not_depend_on_how_matches_are_found() {
+    let mut random = StdRng::seed_from_u64(11);
+    let mut doc = |id: usize| {
+        let words =
+            (0..random.random_range(1..9)).map(|_| ["red", "boat", "lake", "sea"][random.random_range(0..4)]);
+        let words = words.collect::<Vec<_>>().join(" ");
+        let k = ["a", "b", "c"][random.random_range(0..3)];
+        json!({ "_id": id.to_string(), "t": words, "k": k, "n": random.random_range(1..5), "x": random.random_range(0..90) })
+    };
+    let docs: Vec<Value> = (0..600).map(&mut doc).collect();
+    let cluster = index(&docs[..250]).await;
+    cluster.ingest_docs("p", &docs[250..]).await.unwrap();
+    // Some documents are gone, and others have changed.
+    let again: Vec<Value> = (0..600).step_by(7).map(&mut doc).collect();
+    cluster.ingest_docs("p", &again).await.unwrap();
+
+    let stepwise =
+        |query: &Value| json!({ "bool": { "must": query, "filter": { "script": { "script": "true" } } } });
+    let words = json!({ "match": { "t": "red boat" } });
+    let phrase = json!({ "match_phrase": { "t": { "query": "red boat", "slop": 1 } } });
+    let (some, most) = (json!({ "term": { "k": "a" } }), json!({ "range": { "n": { "gte": 2 } } }));
+    let weights = json!([{ "filter": some, "weight": 3 }, { "filter": most, "weight": 0.5 }]);
+    let factor = json!([{ "field_value_factor": { "field": "x", "modifier": "log1p" } }]);
+    let around: Vec<Around<'_>> = vec![
+        Box::new(
+            |query| json!({ "boosting": { "positive": query, "negative": some, "negative_boost": 0.3 } }),
+        ),
+        Box::new(
+            |query| json!({ "boosting": { "positive": query, "negative": most, "negative_boost": 4, "boost": 2 } }),
+        ),
+        Box::new(
+            |query| json!({ "boosting": { "positive": query, "negative": some, "negative_boost": 0.7, "boost": 3.3 } }),
+        ),
+        Box::new(
+            |query| json!({ "boosting": { "positive": query, "negative": some, "negative_boost": 0, "boost": 0.7 } }),
+        ),
+        Box::new(|query| json!({ "function_score": { "query": query, "functions": weights, "boost": 3 } })),
+        Box::new(
+            |query| json!({ "function_score": { "query": query, "functions": factor, "boost_mode": "replace" } }),
+        ),
+    ];
+    let mut pairs = Vec::new();
+    for query in [&words, &most, &phrase, &json!({ "bool": { "must": words, "filter": some } })] {
+        pairs.extend(around.iter().map(|around| (around(query), around(&stepwise(query)))));
+    }
+    let terms = |more: usize| {
+        let more = (0..more).map(|n| format!("none{n}"));
+        let terms: Vec<String> =
+            ["red", "boat", "lake", "sea"].map(String::from).into_iter().chain(more).collect();
+        json!({ "terms_set": { "t": { "terms": terms, "minimum_should_match_field": "n" } } })
+    };
+    pairs.push((terms(0), terms(20)));
+    for (straight, stepwise) in pairs {
+        let wanted = scores(&cluster, &stepwise).await;
+        assert!(wanted.len() > 40, "{straight}");
+        assert_eq!(scores(&cluster, &straight).await, wanted, "{straight}");
+        // As one clause of others, which ask it about their documents.
+        let within = |query: &Value| json!({ "bool": { "must": [query, { "term": { "k": "b" } }] } });
+        assert_eq!(
+            scores(&cluster, &within(&straight)).await,
+            scores(&cluster, &within(&stepwise)).await,
+            "{straight}"
+        );
+        assert_eq!(
+            cluster.search.count("p", Some(straight.clone())).await.unwrap(),
+            wanted.len() as u64,
+            "{straight}"
+        );
+        // The best alone, for which not all have to be looked at.
+        let best = json!({ "query": straight, "size": 20, "track_total_hits": false });
+        let best = cluster.search("p", best).await.unwrap();
+        let best: Vec<f64> = best.hits.iter().map(|hit| f64::from(hit.score.unwrap())).collect();
+        let mut all: Vec<f64> = wanted.iter().map(|(_, score)| *score).collect();
+        all.sort_by(|a, b| b.total_cmp(a));
+        assert_eq!(best, all[..20], "{straight}");
+    }
+}
+
+/// A script or a function may not make sense of every document. That is told
+/// for all that are found, but for no others.
+#[tokio::test(flavor = "multi_thread")]
+async fn negative_queries_fail_for_documents_that_are_found() {
+    let over_five = json!({ "script": { "script": "doc['n'].value > 5" } });
+    let positive_only = json!({ "function_score": {
+        "query": { "match_all": {} }, "field_value_factor": { "field": "x" }, "min_score": 1,
+    } });
+    let boosting = |negative: &Value, factor: f64| json!({ "boosting": { "positive": { "match": { "t": "red boat" } }, "negative": negative, "negative_boost": factor } });
+    // One has no number, and one a number below zero.
+    let cluster = small().await;
+    for negative in [&over_five, &positive_only] {
+        cluster.search("p", json!({ "query": boosting(negative, 0.5) })).await.unwrap_err();
+    }
+    delete(&cluster, "2").await;
+    delete(&cluster, "3").await;
+    for negative in [&over_five, &positive_only] {
+        for factor in [0.5, 2.0] {
+            let query = boosting(negative, factor);
+            assert_eq!(scores(&cluster, &query).await.len(), 2, "{query}");
+            let within = json!({ "bool": { "should": [query] } });
+            assert_eq!(scores(&cluster, &within).await.len(), 2, "{within}");
+            let best = json!({ "query": query, "size": 1, "track_total_hits": false });
+            assert_eq!(cluster.search("p", best).await.unwrap().hits.len(), 1, "{query}");
+        }
+    }
+
+    // It does not depend on how many of the best are wanted.
+    let good = |_| json!({ "t": "red red red", "n": 1, "x": 1 });
+    let mut docs: Vec<Value> = (0..601).map(good).collect();
+    docs[300] = json!({ "t": "red a b c d e f g h i j k l m", "x": -1 });
+    let cluster = index(&docs).await;
+    for negative in [&over_five, &positive_only] {
+        for size in [1, 10, 700] {
+            let body = json!({ "query": boosting(negative, 0.5), "size": size, "track_total_hits": false });
+            assert!(cluster.search("p", body.clone()).await.is_err(), "{body}");
+        }
+    }
+}
+
+/// Asked whether it finds a document, a range may name one after the last.
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_is_asked_about_what_comes_after_the_last_document() {
+    for count in [64, 65, 128] {
+        let doc = |id: usize| json!({ "_id": id.to_string(), "t": "red", "n": if id + 1 == count { 0 } else { id % 7 } });
+        let docs: Vec<Value> = (0..count).map(doc).collect();
+        let cluster = index(&docs).await;
+        delete(&cluster, "3").await;
+        let wanted = (0..count - 1).filter(|id| *id != 3 && (1..5).contains(&(id % 7))).count();
+        let ranged = json!({ "script_score": {
+            "query": { "range": { "n": { "gte": 1, "lt": 5 } } }, "script": { "source": "_score + 1" },
+        } });
+        let (all, best) =
+            (json!({ "bool": { "must": [ranged] } }), json!({ "dis_max": { "queries": [ranged] } }));
+        for query in [&all, &best] {
+            let red = json!({ "match": { "t": "red" } });
+            for query in [
+                query.clone(),
+                json!({ "function_score": { "query": query, "weight": 2 } }),
+                json!({ "boosting": { "positive": query, "negative": red, "negative_boost": 0.5 } }),
+            ] {
+                assert_eq!(scores(&cluster, &query).await.len(), wanted, "{count}: {query}");
+            }
+        }
+    }
+}
+
+/// A script that says something else each time is asked once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_document_has_one_score() {
+    let docs: Vec<Value> = (0..300).map(|id| json!({ "_id": id.to_string(), "t": "red", "n": id })).collect();
+    let cluster = index(&docs).await;
+    let query = json!({ "function_score": {
+        "query": { "match": { "t": "red" } },
+        "script_score": { "script": { "source": "Math.random()" } },
+        "boost_mode": "replace",
+    } });
+    for sort in [json!(["_score"]), json!(["_score", "n"])] {
+        let body = json!({ "query": query, "min_score": 0.5, "size": 300, "sort": sort });
+        let found = cluster.search("p", body).await.unwrap();
+        let scores: Vec<f32> = found.hits.iter().map(|hit| hit.score.unwrap()).collect();
+        assert!(!scores.is_empty() && scores.iter().all(|score| *score >= 0.5), "{sort}: {scores:?}");
+    }
 }

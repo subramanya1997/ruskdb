@@ -11,9 +11,10 @@ use std::fmt;
 use std::sync::Arc;
 
 use ruskdb_common::Problem;
-use tantivy::query::{EnableScoring, Explanation, Query, Weight};
+use tantivy::fastfield::AliveBitSet;
+use tantivy::query::{EnableScoring, Explanation, Query, Scorer, Weight};
 use tantivy::schema::Schema;
-use tantivy::{DocId, Score, SegmentReader, TERMINATED, Term};
+use tantivy::{DocId, DocSet, Score, SeekDangerResult, SegmentReader, TERMINATED, Term};
 
 use self::decay::{Decay, DecayHere};
 use self::factor::{Factor, FactorHere};
@@ -23,7 +24,7 @@ use super::constant::{ConstantQuery, no_match, unscored};
 use super::mishap::Mishap;
 use super::pattern::boosted;
 use super::scripts::{ScoreRun, ScoreScript, asks_script};
-use super::two_steps::{Among, Clause, Stepping, SteppingWeight, TwoSteps};
+use super::two_steps::{Among, Clause, Stepping, SteppingWeight, TwoSteps, explained};
 use crate::aggs::java_double;
 use crate::describe::describe;
 use crate::together::Together;
@@ -122,15 +123,23 @@ impl FunctionScoreQuery {
 
     /// Whether a script has a say in what it finds.
     pub fn asks_script(&self) -> bool {
+        asks_script(self.inner()) || self.has_least() && self.runs_script()
+    }
+
+    /// Whether scores decide on what it finds.
+    pub fn has_least(&self) -> bool {
+        self.modes.min_score.is_some()
+    }
+
+    /// Whether a script has a say in the scores.
+    fn runs_script(&self) -> bool {
         let runs_script = |part: &Part| match &part.function {
             Function::One | Function::Random(_) => false,
             Function::Factor(factor) => factor.is_made(),
             Function::Decay(decay) => decay.is_made(),
             Function::Script(_) => true,
         };
-        asks_script(self.inner())
-            || self.modes.min_score.is_some()
-                && (self.parts.iter().any(runs_script) || self.filters().any(asks_script))
+        self.parts.iter().any(runs_script) || self.filters().any(asks_script)
     }
 }
 
@@ -176,14 +185,11 @@ impl Query for FunctionScoreQuery {
         let inner = self.query.weight(if needs_score { scoring } else { unscored(scoring) })?;
         let (modes, mishap) = (self.modes.clone(), self.mishap.clone());
         let asks_script = self.asks_script();
-        Ok(Box::new(SteppingWeight(FunctionScoreWeight {
-            inner,
-            needs_score,
-            parts,
-            modes,
-            mishap,
-            asks_script,
-        })))
+        // Whether something matches must not depend on its score. And who runs
+        // scripts has to be able to stop anywhere.
+        let is_plain = !asks_script && !self.has_least() && !self.runs_script();
+        let weight = FunctionScoreWeight { inner, needs_score, parts, modes, mishap, asks_script };
+        Ok(if is_plain { Box::new(Straight(weight)) } else { Box::new(SteppingWeight(weight)) })
     }
 
     fn query_terms<'a>(&'a self, visitor: &mut dyn FnMut(&'a Term, bool)) {
@@ -213,32 +219,8 @@ impl Stepping for FunctionScoreWeight {
     }
 
     fn on<C: Clause>(&self, segment: &SegmentReader, boost: Score) -> tantivy::Result<FunctionScoreSteps<C>> {
-        let part = |(part, filter): &(Part, Option<Box<dyn Weight>>)| {
-            Ok(PartHere {
-                filter: filter
-                    .as_ref()
-                    .map(|filter| filter.scorer(segment, 1.0).map(Among::new))
-                    .transpose()?,
-                function: match &part.function {
-                    Function::One => Here::One,
-                    Function::Factor(factor) => Here::Factor(factor.on(segment)?),
-                    Function::Decay(decay) => Here::Decay(decay.on(segment)?),
-                    Function::Random(random) => Here::Random(random.on(segment)?),
-                    Function::Script(script) => Here::Script(Box::new(script.on(segment)?)),
-                },
-                weight: part.weight.map(f64::from),
-            })
-        };
-        Ok(FunctionScoreSteps {
-            inner: C::of(self.inner.scorer(segment, boost)?),
-            needs_score: self.needs_score,
-            parts: self.parts.iter().map(part).collect::<tantivy::Result<_>>()?,
-            modes: self.modes.clone(),
-            mishap: self.mishap.clone(),
-            at: 0,
-            known: None,
-            is_over: false,
-        })
+        let inner = C::of(self.inner.scorer(segment, boost)?);
+        Ok(FunctionScoreSteps { inner, functions: self.functions(segment)?, at: 0, known: None })
     }
 
     fn explain<C: Clause>(
@@ -252,8 +234,9 @@ impl Stepping for FunctionScoreWeight {
             return self.inner.explain(segment, doc);
         }
         let before = steps.before();
-        let Ok(factor) = steps.factor(doc, before) else { return Err(no_match(doc)) };
-        let functions = self.explain_functions(&mut steps.parts, segment.schema(), doc, (before, factor));
+        let Ok(factor) = steps.functions.factor(doc, before) else { return Err(no_match(doc)) };
+        let functions =
+            self.explain_functions(&mut steps.functions.parts, segment.schema(), doc, (before, factor));
         let most = f64::from(self.modes.max_boost);
         let mut at_most = Explanation::new("min of:", factor.min(most) as Score);
         at_most.add_detail(functions);
@@ -274,6 +257,32 @@ impl Stepping for FunctionScoreWeight {
 }
 
 impl FunctionScoreWeight {
+    fn functions(&self, segment: &SegmentReader) -> tantivy::Result<Functions> {
+        let part = |(part, filter): &(Part, Option<Box<dyn Weight>>)| {
+            Ok(PartHere {
+                filter: filter
+                    .as_ref()
+                    .map(|filter| filter.scorer(segment, 1.0).map(Among::new))
+                    .transpose()?,
+                function: match &part.function {
+                    Function::One => Here::One,
+                    Function::Factor(factor) => Here::Factor(factor.on(segment)?),
+                    Function::Decay(decay) => Here::Decay(decay.on(segment)?),
+                    Function::Random(random) => Here::Random(random.on(segment)?),
+                    Function::Script(script) => Here::Script(Box::new(script.on(segment)?)),
+                },
+                weight: part.weight.map(f64::from),
+            })
+        };
+        Ok(Functions {
+            needs_score: self.needs_score,
+            parts: self.parts.iter().map(part).collect::<tantivy::Result<_>>()?,
+            modes: self.modes.clone(),
+            mishap: self.mishap.clone(),
+            is_over: false,
+        })
+    }
+
     fn explain_functions(
         &self,
         parts: &mut [PartHere],
@@ -379,24 +388,121 @@ impl PartHere {
     }
 }
 
-struct FunctionScoreSteps<C> {
-    inner: C,
+/// Where no script is run, and scores have no say in what matches. It is left
+/// to the query how its documents are gone through then, which it may do in
+/// blocks.
+struct Straight(FunctionScoreWeight);
+
+impl Weight for Straight {
+    fn scorer(&self, segment: &SegmentReader, boost: Score) -> tantivy::Result<Box<dyn Scorer>> {
+        let inner = self.0.inner.scorer(segment, boost)?;
+        let alive = segment.alive_bitset().cloned();
+        Ok(Box::new(FunctionScorer { inner, functions: self.0.functions(segment)?, alive, known: None }))
+    }
+
+    fn explain(&self, segment: &SegmentReader, doc: DocId) -> tantivy::Result<Explanation> {
+        explained(&self.0, segment, doc)
+    }
+
+    fn count(&self, segment: &SegmentReader) -> tantivy::Result<u32> {
+        self.0.inner.count(segment)
+    }
+
+    fn for_each(
+        &self,
+        segment: &SegmentReader,
+        callback: &mut dyn FnMut(DocId, Score),
+    ) -> tantivy::Result<()> {
+        let (mut functions, alive) = (self.0.functions(segment)?, segment.alive_bitset());
+        self.0.inner.for_each(segment, &mut |doc, score| {
+            if !functions.is_over && alive.is_none_or(|alive| alive.is_alive(doc)) {
+                callback(doc, functions.scored(doc, score));
+            }
+        })
+    }
+
+    fn for_each_no_score(
+        &self,
+        segment: &SegmentReader,
+        callback: &mut dyn FnMut(&[DocId]),
+    ) -> tantivy::Result<()> {
+        self.0.inner.for_each_no_score(segment, callback)
+    }
+
+    fn for_each_pruning(
+        &self,
+        mut threshold: Score,
+        segment: &SegmentReader,
+        callback: &mut dyn FnMut(DocId, Score) -> Score,
+    ) -> tantivy::Result<()> {
+        self.for_each(segment, &mut |doc, score| {
+            if score > threshold {
+                threshold = callback(doc, score);
+            }
+        })
+    }
+}
+
+struct FunctionScorer {
+    inner: Box<dyn Scorer>,
+    functions: Functions,
+    alive: Option<AliveBitSet>,
+    /// The document that it was asked about last, and its score.
+    known: Option<(DocId, Score)>,
+}
+
+impl DocSet for FunctionScorer {
+    fn advance(&mut self) -> DocId {
+        self.inner.advance()
+    }
+
+    fn seek(&mut self, target: DocId) -> DocId {
+        self.inner.seek(target)
+    }
+
+    fn seek_danger(&mut self, target: DocId) -> SeekDangerResult {
+        self.inner.seek_danger(target)
+    }
+
+    fn doc(&self) -> DocId {
+        self.inner.doc()
+    }
+
+    fn size_hint(&self) -> u32 {
+        self.inner.size_hint()
+    }
+
+    fn cost(&self) -> u64 {
+        self.inner.cost()
+    }
+}
+
+impl Scorer for FunctionScorer {
+    fn score(&mut self) -> Score {
+        let doc = self.inner.doc();
+        if let Some((_, score)) = self.known.filter(|(known, _)| *known == doc) {
+            return score;
+        }
+        // What is wrong with a deleted document is of no interest.
+        if self.functions.is_over || self.alive.as_ref().is_some_and(|alive| alive.is_deleted(doc)) {
+            return 0.0;
+        }
+        let before = if self.functions.needs_score { self.inner.score() } else { 0.0 };
+        self.known.insert((doc, self.functions.scored(doc, before))).1
+    }
+}
+
+/// The functions on the documents of a segment.
+struct Functions {
+    /// Whether anybody looks at what the query says.
     needs_score: bool,
     parts: Vec<PartHere>,
     modes: Modes,
     mishap: Mishap,
-    at: DocId,
-    /// The score of the document it is at, once somebody has asked.
-    known: Option<Score>,
     is_over: bool,
 }
 
-impl<C: TwoSteps> FunctionScoreSteps<C> {
-    /// What the query says about the document it is at.
-    fn before(&mut self) -> Score {
-        if self.needs_score { self.inner.score() } else { 0.0 }
-    }
-
+impl Functions {
     /// What the functions together make of a document.
     fn factor(&mut self, doc: DocId, score: Score) -> Result<f64, Problem> {
         let mode = self.modes.score.unwrap_or(ScoreMode::First);
@@ -426,8 +532,7 @@ impl<C: TwoSteps> FunctionScoreSteps<C> {
         })
     }
 
-    fn score_of(&mut self, doc: DocId) -> Result<Score, Problem> {
-        let before = self.before();
+    fn score_of(&mut self, doc: DocId, before: Score) -> Result<Score, Problem> {
         if self.parts.is_empty() {
             return Ok(before);
         }
@@ -447,16 +552,36 @@ impl<C: TwoSteps> FunctionScoreSteps<C> {
         Ok(score)
     }
 
+    /// The score of a document of which the query says this much.
+    fn scored(&mut self, doc: DocId, before: Score) -> Score {
+        self.score_of(doc, before).unwrap_or_else(|problem| {
+            self.mishap.set(problem);
+            self.is_over = true;
+            0.0
+        })
+    }
+}
+
+struct FunctionScoreSteps<C> {
+    inner: C,
+    functions: Functions,
+    at: DocId,
+    /// The score of the document it is at, once somebody has asked.
+    known: Option<Score>,
+}
+
+impl<C: TwoSteps> FunctionScoreSteps<C> {
+    /// What the query says about the document it is at.
+    fn before(&mut self) -> Score {
+        if self.functions.needs_score { self.inner.score() } else { 0.0 }
+    }
+
     fn scored(&mut self) -> Score {
         if let Some(score) = self.known {
             return score;
         }
-        let score = self.score_of(self.at).unwrap_or_else(|problem| {
-            self.mishap.set(problem);
-            self.is_over = true;
-            0.0
-        });
-        *self.known.insert(score)
+        let before = self.before();
+        *self.known.insert(self.functions.scored(self.at, before))
     }
 }
 
@@ -464,7 +589,7 @@ impl<C: TwoSteps> TwoSteps for FunctionScoreSteps<C> {
     fn propose(&mut self, target: DocId) -> DocId {
         self.known = None;
         let is_over = |part: &PartHere| matches!(&part.function, Here::Script(run) if run.is_over());
-        self.at = match self.is_over || self.parts.iter().any(is_over) {
+        self.at = match self.functions.is_over || self.functions.parts.iter().any(is_over) {
             true => TERMINATED,
             false => self.inner.propose(target),
         };
@@ -476,7 +601,7 @@ impl<C: TwoSteps> TwoSteps for FunctionScoreSteps<C> {
     }
 
     fn confirm(&mut self) -> bool {
-        self.inner.confirm() && self.modes.min_score.is_none_or(|least| self.scored() >= least)
+        self.inner.confirm() && self.functions.modes.min_score.is_none_or(|least| self.scored() >= least)
     }
 
     fn score(&mut self) -> Score {
@@ -488,7 +613,8 @@ impl<C: TwoSteps> TwoSteps for FunctionScoreSteps<C> {
     }
 
     fn cost(&self) -> u64 {
-        let more = if self.modes.min_score.is_some() { 1 + self.parts.len() as u64 } else { 1 };
+        let functions = &self.functions;
+        let more = if functions.modes.min_score.is_some() { 1 + functions.parts.len() as u64 } else { 1 };
         self.inner.cost().saturating_mul(more)
     }
 }

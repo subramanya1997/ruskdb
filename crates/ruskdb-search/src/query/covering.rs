@@ -7,15 +7,15 @@ use std::sync::Arc;
 use ruskdb_common::{Problem, Result};
 use ruskdb_script::Context;
 use serde_json::Value;
-use tantivy::query::{EmptyQuery, EnableScoring, Explanation, Occur, Query, Weight};
-use tantivy::{DocId, Score, SegmentReader, Term};
+use tantivy::query::{EmptyQuery, EnableScoring, Explanation, Occur, Query, Scorer, Weight};
+use tantivy::{DocId, DocSet, Score, SegmentReader, TERMINATED, Term};
 
 use super::Building;
 use super::compound::combined;
 use super::functions::{FieldColumn, Numbers};
 use super::options::{Minimum, Options, failed_to_create, illegal, on_shard, token, unreadable};
 use super::scripts::asks_script;
-use super::two_steps::{Among, COST, Clause, Several, Stepping, SteppingWeight, TwoSteps};
+use super::two_steps::{Among, COST, Clause, FEW, Several, Stepping, SteppingWeight, TwoSteps, explained};
 use crate::scripts::{Ready, Run};
 
 /// Where it is said how many matches a document needs.
@@ -143,11 +143,15 @@ impl CoveringQuery {
 
 impl Query for CoveringQuery {
     fn weight(&self, scoring: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
-        Ok(Box::new(SteppingWeight(CoveringWeight {
+        let weight = CoveringWeight {
             each: self.each.iter().map(|query| query.weight(scoring)).collect::<tantivy::Result<_>>()?,
             least: self.least.clone(),
             asks_script: self.asks_script(),
-        })))
+        };
+        Ok(match weight.asks_script || weight.each.len() > FEW {
+            true => Box::new(SteppingWeight(weight)),
+            false => Box::new(Straight(weight)),
+        })
     }
 
     fn query_terms<'a>(&'a self, visitor: &mut dyn FnMut(&'a Term, bool)) {
@@ -159,6 +163,108 @@ struct CoveringWeight {
     each: Vec<Box<dyn Weight>>,
     least: Least,
     asks_script: bool,
+}
+
+impl CoveringWeight {
+    fn least_on(&self, segment: &SegmentReader) -> tantivy::Result<LeastHere> {
+        Ok(match &self.least {
+            Least::Field(field) => LeastHere::Field(Box::new(Numbers::on(field, segment)?), Vec::new()),
+            Least::Script(script) => LeastHere::Script(Box::new(script.on(segment))),
+        })
+    }
+}
+
+/// For a few clauses, none of which runs a script. All of them can go on
+/// together then, without a second step for each.
+struct Straight(CoveringWeight);
+
+impl Weight for Straight {
+    fn scorer(&self, segment: &SegmentReader, boost: Score) -> tantivy::Result<Box<dyn Scorer>> {
+        let each = self.0.each.iter().map(|weight| weight.scorer(segment, boost));
+        let each = each.map(|scorer| scorer.map(|scorer| (scorer.doc(), scorer)));
+        let each = each.collect::<tantivy::Result<_>>()?;
+        let mut scorer = CoveringScorer { each, least: self.0.least_on(segment)?, doc: 0 };
+        scorer.settle();
+        Ok(Box::new(scorer))
+    }
+
+    fn explain(&self, segment: &SegmentReader, doc: DocId) -> tantivy::Result<Explanation> {
+        explained(&self.0, segment, doc)
+    }
+}
+
+struct CoveringScorer {
+    /// The clauses, and the document each is at.
+    each: Vec<(DocId, Box<dyn Scorer>)>,
+    least: LeastHere,
+    doc: DocId,
+}
+
+impl CoveringScorer {
+    /// Goes to the first document from here on that enough clauses are at.
+    fn settle(&mut self) -> DocId {
+        loop {
+            self.doc = self.each.iter().map(|(at, _)| *at).min().unwrap_or(TERMINATED);
+            if self.doc == TERMINATED {
+                return TERMINATED;
+            }
+            let matches = self.each.iter().filter(|(at, _)| *at == self.doc).count();
+            if self.least.of(self.doc).is_some_and(|needed| matches >= needed) {
+                return self.doc;
+            }
+            self.pass();
+        }
+    }
+
+    /// Leaves the document it is at.
+    fn pass(&mut self) {
+        for (at, clause) in &mut self.each {
+            if *at == self.doc {
+                *at = clause.advance();
+            }
+        }
+    }
+}
+
+impl DocSet for CoveringScorer {
+    fn advance(&mut self) -> DocId {
+        if self.doc != TERMINATED {
+            self.pass();
+            self.settle();
+        }
+        self.doc
+    }
+
+    fn seek(&mut self, target: DocId) -> DocId {
+        if self.doc < target {
+            for (at, clause) in &mut self.each {
+                if *at < target {
+                    *at = clause.seek(target);
+                }
+            }
+            self.settle();
+        }
+        self.doc
+    }
+
+    fn doc(&self) -> DocId {
+        self.doc
+    }
+
+    fn size_hint(&self) -> u32 {
+        self.each.iter().map(|(_, clause)| clause.size_hint()).max().unwrap_or(0)
+    }
+
+    fn cost(&self) -> u64 {
+        self.each.iter().map(|(_, clause)| clause.cost()).sum()
+    }
+}
+
+impl Scorer for CoveringScorer {
+    fn score(&mut self) -> Score {
+        let here = self.each.iter_mut().filter(|(at, _)| *at == self.doc);
+        here.map(|(_, clause)| f64::from(clause.score())).sum::<f64>() as Score
+    }
 }
 
 struct CoveringSteps<C> {
@@ -177,10 +283,7 @@ impl Stepping for CoveringWeight {
 
     fn on<C: Clause>(&self, segment: &SegmentReader, boost: Score) -> tantivy::Result<CoveringSteps<C>> {
         let each = self.each.iter().map(|weight| weight.scorer(segment, boost).map(C::of));
-        let least = match &self.least {
-            Least::Field(field) => LeastHere::Field(Box::new(Numbers::on(field, segment)?), Vec::new()),
-            Least::Script(script) => LeastHere::Script(Box::new(script.on(segment))),
-        };
+        let least = self.least_on(segment)?;
         let each = each.collect::<tantivy::Result<Vec<C>>>()?;
         let all = each.len();
         Ok(CoveringSteps { several: Several::new(each, all, 1), least, needed: 0 })

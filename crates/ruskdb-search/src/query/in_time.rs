@@ -73,11 +73,26 @@ impl Weight for InTimeWeight {
         Ok(if self.mishap.is_set() { 0 } else { count })
     }
 
+    /// Documents may come in blocks, and those of the last one get lost when
+    /// the time is up. So who takes long for each has to tell them one by one.
     fn for_each(
         &self,
         reader: &SegmentReader,
         callback: &mut dyn FnMut(DocId, Score),
     ) -> tantivy::Result<()> {
+        if self.mishap.may_give_up() {
+            let mut found = self.inner.scorer(reader, 1.0)?;
+            let mut doc = found.doc();
+            while doc != TERMINATED {
+                let score = found.score();
+                if self.mishap.is_set() {
+                    break;
+                }
+                callback(doc, score);
+                doc = found.advance();
+            }
+            return Ok(());
+        }
         self.inner.for_each(reader, &mut |doc, score| {
             if !self.mishap.is_set() {
                 callback(doc, score);
