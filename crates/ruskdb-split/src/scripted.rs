@@ -52,6 +52,11 @@ impl Tally {
     pub fn part_of(clock: &Arc<ScriptClock>) -> Self {
         Self { clock: clock.clone(), ..Self::default() }
     }
+
+    /// For one of its documents by itself.
+    pub fn part(&self) -> Self {
+        Self::part_of(&self.clock)
+    }
 }
 
 impl ScriptClock {

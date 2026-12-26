@@ -371,6 +371,12 @@ impl PreparedBatch {
             missing: Vec::new(),
             items: Vec::with_capacity(inputs.len()),
         };
+        // Whatever comes with something that depends on the document there is
+        // gets committed with it: that keeps the documents of a request in
+        // their order, and in one split.
+        let depends =
+            |input: &DocInput| input.condition.is_some() || matches!(input.action, Action::Update(_));
+        let depends = inputs.iter().any(depends);
         let mut found = NewFields::default();
         for (number, input) in inputs.iter().enumerate() {
             // Documents of time series have ids of their own.
@@ -381,10 +387,10 @@ impl PreparedBatch {
             let mut id = input.id.clone().unwrap_or_else(made_up);
             let prepared = match refused.get(&number) {
                 Some(error) => Err(error.clone()),
-                None => batch.prepare(&id, input),
+                None => batch.prepare(&id, input, depends),
             };
             let (outcome, error) = match prepared {
-                Ok(Prepared { write, doc, missing, identity }) => {
+                Ok(Prepared { write, doc, ready, missing, identity }) => {
                     if let Some(identity) = identity {
                         id = identity.id;
                     }
@@ -392,7 +398,8 @@ impl PreparedBatch {
                         batch.missing.push((number, missing));
                     }
                     batch.source_bytes += input.raw.len();
-                    batch.operations.push(indexer::Operation { id: id.clone(), write, input: number, doc });
+                    let id = id.clone();
+                    batch.operations.push(indexer::Operation { id, write, input: number, doc, ready });
                     (Outcome::Created, None)
                 }
                 Err(e) => (Outcome::Invalid, Some(e)),
@@ -402,7 +409,9 @@ impl PreparedBatch {
         batch
     }
 
-    fn prepare(&mut self, id: &str, input: &DocInput) -> Result<Prepared> {
+    /// `depends` is whether what comes of any operation of the batch does so on
+    /// the document there is.
+    fn prepare(&mut self, id: &str, input: &DocInput, depends: bool) -> Result<Prepared> {
         let mapper = self.mapper.clone();
         if matches!(input.action, Action::Update(_)) {
             mapper.routing().check_update()?;
@@ -433,21 +442,26 @@ impl PreparedBatch {
         check_versions(&mapper, input.condition)?;
         if write == indexer::Write::Delete {
             // It may take a look at the document.
-            let plain = input.condition.is_none() && !mapper.routing().matters();
+            let plain = !depends && !mapper.routing().matters();
             return Ok(if plain { write } else { indexer::Write::Update }.into());
+        }
+        if depends {
+            let mut tally = self.tally.part();
+            let Built { doc, vectors, times, missing, objects, identity } =
+                build(&self.mapper, id, &input.raw, &input.templates, &mut tally)?;
+            let document = indexer::Document { doc, vectors, objects };
+            let ready = indexer::Ready { document, times, multi_valued: tally.multi_valued };
+            let ready = missing.is_empty().then(|| ready.into());
+            return Ok(Prepared { ready, missing, identity, ..indexer::Write::Update.into() });
         }
         let Built { mut doc, vectors, times, missing, objects, identity } =
             build(&self.mapper, id, &input.raw, &input.templates, &mut self.tally)?;
-        // What comes of it depends on the document there is.
-        if input.condition.is_some() {
-            return Ok(Prepared { missing, identity, ..indexer::Write::Update.into() });
-        }
         if let Some(routing) = &input.routing {
             self.mapper.set_routing(&mut doc, routing);
         }
         self.time_range = indexer::merge_time_range(self.time_range, times);
         let doc = Some(indexer::Document { doc, vectors, objects });
-        Ok(Prepared { write, doc, missing, identity })
+        Ok(Prepared { write, doc, ready: None, missing, identity })
     }
 
     /// Operations left after refusing those that cannot be carried out.
@@ -478,6 +492,7 @@ fn parse(raw: &str) -> Result<serde_json::Value> {
 struct Prepared {
     write: indexer::Write,
     doc: Option<indexer::Document>,
+    ready: Option<Box<indexer::Ready>>,
     /// What the mapping lacks of the document.
     missing: NewFields,
     identity: Option<Identity>,
@@ -485,7 +500,7 @@ struct Prepared {
 
 impl From<indexer::Write> for Prepared {
     fn from(write: indexer::Write) -> Self {
-        Self { write, doc: None, missing: NewFields::default(), identity: None }
+        Self { write, doc: None, ready: None, missing: NewFields::default(), identity: None }
     }
 }
 

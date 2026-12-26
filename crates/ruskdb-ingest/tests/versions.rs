@@ -82,6 +82,43 @@ async fn numbers(cluster: &TestCluster, id: &str) -> (u64, u64) {
     (about.version, about.seq_no)
 }
 
+/// The documents of a request are in its order and make one split, also if it
+/// updates some of them or writes them under a condition.
+#[tokio::test(flavor = "multi_thread")]
+async fn updates_stand_among_the_others() {
+    let cluster = cluster(CURRENT_FORMAT).await;
+    let upsert = |id: &str, n| {
+        let update = Update { upsert: Upsert::Changes, ..Update::default() };
+        input(id, n, Action::Update(update.into()), None)
+    };
+    let several = json!({ "n": [1, 2] }).to_string();
+    let nameless = DocInput { id: None, raw: several, ..index("", 1) };
+    let first = vec![upsert("a", 1), index("b", 1), nameless.clone(), upsert("c", 1)];
+    let second = vec![index("d", 1), index("a", 2), delete("b"), update("d", 3), index("e", 1), delete("x")];
+    let condition = Some(Condition::External { version: 5, or_equal: false });
+    let third = vec![index("f", 1), DocInput { condition, ..index("g", 1) }, nameless.clone(), index("h", 1)];
+    let mut next = 0;
+    for (inputs, order, several) in [
+        (first, vec![0, 1, 2, 3], vec!["n"]),
+        (second, vec![1, 3, 4], vec![]),
+        (third, vec![0, 1, 2, 3], vec!["n"]),
+    ] {
+        let items = run(&cluster, inputs).await;
+        assert!(items.iter().all(|item| item.error.is_none()), "{items:?}");
+        let numbers: Vec<u64> = items.iter().map(|item| item.seq_no).collect();
+        assert_eq!(numbers, (next..next + items.len() as u64).collect::<Vec<_>>());
+        next += items.len() as u64;
+        let splits = cluster.metastore.refresh("logs").await.unwrap().splits.clone();
+        let newest = splits.iter().max_by_key(|split| split.id.clone()).unwrap();
+        assert_eq!(newest.num_docs, order.len() as u64);
+        assert_eq!(newest.multi_valued_fields.as_deref().unwrap(), several);
+        let query = json!({ "query": { "range": { "_seq_no": { "gte": numbers[0] } } } });
+        let expected: Vec<&str> = order.iter().map(|at| items[*at].id.as_str()).collect();
+        assert_eq!(cluster.search_ids("logs", query).await, expected);
+    }
+    assert_eq!(cluster.metastore.refresh("logs").await.unwrap().splits.len(), 3);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn every_write_of_an_id_counts() {
     use Outcome::{Created, Deleted, Missing, Unchanged, Updated};

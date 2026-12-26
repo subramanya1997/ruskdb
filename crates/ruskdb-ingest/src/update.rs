@@ -29,7 +29,7 @@ use tokio::sync::{Semaphore, oneshot};
 
 use crate::growth::{MAX_GROWTHS, grow, never_settled};
 use crate::ids::Opened;
-use crate::indexer::{self, Document, Done, Draft, IndexerContext, SeqNo, merge_time_range};
+use crate::indexer::{self, Document, Done, Draft, IndexerContext, Ready, SeqNo, merge_time_range};
 use crate::patch::merge;
 use crate::publish::{
     Change, Expected, KNOWN_FOR, NewVersion, Place, WrittenIds, conflict, in_index, live_places, recreated,
@@ -62,6 +62,9 @@ pub(crate) struct Step {
     pub input: usize,
     pub waiter: usize,
     pub place: usize,
+    /// The document it writes, if that has been made. The first round takes
+    /// it, and any other makes it again.
+    pub ready: Mutex<Option<Box<Ready>>>,
 }
 
 /// Everything a batch does with one id, in order.
@@ -843,18 +846,21 @@ fn work_out(
     // Those of a document that chose templates are in the mapping by now.
     let none = ChosenTemplates::new();
     let mut build = |raw: &str| {
-        let built = build(mapper, &chain.id, raw, &none, tally)?;
+        let Built { doc, vectors, objects, times, missing, .. } =
+            build(mapper, &chain.id, raw, &none, tally)?;
         match unmapped {
-            Some(why) if !built.missing.is_empty() => Err(why.clone()),
+            Some(why) if !missing.is_empty() => Err(why.clone()),
             _ => {
-                missing_fields.add_missing(&built.missing);
-                Ok(built)
+                missing_fields.add_missing(&missing);
+                Ok((Document { doc, vectors, objects }, times))
             }
         }
     };
     let (mut now, mut deleted_version) = (there.live, there.deleted_version);
     // The document made of `now`, if that has been necessary already.
     let mut built = None;
+    // The step that wrote it, if it wrote just what it brought.
+    let mut brought: Option<&Step> = None;
     let mut touched = false;
     let missing = |context: &Context<'_>| {
         let reason = format!("[{}]: document missing", chain.id);
@@ -900,7 +906,7 @@ fn work_out(
         done.push(match &input.action {
             Action::Create if now.is_some() => Done { version: last, ..Outcome::Exists.into() },
             Action::Create | Action::Index => {
-                (built, touched) = (None, true);
+                (built, brought, touched) = (None, Some(step), true);
                 let routing = input.routing.clone();
                 let raw = Some(Cow::Borrowed(input.raw.as_str()));
                 match now.replace(Now { raw, version, seq_no, routing }) {
@@ -989,26 +995,39 @@ fn work_out(
             let version = NewVersion::Exactly(deleted_version.unwrap_or(1));
             End::Removed(Change { place: None, version, remember: true })
         }
-        (true, Some(now)) => match built.map_or_else(|| build(now.raw.as_deref().unwrap_or_default()), Ok) {
-            Ok(Built { doc, vectors, objects, times, .. }) => {
-                let place = match now.seq_no {
-                    SeqNo::Place(place) => Some(place),
-                    SeqNo::Known(_) => None,
-                };
-                let version = NewVersion::Exactly(now.version);
-                let change = Change { place, version, remember: false };
-                let document = Document { doc, vectors, objects };
-                let bytes = now.raw.map_or(0, |raw| raw.len());
-                End::Written { document, times, bytes, routing: now.routing, change }
+        (true, Some(now)) => {
+            let ready = match &built {
+                None => brought.and_then(|step| step.ready.lock().take()),
+                Some(_) => None,
+            };
+            let made = match (built, ready) {
+                (Some(built), _) => Ok(built),
+                (None, Some(ready)) => {
+                    tally.multi_valued.extend(ready.multi_valued);
+                    Ok((ready.document, ready.times))
+                }
+                (None, None) => build(now.raw.as_deref().unwrap_or_default()),
+            };
+            match made {
+                Ok((document, times)) => {
+                    let place = match now.seq_no {
+                        SeqNo::Place(place) => Some(place),
+                        SeqNo::Known(_) => None,
+                    };
+                    let version = NewVersion::Exactly(now.version);
+                    let change = Change { place, version, remember: false };
+                    let bytes = now.raw.map_or(0, |raw| raw.len());
+                    End::Written { document, times, bytes, routing: now.routing, change }
+                }
+                // Checked before it got here. If it fails all the same, none of
+                // it has happened.
+                Err(e) => {
+                    let failed = || Done { error: Some(e.clone()), ..Outcome::Invalid.into() };
+                    done.iter_mut().for_each(|done| *done = failed());
+                    End::Kept
+                }
             }
-            // Checked before it got here. If it fails all the same, none of
-            // it has happened.
-            Err(e) => {
-                let failed = || Done { error: Some(e.clone()), ..Outcome::Invalid.into() };
-                done.iter_mut().for_each(|done| *done = failed());
-                End::Kept
-            }
-        },
+        }
     };
     (done, end)
 }
