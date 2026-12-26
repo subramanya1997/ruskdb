@@ -141,6 +141,17 @@ fn source_filters() {
     let spec = json!({ "includes": ["*.e"], "excludes": ["a.b*"] });
     assert_eq!(keep(spec), r#"{"a":{"e":1,"l":[{"e":4}]},"x":{"y.e":7}}"#);
     assert_eq!(keep(json!(vec!["**"; 200].join("."))), "{}");
+    // Dots in a name are like those between objects.
+    let keep = |pattern: &str| {
+        let doc = r#"{"a.b.c.d":1,"a":{"b.c.d":2,"b":{"c.d":3},"x":4},"a.b":{"c.d":5}}"#;
+        let filter = SourceFilter::from_json(&json!({ "excludes": [pattern] })).unwrap();
+        filter.apply_to_text(doc).unwrap().get().to_string()
+    };
+    for pattern in ["*.c", "a.*.c", "a.b.*", "*c"] {
+        assert_eq!(keep(pattern), r#"{"a":{"b":{},"x":4},"a.b":{}}"#, "{pattern}");
+    }
+    assert_eq!(keep("*b"), r#"{"a":{"x":4}}"#);
+    assert_eq!(keep("a.b.c"), r#"{"a":{"x":4}}"#);
 
     let request = SearchRequest::from_json(&json!({ "_source": ["name"] })).unwrap();
     assert!(request.include_source && request.source_filter.is_some());
